@@ -24,7 +24,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 |---|---|
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview and exact fingerprint confirmation); use `project_id` for close or duplicate names |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
-| `link` | `list`, `batch` of `connect` / `disconnect` (prevalidated against the initial snapshot, then applied sequentially; a later failure can leave earlier changes in place) |
+| `link` | `list`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` (Netmiko, via SSH proxy) |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
@@ -141,9 +141,15 @@ link(action="batch", connections=[
      "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0},
     {"action": "disconnect", "link_id": "<id from link list>"},
 ])
+# Review the resolved endpoints and impact, then repeat the same operation with:
+link(action="batch", connections=[{"action": "connect", "node_a": "R1",
+     "adapter_a": "GigabitEthernet0/0", "port_a": 0, "node_b": "SW1",
+     "adapter_b": "Ethernet2", "port_b": 0},
+    {"action": "disconnect", "link_id": "<id from link list>"}], confirm=True,
+     expected_plan_sha256="<exact hash from preview>")
 ```
 
-A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive.
+A batch first returns a process-local HMAC plan; no link changes happen until the exact `plan_sha256` is sent with `confirm=True`. It can target an explicit `project_id`, otherwise it uses the selected project. The plan simulates connect/disconnect operations in order, rereads project/nodes/links before each request, and verifies each result. A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive. GNS3 create/delete requests have no conditional fingerprint and no rollback; if a result is uncertain, inspect the topology before retrying.
 
 ## Console
 

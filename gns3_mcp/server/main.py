@@ -101,7 +101,7 @@ from tools.dynamips_template_tools import create_dynamips_template_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
 from tools.template_base_config_tools import template_base_config_impl
-from tools.link_tools import set_connection_impl
+from tools.link_plan_tools import link_batch_plan_impl
 from tools.node_tools import (
     configure_node_network_impl,
     delete_node_plan_impl,
@@ -1508,19 +1508,26 @@ async def console(
 
 @mcp.tool(
     name="link",
-    tags={"network", "topology", "bulk", "modifies-state"},
-    annotations={"modifies_topology": True},
+    tags={"network", "topology", "bulk", "plan", "requires-confirmation", "modifies-state"},
+    annotations={"modifies_topology": True, "requires_confirmation": True},
 )
 async def link(
     ctx: Context,
     action: Annotated[
-        Literal["list", "batch"], "Action: 'list' (list links) or 'batch' (batch operations)"
+        Literal["list", "batch"],
+        "Action: 'list' (list links) or 'batch' (preview, then confirm ordered connect/disconnect operations)",
     ],
-    project_id: Annotated[str | None, "Project ID (required for 'list')"] = None,
+    project_id: Annotated[
+        str | None, "Project ID for 'list' or explicit 'batch' target; batch defaults to the selected project"
+    ] = None,
     connections: Annotated[
-        List[Dict[str, Any]] | None, "List of connection operations (required for 'batch')"
+        List[Dict[str, Any]] | None, "One to 64 ordered connect/disconnect operations for 'batch'"
     ] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
+    confirm: Annotated[bool, "Apply the exact link plan returned by the preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact process-local fingerprint returned by the latest 'batch' preview"
+    ] = None,
 ) -> str:
     """Manage network connections (links)
 
@@ -1528,11 +1535,14 @@ async def link(
 
     Actions:
         - list: List all links in a project
-        - batch: Execute multiple connect/disconnect operations with two-phase validation
+        - batch: Preview an ordered batch, then apply only with its exact fingerprint
 
-    Two phases: validate all operations against the initial topology, then execute
-    sequentially. The GNS3 API has no batch transaction or rollback; if execution
-    fails, earlier completed operations remain applied and later ones are unattempted.
+    Batch behavior: first call without confirmation to see the resolved nodes, ports,
+    impact, and plan_sha256. Repeat with confirm=True and expected_plan_sha256 copied
+    exactly from that preview. The plan simulates port occupancy in operation order,
+    rereads state before each request, and verifies each link change afterward. GNS3
+    create/delete calls are separate and non-conditional: no rollback is available,
+    and an uncertain result stops the remaining operations.
 
     Connection Operations (for 'batch' action):
         Connect: {action: "connect", node_a, node_b, port_a, port_b, adapter_a, adapter_b}
@@ -1559,11 +1569,12 @@ async def link(
         ...     "adapter_a": 0,
         ...     "adapter_b": 0
         ... }])
+        # Repeat with confirm=True and expected_plan_sha256 from the preview.
 
         # Disconnect link (batch)
         >>> link(action="batch", connections=[{"action": "disconnect", "link_id": "abc123"}])
 
-    Returns: JSON with OperationResult (completed and failed operations) or list of links
+    Returns: preview/confirmed per-operation results for 'batch', or a list of links
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1574,14 +1585,18 @@ async def link(
         return await query_resource_impl(app.resource_manager, f"links://{project_id}/", format)
 
     elif action == "batch":
-        if not connections:
+        if connections is None:
             raise ValueError("connections parameter is required for 'batch' action")
-
-        error = await validate_current_project(app)
-        if error:
-            return error
-
-        return await set_connection_impl(app.gns3, app.current_project_id, connections)
+        target_project_id = project_id or app.current_project_id
+        if not target_project_id:
+            raise ValueError("Select or provide a project_id before planning link changes")
+        return await link_batch_plan_impl(
+            app.gns3,
+            target_project_id,
+            connections,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
 
 
 @mcp.tool(
@@ -3627,9 +3642,9 @@ TOOL_REGISTRY = {
     },
     "link": {
         "categories": ["connection", "topology"],
-        "capabilities": ["CRUD", "batch", "parallel"],
+        "capabilities": ["CRUD", "batch", "plan", "mutating", "requires-confirmation"],
         "resources": ["links://{project_id}/"],
-        "description": "Manage network connections/links (list, batch operations)",
+        "description": "List links or preview and apply an ordered connect/disconnect batch with exact plan confirmation and reconciliation",
         "actions": ["list", "batch"],
     },
     "drawing": {

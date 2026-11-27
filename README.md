@@ -17,7 +17,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
 - **Console Access**: Batch telnet automation with pattern waits, wait-only mode, pagination handling, grep filtering
 - **SSH Automation**: Network device automation via Netmiko (200+ device types) through the SSH proxy
-- **Network Topology**: Batch connect/disconnect links with two-phase validation, drawings, SVG/PNG export
+- **Network Topology**: Preview and confirm ordered link batches with topology reconciliation, drawings, SVG/PNG export
 - **Notifications**: Live GNS3 event stream (node/link/drawing changes, logs, compute events)
 - **Docker**: Configure Docker nodes and files; inspect, pull, load, and safely remove per-compute images
 - **Lab Services**: TFTP server and HTTP client/reverse proxy via the SSH proxy container
@@ -140,7 +140,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview, then exact fingerprint confirmation); use exact `project_id` when names are ambiguous |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact `expected_plan_sha256` confirmation; set property values are redacted) |
-| `link` | `list`, `batch` (connect / disconnect) |
+| `link` | `list`, `batch` (connect / disconnect; exact plan preview and confirmation) |
 | `drawing` | `list`, `create`, `update`, `delete`, `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` |
@@ -196,10 +196,13 @@ node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0,
      cdrom_image="ops1-seed.iso", options="-cpu host", confirm=True,
      expected_plan_sha256="<preview plan_sha256>")
 
-# Wire it to switch port Ethernet2, start it, wait for the login prompt
+# Preview the ordered link change, then confirm the exact hash returned by the preview.
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
      "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}])
-# Preview, then copy the exact hash into the confirmed call.
+link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
+     "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}], confirm=True,
+     expected_plan_sha256="<preview plan_sha256>")
+# Start it and wait for the login prompt.
 node(action="set", node_name="ops1", state_action="start")
 node(action="set", node_name="ops1", state_action="start", confirm=True,
      expected_plan_sha256="<preview plan_sha256>")
