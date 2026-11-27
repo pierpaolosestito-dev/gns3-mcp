@@ -26,9 +26,9 @@
 
 - **Goal:** rendere GNS3 MCP capace di preparare e gestire laboratori end-to-end, mantenendo questo backlog aggiornato.
 - **Baseline:** versione 0.61.0, commit db822e468277c5b374455be0530bf5cdbc274bd8; analisi completa in [GNS3-MCP-ACTUAL-VERSION.md](GNS3-MCP-ACTUAL-VERSION.md).
-- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A1a3 resta un'estensione futura per sessioni HTTP indipendenti. Compilazione Python e controllo whitespace eseguiti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
-- **Attivita corrente:** [~] A2 - inventario unificato e preflight dei prerequisiti.
-- **Prossima attivita:** mappare le informazioni già esposte da compute, immagini, appliance, template, progetto, nodi e porte; definire un inventario/preflight che segnali dati osservati, stimati e non verificabili prima di creare o avviare un laboratorio.
+- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A2a (`lab_inventory`) implementata/documentata e verificata con compilazione statica e `git diff --check`. A1a3 resta un'estensione futura per sessioni HTTP indipendenti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
+- **Attivita corrente:** [~] A2b - preflight tipizzato dei prerequisiti di nodi, template, compute e asset.
+- **Prossima attivita:** definire l'input richiesto per nodi candidati e implementare verifiche separate per template, stato/capability compute e asset specifici del tipo; ogni risultato deve citare l'evidenza, distinguere `observed`/`estimated`/`unknown` e lasciare sconosciuta la presenza per-compute delle immagini non-Docker. Poi A2c si occupa di link/porte fra nodi esistenti.
 - **Ultimo aggiornamento:** 2026-11-27.
 
 ## Registro attività
@@ -76,6 +76,9 @@
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
 - [~] A2 — Inventario unificato e preflight dei prerequisiti.
+- [x] A2a — Snapshot read-only aggregato di progetto, topologia, template, immagini, appliance locali e compute; estensioni per-compute soltanto su target esplicito. `lab_inventory` implementata, discovery/docs aggiornati; `compileall` e `git diff --check` passano; nessun test/controller live.
+- [ ] A2b — Preflight tipizzato di template, compute e asset per nodi richiesti, con esiti observed/estimated/unknown e nessuna dichiarazione di readiness oltre le evidenze.
+- [ ] A2c — Preflight read-only di link e porte richiesti, distinguendo porte osservate/libere/occupate/ignote e rilevando conflitti interni alla richiesta.
 - [ ] A3 — Piano, anteprima, policy e conferme uniformi.
 - [ ] C1 — Specifica dichiarativa, diff e applicazione idempotente del laboratorio.
 - [ ] E1/E2 — Workflow verificabili e attese strutturate su eventi/stato.
@@ -118,6 +121,9 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
 - [~] A2 — Inventario e controllo prerequisiti.
+- [x] A2a — Inventario aggregato read-only con fonti, timestamp, stato parziale e redazione dei campi sensibili; verificato staticamente e documentato.
+- [ ] A2b — Verifica dei requisiti immagine/template/compute per nodi candidati; l'inventario immagini non-Docker resta controller-level e non prova la presenza per-compute.
+- [ ] A2c — Verifica delle porte per connessioni proposte su nodi esistenti, usando stato topologico e simulazione delle occupazioni nella richiesta senza mutazioni.
 - [ ] A3 — Anteprima, applicazione e policy.
 - [x] B1 — Inventario immagini controller-level.
 - [-] B1b — Localizzazione immagini non-Docker per compute: non attestata dall'API pubblica esaminata; si mantiene il catalogo controller-level. Docker resta in F3.
@@ -202,7 +208,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 
 1. **Immagini read-only:** B1 controller-level, B1b limitazione per-compute registrata, poi B2. Prima si scopre cosa esiste e a quale livello è visibile, poi si verifica la compatibilità.
 2. **Upload e creazione dispositivi:** B3a, B4a/B4b, B5a1/B5a2/B5a1b/B5b, B5a3a-f e le estensioni per-compute F1/F3/F3b/B7a-d sono completate o scartate come registrato sopra. B5a3e3 Cloud e B6a sono completati; B6a1 VMDK resta scartato. B6b0-b3 (create/resize/delete disco QEMU locale con guard superadmin) sono completati; resta la sincronizzazione immagini B3b, dipendente dalle API per-compute.
-3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a (password server mai in argv), H4b (test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE) e A1a2 (modello single-operator HTTP) sono completati. A1a3 resta opzionale e differita per isolamento MCP-session. Proseguire con A2/A3/C1/E1/E2 e i prerequisiti H2/H3/H5.
+3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a (password server mai in argv), H4b (test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE), A1a2 (modello single-operator HTTP) e A2a (inventario aggregato) sono completati. A1a3 resta opzionale e differita per isolamento MCP-session. Proseguire con A2b/A2c/A3/C1/E1/E2 e i prerequisiti H2/H3/H5.
 4. **Recupero e portabilità:** C5, C2, C3, C4.
 5. **Operazioni avanzate di laboratorio:** D1–D6, E3–E5, F2 e inventari VM F3; F1 è anticipato come prerequisito.
 6. **Amministrazione e funzioni opzionali:** F4, G1–G3, I1–I4.
@@ -273,6 +279,8 @@ Se un item dipende da un altro, annotare la dipendenza nel diario e aggiornarne 
 - 2026-11-27 - Scoperta dinamica H1a durante A1a2: `mcp-server/start_mcp.py` avviava HTTP/SSE tramite `mcp.streamable_http_app()`/`mcp.sse_app()` evitando `build_http_app()` e quindi il controllo `MCP_API_KEY` già presente negli entrypoint correnti. La factory condivisa ora è usata anche dal wrapper legacy; `/health` resta l'unico percorso aperto. Il warning runtime e help chiariscono che la chiave è process-level, non un'identità per client. Aggiornati README, instructions e nota baseline.
 - 2026-11-27 - Completata A1a2/H1a: documentato e segnalato all'avvio il singolo contesto operatore per processo HTTP/SSE; il wrapper legacy richiede ora la stessa API key. Verifiche statiche: `compileall` sui tre entrypoint Python coinvolti, `git diff --check`, ricerca dei costruttori ASGI diretti nel wrapper legacy e confronto delle descrizioni. Nessun test o controller live. A1a3 resta opzionale e differita; prossima attività A2.
 - 2026-11-27 - Avviata A2: inventariare le primitive già presenti per compute, immagini/appliance, template, progetto/nodi, interfacce e porte; separare dato osservato, stima e requisito non verificabile. Definire sotto-task e criteri prima di estendere tool o introdurre duplicati.
+- 2026-11-27 - Analisi A2 e scomposizione dinamica: esistono già tool specializzati per compute/capability (F1), immagini controller-level (B1), Docker/VM/interfacce per-compute (B7a/F3/F3b), template, progetti/nodi/link e report topologico. L'immagine non-Docker non è associabile in modo provato a un compute; usage CPU/memoria è percentuale senza risorsa prenotabile, e memory/disk capability hanno unità grezze. `LinkValidator` verifica porte e stato corrente, ma la richiesta batch non viene simulata dopo ogni operazione. Aggiunti A2a per snapshot aggregato e parziale senza duplicare le API, A2b per requisiti template/compute/asset e A2c per preflight link/porte con rilevamento conflitti interni. A2a è ora il task corrente; nessun endpoint di mutazione verrà chiamato.
+- 2026-11-27 - Completata A2a: aggiunto `lab_inventory` con snapshot read-only di progetti visibili, progetto/topologia selezionati, template, catalogo immagini, appliance locali (`update=false`) e compute; inventari Docker/VirtualBox/VMware/interfacce vengono interrogati solo con `compute_id` esplicito. Ogni fonte ha API/scope/timestamp/stato proprio, gli errori sono isolati e non includono testo grezzo; campi template/node/appliance/image sono allowlistati per escludere usage/env/config, indirizzi IP/MAC e percorsi di cattura. Occupazione porte derivata dai link presenti nello snapshot. Aggiunta registrazione/discovery e aggiornati README, instructions e appendice working-tree di `GNS3-MCP-ACTUAL-VERSION.md`. `python -m compileall -q gns3_mcp/server/tools/lab_inventory_tools.py gns3_mcp/server/main.py` e `git diff --check` passano. Nessun test o controller live. Il tool non stima risorse né dimostra presenza per-compute delle immagini non-Docker; prossimo task A2b.
 ---
 
 ## Catalogo tecnico delle estensioni
@@ -356,11 +364,16 @@ Il risultato e l'anteprima devono riportare sempre destinazione, nome e ID del p
 - **A1b (completata, verifica statica):** `project(open)` accetta UUID o nome esatto univoco; `close` accetta un UUID esplicito o il progetto selezionato; `delete` accetta UUID o nome esatto univoco con la conferma esistente. Specificare nome e UUID insieme e fornire nomi duplicati sono errori. All?avvio viene selezionato automaticamente solo l?unico progetto aperto. Al cambio di progetto si chiudono le sessioni console condivise; si preserva lo stream controller e si rimuove solo lo stream del progetto lasciato/invalidato. Compilazione Python e `git diff --check` passano; nessuna prova runtime su controller.
 
 
-#### A2. Inventario e controllo dei prerequisiti — Parziale
+#### A2. Inventario e controllo dei prerequisiti — A2a completata; A2b in corso
 
 Le risorse correnti permettono di leggere molti oggetti, ma manca un controllo coerente prima di eseguire un piano. Aggiungere una vista unificata di progetto, template, immagini, compute, nodi, link, porte, stato e requisiti hardware. Evidenziare in anticipo template o immagini mancanti sul compute corretto, porte occupate, nodi incompatibili e limiti noti.
 
 Le verifiche devono distinguere tra “dato letto dal controller”, “dato stimato” e “non verificabile”. Non dichiarare che una VM è pronta solo perché il controller ha accettato la creazione.
+
+- **A2a (completata, verifica statica):** `lab_inventory` aggrega progetti/topologia, template, inventario immagini controller-level, definizioni appliance locali (`update=false`) e compute. `project_id` esplicito seleziona un progetto; se omesso si usa il selezionato quando presente. Le liste Docker/VM/interfacce vengono consultate soltanto per un `compute_id` esplicito, con errore/stato indipendente per fonte. Ogni sezione dichiara API, ambito, timestamp/stato; campi sensibili sono esclusi. L'occupazione porte è derivata dai link letti. Tool registrato in `main.py`, discovery e README/instructions aggiornati; compilazione statica e whitespace passano; nessun test/controller live.
+- **A2b (da fare):** preflight di nodi candidati a partire da template e compute richiesti. Verificare exact match di template e target, stato/capability compute, Docker reference/VM/interfacce quando l'API compute lo consente, e immagini controller-level per gli altri emulatori. Una capability assente è `unknown`; una immagine non-Docker non localizzabile sul compute è `unknown`; utilizzo percentuale e unità hardware non diventano garanzie di spazio residuo. Output strutturato per requisito con esito e prova.
+- **A2c (da fare):** verificare connessioni proposte fra nodi già presenti nel progetto: risolvere nomi porte/adapters, validare che esistano e siano libere, marcare `unknown` se il controller non fornisce dati porte, e simulare le occupazioni dell'intera richiesta per rilevare due connessioni che reclamano la stessa porta. Non creare nodi/link; la pianificazione completa e l'applicazione restano C1/A3.
+- **Criteri di accettazione A2:** nessuna mutazione; target di progetto/compute non ambiguo; risultati parziali preservano le fonti leggibili; ogni conclusione distingue `observed`, `estimated` e `unknown`; nessun segreto passa nel riepilogo; i controlli specifici esistenti restano fonte di verità e vengono riusati, non duplicati.
 
 #### A3. Anteprima, applicazione e policy — Parziale
 

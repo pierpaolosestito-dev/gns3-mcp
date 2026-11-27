@@ -60,6 +60,7 @@ from tools.console_tools import (
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
+from tools.lab_inventory_tools import lab_inventory_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1581,6 +1582,27 @@ async def compute_network_interface_inventory(
     """Read host network interface names and safe metadata on one GNS3 compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await compute_network_interface_inventory_impl(app.gns3, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="lab_inventory",
+    tags={"lab", "project", "compute", "image", "template", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def lab_inventory(
+    ctx: Context,
+    project_id: Annotated[
+        str | None,
+        "Optional exact project ID; omitted uses the currently selected project, if any",
+    ] = None,
+    compute_id: Annotated[
+        str | None,
+        "Optional explicit compute ID; when provided, also queries Docker, VM, and safe interface inventories on that compute",
+    ] = None,
+) -> str:
+    """Aggregate project, topology, template, image, and compute inventories without mutations."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
 
 
 @mcp.tool(
@@ -3576,6 +3598,13 @@ TOOL_REGISTRY = {
         "description": "List safe host-interface properties from one explicit GNS3 compute",
         "actions": ["list"],
     },
+    "lab_inventory": {
+        "categories": ["lab", "project", "compute", "image", "template", "inventory"],
+        "capabilities": ["read-only"],
+        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
+        "actions": ["snapshot"],
+    },
     "vpcs_template_create": {
         "categories": ["template", "vpcs", "network"],
         "capabilities": ["plan", "mutating", "requires-confirmation"],
@@ -3720,10 +3749,10 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, node, console, ssh, drawing, resource, docker, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
-        str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent"
+        str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, admin"
     ] = None,
     resource_uri: Annotated[
         str | None,
@@ -3743,6 +3772,10 @@ async def search_tools(
     - **ssh**: SSH access to devices
     - **drawing**: Topology visualization
     - **resource**: Resource query tools
+    - **compute**: Compute inventory and per-compute capabilities
+    - **image**: Controller and compute image inventory/management
+    - **template**: GNS3 node template operations
+    - **lab**: Aggregated read-only lab inventory and preflight
     - **docker**: Docker-specific operations
     - **docs**: Documentation management
     - **topology**: Topology operations

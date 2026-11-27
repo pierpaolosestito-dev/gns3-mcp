@@ -1,0 +1,648 @@
+"""Read-only aggregate inventory for GNS3 lab prerequisites."""
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+from error_utils import create_error_response
+from models import (
+    ComputeDockerImageInfo,
+    ComputeInfo,
+    ComputeNetworkInterfaceInfo,
+    ComputeVMwareVMInfo,
+    ComputeVirtualBoxVMInfo,
+    ErrorCode,
+    ImageInfo,
+)
+
+if TYPE_CHECKING:
+    from interfaces import IAppContext
+
+
+_SAFE_PROPERTY_KEYS = (
+    "ram",
+    "cpus",
+    "adapters",
+    "ethernet_adapters",
+    "serial_adapters",
+    "hda_disk_image",
+    "hdb_disk_image",
+    "hdc_disk_image",
+    "hdd_disk_image",
+    "cdrom_image",
+    "cdrom_image2",
+    "kernel_image",
+    "initrd",
+    "bios_image",
+    "image",
+    "vmname",
+    "vmx_path",
+    "base_script_file",
+    "platform",
+    "console_type",
+    "linked_clone",
+)
+_IMAGE_PROPERTY_KEYS = (
+    "hda_disk_image",
+    "hdb_disk_image",
+    "hdc_disk_image",
+    "hdd_disk_image",
+    "cdrom_image",
+    "cdrom_image2",
+    "kernel_image",
+    "initrd",
+    "bios_image",
+    "image",
+    "vmname",
+    "vmx_path",
+)
+_SAFE_PORT_KEYS = (
+    "adapter_number",
+    "port_number",
+    "name",
+    "adapter_type",
+    "is_connected",
+)
+_SAFE_MAPPING_KEYS = (
+    "port_number",
+    "name",
+    "type",
+    "vlan",
+    "ethertype",
+    "interface",
+    "bridge",
+)
+_SAFE_IMAGE_KEYS = (
+    "filename",
+    "path",
+    "reference",
+    "image_type",
+    "image_size",
+    "checksum",
+    "checksum_algorithm",
+    "availability",
+    "last_seen_at",
+    "last_verified_at",
+    "created_at",
+    "updated_at",
+)
+
+
+def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
+    return create_error_response(
+        error=message,
+        error_code=code.value,
+        details=details,
+        suggested_action=(
+            "Use project(action='list') and compute_inventory(action='list') to select exact targets, "
+            "then retry the read-only inventory."
+        ),
+    )
+
+
+def _object_list(raw: Any, label: str) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+        raise ValueError(f"GNS3 {label} response must be an array of objects")
+    return raw
+
+
+def _safe_compute(raw: dict[str, Any]) -> dict[str, Any]:
+    compute_id = raw.get("compute_id")
+    if not isinstance(compute_id, str) or not compute_id:
+        raise ValueError("GNS3 compute record has no valid compute_id")
+    capabilities = raw.get("capabilities")
+    safe_capabilities = None
+    if isinstance(capabilities, dict):
+        keys = (
+            "version",
+            "node_types",
+            "platform",
+            "cpus",
+            "memory",
+            "disk_size",
+            "ubridge_tap",
+            "ubridge_iol_tap",
+            "ubridge_bridge_tap",
+            "vpcs_tap",
+            "ubridge_vxlan",
+        )
+        safe_capabilities = {key: capabilities[key] for key in keys if key in capabilities}
+    connected = raw.get("connected")
+    if connected is not None and not isinstance(connected, bool):
+        raise ValueError("GNS3 compute connected status must be boolean or null")
+    safe = {
+        "compute_id": compute_id,
+        "name": raw.get("name") if isinstance(raw.get("name"), str) else None,
+        "connected": connected,
+        "state": "connected" if connected is True else "disconnected" if connected is False else "unknown",
+        "cpu_usage_percent": raw.get("cpu_usage_percent"),
+        "memory_usage_percent": raw.get("memory_usage_percent"),
+        "disk_usage_percent": raw.get("disk_usage_percent"),
+        "has_last_error": bool(raw.get("last_error")),
+        "capabilities": safe_capabilities,
+    }
+    return ComputeInfo.model_validate(safe).model_dump(mode="json", exclude_none=False)
+
+
+def _safe_properties(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {key: raw[key] for key in _SAFE_PROPERTY_KEYS if key in raw}
+
+
+def _image_refs(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: properties[key]
+        for key in _IMAGE_PROPERTY_KEYS
+        if key in properties and properties[key] not in (None, "")
+    }
+
+
+def _safe_mapping(raw: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list):
+        return None
+    return [
+        {key: item[key] for key in _SAFE_MAPPING_KEYS if key in item}
+        for item in raw
+        if isinstance(item, dict)
+    ]
+
+
+def _safe_template(raw: dict[str, Any]) -> dict[str, Any]:
+    properties = _safe_properties(raw.get("properties"))
+    # Some GNS3 versions flatten template properties into the template record.
+    for key in _SAFE_PROPERTY_KEYS:
+        if key not in properties and key in raw:
+            properties[key] = raw[key]
+    result = {}
+    for key in ("template_id", "name", "template_type", "category", "compute_id", "builtin", "version"):
+        value = raw.get(key)
+        if isinstance(value, (str, bool, int, float)) or value is None:
+            if key in raw:
+                result[key] = value
+    result["safe_properties"] = properties
+    result["asset_references"] = _image_refs(properties)
+    if "ports_mapping" in raw:
+        result["ports_mapping"] = _safe_mapping(raw.get("ports_mapping"))
+    elif isinstance(raw.get("properties"), dict) and "ports_mapping" in raw["properties"]:
+        result["ports_mapping"] = _safe_mapping(raw["properties"].get("ports_mapping"))
+    return result
+
+
+def _safe_node(raw: dict[str, Any]) -> dict[str, Any]:
+    properties = _safe_properties(raw.get("properties"))
+    ports = raw.get("ports")
+    safe_ports = None
+    if isinstance(ports, list):
+        safe_ports = [
+            {key: port[key] for key in _SAFE_PORT_KEYS if key in port}
+            for port in ports
+            if isinstance(port, dict)
+        ]
+    return {
+        key: raw.get(key)
+        for key in (
+            "node_id",
+            "name",
+            "node_type",
+            "template_id",
+            "compute_id",
+            "status",
+            "locked",
+        )
+        if key in raw
+    } | {
+        "safe_properties": properties,
+        "asset_references": _image_refs(properties),
+        "ports": safe_ports,
+    }
+
+
+def _safe_link(raw: dict[str, Any]) -> dict[str, Any]:
+    endpoints: list[dict[str, Any]] = []
+    raw_endpoints = raw.get("nodes")
+    if isinstance(raw_endpoints, list):
+        for endpoint in raw_endpoints:
+            if not isinstance(endpoint, dict):
+                continue
+            endpoints.append(
+                {
+                    key: endpoint[key]
+                    for key in ("node_id", "adapter_number", "port_number", "name", "adapter_type")
+                    if key in endpoint
+                }
+            )
+    return {
+        key: raw.get(key)
+        for key in ("link_id", "link_type", "capturing", "suspend")
+        if key in raw
+    } | {"nodes": endpoints}
+
+
+def _safe_image(raw: dict[str, Any]) -> dict[str, Any]:
+    image = ImageInfo.model_validate(raw).model_dump(mode="json", exclude_none=True)
+    # Last-error text can include controller details; availability/checksum are enough for preflight.
+    return {key: image[key] for key in _SAFE_IMAGE_KEYS if key in image}
+
+
+def _safe_appliance(raw: dict[str, Any]) -> dict[str, Any]:
+    category = raw.get("category")
+    if isinstance(category, dict):
+        category = category.get("name")
+    versions = raw.get("versions")
+    version_names = [
+        version.get("name")
+        for version in versions
+        if isinstance(version, dict) and isinstance(version.get("name"), str)
+    ] if isinstance(versions, list) else []
+    result = {}
+    for key in (
+        "appliance_id",
+        "name",
+        "registry_version",
+        "vendor_name",
+        "product_name",
+        "availability",
+        "status",
+    ):
+        value = raw.get(key)
+        if isinstance(value, (str, bool, int, float)) or value is None:
+            if key in raw:
+                result[key] = value
+    result["category"] = category if isinstance(category, str) or category is None else None
+    result["versions"] = version_names
+    return result
+
+
+def _safe_project(raw: dict[str, Any]) -> dict[str, Any]:
+    keys = ("project_id", "name", "status", "scene_width", "scene_height", "auto_close")
+    return {key: raw[key] for key in keys if key in raw}
+
+
+async def _collect(
+    *,
+    api: str,
+    scope: str,
+    loader: Callable[[], Awaitable[Any]],
+    convert: Callable[[Any], Any],
+) -> dict[str, Any]:
+    try:
+        data = convert(await loader())
+        result = {
+            "status": "observed",
+            "evidence": "observed",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "api": api,
+            "scope": scope,
+            "data": data,
+        }
+        if isinstance(data, list):
+            result["count"] = len(data)
+        return result
+    except Exception as exc:
+        return {
+            "status": "error",
+            "evidence": "unknown",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "api": api,
+            "scope": scope,
+            "error_type": type(exc).__name__,
+            "message": "The inventory source could not be read or validated; raw controller error text is omitted.",
+        }
+
+
+def _convert_projects(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_project(item) for item in _object_list(raw, "project inventory")]
+
+
+def _convert_computes(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_compute(item) for item in _object_list(raw, "compute inventory")]
+
+
+def _convert_templates(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_template(item) for item in _object_list(raw, "template inventory")]
+
+
+def _convert_images(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_image(item) for item in _object_list(raw, "image inventory")]
+
+
+def _convert_appliances(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_appliance(item) for item in _object_list(raw, "appliance inventory")]
+
+
+def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_node(item) for item in _object_list(raw, "node inventory")]
+
+
+def _convert_links(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_link(item) for item in _object_list(raw, "link inventory")]
+
+
+def _evidence_port_occupancy(
+    nodes: list[dict[str, Any]], links: list[dict[str, Any]]
+) -> None:
+    used = set()
+    for link in links:
+        for endpoint in link["nodes"]:
+            node_id = endpoint.get("node_id")
+            adapter = endpoint.get("adapter_number", 0)
+            port = endpoint.get("port_number")
+            if node_id is not None and port is not None:
+                used.add((node_id, adapter, port))
+    for node in nodes:
+        if node["ports"] is None:
+            node["port_occupancy_evidence"] = "unknown"
+            continue
+        for port in node["ports"]:
+            adapter = port.get("adapter_number", 0)
+            number = port.get("port_number")
+            if number is None or not node.get("node_id"):
+                port["occupied"] = None
+                port["occupancy_evidence"] = "unknown"
+            else:
+                port["occupied"] = (node["node_id"], adapter, number) in used
+                port["occupancy_evidence"] = "derived_from_observed_links"
+        node["port_occupancy_evidence"] = "derived_from_observed_links"
+
+
+def _inventory_models(raw: Any, model: Any) -> list[dict[str, Any]]:
+    records = _object_list(raw, "compute inventory")
+    return [item.model_validate(record).model_dump(mode="json", exclude_none=False) for record in records]
+
+
+async def lab_inventory_impl(
+    app: "IAppContext", *, project_id: str | None = None, compute_id: str | None = None
+) -> str:
+    """Aggregate current lab inventory while preserving source scope and read failures."""
+    if project_id is not None and (
+        not isinstance(project_id, str)
+        or not project_id.strip()
+        or len(project_id.strip()) > 255
+        or any(ord(char) < 32 for char in project_id)
+    ):
+        return _error("Invalid project ID", "project_id must contain 1 to 255 safe characters.", ErrorCode.INVALID_PARAMETER)
+    if compute_id is not None and (
+        not isinstance(compute_id, str)
+        or not compute_id.strip()
+        or len(compute_id.strip()) > 255
+        or any(ord(char) < 32 for char in compute_id)
+    ):
+        return _error("Invalid compute ID", "compute_id must contain 1 to 255 safe characters.", ErrorCode.INVALID_PARAMETER)
+
+    project_selection = (
+        "explicit"
+        if project_id is not None
+        else "current"
+        if app.current_project_id is not None
+        else "none"
+    )
+    project_id = project_id.strip() if project_id else app.current_project_id
+    compute_id = compute_id.strip() if compute_id else None
+    gns3 = app.gns3
+
+    project_task = _collect(
+        api="GET /v3/projects",
+        scope="projects_visible_to_authenticated_user",
+        loader=gns3.get_projects,
+        convert=_convert_projects,
+    )
+    template_task = _collect(
+        api="GET /v3/templates",
+        scope="controller_templates",
+        loader=gns3.get_templates,
+        convert=_convert_templates,
+    )
+    image_task = _collect(
+        api="GET /v3/images",
+        scope="controller_image_catalog_only",
+        loader=gns3.get_images,
+        convert=_convert_images,
+    )
+    appliance_task = _collect(
+        api="GET /v3/appliances?update=false",
+        scope="local_controller_appliance_definitions",
+        loader=gns3.get_appliances,
+        convert=_convert_appliances,
+    )
+    compute_task = _collect(
+        api="GET /v3/computes",
+        scope="controller_known_computes",
+        loader=gns3.get_computes,
+        convert=_convert_computes,
+    )
+    projects, templates, images, appliances, computes = await asyncio.gather(
+        project_task, template_task, image_task, appliance_task, compute_task
+    )
+    sources: dict[str, Any] = {
+        "projects": projects,
+        "templates": templates,
+        "images": images,
+        "appliances": appliances,
+        "computes": computes,
+    }
+
+    selected_project: dict[str, Any] | None = None
+    if project_id is None:
+        sources["project_topology"] = {
+            "status": "not_requested",
+            "evidence": "unknown",
+            "message": "No explicit or currently selected project is available.",
+        }
+    elif projects["status"] != "observed":
+        sources["project_topology"] = {
+            "status": "not_checked",
+            "evidence": "unknown",
+            "project_id": project_id,
+            "message": "Project existence could not be checked because the project inventory failed.",
+        }
+    else:
+        matches = [item for item in projects["data"] if item.get("project_id") == project_id]
+        if len(matches) != 1:
+            sources["project_topology"] = {
+                "status": "not_found" if not matches else "ambiguous",
+                "evidence": "observed",
+                "project_id": project_id,
+                "message": "The exact project ID is not uniquely present in the visible project inventory.",
+            }
+        else:
+            selected_project = matches[0]
+            node_task = _collect(
+                api=f"GET /v3/projects/{project_id}/nodes",
+                scope=f"project:{project_id}",
+                loader=lambda: gns3.get_nodes(project_id),
+                convert=_convert_nodes,
+            )
+            link_task = _collect(
+                api=f"GET /v3/projects/{project_id}/links",
+                scope=f"project:{project_id}",
+                loader=lambda: gns3.get_links(project_id),
+                convert=_convert_links,
+            )
+            nodes, links = await asyncio.gather(node_task, link_task)
+            if nodes["status"] == "observed" and links["status"] == "observed":
+                _evidence_port_occupancy(nodes["data"], links["data"])
+            sources["project_topology"] = {
+                "status": "observed" if nodes["status"] == links["status"] == "observed" else "partial",
+                "evidence": "observed",
+                "project": selected_project,
+                "nodes": nodes,
+                "links": links,
+            }
+
+    selected_compute: dict[str, Any] | None = None
+    if compute_id is not None:
+        def convert_compute_detail(raw: Any) -> dict[str, Any]:
+            if not isinstance(raw, dict):
+                raise ValueError("GNS3 compute detail must be an object")
+            return _safe_compute(raw)
+
+        compute_source = await _collect(
+            api=f"GET /v3/computes/{compute_id}",
+            scope=f"compute:{compute_id}",
+            loader=lambda: gns3.get_compute(compute_id),
+            convert=convert_compute_detail,
+        )
+        if compute_source["status"] == "observed" and compute_source["data"]["compute_id"] != compute_id:
+            compute_source = {
+                "status": "error",
+                "evidence": "unknown",
+                "api": f"GET /v3/computes/{compute_id}",
+                "scope": f"compute:{compute_id}",
+                "error_type": "TargetMismatch",
+                "message": "The returned compute ID did not match the requested target.",
+            }
+        if compute_source["status"] == "observed":
+            selected_compute = compute_source["data"]
+        sources["selected_compute"] = compute_source
+
+        if selected_compute is None:
+            for key in ("docker_images", "virtualbox_vms", "vmware_vms", "network_interfaces"):
+                sources[key] = {
+                    "status": "not_checked",
+                    "evidence": "unknown",
+                    "scope": f"compute:{compute_id}",
+                    "message": "The selected compute could not be verified.",
+                }
+        elif selected_compute["connected"] is False:
+            for key in ("docker_images", "virtualbox_vms", "vmware_vms", "network_interfaces"):
+                sources[key] = {
+                    "status": "not_checked",
+                    "evidence": "unknown",
+                    "scope": f"compute:{compute_id}",
+                    "message": "Compute is disconnected; per-compute inventory was not queried.",
+                }
+        else:
+            capability_types = (selected_compute.get("capabilities") or {}).get("node_types")
+
+            def compute_endpoint_status(node_type: str) -> str | None:
+                if (
+                    isinstance(capability_types, list)
+                    and all(isinstance(item, str) for item in capability_types)
+                    and node_type not in capability_types
+                ):
+                    return "unsupported"
+                return None
+
+            async def compute_source(
+                key: str,
+                api: str,
+                node_type: str | None,
+                loader: Callable[[], Awaitable[Any]],
+                model: Any | None = None,
+            ) -> tuple[str, dict[str, Any]]:
+                unsupported = compute_endpoint_status(node_type) if node_type else None
+                if unsupported:
+                    return key, {
+                        "status": "unsupported",
+                        "evidence": "observed",
+                        "api": api,
+                        "scope": f"compute:{compute_id}",
+                        "message": f"Reported compute capabilities do not include {node_type}.",
+                    }
+                converter = (
+                    (lambda raw: _inventory_models(raw, model))
+                    if model is not None
+                    else lambda raw: [
+                        ComputeNetworkInterfaceInfo.model_validate(item).model_dump(
+                            mode="json", exclude_none=False
+                        )
+                        for item in _object_list(raw, "network interface inventory")
+                    ]
+                )
+                source = await _collect(
+                    api=api,
+                    scope=f"compute:{compute_id}",
+                    loader=loader,
+                    convert=converter,
+                )
+                return key, source
+
+            supplemental = await asyncio.gather(
+                compute_source(
+                    "docker_images",
+                    f"GET /v3/computes/{compute_id}/docker/images",
+                    "docker",
+                    lambda: gns3.get_compute_docker_images(compute_id),
+                    ComputeDockerImageInfo,
+                ),
+                compute_source(
+                    "virtualbox_vms",
+                    f"GET /v3/computes/{compute_id}/virtualbox/vms",
+                    "virtualbox",
+                    lambda: gns3.get_compute_virtualbox_vms(compute_id),
+                    ComputeVirtualBoxVMInfo,
+                ),
+                compute_source(
+                    "vmware_vms",
+                    f"GET /v3/computes/{compute_id}/vmware/vms",
+                    "vmware",
+                    lambda: gns3.get_compute_vmware_vms(compute_id),
+                    ComputeVMwareVMInfo,
+                ),
+                compute_source(
+                    "network_interfaces",
+                    f"GET /v3/computes/{compute_id}/compute/network/interfaces",
+                    None,
+                    lambda: gns3.get_compute_network_interfaces(compute_id),
+                ),
+            )
+            sources.update(dict(supplemental))
+
+    error_statuses = {"error", "not_found", "ambiguous", "partial"}
+    overall_status = (
+        "partial"
+        if any(source.get("status") in error_statuses for source in sources.values())
+        or (
+            compute_id is not None
+            and any(source.get("status") == "not_checked" for source in sources.values())
+        )
+        else "ok"
+    )
+    response = {
+        "status": overall_status,
+        "read_only": True,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "target": {
+            "project_id": project_id,
+            "project_selection": project_selection,
+            "compute_id": compute_id,
+            "compute_scope": "explicit_only" if compute_id else "not_requested",
+        },
+        "evidence_legend": {
+            "observed": "Returned directly by the named GNS3 API at collection time.",
+            "derived": "Calculated from observed records, such as port occupancy from current links.",
+            "estimated": "No estimates are made in this inventory response.",
+            "unknown": "Not reported, not requested, or unavailable from the API response.",
+        },
+        "sources": sources,
+        "interpretation_limits": [
+            "Controller-level non-Docker image inventory does not prove that a file is present or readable on a selected compute.",
+            "Compute CPU/memory/disk usage and reported capabilities do not reserve resources or guarantee capacity for a new node.",
+            "A listed template, image, VM, or interface does not prove that a node will boot or that its guest software is ready.",
+            "Port occupancy is derived from the links read in this snapshot; it can change immediately after collection.",
+            "The tool does not open/close projects, create nodes or links, or change compute/image/template state.",
+        ],
+    }
+    return json.dumps(response, indent=2, ensure_ascii=False)

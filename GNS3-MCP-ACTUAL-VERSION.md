@@ -431,3 +431,11 @@ Altri artefatti letti come contesto: README.md (757 righe), CHANGELOG.md (oltre 
 ## Confini della conclusione
 
 Questa analisi è una fotografia tecnica del commit baseline sopra indicato, non della successiva working tree estesa. Descrive il comportamento osservabile nel codice esaminato e mette in evidenza divergenze verificabili tra componenti; non certifica installabilità, compatibilità con ogni minor di GNS3 3.x, sicurezza del deployment concreto o esito dei test. Le estensioni successive sono descritte e verificate separatamente nel [backlog](backlog.md); nessuna di esse è stata provata contro un controller GNS3 live.
+
+## Aggiornamento working tree successivo alla baseline — A2a (2026-11-27)
+
+Il checkout contiene ora il tool read-only `lab_inventory`, registrato in `gns3_mcp/server/main.py` e implementato in `gns3_mcp/server/tools/lab_inventory_tools.py`. Questa aggiunta è successiva alla baseline `db822e4` descritta sopra e non modifica la fotografia storica.
+
+Il tool aggrega progetti visibili, topologia di un progetto esplicito o corrente, template, immagini del catalogo controller, definizioni appliance locali senza aggiornare il registry e compute. Se viene passato un `compute_id` esplicito, aggiunge immagini Docker, VM VirtualBox/VMware e interfacce host di quel compute. Le chiamate indipendenti riportano stato, API, ambito e timestamp; un errore su una fonte non cancella i dati delle altre.
+
+La risposta usa allowlist per escludere usage dei template, variabili Docker, configurazioni iniettate, testo grezzo degli errori controller, indirizzi IP/MAC e percorsi dei file di cattura. Segnala l'occupazione porte derivandola dai link osservati. Non deduce che le immagini non-Docker siano disponibili sul compute, non stima risorse libere e non considera un inventario prova che il nodo si avvierà o che il guest sia pronto. `compileall` sui moduli nuovi/registrazione e `git diff --check` passano; non sono stati eseguiti test o chiamate a un controller GNS3 live.
