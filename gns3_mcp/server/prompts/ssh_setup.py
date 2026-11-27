@@ -208,33 +208,27 @@ Do not copy credential values from usage text into MCP prompts, commands or the 
 
 ### Document in Project README
 
-**IMPORTANT**: Document only non-secret management details in the project README:
+Append only non-secret management details. Do not read or replace the existing README just
+to preserve its contents; project_docs(append) composes the block server-side.
 
-```
-project_docs(action="update", content=f\"\"\"
-[existing README content]
-
+```python
+section = f\"\"\"
 ## {node_name} - SSH Access
 
-- **Management IP**: 192.168.1.10  # Replace with actual IP
-- **SSH account**: managed outside this MCP; do not record credentials here
-- **SSH Port**: 22
-- **Device Type**: {device_type}
-- **Console Type**: telnet (port {{console_port}})
-
-### SSH Access
-```bash
-ssh <user>@<management-ip>
+- Management IP: <verified management IP>
+- SSH Port: 22
+- Device Type: {device_type}
+- Console Type: telnet
+- SSH account: provisioned out of band; no credentials stored here
+- Configured: <date>
+- Notes: SSH enabled via console commands
+\"\"\"
+project_docs(action="append", content=section)  # read-only preview
 ```
 
-### Notes
-- Configured: {{current_date}}
-- SSH enabled via console commands
-- See template usage field for device-specific guidance
-\"\"\")
-```
-
-Do not store credentials in the project README. Record only the non-secret management IP, device type and a reference to an approved secret store outside this MCP.
+Review the target and keyed content fingerprints. If the result is already_satisfied, stop;
+otherwise repeat the same append request with the identical section, confirm=True, and the
+returned plan_sha256 as expected_plan_sha256. If the plan changes, preview again.
 
 ## Step 4: SSH credential limitation
 

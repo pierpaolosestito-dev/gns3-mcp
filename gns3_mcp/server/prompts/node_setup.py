@@ -302,25 +302,33 @@ result carries `output` and `pattern_found` - check `pattern_found` before the n
 
 ## Step 1: Create Node
 
-```python
-node(action="create", template_name={tq}, node_name={nq}, x=100, y=100)
-```
+The first call is a read-only preview. Review the project, template, compute and node details.
+Only after approval, repeat the identical request with confirm=True and the plan_sha256 from
+that exact preview as expected_plan_sha256. The node ID is available after creation.
 
-Note `node_id` from the result - resource URIs below need the ID, not the name.
-`project_id`: `project(action="list")`.
+```python
+node(action="create", template_name={tq}, node_name={nq}, x=100, y=100)  # preview
+node(action="create", template_name={tq}, node_name={nq}, x=100, y=100,
+     confirm=True, expected_plan_sha256="<hash from this node preview>")
+```
 
 ## Step 2: Start Node
 
+Preview and confirm this state change as a separate plan. The preview does not start the node;
+the confirmed call may wait for GNS3 to report the requested state.
+
 ```python
-node(action="set", node_name={nq}, state_action="start")  # waits up to ~60 s for 'started'
+node(action="set", node_name={nq}, state_action="start")  # preview
+node(action="set", node_name={nq}, state_action="start", confirm=True,
+     expected_plan_sha256="<hash from this start preview>")
 ```
 
-`started` means the VM runs; the OS keeps booting:
+started means the VM runs; the OS keeps booting:
 - Cisco routers: 30-60 seconds
 - Linux nodes: 10-20 seconds
 - MikroTik: 15-30 seconds
 
-The first console batch for a node may contain only `read` ops (others are skipped), so open it with:
+The first console batch for a node may contain only read ops (others are skipped), so open it with:
 
 ```python
 {first_read}
@@ -332,39 +340,32 @@ The first console batch for a node may contain only `read` ops (others are skipp
 query_resource("nodes://<project_id>/<node_id>/template")
 ```
 
-**The usage field may contain:**
-- Initial login procedure or secret-management guidance
-- Special boot procedures or timing requirements
-- Device-specific configuration quirks and interface naming
-- Management interface defaults
-
-Review only the non-secret setup guidance before Step 3. Do not copy credential values into MCP prompts, commands or README.
+The usage field may contain device-specific setup guidance. Review it without copying any
+credential values into MCP prompts, commands or README.
 
 ## Step 3: Configure IP Address
 
 {ip_config}
 ## Step 4: Document non-secret details in Project README
 
-`update` replaces the whole README, so read it first:
+Append only this non-secret section. The MCP reads and preserves the existing README on the
+server; do not call project_docs(get) just to preserve existing content.
 
 ```python
-project_docs(action="get")
-```
-
-Append this section to the returned markdown:
-
-```markdown
+section = f\"\"\"
 ## Node: {node_name}
 - IP Address: {ip_address}/{prefix} ({mgmt_if})
 - Template: {template_name}, device_type: {device_type}
 - SSH port: 22
-- Credentials: managed outside this README and this MCP prompt
 - Purpose / connected to: <fill in>
+\"\"\"
+project_docs(action="append", content=section)  # read-only preview
 ```
 
-```python
-project_docs(action="update", content=readme)  # readme = existing README + section above
-```
+Review the target and keyed content fingerprints. If the result is already_satisfied, no
+confirmation is needed. Otherwise repeat the same append call with the identical section,
+confirm=True, and that preview's plan_sha256 as expected_plan_sha256. A changed plan needs
+a fresh preview and hash.
 
 ## Step 5: SSH credential limitation
 
@@ -372,14 +373,19 @@ This MCP has no secure guest-password input or secret store. Do not pass a passw
 
 ## Step 7: Connect to Network (Optional)
 
+Preview the generated batch below. Review its exact endpoints and order; then repeat the same
+request with confirm=True and the plan_sha256 returned by this batch preview. Each batch has
+its own hash, operations run sequentially, and there is no rollback. Inspect per-operation
+results before retrying an uncertain outcome.
+
 ```python
 {link_batch}
 ```
 
 Numbers are (adapter, port): adapter 1 port 0 is the node's second interface. A port name in
-`adapter_*` (case-sensitive, e.g. "Gi0/1", "eth1") fixes adapter and port; get names from
-`link(action="list", project_id="<project_id>")` or `query_resource("nodes://<project_id>/<node_id>")`.
-Then add the connection to the README (Step 4).
+adapter_* (case-sensitive, e.g. Gi0/1 or eth1) fixes adapter and port; get names from
+link(action="list", project_id="<project_id>") or the node resource.
+Then add the non-secret connection note with the README append flow from Step 4.
 
 ## Completion Checklist
 
@@ -422,13 +428,29 @@ Then add the connection to the README (Step 4).
 
 ## Example: Complete Workflow
 
+Use the same preview-and-confirm cycle described above for each controller mutation. Never
+reuse a hash across project, node, link or README plans.
+
 ```python
-node(action="create", template_name={tq}, node_name={nq}, x=100, y=100)
-node(action="set", node_name={nq}, state_action="start")
+node(action="create", template_name={tq}, node_name={nq}, x=100, y=100)  # preview
+node(action="create", template_name={tq}, node_name={nq}, x=100, y=100,
+     confirm=True, expected_plan_sha256="<hash from this create preview>")
+
+node(action="set", node_name={nq}, state_action="start")  # preview
+node(action="set", node_name={nq}, state_action="start", confirm=True,
+     expected_plan_sha256="<hash from this start preview>")
+
 {first_read}
-# Step 3 console batches - check pattern_found in each result
-project_docs(action="get")
-project_docs(action="update", content=readme)  # existing README + node section
+
+section = f\"\"\"
+## Node: {node_name}
+- IP Address: {ip_address}/{prefix} ({mgmt_if})
+- Template: {template_name}, device_type: {device_type}
+- Purpose / connected to: <fill in>
+\"\"\"
+project_docs(action="append", content=section)  # preview
+# If not already_satisfied, repeat with the same section, confirm=True,
+# and expected_plan_sha256 copied from this append preview.
 ```
 
 Configure guest credentials outside the MCP prompt before enabling SSH automation.

@@ -178,14 +178,14 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `cloud_template_create` | Preview and create a Cloud template after checking its host interface mappings on a compute |
 | `template_manage` | Preview and update metadata, duplicate, or delete non-built-in templates |
 | `template_base_config` | List/read template base configs; preview and confirm safe file writes |
-| `project_docs` | `get`; `update` (redacted preview, exact hash confirmation, and readback verification) |
+| `project_docs` | `get`; `update` (overwrite); `append` (server-side block append); writes use redacted preview, exact hash confirmation, and readback verification |
 | `notification` | `subscribe`, `read`, `unsubscribe`, `status` |
 | `tftp`, `http_client` | SSH proxy lab services |
 | `query_resource`, `search_tools`, `export_topology_diagram` | resource access, tool discovery, diagram export |
 
 ### Project README updates
 
-`project_docs(action="update", content=...)` first returns a redacted preview with the project target, previous/proposed content hashes, byte and character counts, and `plan_sha256`. Repeat with `confirm=True` and the exact `expected_plan_sha256` to write; the tool reads the README back and verifies the exact stored text without returning it. Empty content is supported. The content limit is 1 MiB. GNS3's project-file POST has no `If-Match`, so a concurrent writer can still race between the final read and write. The process-local confirmation expires when the MCP server restarts.
+`project_docs(action="update", content=...)` previews a full README overwrite; an empty string is supported. `project_docs(action="append", content=...)` previews adding one Markdown block while reading and preserving the previous README only on the server. If that exact block is already present, append returns `already_satisfied` and sends no write. Neither write action returns README text or an unkeyed content digest: previews/results expose process-local HMAC-SHA-256 fingerprints plus byte/character counts and `plan_sha256`. Repeat the same action/content with `confirm=True` and the exact `expected_plan_sha256` to write; the tool rereads the state before POST and verifies the exact stored text by readback without returning it. The combined README limit is 1 MiB. GNS3's project-file POST has no `If-Match`, so a concurrent writer can still race between the final read and write. The process-local confirmation expires when the MCP server restarts. `get` returns the full README verbatim and should be called only when that text is explicitly needed.
 
 ### Example
 

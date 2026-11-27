@@ -3103,48 +3103,52 @@ async def node_file(
 async def project_docs(
     ctx: Context,
     action: Annotated[
-        Literal["get", "update"], "Action: 'get' (read README) or 'update' (write README)"
+        Literal["get", "update", "append"],
+        "Action: 'get' (read README), 'update' (replace README), or 'append' (add a Markdown block without returning existing text)",
     ],
-    content: Annotated[str | None, "Markdown content (required for 'update')"] = None,
+    content: Annotated[str | None, "Markdown content or block (required for 'update' and 'append')"] = None,
     project_id: Annotated[str | None, "Project ID (uses current project if not specified)"] = None,
-    confirm: Annotated[bool, "Set true only after reviewing the update preview"] = False,
+    confirm: Annotated[bool, "Set true only after reviewing the write preview"] = False,
     expected_plan_sha256: Annotated[
-        str | None, "Exact plan_sha256 from the latest update preview"
+        str | None, "Exact plan_sha256 from the latest update or append preview"
     ] = None,
 ) -> str:
     """Read or safely update project README documentation.
 
-    Update returns a redacted plan first and requires its exact hash for confirmation.
-    README text can contain credentials, so update previews/results include only hashes
-    and sizes. The get action returns the requested README text.
+    Update and append return a redacted plan first and require its exact hash for
+    confirmation. Content fingerprints are process-local HMAC-SHA-256 values; raw
+    README text and unkeyed content hashes are not included in write previews/results.
+    Append composes the block with the existing README on the server and does not return
+    the existing text. The get action returns the requested README text verbatim.
 
     Actions:
         - get: Read project README/notes (markdown format)
         - update: Preview, confirm and verify a README overwrite
+        - append: Preview, confirm and verify a Markdown block append; an identical block is a no-op
 
     Project documentation typically includes:
         - IP addressing schemes and VLANs
-        - Node credentials (usernames, password vault keys)
         - Architecture diagrams (text-based)
         - Configuration templates and snippets
         - Troubleshooting notes and runbooks
+        - Non-secret node-management notes
 
     Returns:
-        JSON with README content for 'get', or a content-redacted plan/result for 'update'
+        JSON with README content for 'get', or a content-redacted plan/result for writes
 
     Examples:
         # Get README
         >>> project_docs(action="get")
         >>> project_docs(action="get", project_id="a920c77d-6e9b-41b8-9311-b4b866a2fbb0")
 
-        # Update README
-        >>> project_docs(action="update", content=\"\"\"
-        ... # HA PowerDNS
-        ... ## IPs
-        ... - B-Rec1: 10.2.0.1/24
-        ... - B-Rec2: 10.2.0.2/24
-        ... \"\"\")
-        >>> project_docs(action="update", content="...", confirm=True,
+        # Preview and confirm an overwrite with the same content
+        >>> project_docs(action="update", content="# HA PowerDNS\\n\\n## IPs\\n- B-Rec1: 10.2.0.1/24")
+        >>> project_docs(action="update", content="# HA PowerDNS\\n\\n## IPs\\n- B-Rec1: 10.2.0.1/24", confirm=True,
+        ...              expected_plan_sha256="<hash from preview>")
+
+        # Append a block without reading the existing README
+        >>> project_docs(action="append", content="## Switch 1\\n- Role: distribution")
+        >>> project_docs(action="append", content="## Switch 1\\n- Role: distribution", confirm=True,
         ...              expected_plan_sha256="<hash from preview>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
@@ -3179,11 +3183,12 @@ async def project_docs(
                 indent=2,
             )
 
-    elif action == "update":
+    elif action in {"update", "append"}:
         return await project_docs_plan_impl(
             app.gns3,
             project_id,
             content,
+            action=action,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
@@ -3837,8 +3842,8 @@ TOOL_REGISTRY = {
         "categories": ["docs", "project"],
         "capabilities": ["plan", "mutating", "requires-confirmation"],
         "resources": ["projects://{id}/readme"],
-        "description": "Read a project README or preview, confirm and verify a redacted README update",
-        "actions": ["get", "update"],
+        "description": "Read a project README or preview, confirm and verify a redacted README update/append",
+        "actions": ["get", "update", "append"],
     },
     "console": {
         "categories": ["console", "device-access"],

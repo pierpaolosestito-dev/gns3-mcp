@@ -33,10 +33,60 @@ def _fingerprint(value: Any) -> str:
 def _content_info(content: str) -> dict[str, Any]:
     encoded = content.encode("utf-8")
     return {
-        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "hmac_sha256": hmac.new(_README_PLAN_KEY, encoded, hashlib.sha256).hexdigest(),
         "bytes": len(encoded),
         "characters": len(content),
     }
+
+
+def _normalize_newlines(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _contains_markdown_block(existing_content: str, fragment: str) -> bool:
+    existing = _normalize_newlines(existing_content)
+    block = _normalize_newlines(fragment).strip("\n")
+    if not block:
+        return False
+
+    offset = 0
+    while True:
+        index = existing.find(block, offset)
+        if index < 0:
+            return False
+        before = existing[:index]
+        after = existing[index + len(block) :]
+        left_boundary = not before.strip() or re.search(r"\n[ \t]*\n[ \t]*$", before) is not None
+        right_boundary = not after.strip() or re.match(r"^\n[ \t]*\n", after) is not None
+        if left_boundary and right_boundary:
+            return True
+        offset = index + 1
+
+
+def _append_markdown_block(existing_content: str, fragment: str) -> str | None:
+    normalized_fragment = _normalize_newlines(fragment).strip("\n")
+    if not normalized_fragment.strip():
+        raise ValueError("Append content must contain a non-empty Markdown block")
+    if _contains_markdown_block(existing_content, normalized_fragment):
+        return None
+
+    newline = (
+        "\r\n"
+        if "\r\n" in existing_content
+        and existing_content.count("\r\n") * 2 >= existing_content.count("\n")
+        else "\n"
+    )
+    normalized_existing = _normalize_newlines(existing_content)
+    trailing_newlines = len(normalized_existing) - len(normalized_existing.rstrip("\n"))
+    if not existing_content:
+        separator = ""
+    elif trailing_newlines >= 2:
+        separator = ""
+    elif trailing_newlines == 1:
+        separator = newline
+    else:
+        separator = newline * 2
+    return existing_content + separator + normalized_fragment.replace("\n", newline)
 
 
 async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
@@ -86,13 +136,15 @@ async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
     }
 
 
-def _build_plan(snapshot: dict[str, Any], proposed_content: str) -> dict[str, Any]:
+def _build_plan(
+    snapshot: dict[str, Any], proposed_content: str, action: str = "update"
+) -> dict[str, Any]:
     proposed_info = _content_info(proposed_content)
     if proposed_info["bytes"] > _MAX_README_BYTES:
         raise ValueError(f"New README exceeds the {_MAX_README_BYTES}-byte limit")
     previous_content = snapshot["readme"]["content"]
     return {
-        "operation": "project_docs.update",
+        "operation": f"project_docs.{action}",
         "server": snapshot["server"],
         "project": snapshot["project"],
         "previous": {
@@ -102,6 +154,37 @@ def _build_plan(snapshot: dict[str, Any], proposed_content: str) -> dict[str, An
         },
         "proposed": {"exists": True, "content": proposed_content, **proposed_info},
     }
+
+
+def _build_action_plan(
+    snapshot: dict[str, Any], content: str, action: str
+) -> dict[str, Any] | None:
+    if action == "append":
+        proposed_content = _append_markdown_block(snapshot["readme"]["content"], content)
+        if proposed_content is None:
+            return None
+    else:
+        proposed_content = content
+    return _build_plan(snapshot, proposed_content, action)
+
+
+def _already_satisfied(snapshot: dict[str, Any], fragment: str) -> str:
+    return json.dumps(
+        {
+            "status": "already_satisfied",
+            "dry_run": True,
+            "operation": "project_docs.append",
+            "message": "The exact Markdown block is already present; no README write was sent.",
+            "target": {"server": snapshot["server"], **snapshot["project"]},
+            "readme": {
+                "exists": snapshot["readme"]["exists"],
+                **_content_info(snapshot["readme"]["content"]),
+            },
+            "fragment": _content_info(fragment),
+            "verified": True,
+        },
+        indent=2,
+    )
 
 
 def _plan_sha256(plan: dict[str, Any]) -> str:
@@ -120,13 +203,13 @@ def _preview(plan: dict[str, Any], plan_sha256: str, status: str = "preview") ->
             },
             "readme_before": {
                 "exists": plan["previous"]["exists"],
-                "sha256": plan["previous"]["sha256"],
+                "hmac_sha256": plan["previous"]["hmac_sha256"],
                 "bytes": plan["previous"]["bytes"],
                 "characters": plan["previous"]["characters"],
             },
             "readme_after": {
                 "exists": True,
-                "sha256": plan["proposed"]["sha256"],
+                "hmac_sha256": plan["proposed"]["hmac_sha256"],
                 "bytes": plan["proposed"]["bytes"],
                 "characters": plan["proposed"]["characters"],
             },
@@ -136,7 +219,7 @@ def _preview(plan: dict[str, Any], plan_sha256: str, status: str = "preview") ->
                 "conditional_write": False,
                 "note": "GNS3 exposes no If-Match precondition for project-file POST; a GET/POST race remains.",
             },
-            "next_action": "Review the content hashes and target, then repeat with confirm=True and this exact expected_plan_sha256.",
+            "next_action": "Review the keyed content fingerprints and target, then repeat with confirm=True and this exact expected_plan_sha256.",
         },
         indent=2,
     )
@@ -147,10 +230,16 @@ async def project_docs_plan_impl(
     project_id: str,
     content: str | None,
     *,
+    action: str = "update",
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
 ) -> str:
     """Preview, confirm, write, and verify a project README without returning its text."""
+    if not isinstance(action, str) or action not in {"update", "append"}:
+        return json.dumps(
+            {"status": "invalid_request", "message": "action must be 'update' or 'append'."},
+            indent=2,
+        )
     try:
         normalized_id = str(UUID(project_id))
     except (ValueError, TypeError, AttributeError):
@@ -160,32 +249,36 @@ async def project_docs_plan_impl(
         )
     if content is None:
         return json.dumps(
-            {"status": "invalid_request", "message": "content is required for the update action."},
+            {"status": "invalid_request", "message": f"content is required for the {action} action."},
             indent=2,
         )
     if not isinstance(content, str):
         return json.dumps(
             {"status": "invalid_request", "message": "content must be a string."}, indent=2
         )
+    if action == "append" and not _normalize_newlines(content).strip("\n").strip():
+        return json.dumps(
+            {"status": "invalid_request", "message": "append content must be a non-empty Markdown block."},
+            indent=2,
+        )
     try:
-        proposed_info = _content_info(content)
+        input_info = _content_info(content)
     except UnicodeEncodeError:
         return json.dumps(
             {"status": "invalid_request", "message": "content must be valid UTF-8 text."}, indent=2
         )
-    if proposed_info["bytes"] > _MAX_README_BYTES:
+    if input_info["bytes"] > _MAX_README_BYTES:
         return json.dumps(
             {
                 "status": "invalid_request",
                 "message": f"content exceeds the {_MAX_README_BYTES}-byte limit.",
-                "content_bytes": proposed_info["bytes"],
+                "content_bytes": input_info["bytes"],
             },
             indent=2,
         )
 
     try:
         snapshot = await _read_snapshot(gns3, normalized_id)
-        plan = _build_plan(snapshot, content)
     except Exception as exc:
         return json.dumps(
             {
@@ -197,6 +290,43 @@ async def project_docs_plan_impl(
             },
             indent=2,
         )
+    try:
+        plan = _build_action_plan(snapshot, content, action)
+    except ValueError as exc:
+        if str(exc).startswith("New README exceeds"):
+            return json.dumps(
+                {
+                    "status": "invalid_request",
+                    "dry_run": True,
+                    "message": str(exc),
+                    "target": {"server": snapshot["server"], **snapshot["project"]},
+                },
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "status": "read_failed",
+                "dry_run": True,
+                "message": "No README write was sent; a safe update plan could not be constructed.",
+                "error_type": type(exc).__name__,
+                "target": {"server": snapshot["server"], **snapshot["project"]},
+            },
+            indent=2,
+        )
+    except Exception as exc:
+        return json.dumps(
+            {
+                "status": "read_failed",
+                "dry_run": True,
+                "message": "No README write was sent; a safe update plan could not be constructed.",
+                "error_type": type(exc).__name__,
+                "target": {"server": snapshot["server"], **snapshot["project"]},
+            },
+            indent=2,
+        )
+
+    if plan is None:
+        return _already_satisfied(snapshot, content)
 
     plan_sha256 = _plan_sha256(plan)
     if not confirm:
@@ -222,26 +352,53 @@ async def project_docs_plan_impl(
             indent=2,
         )
     try:
-        current_plan_sha256 = _plan_sha256(_build_plan(before, content))
+        current_plan = _build_action_plan(before, content, action)
+    except ValueError as exc:
+        if str(exc).startswith("New README exceeds"):
+            return json.dumps(
+                {
+                    "status": "plan_changed",
+                    "dry_run": True,
+                    "message": "The current README changed and the combined document exceeds the size limit; review a new smaller append plan.",
+                    "target": {"server": before["server"], **before["project"]},
+                    "limits": {"max_readme_bytes": _MAX_README_BYTES},
+                },
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "status": "read_failed_before_write",
+                "dry_run": True,
+                "message": "No README write was sent because a safe confirmed plan could not be reconstructed.",
+                "error_type": type(exc).__name__,
+                "target": {"server": before["server"], **before["project"]},
+            },
+            indent=2,
+        )
     except Exception as exc:
         return json.dumps(
             {
                 "status": "read_failed_before_write",
                 "dry_run": True,
-                "message": "No README write was sent because a complete confirmed plan could not be reconstructed.",
+                "message": "No README write was sent because a safe confirmed plan could not be reconstructed.",
                 "error_type": type(exc).__name__,
                 "target": {"server": getattr(gns3, "base_url", None), "project_id": normalized_id},
             },
             indent=2,
         )
+    if current_plan is None:
+        return _already_satisfied(before, content)
+    current_plan_sha256 = _plan_sha256(current_plan)
     if not hmac.compare_digest(current_plan_sha256, plan_sha256):
-        changed_plan = _build_plan(before, content)
-        return _preview(changed_plan, current_plan_sha256, status="plan_changed")
+        return _preview(current_plan, current_plan_sha256, status="plan_changed")
+
+    proposed_content = current_plan["proposed"]["content"]
+    proposed_info = _content_info(proposed_content)
 
     write_reported_success = False
     write_error_type: str | None = None
     try:
-        write_reported_success = await gns3.update_project_readme(normalized_id, content) is True
+        write_reported_success = await gns3.update_project_readme(normalized_id, proposed_content) is True
     except Exception as exc:
         write_error_type = type(exc).__name__
 
@@ -257,19 +414,22 @@ async def project_docs_plan_impl(
                 "write_reported_success": write_reported_success,
                 "write_error_type": write_error_type,
                 "readback_error_type": type(exc).__name__,
-                "readme_expected": {"sha256": proposed_info["sha256"], "bytes": proposed_info["bytes"]},
+                "readme_expected": {
+                    "hmac_sha256": proposed_info["hmac_sha256"],
+                    "bytes": proposed_info["bytes"],
+                },
             },
             indent=2,
         )
 
     observed_info = _content_info(after["readme"]["content"])
     observed_matches = after["readme"]["exists"] and hmac.compare_digest(
-        observed_info["sha256"], proposed_info["sha256"]
-    ) and after["readme"]["content"] == content
+        observed_info["hmac_sha256"], proposed_info["hmac_sha256"]
+    ) and after["readme"]["content"] == proposed_content
     previous_info = _content_info(before["readme"]["content"])
     previous_unchanged = (
         after["readme"]["exists"] == before["readme"]["exists"]
-        and hmac.compare_digest(observed_info["sha256"], previous_info["sha256"])
+        and hmac.compare_digest(observed_info["hmac_sha256"], previous_info["hmac_sha256"])
         and after["readme"]["content"] == before["readme"]["content"]
     )
 

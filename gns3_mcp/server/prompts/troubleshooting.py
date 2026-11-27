@@ -53,7 +53,7 @@ for devices without SSH, or when the network path itself is broken.
 ## Step 1: Verify Lab State
 
 ```python
-project_docs(action="get")                                 # IP plan, non-secret notes, known issues
+# Use the topology report and current task context for non-secret lab facts.
 project(action="list")                                     # find <project_id>; open it if needed
 query_resource("projects://<project_id>/topology_report")  # nodes + links + status
 node(action="list", project_id="<project_id>")             # status, console type and port
@@ -64,12 +64,23 @@ Key checks:
 - Links exist between the intended ports and are not suspended
 - Tools fail or sessions are stale after a GNS3 restart: `gns3_connection(action="reconnect")`
 
+Preview only the state changes you need. Review the exact node IDs and current states,
+then confirm each request separately with the hash from its own preview. A preview does not
+change state; the confirmed call may wait for GNS3. Do not reuse hashes between requests.
+
 ```python
-node(action="set", node_name="R1", state_action="start")   # waits up to ~60 s for 'started'
-node(action="set", node_name="*", state_action="start")    # all nodes, in parallel
-node(action="set", node_name="R1", state_action="reload")  # reboot a hung node
+node(action="set", node_name="R1", state_action="start")   # preview
+node(action="set", node_name="*", state_action="start")    # separate preview
+node(action="set", node_name="R1", state_action="reload")  # separate preview
 notification(action="subscribe", project_id="<project_id>")
 notification(action="read", filter_action="log.error")     # or "node.updated", "link."
+```
+
+After reviewing the results and receiving approval, confirm only the chosen request with its own preview hash. For the first example:
+
+```python
+node(action="set", node_name="R1", state_action="start", confirm=True,
+     expected_plan_sha256="<hash from this exact start preview>")
 ```
 
 ## Step 2: Verify Console Access
@@ -113,16 +124,21 @@ export_topology_diagram(output_path="C:/labs/troubleshooting", format="svg")
 Diagram port colours: green = node started and link active; red = node stopped OR link suspended.
 
 **Common Layer 1 issues:**
-- **Red port / link**: start the stopped node(s). The tools cannot resume a suspended link -
-  resume it in the GNS3 GUI, or disconnect and reconnect it in one `link` batch.
-- **Missing or mis-cabled link**: compare ports with the device interfaces, then fix in one
-  validated batch (nothing changes unless every operation passes):
+- **Red port / link**: start stopped nodes using the preview-and-confirm cycle above. Suspended
+  links must be resumed in GNS3 Desktop, or disconnected/reconnected with the confirmed batch.
+- **Missing or mis-cabled link**: compare ports with device interfaces. Preview the ordered
+  batch below, review its resolved endpoints, then repeat the exact request with confirm=True
+  and its own plan_sha256. Operations run sequentially; a later failure can leave earlier
+  changes applied. There is no rollback. Inspect results before retrying.
+
 ```python
 link(action="batch", connections=[
     {{"action": "disconnect", "link_id": "<link_id from link list>"}},
     {{"action": "connect", "node_a": "R1", "adapter_a": "GigabitEthernet0/0", "port_a": 0,
      "node_b": "R2", "adapter_b": "GigabitEthernet0/0", "port_b": 0}},
-])
+])  # read-only preview
+# Repeat the identical action and connections with confirm=True and
+# expected_plan_sha256="<hash from this exact batch preview>"
 ```
 
 ## Step 4: Layer 2 - Data Link
@@ -269,10 +285,24 @@ Once fixed, save the config: `ssh` command `write memory` (keep `show running-co
 
 ## Step 10: Baseline Comparison
 
-- Compare the topology diagram and configs with the known-good design in the project docs
-- What changed before the issue: new nodes, edited configs, different images or versions?
-- Record root cause and fix: `project_docs(action="get")`, add notes, then
-  `project_docs(action="update", content="<full README>")` (update replaces the whole README)
+- Compare the topology diagram and non-secret lab facts with the known-good design
+- Identify changes before the issue: nodes, configs, images or versions
+- Record only a non-secret root-cause summary and fix as a new README block. Do not fetch
+  the full README to preserve it, and do not include credentials, command output or secrets.
+
+```python
+note = \"\"\"
+## Troubleshooting Note
+- Root cause: <non-secret summary>
+- Fix: <non-secret summary>
+- Verified: <observed check and result>
+\"\"\"
+project_docs(action="append", content=note)  # read-only preview
+```
+
+Review the target and keyed fingerprints. If the result is already_satisfied, stop; otherwise
+repeat append with the identical note, confirm=True, and the returned plan_sha256 as
+expected_plan_sha256. A changed plan requires a fresh preview.
 
 ## Troubleshooting Decision Tree
 

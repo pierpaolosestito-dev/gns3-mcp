@@ -518,12 +518,24 @@ def render_lab_setup_prompt(
             f'node(action="create", template_name="{template_name}", x={x}, y={y}, node_name="{node_name}")'
         )
 
-    # Generate link creation commands
+    # Generate ordered link preview batches; the MCP caps each batch at 64 operations.
     link_commands = []
-    for node_a, node_b in links:
-        link_commands.append(f"""link(connections=[
-    {{"action": "connect", "node_a": "{node_a}", "node_b": "{node_b}", "adapter_a": 0, "adapter_b": 0, "port_a": 0, "port_b": 0}}
-])""")
+    link_confirm_commands = []
+    for offset in range(0, len(links), 64):
+        batch = links[offset : offset + 64]
+        operations = [
+            f'    {{"action": "connect", "node_a": "{node_a}", "node_b": "{node_b}", "adapter_a": 0, "adapter_b": 0, "port_a": 0, "port_b": 0}}'
+            for node_a, node_b in batch
+        ]
+        connections = ",\n".join(operations)
+        link_commands.append(
+            'link(action="batch", connections=[\n' + connections + "\n])"
+        )
+        link_confirm_commands.append(
+            'link(action="batch", connections=[\n'
+            + connections
+            + '\n], confirm=True, expected_plan_sha256="<hash from this batch preview>")'
+        )
 
     # Generate IP configuration examples
     ip_examples = []
@@ -557,18 +569,23 @@ This workflow automates creation of a complete {topology_type} lab topology.
 
 Create a new project for this lab:
 
-```
+```python
 project(action="create", name="{project_name}")
 ```
 
-This will create and auto-open the project.
+This first call is a read-only preview. Review the server, name and effects with the user.
+Only after approval, repeat the exact call with `confirm=True` and that preview's
+`plan_sha256` as `expected_plan_sha256`. The confirmed create opens the new project.
 
 ## Step 2: Create Nodes
 
-Create all {total_devices} nodes with calculated positions:
+Each node call below is its own read-only preview; node creation is not a batch operation.
+Review each target/template/name/position with the user. For every node approved, repeat
+the exact same call with `confirm=True` and that call's own `plan_sha256` as
+`expected_plan_sha256`. Never reuse a project hash or another node's hash.
 
 ```python
-# Create nodes (copy all commands together)
+# Preview each node call separately; confirm only that node with its own hash
 {chr(10).join(node_commands)}
 ```
 
@@ -576,11 +593,20 @@ Create all {total_devices} nodes with calculated positions:
 
 ## Step 3: Create Links
 
-Connect nodes according to {topology_type} topology:
+Preview the link batches after all node creates have been confirmed. Each batch contains at
+most 64 operations; preview makes no changes. Review the endpoints and order, then repeat
+each exact batch with `confirm=True` and its own preview `plan_sha256`. The planner applies
+operations sequentially without rollback, so inspect per-operation results before retrying.
 
 ```python
-# Create links (copy all commands together)
+# Link batch preview(s) (each call has its own hash)
 {chr(10).join(link_commands)}
+```
+
+After reviewing a batch, repeat its matching call below with the plan_sha256 from that batch's preview. Confirm batches individually:
+
+```python
+{chr(10).join(link_confirm_commands)}
 ```
 
 ## Step 4: Configure IP Addressing (Optional)
@@ -595,9 +621,12 @@ Use SSH or console tools to configure IP addresses on each node's interfaces.
 Start all nodes in the project:
 
 ```python
-# Get all nodes and start them
-# (Use resource nodes://<project_id>/ to list, then node(action="set", state_action="start") for each)
+node(action="set", node_name="*", state_action="start")  # read-only preview
 ```
+
+Review the selected node IDs and states, then repeat this exact request with
+`confirm=True` and the preview's `plan_sha256` as `expected_plan_sha256`. If the plan
+changes, discard the old hash and review a fresh preview.
 
 ## Step 6: Verify Topology
 
@@ -611,17 +640,18 @@ This creates SVG and PNG diagrams of your topology.
 
 ## Step 7: Document in Project README
 
-**IMPORTANT**: Document the lab topology in the project README for future reference and team collaboration:
+Append the non-secret topology notes without reading the README into the conversation.
+The append planner preserves the existing README server-side and skips an identical block.
 
 ```python
-project_docs(action="update", content=f\"\"\"
+section = f\"\"\"
 # {project_name}
 
 ## Topology Overview
 - **Type**: {topology_type.capitalize()}
 - **Device Count**: {device_count}
 - **Template**: {template_name}
-- **Created**: {{current_date}}
+- **Created**: <date>
 
 ## Network Design
 
@@ -633,9 +663,9 @@ Example:
 - Node IPs: 192.168.1.10 - 192.168.1.{10 + device_count}
 
 ### Node List
-| Node Name | IP Address | Management Details | Notes |
-|-----------|------------|--------------------|-------|
-| [Fill in from your nodes] | | | |
+| Node Name | IP Address | Non-secret purpose / notes |
+|-----------|------------|----------------------------|
+| [Fill in from your nodes] | | |
 
 ### Links and Connectivity
 [Document physical connections between nodes]
@@ -667,8 +697,13 @@ Example:
 ## References
 - Topology diagram: [Path to SVG/PNG files]
 - Configuration backups: [If you create backups]
-\"\"\")
+\"\"\"
+project_docs(action="append", content=section)  # read-only preview
 ```
+
+After reviewing the target and keyed content fingerprints, repeat the same `append`
+request with the identical `section`, `confirm=True`, and the returned
+`plan_sha256` in `expected_plan_sha256`. The combined README limit is 1 MiB.
 
 **Benefits of README Documentation:**
 - Quick reference for node IPs and non-secret management details

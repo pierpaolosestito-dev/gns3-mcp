@@ -26,15 +26,16 @@
 
 - **Goal:** rendere GNS3 MCP capace di preparare e gestire laboratori end-to-end, mantenendo questo backlog aggiornato.
 - **Baseline:** versione 0.61.0, commit db822e468277c5b374455be0530bf5cdbc274bd8; analisi completa in [GNS3-MCP-ACTUAL-VERSION.md](GNS3-MCP-ACTUAL-VERSION.md).
-- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A2a (`lab_inventory`), A2b (`lab_preflight`) e A2c (`lab_link_preflight`) implementate/documentate e verificate staticamente. A3a, A3b1, A3b2a-d, A3b2f-h, A3c1-c5 e A3d1-d5 implementate/documentate e verificate staticamente; A3b2e audit completato. C1a/C1b/C1c completate staticamente; C1e e stata aggiunta per lo stato runtime dichiarativo e C1d resta dipendente da E1/E2/C1e. E1 e stato scomposto dinamicamente in E1a/E1b dopo l'audit dei prompt e delle primitive guest. H4c e completata staticamente dopo aver rimosso credenziali guest di esempio/default e istruzioni di conservazione/passaggio insicuro; H4d e stata aggiunta per il futuro canale segreto guest protetto; I3a e ora attiva per correggere esempi dei prompt non allineati ai contratti preview/conferma attuali. A1a3 resta futura per sessioni HTTP indipendenti. Nessun test automatico o controller GNS3 live; Ruff e dipendenze runtime non sono installati nell'interprete predefinito.
-- **Attivita corrente:** [~] I3a - riallineare gli esempi dei prompt operativi ai contratti preview/conferma.
-- **Prossima attivita:** completare I3a su Lab Setup, Node Setup, SSH Setup, Troubleshooting e Topology Discovery; poi avviare E1a. E1a non richiede credenziali; prima dei workflow E1b che configurano SSH, completare H1 e H4d per un secret provider protetto. Proseguono E2, E1b, C1e e C1d secondo le dipendenze registrate.
+- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A2a (`lab_inventory`), A2b (`lab_preflight`) e A2c (`lab_link_preflight`) implementate/documentate e verificate staticamente. A3a, A3b1, A3b2a-d, A3b2f-h, A3c1-c5 e A3d1-d5 implementate/documentate e verificate staticamente; A3b2e audit completato. C1a/C1b/C1c completate staticamente; C1e e stata aggiunta per lo stato runtime dichiarativo e C1d resta dipendente da E1/E2/C1e. E1 e stato scomposto dinamicamente in E1a/E1b dopo l'audit dei prompt e delle primitive guest. H4c e completata staticamente dopo aver rimosso credenziali guest di esempio/default e istruzioni di conservazione/passaggio insicuro; H4d e stata aggiunta per il futuro canale segreto guest protetto. I3b e I3a completate staticamente: project_docs(append) preserva e deduplica il README lato server con HMAC keyed; i cinque prompt operativi sono stati riallineati a preview/conferma e append sicuro; A1a3 resta futura per sessioni HTTP indipendenti. Nessun test automatico o controller GNS3 live; Ruff e dipendenze runtime non sono installati nell'interprete predefinito.
+- **Attivita corrente:** [~] E1a - definire catalogo versionato e schema strict per workflow guest selezionabili per piattaforma.
+- **Prossima attivita:** avviare E1a inventariando i casi nei prompt, senza eseguire workflow mutativi o richiedere credenziali. Prima di E1b che configura SSH, completare H1 e H4d per un secret provider protetto; E2 precede C1e, poi C1d. Continuano E1b, C1e e C1d secondo le dipendenze registrate.
 - **Ultimo aggiornamento:** 2026-11-27.
 
 ## Registro attività
 
 - [x] BL-01 — Convertire la proposta statica in backlog.md, mantenendo il catalogo tecnico.
 - [x] BL-02 — Fissare baseline, regole per aggiornamenti, stati e ripresa dopo compattazione.
+- [x] BL-03 - Riconciliare l'indice di copertura e gli stati del catalogo tecnico con il registro funzionalita, per evitare duplicati.
 - [x] B1 — Inventario immagini controller-level. Verifica: route e filtri confrontati con OpenAPI ufficiale v3.1.0a7; modello, client, tool e documentazione aggiunti; nessuna prova runtime su controller live.
 - [-] B1b — Presenza fisica di immagini non-Docker per singolo compute non verificabile dal contratto API pubblico v3.1.0a7: Image non contiene compute_id e Compute non espone un inventario immagini. I template hanno compute_id ma non provano che il file sia presente. Le immagini Docker hanno invece un endpoint per-compute separato (F3). Riaprire se una versione supportata espone evidenza verificabile.
 - [x] B2 — Verifica di compatibilità e requisiti immagine. Verifica: OpenAPI v3.1.0a7 conferma catalogo dimensioni e check MD5 1–1000; client/tool/modelli aggiunti; nessun controller live.
@@ -113,8 +114,8 @@
 - [x] C1c — `lab_plan(apply)` con `confirm` e fingerprint diff globale; ordine progetto, nodi create/update, link, note e README. Planner specifico in preview, re-diff globale prima della conferma e read-back completo dopo ogni modifica; differenze non previste fuori dall'oggetto/dipendenza corrente fermano la sequenza. Stop su esito incerto e ripresa con nuovo diff/hash; blocker/conflict/unknown iniziali evitano scritture. Nessuna delete implicita o rollback. Stati per operazione: completed/already_satisfied/failed/uncertain/not_attempted. Verifica: `python -m compileall -q gns3_mcp/server` e `git diff --check`; nessun test o controller live.
 - [ ] C1d — Applicazione di configurazioni e verifiche dichiarative; dipende da E1/E2/C1e.
 - [ ] C1e — Stato runtime desiderato e dipendenze di avvio/arresto nel piano dichiarativo; dipende da E2.
-- [ ] E1 - Workflow configurazione e verifiche con evidenze; pianificazione sospesa fino a I3a.
-- [ ] E1a — Catalogo versionato e schema typed per workflow guest selezionabili per piattaforma.
+- [~] E1 - Workflow configurazione e verifiche con evidenze; E1a attiva, E1b dipende da H1/H4d e E2.
+- [~] E1a — Catalogo versionato e schema typed per workflow guest selezionabili per piattaforma.
 - [ ] E1b — Esecuzione workflow confermata, stop/resume e raccolta di evidenze redatte tramite primitive console/SSH esistenti.
 - [ ] E2 — Attese strutturate su eventi/stato e job asincroni.
 - [ ] H1/H2/H3/H4/H5 — Hardening del proxy, validazione, retry, segreti e compatibilità.
@@ -144,7 +145,8 @@
 - [ ] D5/D6 — Marcatori/replay e simboli; valutare il caso d'uso prima di implementare.
 - [ ] G1/G2/G3 — API amministrative/controller; solo con profilo opt-in.
 - [ ] I1/I2/I3 - Rifinitura tool, risorse e prompt dopo la maturazione dei flussi.
-- [~] I3a - Riallineare
+- [x] I3b - `project_docs(append)` preserva il README lato server, deduplica il blocco, richiede preview/conferma hashata e non restituisce testo o digest non keyed. `compileall -q gns3_mcp/server` e `git diff --check` passano; docs/schema/discovery aggiornati; nessun test/controller live.
+- [x] I3a - I prompt operativi usano preview/conferma con fingerprint dedicato, link action=batch e project_docs(append) per le note; Topology Discovery resta read-only e non espone mutazioni dirette. Nessun get+update per preservare README. Verificato staticamente.
 - [ ] I4 — GUI separata: non implementare nel nucleo salvo nuovo requisito esplicito.
 
 ## Registro funzionalità
@@ -250,8 +252,8 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [ ] D4 — Cattura, recupero e streaming PCAP.
 - [ ] D5 — Marcatori e replay.
 - [ ] D6 — Gestione simboli personalizzati.
-- [ ] E1 - Workflow configurazione e verifiche con evidenze; suddivisa in E1a/E1b e in attesa della chiusura I3a.
-- [ ] E1a — Catalogo versionato, selezione per piattaforma/trasporto e parametri strict per workflow; riusare i prompt/setup esistenti come fonte di casi, non duplicare i tool console/SSH.
+- [~] E1 - Workflow configurazione e verifiche con evidenze; E1a attiva, E1b dipende da H1/H4d e E2.
+- [~] E1a — Catalogo versionato, selezione per piattaforma/trasporto e parametri strict per workflow; riusare i prompt/setup esistenti come fonte di casi, non duplicare i tool console/SSH.
 - [ ] E1b — Runner con preview/conferma per workflow mutativi, esecuzione ordinata via helper esistenti, arresto su errore/pending/incertezza e prove redatte associate a requisito, comando/check osservato, nodo e condizione di successo.
 - [ ] E2 — Attese su eventi/stati e job asincroni.
 - [ ] E3 — API file nodo oltre il caso Docker.
@@ -274,15 +276,16 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [ ] H5 — Rilevamento compatibilità/versioni e matrice supportata.
 - [ ] I1 — Discovery e semantica tool coerenti.
 - [ ] I2 — Risorse read-only per inventari.
-- [ ] I3 - Prompt e istruzioni aggiornati.
-- [~] I3a - Allineare
+- [x] I3 - Prompt e istruzioni aggiornati; I3a e I3b completate staticamente.
+- [x] I3a - Prompt Lab Setup, Node Setup, SSH Setup, Troubleshooting e Topology Discovery allineati a preview/conferma e project_docs(append); nessuna lettura README per sola append. Verifiche statiche: compileall e git diff --check; ricerca esempi obsoleti pulita; nessun test/controller live.
+- [x] I3b - Append sicuro README lato server, deduplicazione del frammento, fingerprint HMAC process-local e nessun contenuto/digest non keyed esposto; verifiche statiche superate.
 - [ ] I4 — Automazione GUI separata e opzionale.
 
 ## Sequenza di lavoro
 
 1. **Immagini read-only:** B1 controller-level, B1b limitazione per-compute registrata, poi B2. Prima si scopre cosa esiste e a quale livello è visibile, poi si verifica la compatibilità.
 2. **Upload e creazione dispositivi:** B3a, B4a/B4b, B5a1/B5a2/B5a1b/B5b, B5a3a-f e le estensioni per-compute F1/F3/F3b/B7a-d sono completate o scartate come registrato sopra. B5a3e3 Cloud e B6a sono completati; B6a1 VMDK resta scartato. B6b0-b3 (create/resize/delete disco QEMU locale con guard superadmin) sono completati; resta la sincronizzazione immagini B3b, dipendente dalle API per-compute.
-3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a/b (password server/test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE), A1a2 (modello single-operator HTTP), A2a/b/c, A3a, A3b1, A3b2a-h, A3c1-c5 e A3d1-d5 sono completati. A1a3 resta opzionale e differita. Nuova dipendenza completata: H4c ha rimosso esempi/default e istruzioni guest insicure; I3a e ora attiva per riallineare gli esempi dei tool prima di usare i setup come fonte E1a. E1a puo procedere senza segreti; prima dei workflow E1b che configurano SSH, completare H1 e H4d. E2, H2/H3/H5 ed E1b vanno ordinati secondo le dipendenze; C1e precede C1d quando servono nodi running. C1a/C1b/C1c sono completate, ma C1 resta incompleta fino a C1d.
+3. **Profili e flusso da zero:** A1a1, H4a/b, H1a, A1a2, A2a/b/c, A3a, A3b1, A3b2a-h, A3c1-c5, A3d1-d5, H4c, I3b e I3a sono completati. A1a3 resta opzionale. E1a e la prossima attivita, senza credenziali; prima di E1b servono H1 e H4d. E2 precede C1e, che precede C1d quando servono nodi running. C1a/b/c sono completate; C1 resta incompleta fino a C1d.
 4. **Recupero e portabilità:** C5, C2, C3, C4.
 5. **Operazioni avanzate di laboratorio:** D1–D6, E3–E5, F2 e inventari VM F3; F1 è anticipato come prerequisito.
 6. **Amministrazione e funzioni opzionali:** F4, G1–G3, I1–I4.
@@ -400,6 +403,11 @@ Se un item dipende da un altro, annotare la dipendenza nel diario e aggiornarne 
 - 2026-11-27 - L audit esteso H4c trova ancora istruzioni `project_docs` con credenziali in `gns3_mcp/configure.py`, `docs/DOCKER_HUB.md`, le due skill, il manifest e la descrizione resource in `main.py`; esempi di Login/admin nelle skill; il placeholder `admin/admin` in `TemplateInfo`; e istruzioni obsolete nei sorgenti PlantUML e SVG generati Node/SSH. `ssh-proxy/README.md` raccomanda inoltre di riconfigurare SSH tramite console MCP dopo un errore di autenticazione. Esteso il perimetro a questi file prima della verifica finale.
 - 2026-11-27 - Una nuova scansione trova anche `CLAUDE.md` che descrive il README come memoria di credenziali, e Node Setup invita a fare login da console senza chiarire che gli input console MCP non sono protetti. Aggiunti al controllo H4c prima della chiusura.
 - 2026-11-27 - Completata H4c con verifica statica: rimossi default/esempi guest (`cisco123`, `admin/admin`, account/password per piattaforma) e istruzioni a leggere/conservare credenziali in project README o passarle da prompt/console MCP. Aggiornati Node/SSH/Lab Setup, Troubleshooting, Topology Discovery, instructions, configure-generated guidance, CLAUDE, manifest, skill e riferimenti duplicati, deployment/proxy docs, model examples/error suggestions e sorgenti PlantUML; SVG Node/SSH rigenerati con PlantUML 1.2024.8. Ricerca residui lascia solo riferimenti all autenticazione del controller e avvisi che negano l uso guest. `compileall`, parsing JSON manifest e `git diff --check` passano; nessun test o controller live. SSH `configure` resta senza input protetto: H4d dipende da H1. Avviata I3a.
+- 2026-11-27 - Analizzato il rischio README rimasto per I3a: i prompt Node Setup e Troubleshooting chiamano `project_docs(get)` e poi sovrascrivono con `update`, mentre `get` restituisce il README completo e può esporre segreti storici nella conversazione. Il planner A3b2h legge già il testo server-side, lo lega a un piano HMAC redatto e verifica il readback; l'API project-file consente di comporre il testo sul server, ma non ha If-Match. Aggiunta I3b prima dell'implementazione per offrire append idempotente con preview/conferma e contenuto mai restituito; I3a dipende ora da I3b e dovrà evitare `get` nei prompt.
+- 2026-11-27 - Raffinati i criteri I3b dopo aver ispezionato `_content_info`: oltre al testo, il planner esistente espone SHA-256 non keyed di README precedente/risultante. I3b userà fingerprint HMAC-SHA-256 process-local per i contenuti README, evitando digest pubblici che consentano tentativi offline su testo noto; aggiornamento e append devono avere la stessa protezione.
+- 2026-11-27 - Completata I3b staticamente: `project_docs` espone `append`, che compone lato server, verifica HMAC process-local di entrambi i lati del piano, deduplica blocchi identici, conferma con `expected_plan_sha256`, ricontrolla prima del POST e verifica il readback senza restituire contenuto o digest non keyed. Aggiornati tool schema/docstring, discovery, README, instructions e analisi versione. `python -m compileall -q gns3_mcp/server` e `git diff --check` passano; nessun test/controller live. Avviata I3a, che sostituirà le letture README nei prompt con append e riallineerà tutte le preview/conferme.
+- 2026-11-27 - Completata I3a staticamente: Lab Setup, Node Setup, SSH Setup, Troubleshooting e Topology Discovery ora descrivono preview senza mutazione e conferma esatta per project create, node create/set e link batch; le note README usano append senza get, gia soddisfatte non richiedono conferma, i batch link sono sequenziali e la discovery resta read-only. Ricerca mirata non trova vecchi get/update di preservazione, link senza action=batch o istruzioni mutate immediate. Riconciliati anche indice di copertura e stati dei titoli nel catalogo, che ancora dichiaravano B1/B2/B4/B7 mancanti o in corso malgrado il registro completato (BL-03). compileall prompt/server/main e git diff --check passano; nessun test/controller live. Prossima attivita E1a.
+
 ---
 
 ## Catalogo tecnico delle estensioni
@@ -450,20 +458,20 @@ La lettura degli snapshot esiste in parte nel client/codice risorse, ma non è u
 
 ## Indice di copertura delle aree GNS3
 
-| Area | Stato MCP 0.61.0 | Estensione senza duplicazioni |
+| Area | Stato MCP corrente | Estensione senza duplicazioni |
 |---|---|---|
-| Connessione e selezione laboratorio | Connessione presente; progetto corrente mantenuto nel contesto | Profili server e destinazione esplicita server/progetto/compute |
-| Progetti | CRUD base presente | Statistiche, modifica metadati, lock, duplica, export/import e backup |
-| Nodi | CRUD operativo, proprietà e stati presenti | Duplica, isolamento, creazione batch dichiarativa, controlli specializzati, file GNS3 oltre Docker |
-| Link e topologia | Elenco, connessione/sconnessione e disegni presenti | Modifica/filtri/reset, PCAP, statistiche e marcatori |
-| Template | Lettura presente; creazione nodo da template presente | Crea, duplica, modifica, elimina, base config e validazione |
-| Immagini e appliance | Nessun flusso MCP d'inventario/installazione/trasferimento | Inventario, compatibilità, upload/sync, installazione controllata e template |
-| Snapshot | Non esposti come tool o risorse | CRUD completo, restore e checkpoint |
-| Compute e risorse | Non esposti come inventario/capacità gestita | Stato, capacità, immagini, VM, Docker, pool e posizionamento |
-| Configurazione apparati | Canali console/SSH presenti | Libreria verifiche, profili dichiarativi, trasferimento file non Docker |
-| Portabilità | Export del solo diagramma | Export/import/duplica progetto e manifest dipendenze |
-| Controller e accesso | Non esposti come gestione amministrativa | Impostazioni, utenti, ACL e API key come profilo opzionale |
-| Sicurezza del proxy | Protezioni non uniformi; dettagli nell'analisi corrente | Autenticazione/autorizzazione, confinement, allowlist e audit come prerequisiti |
+| Connessione e selezione laboratorio | Controller per processo; progetto selezionabile esplicitamente; HTTP single-operator | Isolamento multi-sessione opzionale (A1a3) |
+| Progetti | CRUD; create/delete con preview e conferma | Statistiche/metadati, duplicazione, archivio/export/import (C2-C4) |
+| Nodi | CRUD, configurazione e lifecycle con preview/conferma | Duplica/isola, file GNS3 oltre Docker, catture e funzioni emulator-specifiche |
+| Link e topologia | Inventario, batch ordinati preview/confirm, disegni e report topologico | Filtri/reset/proprieta link, PCAP, marcatori e replay |
+| Template | Catalogo, CRUD tipizzato per tipi supportati, base config | Nuovi schemi solo se supportati; B5a3f scartata nel server 3.1 esaminato |
+| Immagini e appliance | Inventario/compatibilita/upload, install appliance/template, dischi QEMU e Docker per-compute | Sync immagini/job (B3b); localizzazione non-Docker per-compute B1b scartata |
+| Snapshot | Helper read presenti ma tool/resource pubblici non registrati | CRUD, restore e checkpoint (C5) |
+| Compute e risorse | Stato/capacita, VM, immagini Docker e interfacce di rete | Posizionamento, pool e GNS3 VM (F2/F4) |
+| Configurazione apparati | Primitive console/SSH presenti; nessun secret input guest protetto o workflow con evidenze | Catalogo/runner verificabile (E1), secret provider (H4d), attese (E2) |
+| Portabilita | Export diagramma e piano dichiarativo topologia | Archivi progetto, manifest e restore (C2/C3) |
+| Controller e accesso | API key MCP su HTTP/SSE; nessuna amministrazione controller | Impostazioni, utenti, ACL e API key controller (G1-G3) |
+| Sicurezza del proxy | Policy read-only copre le scritture invocate dai tool MCP | Autenticazione/confinamento del servizio SSH proxy (H1) |
 
 ## Catalogo delle estensioni
 
@@ -532,17 +540,17 @@ Aggiungere una modalità sola lettura configurabile e regole per le azioni modif
 
 ### B. Immagini, appliance e template
 
-#### B1. Inventario immagini controller-level — Mancante
+#### B1. Inventario immagini controller-level ? Implementato (verifica statica)
 
 L'endpoint pubblico GET /v3/images documenta filtri per tipo, disponibilità e nome esatto. Il relativo schema restituisce nome file, percorso, reference, tipo immagine, dimensione, checksum/algoritmo, stato di disponibilità ed eventuali timestamp/errori. Esporre un tool MCP read-only che supporta tali filtri e non modifica file.
 
 Lo schema Image pubblicato non include compute_id: il tool deve dichiarare che l'inventario è quello esposto dal controller e non presentarlo come mappa di file verificati su ciascun compute. Non dedurre disponibilità fisica dal solo nome o percorso.
 
-#### B1b. Localizzazione delle immagini per compute — Da verificare
+#### B1b. Localizzazione delle immagini per compute ? Scartata per limite API v3.1 esaminata
 
 Indagare, senza mutazioni, se l'API Compute, le definizioni dei template o altre API GNS3 consentano di provare su quale compute si trovi un'immagine e se sia leggibile dal nodo target. Registrare le evidenze e la versione della specifica/server. Se non esiste un dato verificabile, marcare solo questa specifica capacità come scartata per limite dell'API e mantenere l'inventario globale, che resta utile.
 
-#### B2. Verifica di compatibilità e requisiti — In corso
+#### B2. Verifica di compatibilita e requisiti ? Implementata (verifica statica)
 
 L'API v3.1.0a7 espone un catalogo delle dimensioni immagini note e un endpoint di compatibilità che riceve da 1 a 1000 checksum MD5 di 32 caratteri esadecimali. Il risultato associa ciascun checksum alle definizioni appliance corrispondenti e può riportare immagini mancanti o scaricabili.
 
@@ -552,7 +560,7 @@ Mostrare i risultati senza trasformare un match parziale in un esito “pronto�
 
 Mostrare limiti e requisiti del template risultante: RAM, vCPU, console, dischi, adapter, piattaforma e impostazioni specifiche dell'emulatore. Non inventare parametri che l'API o l'appliance definition non attestano.
 
-#### B3. Trasferimento, upload e sincronizzazione — In corso
+#### B3. Trasferimento, upload e sincronizzazione ? B3a completata; B3b da fare
 
 Per il primo incremento, caricare un singolo file locale esplicitamente indicato dall'utente tramite POST /v3/images/upload/{image_path}, con body binario in streaming. Il processo MCP può leggere soltanto file sotto directory autorizzate tramite GNS3_IMAGE_UPLOAD_ALLOWED_DIRS; il limite massimo di byte e il timeout sono configurabili. Target server, nome file, dimensione e possibile collisione vanno mostrati prima dell'upload. L'esecuzione reale richiede confirm=true; sovrascrivere un nome già presente richiede anche overwrite=true. Il nome di destinazione è il basename del file, senza percorsi arbitrari.
 
@@ -562,7 +570,7 @@ La sincronizzazione fra directory/compute usa invece un job asincrono separato, 
 
 Gestire file grandi con streaming, limiti espliciti, timeout e messaggi d'errore chiari. Non restituire il binario o inserirlo in base64 nelle risposte MCP.
 
-#### B4. Installazione guidata di appliance e immagini — Implementata in working tree (verifica statica)
+#### B4. Installazione guidata di appliance e immagini ? Implementata (verifica statica)
 
 L'API documenta GET /v3/appliances e GET /v3/appliances/{id}, con update=false predefinito per non aggiornare il registry online. POST /v3/appliances/{id}/install crea un template e accetta una versione facoltativa; richiede Appliance.Allocate. Il primo tool offre ricerca e dettaglio delle definizioni locali, poi preview e conferma per creare il template. Se sono presenti più versioni, chiedere quale versione usare. L'installazione del template non deve scaricare immagini: la risposta deve mostrare i riferimenti ai file richiesti e avvertire che la loro disponibilità sul compute non è provata dall'inventario controller-level.
 
@@ -580,7 +588,7 @@ Creare un template QEMU con un'immagine disco HDA già presente e `available` ne
 
 Aggiornare solo campi consentiti dal tipo di template; duplicare preservando le impostazioni correnti; rimuovere con preview e conferma legate alla versione/dati riletti. Rifiutare update/duplicate/delete dei template `builtin`. Per delete chiamare sempre `prune_images=false`; le immagini devono essere gestite con funzioni dedicate. La OpenAPI non espone un endpoint read-only separato per l'uso, ma il servizio GNS3 branch 3.1 controlla i riferimenti dei progetti e rifiuta la cancellazione se il template è in uso; mostrare il limite nel preview e rispettare il rifiuto del controller.
 
-#### B5a3. Creazione di altri tipi di template — In corso, scomposta per tipo
+#### B5a3. Creazione di altri tipi di template ? Completata per i tipi supportati; B5a3f scartata
 
 L'endpoint POST `/v3/templates` accetta un corpo estensibile, ma il servizio GNS3 applica uno schema Pydantic specifico per il tipo. L'MCP deve quindi costruire payload tipizzati e non esporre il body REST libero. Sotto-task:
 
@@ -626,7 +634,7 @@ L'API v3.1.0a7 separa la creazione di un'immagine vuota nel catalogo del control
 - **B6b Disco locale a un nodo:** POST/PUT/DELETE `/v3/projects/{project_id}/nodes/{node_id}/qemu/disk_image/{disk_name}`, privilegio `Node.Allocate`. E circoscritto a nodo QEMU e file di progetto; accetta basename sicuro e stati compatibili. Resize/delete richiedono superadmin verificato, scansione completa di progetti/nodi e preflight di stato/riferimenti; l'API non offre una mutazione condizionale, quindi restano limiti di concorrenza documentati. Il PUT espone opzioni di formato/dimensione/estensione, DELETE non ha body. Non trattare un disco locale come immagine riutilizzabile nel catalogo globale.
 
 I formati e le opzioni vanno derivati dallo schema server; registrare gli enum pubblicati con spelling anomalo senza correggerli in modo incompatibile. Nessuna mutazione deve partire se il controller non consente di verificare collisioni o l'uso del disco a sufficienza.
-#### B7. Immagini Docker — In corso; prerequisito di B5a3c
+#### B7. Immagini Docker ? Implementate (verifica statica)
 
 I nodi Docker esistenti possono essere gestiti e configurati; il controller GNS3 branch 3.1 espone endpoint per-compute per inventario, pull, load da archivio e delete. Ogni operazione deve richiedere un compute_id esplicito da F1, non inferire un target. Questa è l'unica voce per le immagini Docker; F3 copre solo le VM VirtualBox/VMware.
 
@@ -715,7 +723,7 @@ Il MCP già genera diagrammi e i disegni sono gestiti. Un'estensione separata pu
 
 Esistono già prompt guidati `Lab Setup Workflow`, `Node Setup Workflow` e `SSH Setup Workflow` e primitive console/SSH per invio, wait regex, buffer, comandi e job. I prompt generano istruzioni/tool-call d'esempio, non eseguono workflow né registrano evidenze verificabili; `lab_plan` contiene già intent tipizzati ma li dichiara deferred. Non aggiungere copie dei tool di base: introdurre un catalogo tipizzato e un runner di dominio che li componga.
 
-- **E1a Catalogo (da fare):** workflow con ID/versione stabili, piattaforma/trasporto, parametri strict e dichiarazione di effetti; selezionabili per piattaforma. Inventariare le sequenze già presenti nei prompt (Cisco IOS, Linux/Alpine, MikroTik RouterOS) e riusarne i casi verificati senza incorporare password o output sensibili. Le definizioni ammesse sono registrate dal server; non accettare script o endpoint arbitrari dal chiamante. Workflow e parametri sconosciuti restano `unknown`/non eseguibili.
+- **E1a Catalogo (in corso):** workflow con ID/versione stabili, piattaforma/trasporto, parametri strict e dichiarazione di effetti; selezionabili per piattaforma. Inventariare le sequenze già presenti nei prompt (Cisco IOS, Linux/Alpine, MikroTik RouterOS) e riusarne i casi verificati senza incorporare password o output sensibili. Le definizioni ammesse sono registrate dal server; non accettare script o endpoint arbitrari dal chiamante. Workflow e parametri sconosciuti restano `unknown`/non eseguibili.
 - **E1b Runner ed evidenze:** preview del target/nodi/workflow/passaggi e conferma hash per passi mutativi; esecuzione sequenziale tramite helper console/SSH esistenti, stop su failed/pending/uncertain e ripresa con nuova lettura. Rispettare `GNS3_MCP_MUTATION_POLICY`; non bypassare il guard SSH/console in read-only. Ogni evidenza deve collegare requisito, workflow/versione, nodo, comando/check effettivamente eseguito, esito/condizione e output pertinente. Redigere input classificati segreti e relativi echi, omettere comandi sensibili, imporre limiti di byte/tempo e non trattare timeout o job pending come successo. L'API/tool esistente non fornisce un secret-store per credenziali guest: E1 non deve richiederle né inventare una modalità sicura assente.
 
 Esempi: attendere che un nodo sia avviato, controllare indirizzi/interfacce/route, fare ping o test applicativi da un punto di osservazione dichiarato, verificare persistenza della configurazione. L'esecuzione dei comandi deve restare sotto il controllo della policy, perché può cambiare lo stato.
@@ -748,7 +756,7 @@ La selezione del target e il preflight che combina compute, template, immagini e
 
 Permettere di selezionare il compute di un nodo solo dopo aver verificato che template, immagini e dipendenze siano accessibili lì. Supportare sincronizzazione immagini se fattibile. Il criterio di scelta deve essere spiegabile; non migrare o spostare nodi automaticamente senza anteprima.
 
-#### F3. Inventari VM VirtualBox e VMware — Parziale/opzionale
+#### F3. Inventari VM VirtualBox e VMware ? Implementati (verifica statica)
 
 Inventariare VM e configurazioni VMware/VirtualBox su uno specifico compute, così i template possono riferire soltanto nomi e percorsi esistenti. Dipende da F1 e dalle API/strumenti installati sul compute. Le immagini Docker sono gestite da B7 per evitare duplicazioni di scope.
 
@@ -821,11 +829,13 @@ Ampliare la superficie con tool di dominio nominati e parametri validati. Evitar
 
 Per dati utili da consultare ripetutamente, aggiungere URI-resource stabili per immagini, appliance, compute, snapshot, statistiche e manifest. Le risorse devono avere target esplicito e chiarire dati mancanti/non disponibili; non eseguire mutazioni durante una query.
 
-#### I3. Prompt e istruzioni dei flussi — Parziale
+#### I3. Prompt e istruzioni dei flussi ? I3a/I3b completate (verifica statica)
 
 Aggiornare i prompt di setup/troubleshooting per guidare verso il piano, la verifica prerequisiti, l'anteprima e la verifica finale. I prompt orientano il modello ma non sostituiscono validazioni, autorizzazioni o policy nel codice.
 
-- **I3a (in corso):** correggere gli esempi nei prompt `Lab Setup`, `Node Setup`, `SSH Setup`, `Troubleshooting` e `Topology Discovery`: `project(create)`, `node(create/set)`, `link(batch)` e `project_docs(update)` non devono sembrare mutazioni immediate. Prima mostrare la preview; poi ripetere la stessa operazione con `confirm=True` e il fingerprint esatto restituito dal tool. Usare firme/campi di `main.py`, senza riutilizzare hash di altri piani; dichiarare che la preview non muta e che i cambiamenti di piano richiedono una nuova anteprima.
+- **I3a (completata, verifica statica):** aggiornati i cinque prompt Lab Setup, Node Setup, SSH Setup, Troubleshooting e Topology Discovery. project(create), node(create/set) e link(action=batch) sono descritti come preview senza mutazione, poi conferma con confirm=True e il plan_sha256 della stessa richiesta in expected_plan_sha256; ogni piano ha hash distinto e batch link sequenziali senza rollback. Le note usano project_docs(append), senza get per preservare contenuti, con conferma del contenuto identico; already_satisfied non richiede conferma. Topology Discovery dichiara il flusso read-only. compileall dei prompt/server/main e git diff --check passano; ricerca statica dei vecchi esempi get/update, link senza action e chiamate mutative dirette non trova corrispondenze; nessun test/controller live.
+
+- **I3b (completata, verifica statica):** aggiunta `project_docs(action="append", content=...)`: legge il README corrente esclusivamente lato server e non restituisce testo preesistente in preview, risultato o errore. Preview/conferma legano server/progetto, esistenza e fingerprint HMAC-SHA-256 process-local di README corrente e contenuto risultante; non vengono esposti hash SHA-256 non keyed. Richiede `confirm=True` con `expected_plan_sha256` esatto, rilegge prima del POST e riconcilia il readback senza retry ciechi. Un blocco Markdown identico già presente ritorna `already_satisfied` senza scrittura. Limite 1 MiB sul risultato combinato; `update` resta overwrite esplicito e `get` restituisce il testo solo se richiesto. Schema, descrizioni, discovery, README e istruzioni aggiornati; I3a ha aggiornato i cinque prompt a usare append senza get per preservare il README. `python -m compileall -q gns3_mcp/server` e `git diff --check` passano; nessun test/controller live.
 
 #### I4. Modalità grafica — Opzionale e separata
 

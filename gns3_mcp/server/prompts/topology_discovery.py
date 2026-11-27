@@ -295,12 +295,27 @@ Once you've discovered the topology:
 - `drawings://<project_id>/` - Visual annotations
 
 **Tools (actions):**
-- `project(action="open", name=...)` - Open a project
-- `node(action="set", node_name=..., ...)` - Modify node properties or control state
-- `link(connections=[...])` - Manage links between nodes (batch)
-- `console(operations=[{"type": "send", ...}])` - Access device console (batch)
-- SSH `configure` accepts ordinary guest credentials and has no protected secret input; do not pass passwords from chat or project docs. Provision accounts out of band.
-- `export_topology_diagram(...)` - Create visual diagram
+- project(action="open", project_id=...) - select/open an exact project; this changes MCP context
+- project(action="create", name=...) - first call is a read-only preview; creation requires
+  confirm=True and that preview's exact expected_plan_sha256
+- node(action="create", ...) and node(action="set", ...) - preview each exact request first;
+  apply only by repeating it with confirm=True and its own expected_plan_sha256
+- link(action="batch", connections=[...]) - ordered link preview; repeat the identical batch
+  with confirm=True and its own expected_plan_sha256. Operations are sequential, may partially
+  apply, and do not roll back
+- project_docs(action="append", content=...) - add a note without returning the existing README;
+  preview first and pass its returned plan_sha256 as expected_plan_sha256 when confirming. An
+  already_satisfied result needs no confirmation. Use get only when the user explicitly needs
+  the full README text; update replaces the entire README
+- console(operations=[{"type": "send", ...}]) - guest-side device access; mutations remain
+  subject to the server mutation policy
+- SSH configure accepts ordinary guest credentials and has no protected secret input; do not
+  pass passwords from chat or project docs. Provision accounts out of band
+- export_topology_diagram(...) - creates a local diagram file
+
+Discovery itself is read-only: do not create/start/reconfigure nodes, change links, or write
+README notes while gathering facts. A preview does not mutate. If any plan changes, obtain a
+fresh preview and hash before asking to apply it.
 
 **Typical Workflow After Discovery:**
 1. Discovery (this workflow)
