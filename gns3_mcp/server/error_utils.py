@@ -92,10 +92,10 @@ def project_not_found_error(project_name: str | None = None) -> str:
 
     if project_name:
         error_msg = f"Project '{project_name}' not found"
-        suggested_action = 'Use project(action="list") to see available projects, or check the project name spelling'
+        suggested_action = 'Use project(action="list", format="json") to see available projects and their IDs'
     else:
         error_msg = "No project currently open"
-        suggested_action = 'Use project(action="open", name=...) to open a project first'
+        suggested_action = 'Use project(action="list", format="json"), then project(action="open", project_id=...)'
 
     return create_error_response(
         error=error_msg,

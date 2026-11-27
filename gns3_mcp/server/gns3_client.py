@@ -5,10 +5,12 @@ Based on actual traffic analysis from GNS3 v3.0.5.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, BinaryIO, Dict, List
+from urllib.parse import quote
 
 import httpx
 from interfaces import IGns3Client
@@ -217,6 +219,16 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    async def get_current_user(self) -> Dict[str, Any]:
+        """GET /v3/access/users/me - return the authenticated GNS3 user."""
+        await self._ensure_authenticated()
+        response = await self.client.get(f"{self.base_url}/v3/access/users/me", headers=self._headers())
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 current-user response must be a JSON object")
+        return data
+
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project
 
@@ -411,9 +423,399 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    async def get_images(
+        self,
+        image_type: str | None = None,
+        availability: str | None = None,
+        name: str | None = None,
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/images - list images indexed by the GNS3 controller.
+
+        This API inventory is not scoped to an individual compute. The current
+        public Image schema does not include a compute_id.
+        """
+        params = {
+            key: value
+            for key, value in {
+                "image_type": image_type,
+                "availability": availability,
+                "name": name,
+            }.items()
+            if value is not None
+        }
+        response = await self.client.get(
+            f"{self.base_url}/v3/images", headers=self._headers(), params=params
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v3/images/qemu/{image_path} - create a blank QEMU catalog image."""
+        encoded_path = quote(image_path, safe="")
+        response = await self.client.post(
+            f"{self.base_url}/v3/images/qemu/{encoded_path}",
+            headers=self._headers(),
+            json=options,
+        )
+        response.raise_for_status()
+        if not response.content:
+            return {}
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("GNS3 QEMU image create response must be a JSON object")
+        return result
+
+    async def create_qemu_node_disk_image(
+        self, project_id: str, node_id: str, disk_name: str, options: Dict[str, Any]
+    ) -> None:
+        """POST /v3/projects/{id}/nodes/{node_id}/qemu/disk_image/{disk_name}."""
+        encoded_project_id, encoded_node_id, encoded_disk_name = (
+            quote(segment, safe="") for segment in (project_id, node_id, disk_name)
+        )
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{encoded_project_id}/nodes/{encoded_node_id}/qemu/disk_image/{encoded_disk_name}",
+            headers=self._headers(),
+            json=options,
+        )
+        response.raise_for_status()
+
+    async def resize_qemu_node_disk_image(
+        self, project_id: str, node_id: str, disk_name: str, extend_mb: int
+    ) -> None:
+        """PUT /v3/projects/{id}/nodes/{node_id}/qemu/disk_image/{disk_name}."""
+        encoded_project_id, encoded_node_id, encoded_disk_name = (
+            quote(segment, safe="") for segment in (project_id, node_id, disk_name)
+        )
+        response = await self.client.put(
+            f"{self.base_url}/v3/projects/{encoded_project_id}/nodes/{encoded_node_id}/qemu/disk_image/{encoded_disk_name}",
+            headers=self._headers(),
+            json={"extend": extend_mb},
+        )
+        response.raise_for_status()
+
+    async def delete_qemu_node_disk_image(self, project_id: str, node_id: str, disk_name: str) -> None:
+        """DELETE /v3/projects/{id}/nodes/{node_id}/qemu/disk_image/{disk_name}."""
+        encoded_project_id, encoded_node_id, encoded_disk_name = (
+            quote(segment, safe="") for segment in (project_id, node_id, disk_name)
+        )
+        response = await self.client.delete(
+            f"{self.base_url}/v3/projects/{encoded_project_id}/nodes/{encoded_node_id}/qemu/disk_image/{encoded_disk_name}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+
+    async def get_node_files(
+        self, project_id: str, node_id: str, recursive: bool = False
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/projects/{id}/nodes/{node_id}/files - list node files."""
+        response = await self.client.get(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/{quote(node_id, safe='')}/files",
+            headers=self._headers(),
+            params={"recursive": str(recursive).lower()},
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
+            raise ValueError("GNS3 node file inventory response must be a JSON array of objects")
+        return result
+
+    async def get_image_compatibility_catalog(self) -> Dict[str, Any]:
+        """GET /v3/images/compatibility/catalog - list known image sizes."""
+        response = await self.client.get(
+            f"{self.base_url}/v3/images/compatibility/catalog", headers=self._headers()
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def check_image_compatibility(self, checksums: List[str]) -> List[Dict[str, Any]]:
+        """POST /v3/images/compatibility - match MD5 checksums to appliance definitions."""
+        response = await self.client.post(
+            f"{self.base_url}/v3/images/compatibility",
+            headers=self._headers(),
+            json={"checksums": checksums},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def upload_image(
+        self,
+        image_file: BinaryIO,
+        filename: str,
+        file_size: int,
+        install_appliances: bool = False,
+        timeout: float = 1800.0,
+    ) -> Dict[str, Any]:
+        """Stream a local image file to POST /v3/images/upload/{image_path}."""
+        if file_size <= 0:
+            raise ValueError("Image file is empty")
+        await asyncio.to_thread(image_file.seek, 0)
+
+        async def content_stream():
+            remaining = file_size
+            while remaining:
+                chunk = await asyncio.to_thread(image_file.read, min(1024 * 1024, remaining))
+                if not chunk:
+                    raise OSError("Image file changed or ended before the upload completed")
+                remaining -= len(chunk)
+                yield chunk
+            if await asyncio.to_thread(image_file.read, 1):
+                raise OSError("Image file grew while the upload was in progress")
+
+        encoded_filename = quote(filename, safe="")
+        response = await self.client.post(
+            f"{self.base_url}/v3/images/upload/{encoded_filename}",
+            params={"install_appliances": install_appliances},
+            headers={
+                **self._headers(),
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(file_size),
+            },
+            content=content_stream(),
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_appliances(self) -> List[Dict[str, Any]]:
+        """GET /v3/appliances?update=false - list locally known appliance definitions."""
+        response = await self.client.get(
+            f"{self.base_url}/v3/appliances",
+            headers=self._headers(),
+            params={"update": False},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_appliance(self, appliance_id: str) -> Dict[str, Any]:
+        """GET /v3/appliances/{appliance_id} - get one appliance definition."""
+        encoded_appliance_id = quote(appliance_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/appliances/{encoded_appliance_id}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def install_appliance(
+        self, appliance_id: str, version: str | None = None
+    ) -> Dict[str, Any]:
+        """POST /v3/appliances/{appliance_id}/install - create a template."""
+        encoded_appliance_id = quote(appliance_id, safe="")
+        params = {"version": version} if version is not None else {}
+        response = await self.client.post(
+            f"{self.base_url}/v3/appliances/{encoded_appliance_id}/install",
+            headers=self._headers(),
+            params=params,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def install_image_templates(self) -> Dict[str, Any]:
+        """POST /v3/images/install - create templates from matching image checksums."""
+        response = await self.client.post(
+            f"{self.base_url}/v3/images/install", headers=self._headers()
+        )
+        response.raise_for_status()
+        return response.json()
+
     async def get_templates(self) -> List[Dict[str, Any]]:
         """GET /v3/templates - list all templates"""
         response = await self.client.get(f"{self.base_url}/v3/templates", headers=self._headers())
+        response.raise_for_status()
+        return response.json()
+
+    async def get_computes(self, name: str | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/computes - list controller-known computes and runtime state."""
+        params = {"name": name} if name is not None else None
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes",
+            headers=self._headers(),
+            params=params,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_compute(self, compute_id: str) -> Dict[str, Any]:
+        """GET /v3/computes/{compute_id} - get one compute and its capabilities."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_compute_docker_images(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/docker/images - list images on a compute."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_compute_virtualbox_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/virtualbox/vms - list VMs on a compute."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/virtualbox/vms",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_compute_vmware_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/vmware/vms - list VMs on a compute."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/vmware/vms",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_compute_network_interfaces(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET the fixed compute network interface endpoint through GNS3's forward route."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/compute/network/interfaces",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def pull_compute_docker_image(self, compute_id: str, image: str, progress_id: str) -> None:
+        """POST /v3/computes/{compute_id}/docker/images/pull - start a correlated pull."""
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.post(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images/pull",
+            headers=self._headers(),
+            params={"progress_id": progress_id},
+            json={"image": image},
+        )
+        response.raise_for_status()
+
+    async def load_compute_docker_image(
+        self,
+        compute_id: str,
+        image_file: BinaryIO,
+        file_size: int,
+        timeout: float,
+    ) -> str:
+        """Stream a docker save tar archive to one compute and return streamed SHA-256."""
+        if file_size <= 0:
+            raise ValueError("Docker image archive is empty")
+        await asyncio.to_thread(image_file.seek, 0)
+        hasher = hashlib.sha256()
+
+        async def content_stream():
+            remaining = file_size
+            while remaining:
+                chunk = await asyncio.to_thread(image_file.read, min(1024 * 1024, remaining))
+                if not chunk:
+                    raise OSError("Docker archive changed or ended before the load completed")
+                remaining -= len(chunk)
+                hasher.update(chunk)
+                yield chunk
+            if await asyncio.to_thread(image_file.read, 1):
+                raise OSError("Docker archive grew while the load was in progress")
+
+        encoded_compute_id = quote(compute_id, safe="")
+        response = await self.client.post(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images/load",
+            headers={
+                **self._headers(),
+                "Content-Type": "application/x-tar",
+                "Content-Length": str(file_size),
+            },
+            content=content_stream(),
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return hasher.hexdigest()
+
+    async def delete_compute_docker_image(self, compute_id: str, image: str, force: bool = False) -> None:
+        """DELETE a Docker image from one compute; force only bypasses template reference guard."""
+        encoded_compute_id = quote(compute_id, safe="")
+        encoded_image = quote(image, safe="/")
+        response = await self.client.delete(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images/{encoded_image}",
+            headers=self._headers(),
+            params={"force": force},
+        )
+        response.raise_for_status()
+
+    async def create_template(self, template: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v3/templates - create a template from validated settings."""
+        response = await self.client.post(
+            f"{self.base_url}/v3/templates",
+            headers=self._headers(),
+            json=template,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def update_template(self, template_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        """PUT /v3/templates/{template_id} - update template metadata."""
+        response = await self.client.put(
+            f"{self.base_url}/v3/templates/{template_id}",
+            headers=self._headers(),
+            json=changes,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def duplicate_template(self, template_id: str) -> Dict[str, Any]:
+        """POST /v3/templates/{template_id}/duplicate - duplicate a template."""
+        response = await self.client.post(
+            f"{self.base_url}/v3/templates/{template_id}/duplicate",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def delete_template(self, template_id: str, prune_images: bool = False) -> None:
+        """DELETE /v3/templates/{template_id}, preserving images by default."""
+        response = await self.client.delete(
+            f"{self.base_url}/v3/templates/{template_id}",
+            headers=self._headers(),
+            params={"prune_images": prune_images},
+        )
+        response.raise_for_status()
+
+    async def get_template_base_configs(self, template_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/templates/{template_id}/base-configs - list template base configs."""
+        encoded_template_id = quote(template_id, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/templates/{encoded_template_id}/base-configs",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def get_template_base_config(self, template_id: str, filename: str) -> Dict[str, Any]:
+        """GET /v3/templates/{template_id}/base-config/{filename} - read one config."""
+        encoded_template_id = quote(template_id, safe="")
+        encoded_filename = quote(filename, safe="")
+        response = await self.client.get(
+            f"{self.base_url}/v3/templates/{encoded_template_id}/base-config/{encoded_filename}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def update_template_base_config(
+        self, template_id: str, filename: str, content: str
+    ) -> Dict[str, Any]:
+        """PUT /v3/templates/{template_id}/base-config/{filename} - write one config."""
+        encoded_template_id = quote(template_id, safe="")
+        encoded_filename = quote(filename, safe="")
+        response = await self.client.put(
+            f"{self.base_url}/v3/templates/{encoded_template_id}/base-config/{encoded_filename}",
+            headers=self._headers(),
+            json={"content": content},
+        )
         response.raise_for_status()
         return response.json()
 

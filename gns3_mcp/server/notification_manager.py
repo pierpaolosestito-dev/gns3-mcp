@@ -193,6 +193,16 @@ class NotificationManager:
             ),
         }
 
+    def find_event(self, action: str, field: str, value: Any) -> Dict[str, Any] | None:
+        """Find the newest buffered event with an exact action and payload field."""
+        for event in reversed(self._events):
+            if event.get("action") != action:
+                continue
+            payload = event.get("event")
+            if event.get(field) == value or (isinstance(payload, dict) and payload.get(field) == value):
+                return dict(event)
+        return None
+
     async def _stream_reader(self, url: str, token: str, verify_ssl: bool) -> None:
         """Background task that reads the notification stream.
 

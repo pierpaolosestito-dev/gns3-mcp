@@ -118,16 +118,16 @@ async def refresh_current_project(gns3: GNS3Client, context: IAppContext) -> dic
     if not opened:
         logger.info("No opened project found")
         return None
+    if len(opened) > 1:
+        names = ", ".join(f"{p.get('name', '?')} ({p.get('project_id', '?')})" for p in opened)
+        logger.warning(
+            f"{len(opened)} projects are open ({names}); no project was selected automatically. "
+            'Use project(action="open", project_id=...)'
+        )
+        return None
 
     context.current_project_id = opened[0]["project_id"]
-    if len(opened) > 1:
-        names = ", ".join(p.get("name", "?") for p in opened)
-        logger.warning(
-            f"{len(opened)} projects opened ({names}); auto-selected {opened[0].get('name')}. "
-            'Use project(action="open", name=...) to pick another'
-        )
-    else:
-        logger.info(f"Auto-detected opened project: {opened[0].get('name')}")
+    logger.info(f"Auto-detected the only opened project: {opened[0].get('name')}")
     return opened[0]
 
 
@@ -136,7 +136,7 @@ async def background_authentication(gns3: GNS3Client, context: AppContext):
 
     v0.38.0: Non-blocking authentication that allows server to start immediately
     Retries with exponential backoff: 5s → 10s → 30s → 60s → 300s (max)
-    Updates connection status and auto-detects an opened project when none is selected
+    Updates connection status and selects a project only when exactly one is open
     """
     retry_delays = [5, 10, 30, 60, 300]  # Exponential backoff in seconds
     retry_index = 0
@@ -149,7 +149,7 @@ async def background_authentication(gns3: GNS3Client, context: AppContext):
             if success:
                 logger.info("Background authentication succeeded")
 
-                # Auto-detect an opened project only if none is selected (GM-109)
+                # Auto-detect only an unambiguous opened project (GM-109)
                 try:
                     await refresh_current_project(gns3, context)
                 except Exception as e:

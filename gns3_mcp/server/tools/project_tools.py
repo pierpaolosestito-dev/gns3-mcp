@@ -5,6 +5,7 @@ Provides tools for listing, opening, creating, closing and deleting GNS3 project
 
 import json
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from error_utils import create_error_response, project_not_found_error
 from models import ErrorCode, ProjectInfo
@@ -64,26 +65,74 @@ async def list_projects_impl(gns3: "IGns3Client", format: str = "table") -> str:
         )
 
 
-async def open_project_impl(gns3: "IGns3Client", project_name: str) -> tuple[str, str]:
-    """Open a GNS3 project by name
+async def open_project_impl(
+    gns3: "IGns3Client", project_name: str | None = None, project_id: str | None = None
+) -> tuple[str, str]:
+    """Open one GNS3 project by its exact name or project UUID.
 
     Args:
         gns3: GNS3 API client
-        project_name: Name of the project to open
+        project_name: Exact name of the project to open; must be unique.
+        project_id: Exact project UUID; takes precedence over name when supplied alone.
 
     Returns:
         Tuple of (JSON with ProjectInfo for opened project, new project_id)
     """
     try:
-        # Find project by name
+        if project_name and project_id:
+            return (
+                create_error_response(
+                    error="Provide either project_id or name, not both",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    suggested_action="Select one exact project identity and try again",
+                ),
+                "",
+            )
+        if not project_name and not project_id:
+            return (
+                create_error_response(
+                    error="A project_id or exact project name is required",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    suggested_action='Call project(action="list", format="json") and select a project_id',
+                ),
+                "",
+            )
+
         projects = await gns3.get_projects()
+        if project_id:
+            try:
+                normalized_id = str(UUID(project_id))
+            except (ValueError, TypeError, AttributeError):
+                return (
+                    create_error_response(
+                        error="project_id must be a valid UUID",
+                        error_code=ErrorCode.INVALID_PARAMETER.value,
+                        context={"project_id": project_id},
+                    ),
+                    "",
+                )
+            matches = [p for p in projects if p.get("project_id") == normalized_id]
+            selector = normalized_id
+        else:
+            matches = [p for p in projects if p.get("name") == project_name]
+            selector = project_name or ""
 
-        project = next((p for p in projects if p["name"] == project_name), None)
-
-        if not project:
-            error_response = project_not_found_error(project_name)
+        if not matches:
+            error_response = project_not_found_error(selector)
             # Return error response with empty project_id since we failed
             return (error_response, "")
+        if len(matches) != 1:
+            return (
+                create_error_response(
+                    error=f"{len(matches)} projects are named '{project_name}'",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details="Project IDs: " + ", ".join(str(p.get("project_id")) for p in matches),
+                    suggested_action="Retry with the exact project_id from project(action='list', format='json')",
+                    context={"project_name": project_name},
+                ),
+                "",
+            )
+        project = matches[0]
 
         # Open it
         result = await gns3.open_project(project["project_id"])
@@ -102,11 +151,11 @@ async def open_project_impl(gns3: "IGns3Client", project_name: str) -> tuple[str
 
     except Exception as e:
         error_response = create_error_response(
-            error=f"Failed to open project '{project_name}'",
+            error=f"Failed to open project '{project_name or project_id}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
             details=str(e),
             suggested_action="Verify project exists in GNS3 and is not corrupted",
-            context={"project_name": project_name, "exception": str(e)},
+            context={"project_name": project_name, "project_id": project_id, "exception": str(e)},
         )
         return (error_response, "")
 
@@ -169,40 +218,53 @@ async def create_project_impl(
 
 
 async def close_project_impl(
-    gns3: "IGns3Client", current_project_id: str | None
-) -> tuple[str, None]:
-    """Close the currently opened project
+    gns3: "IGns3Client", project_id: str | None
+) -> tuple[str, str | None]:
+    """Close an opened project by its exact UUID.
 
     Args:
         gns3: GNS3 API client
-        current_project_id: Current project ID to close
+        project_id: Exact project ID to close; the caller may pass its selected project.
 
     Returns:
-        Tuple of (JSON with success message, None to clear project_id)
+        Tuple of (JSON with success/error message, project_id if closed)
     """
     try:
-        if not current_project_id:
+        if not project_id:
             error_response = project_not_found_error()
             return (error_response, None)
+        try:
+            project_id = str(UUID(project_id))
+        except (ValueError, TypeError, AttributeError):
+            return (
+                create_error_response(
+                    error="project_id must be a valid UUID",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    context={"project_id": project_id},
+                ),
+                None,
+            )
 
         # Get project name before closing
         projects = await gns3.get_projects()
-        project = next((p for p in projects if p["project_id"] == current_project_id), None)
-        project_name = project["name"] if project else current_project_id
+        project = next((p for p in projects if p["project_id"] == project_id), None)
+        if not project:
+            return (project_not_found_error(project_id), None)
+        project_name = project["name"]
 
         # Close project
-        await gns3.close_project(current_project_id)
+        await gns3.close_project(project_id)
 
-        # Return success with None to signal clearing current_project_id
+        # Return the closed ID so the caller clears its selection only after success.
         result = json.dumps(
             {
                 "message": "Project closed successfully",
-                "project_id": current_project_id,
+                "project_id": project_id,
                 "project_name": project_name,
             },
             indent=2,
         )
-        return (result, None)
+        return (result, project_id)
 
     except Exception as e:
         error_response = create_error_response(
@@ -210,15 +272,15 @@ async def close_project_impl(
             error_code=ErrorCode.OPERATION_FAILED.value,
             details=str(e),
             suggested_action="Verify project is still accessible in GNS3",
-            context={"project_id": current_project_id, "exception": str(e)},
+            context={"project_id": project_id, "exception": str(e)},
         )
         return (error_response, None)
 
 
 async def delete_project_impl(
-    gns3: "IGns3Client", name: str, confirm: bool = False
+    gns3: "IGns3Client", name: str | None = None, confirm: bool = False, project_id: str | None = None
 ) -> tuple[str, str | None]:
-    """Delete a project by exact name (GM-101)
+    """Delete one project by exact name or project UUID (GM-101)
 
     GNS3 removes the project directory with every node disk, and nothing can bring it back,
     so without confirm=True this is a dry run that only describes the project. Patterns are
@@ -227,27 +289,60 @@ async def delete_project_impl(
     Returns:
         Tuple of (JSON dry run / confirmation / error, project_id if it was deleted else None)
     """
+    if name and project_id:
+        return (
+            create_error_response(
+                error="Provide either project_id or name, not both",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                suggested_action="Select one exact project identity and try again",
+            ),
+            None,
+        )
+    if not name and not project_id:
+        return (
+            create_error_response(
+                error="A project_id or exact project name is required",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                suggested_action='Call project(action="list", format="json") and select a project_id',
+            ),
+            None,
+        )
     try:
         projects = await gns3.get_projects()
     except Exception as e:
-        return _delete_error(name, e, ErrorCode.GNS3_API_ERROR.value), None
+        return _delete_error(name or project_id or "unknown", e, ErrorCode.GNS3_API_ERROR.value), None
 
-    matches = [p for p in projects if p["name"] == name]
+    if project_id:
+        try:
+            normalized_id = str(UUID(project_id))
+        except (ValueError, TypeError, AttributeError):
+            return (
+                create_error_response(
+                    error="project_id must be a valid UUID",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    context={"project_id": project_id},
+                ),
+                None,
+            )
+        matches = [p for p in projects if p.get("project_id") == normalized_id]
+    else:
+        matches = [p for p in projects if p.get("name") == name]
     if not matches:
-        return project_not_found_error(name), None
+        return project_not_found_error(name or project_id), None
     if len(matches) > 1:
         return (
             create_error_response(
-                error=f"{len(matches)} projects are named '{name}'",
+                error=f"{len(matches)} projects match the selected project name/ID",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
-                details="Project IDs: " + ", ".join(p["project_id"] for p in matches),
-                suggested_action="Rename or delete the extra projects in the GNS3 GUI first",
+                details="Project IDs: " + ", ".join(str(p.get("project_id")) for p in matches),
+                suggested_action="Retry with an exact project_id",
                 context={"project_name": name},
             ),
             None,
         )
     project = matches[0]
     project_id = project["project_id"]
+    name = project["name"]
 
     if not confirm:
         preview = {

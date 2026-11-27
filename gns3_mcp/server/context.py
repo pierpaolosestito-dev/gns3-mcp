@@ -123,10 +123,10 @@ def get_dependencies() -> Dependencies:
 
 
 async def validate_current_project(app: "IAppContext") -> str | None:
-    """Validate that current project is still open, with auto-connect to opened projects
+    """Validate the selected project, selecting automatically only when unambiguous.
 
-    If no project is connected but one is opened in GNS3, automatically connects to it.
-    This provides seamless UX when projects are opened via GNS3 GUI.
+    If exactly one project is open in GNS3 and none is selected, connect to it. If several
+    projects are open, leave the selection unset and return their IDs for explicit selection.
 
     Args:
         app: Application context
@@ -147,21 +147,31 @@ async def validate_current_project(app: "IAppContext") -> str | None:
                     ErrorResponse(
                         error="No project opened in GNS3",
                         details='No projects are currently opened. Open one in GNS3 or with project(action="open")',
-                        suggested_action='Open a project in the GNS3 GUI, or call project(action="list") then project(action="open", name=...)',
+                        suggested_action='Open a project in the GNS3 GUI, or call project(action="list", format="json") then project(action="open", project_id=...)',
                     ).model_dump(),
                     indent=2,
                 )
 
-            # Auto-connect to the first opened project
+            if len(opened) > 1:
+                available = [
+                    {"name": item.get("name"), "project_id": item.get("project_id")}
+                    for item in opened
+                ]
+                return json.dumps(
+                    ErrorResponse(
+                        error="Multiple GNS3 projects are open; no current project is selected",
+                        details=json.dumps(available, ensure_ascii=False),
+                        suggested_action='Call project(action="open", project_id="<exact UUID>") to select the intended project',
+                        context={"opened_projects": available},
+                    ).model_dump(),
+                    indent=2,
+                )
+
+            # Auto-connect only when the destination is unambiguous.
             app.current_project_id = opened[0]["project_id"]
             logger.info(
                 f"Auto-connected to opened project: {opened[0]['name']} ({opened[0]['project_id']})"
             )
-
-            if len(opened) > 1:
-                logger.warning(
-                    f"Multiple projects opened ({len(opened)}), connected to: {opened[0]['name']}"
-                )
 
             return None  # Successfully auto-connected
 
@@ -175,7 +185,7 @@ async def validate_current_project(app: "IAppContext") -> str | None:
                 ErrorResponse(
                     error="Project no longer exists",
                     details=f'Project ID {missing_id} not found. Use project(action="list") and project(action="open")',
-                    suggested_action='Call project(action="list") to see current projects, then project(action="open", name=...)',
+                    suggested_action='Call project(action="list", format="json") to see current projects, then project(action="open", project_id=...)',
                 ).model_dump(),
                 indent=2,
             )
@@ -186,7 +196,7 @@ async def validate_current_project(app: "IAppContext") -> str | None:
                 ErrorResponse(
                     error=f"Project is {project['status']}",
                     details=f"Project '{project['name']}' is not open. Use project(action='open') to reopen",
-                    suggested_action=f"Call project(action='open', name='{project['name']}') to reopen this project",
+                    suggested_action=f"Call project(action='open', project_id='{project['project_id']}') to reopen this project",
                 ).model_dump(),
                 indent=2,
             )

@@ -10,7 +10,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 
 - **One-command setup**: `uvx gns3-mcp configure <agent>` for Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Cline, Kiro, OpenCode, Codex and Gemini CLI - or ask your agent to install it from the [install page](https://chistokhinsv.github.io/gns3-mcp)
 - **Claude plugin**: one install for Claude Code and Cowork - the server plus a skill with lab workflows
-- **15 Tools**: CRUD-style tools with an `action` parameter (`project(action="open")`, `node(action="create")`, ...)
+- **Tools**: project, node and topology operations plus compute and Docker image inventory, image compatibility/upload, and appliance/template workflows
 - **25 Resources**: Read-only data (projects, nodes, links, templates, sessions, proxies, topology report)
 - **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
@@ -19,7 +19,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **SSH Automation**: Network device automation via Netmiko (200+ device types) through the SSH proxy
 - **Network Topology**: Batch connect/disconnect links with two-phase validation, drawings, SVG/PNG export
 - **Notifications**: Live GNS3 event stream (node/link/drawing changes, logs, compute events)
-- **Docker Nodes**: Configure container networks, read/write files
+- **Docker**: Configure Docker nodes and files; inspect, pull, load, and safely remove per-compute images
 - **Lab Services**: TFTP server and HTTP client/reverse proxy via the SSH proxy container
 - **Tool Discovery**: `search_tools()` with category/capability/resource filtering; `query_resource()` reads any resource from clients without resource support
 - **Security**: required API key on every HTTP/SSE entry point (`/health` open for probes), service privilege isolation, HTTPS to GNS3
@@ -138,13 +138,42 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
-| `project` | `list`, `open`, `create`, `close`, `delete` (needs `confirm=True`) |
+| `project` | `list`, `open`, `create`, `close`, `delete`; use exact `project_id` for unambiguous targeting, and confirm deletes with `confirm=True` |
 | `node` | `list`, `create`, `delete` (pattern deletes need `confirm=True`), `set` (properties and start/stop/suspend/reload/restart) |
 | `link` | `list`, `batch` (connect / disconnect) |
 | `drawing` | `list`, `create`, `update`, `delete`, `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` |
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |
+| `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
+| `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
+| `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
+| `docker_image_inventory` | Read-only Docker image list on an explicit compute |
+| `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
+| `docker_image_pull_status` | Read correlated pull events and verify the image inventory after completion |
+| `docker_image_load` | Preview Docker archive tags/collisions, then stream with explicit replace consent |
+| `docker_image_delete` | Preview and remove an exact per-compute image reference; `force` only bypasses template reference checks |
+| `docker_template_create` | Preview and create a Docker template after checking that its exact image is installed on the selected compute |
+| `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
+| `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
+| `image_inventory` | Read-only GNS3 image inventory; filter by type, availability, or exact filename |
+| `qemu_image_create` | Preview and create a blank QEMU image in the controller catalog with a safe filename and confirmed size/format |
+| `qemu_node_disk_create` | Preview and create a blank QEMU disk in a stopped node's working directory |
+| `qemu_node_disk_resize` | Superadmin-only preview and extension of an existing node-local QEMU disk after a controller-wide reference scan |
+| `qemu_node_disk_delete` | Superadmin-only preview and deletion of an unreferenced node-local QEMU disk with file/sidecar reconciliation |
+| `image_compatibility` | Read-only appliance image-size catalog and MD5 compatibility matching |
+| `image_upload` | Preview or stream an allowed local image to GNS3; explicit confirmation and overwrite control |
+| `appliance` | Search/read local appliance definitions; preview or confirm template creation |
+| `image_template_install` | Preview and confirm template creation from matching images already in GNS3 |
+| `qemu_template_create` | Preview and create a QEMU template using available controller images |
+| `dynamips_template_create` | Preview and create a Dynamips template from an available controller IOS image |
+| `iou_template_create` | Preview and create an IOU template from an available controller IOL image |
+| `vpcs_template_create` | Preview and create a custom VPCS template with a base script and console defaults |
+| `ethernet_hub_template_create` | Preview and create an Ethernet hub template with a custom port layout |
+| `ethernet_switch_template_create` | Preview and create an Ethernet switch template with typed VLAN/QinQ port mappings |
+| `cloud_template_create` | Preview and create a Cloud template after checking its host interface mappings on a compute |
+| `template_manage` | Preview and update metadata, duplicate, or delete non-built-in templates |
+| `template_base_config` | List/read template base configs; preview and confirm safe file writes |
 | `project_docs` | `get`, `update` (per-project README / notes) |
 | `notification` | `subscribe`, `read`, `unsubscribe`, `status` |
 | `tftp`, `http_client` | SSH proxy lab services |
@@ -689,6 +718,9 @@ docker-compose up -d
 | `GNS3_VERIFY_SSL` | No | `true` | Verify SSL certs |
 | `GNS3_NODE_CREATE_TIMEOUT` | No | `180` | Seconds `node create` waits for GNS3 (first use of a template with big images is slow) |
 | `GNS3_NODE_CREATE_RECOVERY_WAIT` | No | `60` | Seconds to keep looking for the node after that timeout, then name and place it |
+| `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS` | No | Disabled | Local directories the MCP may read for GNS3 image uploads and Docker archive loads; separated by the OS path separator |
+| `GNS3_IMAGE_UPLOAD_MAX_BYTES` | No | `21474836480` | Maximum size in bytes (20 GiB) for a GNS3 image or Docker archive upload |
+| `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
 
 See [.env.example](.env.example) for complete list.
 

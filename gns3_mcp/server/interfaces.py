@@ -7,7 +7,7 @@ v0.49.0: Initial interface definitions for architecture refactoring
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, BinaryIO, Dict, List
 
 
 class IGns3Client(ABC):
@@ -42,6 +42,11 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_projects(self) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""
+        pass
+
+    @abstractmethod
+    async def get_current_user(self) -> Dict[str, Any]:
+        """GET /v3/access/users/me - identity and server-reported privileges."""
         pass
 
     @abstractmethod
@@ -151,10 +156,184 @@ class IGns3Client(ABC):
         """
         pass
 
+    # Image inventory operations
+    @abstractmethod
+    async def get_images(
+        self,
+        image_type: str | None = None,
+        availability: str | None = None,
+        name: str | None = None,
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/images - list controller image inventory"""
+        pass
+
+    @abstractmethod
+    async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v3/images/qemu/{image_path} - create a blank catalog QEMU image"""
+        pass
+
+    @abstractmethod
+    async def create_qemu_node_disk_image(
+        self, project_id: str, node_id: str, disk_name: str, options: Dict[str, Any]
+    ) -> None:
+        """POST /v3/projects/{id}/nodes/{node_id}/qemu/disk_image/{disk_name}"""
+        pass
+
+    @abstractmethod
+    async def resize_qemu_node_disk_image(
+        self, project_id: str, node_id: str, disk_name: str, extend_mb: int
+    ) -> None:
+        """PUT the QEMU node-local disk resize endpoint using an additive MiB value."""
+        pass
+
+    @abstractmethod
+    async def delete_qemu_node_disk_image(self, project_id: str, node_id: str, disk_name: str) -> None:
+        """DELETE one QEMU disk image from a node's working directory."""
+        pass
+
+    @abstractmethod
+    async def get_node_files(
+        self, project_id: str, node_id: str, recursive: bool = False
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/projects/{id}/nodes/{node_id}/files - list node working-directory files"""
+        pass
+
+    @abstractmethod
+    async def get_image_compatibility_catalog(self) -> Dict[str, Any]:
+        """GET /v3/images/compatibility/catalog - list known image sizes"""
+        pass
+
+    @abstractmethod
+    async def check_image_compatibility(self, checksums: List[str]) -> List[Dict[str, Any]]:
+        """POST /v3/images/compatibility - match MD5 checksums to appliance definitions"""
+        pass
+
+    @abstractmethod
+    async def upload_image(
+        self,
+        image_file: BinaryIO,
+        filename: str,
+        file_size: int,
+        install_appliances: bool = False,
+        timeout: float = 1800.0,
+    ) -> Dict[str, Any]:
+        """POST /v3/images/upload/{image_path} - stream an image file to the controller"""
+        pass
+
+    @abstractmethod
+    async def get_appliances(self) -> List[Dict[str, Any]]:
+        """GET /v3/appliances?update=false - list locally known appliance definitions"""
+        pass
+
+    @abstractmethod
+    async def get_appliance(self, appliance_id: str) -> Dict[str, Any]:
+        """GET /v3/appliances/{appliance_id} - get one appliance definition"""
+        pass
+
+    @abstractmethod
+    async def install_appliance(
+        self, appliance_id: str, version: str | None = None
+    ) -> Dict[str, Any]:
+        """POST /v3/appliances/{appliance_id}/install - create a template"""
+        pass
+
+    @abstractmethod
+    async def install_image_templates(self) -> Dict[str, Any]:
+        """POST /v3/images/install - create templates from matching image checksums"""
+        pass
+
     # Template operations
     @abstractmethod
     async def get_templates(self) -> List[Dict[str, Any]]:
         """GET /v3/templates - list all templates"""
+        pass
+
+    @abstractmethod
+    async def create_template(self, template: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v3/templates - create a validated template"""
+        pass
+
+    @abstractmethod
+    async def update_template(self, template_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
+        """PUT /v3/templates/{template_id} - update template metadata"""
+        pass
+
+    @abstractmethod
+    async def duplicate_template(self, template_id: str) -> Dict[str, Any]:
+        """POST /v3/templates/{template_id}/duplicate - duplicate a template"""
+        pass
+
+    @abstractmethod
+    async def delete_template(self, template_id: str, prune_images: bool = False) -> None:
+        """DELETE /v3/templates/{template_id} - remove a template"""
+        pass
+
+    @abstractmethod
+    async def get_template_base_configs(self, template_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/templates/{template_id}/base-configs - list template base configs"""
+        pass
+
+    @abstractmethod
+    async def get_template_base_config(self, template_id: str, filename: str) -> Dict[str, Any]:
+        """GET /v3/templates/{template_id}/base-config/{filename} - read base config"""
+        pass
+
+    @abstractmethod
+    async def update_template_base_config(
+        self, template_id: str, filename: str, content: str
+    ) -> Dict[str, Any]:
+        """PUT /v3/templates/{template_id}/base-config/{filename} - write base config"""
+        pass
+
+    @abstractmethod
+    async def get_computes(self, name: str | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/computes - list registered and local computes with runtime state"""
+        pass
+
+    @abstractmethod
+    async def get_compute(self, compute_id: str) -> Dict[str, Any]:
+        """GET /v3/computes/{compute_id} - get one compute and its available capabilities"""
+        pass
+
+    @abstractmethod
+    async def get_compute_docker_images(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/docker/images - list Docker images on one compute"""
+        pass
+
+    @abstractmethod
+    async def get_compute_virtualbox_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/virtualbox/vms - list VirtualBox VMs on one compute"""
+        pass
+
+    @abstractmethod
+    async def get_compute_vmware_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/vmware/vms - list VMware VMs on one compute"""
+        pass
+
+    @abstractmethod
+    async def get_compute_network_interfaces(self, compute_id: str) -> List[Dict[str, Any]]:
+        """GET /v3/computes/{compute_id}/compute/network/interfaces via the fixed forward route"""
+        pass
+
+    @abstractmethod
+    async def pull_compute_docker_image(self, compute_id: str, image: str, progress_id: str) -> None:
+        """POST /v3/computes/{compute_id}/docker/images/pull - start an asynchronous image pull"""
+        pass
+
+    @abstractmethod
+    async def load_compute_docker_image(
+        self,
+        compute_id: str,
+        image_file: BinaryIO,
+        file_size: int,
+        timeout: float,
+    ) -> str:
+        """POST /v3/computes/{compute_id}/docker/images/load - stream a docker save archive"""
+        pass
+
+    @abstractmethod
+    async def delete_compute_docker_image(self, compute_id: str, image: str, force: bool = False) -> None:
+        """DELETE /v3/computes/{compute_id}/docker/images/{image} - remove a compute image"""
         pass
 
     @abstractmethod

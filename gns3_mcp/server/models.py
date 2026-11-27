@@ -346,6 +346,166 @@ class OperationResult(BaseModel):
     )
 
 
+# Image Models
+
+
+class ImageInfo(BaseModel):
+    """Image metadata returned by the GNS3 controller image inventory API."""
+
+    filename: str
+    path: str
+    reference: str | None = None
+    image_type: str
+    image_size: int
+    checksum: str
+    checksum_algorithm: str
+    availability: str = "unknown"
+    last_seen_at: datetime | None = None
+    last_verified_at: datetime | None = None
+    last_error: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ComputeCapabilitiesInfo(BaseModel):
+    """Hardware and node-type capabilities reported by one connected compute."""
+
+    version: str | None = None
+    node_types: List[str] | None = None
+    platform: str | None = None
+    cpus: int | None = None
+    memory: int | None = None
+    disk_size: int | None = None
+    ubridge_tc: Dict[str, Any] | None = None
+    ubridge_tap: bool | None = None
+    ubridge_iol_tap: bool | None = None
+    ubridge_bridge_tap: bool | None = None
+    vpcs_tap: bool | None = None
+    ubridge_vxlan: bool | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ComputeInfo(BaseModel):
+    """Safe compute inventory data; excludes configured username and password."""
+
+    compute_id: str
+    name: str
+    protocol: str | None = None
+    host: str | None = None
+    port: int | None = None
+    auto_connect: bool | None = None
+    connected: bool | None = None
+    state: Literal["connected", "disconnected", "unknown"]
+    cpu_usage_percent: float | None = None
+    memory_usage_percent: float | None = None
+    disk_usage_percent: float | None = None
+    has_last_error: bool = False
+    capabilities: ComputeCapabilitiesInfo | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ComputeDockerImageInfo(BaseModel):
+    """Docker image reference and daemon metadata reported by one compute."""
+
+    image: str
+    id: str | None = None
+    size: int | None = Field(default=None, ge=0)
+    created: int | str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ComputeVirtualBoxVMInfo(BaseModel):
+    """VirtualBox VM record returned by one GNS3 compute."""
+
+    vmname: str
+    ram: int
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ComputeVMwareVMInfo(BaseModel):
+    """VMware VM record returned by one GNS3 compute."""
+
+    vmname: str
+    vmx_path: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ComputeNetworkInterfaceInfo(BaseModel):
+    """Non-sensitive host-interface properties reported by one GNS3 compute."""
+
+    name: str
+    type: str | None = None
+    special: bool | None = None
+    is_bridge: bool | None = None
+    status: Literal["up", "down"] | None = None
+    speed: int | None = Field(default=None, ge=0)
+    mtu: int | None = Field(default=None, ge=0)
+    flags: List[str] | None = None
+
+    # The compute API also reports host IP, MAC and netmask data. Ignore them so
+    # this inventory cannot expose those values through model serialization.
+    model_config = ConfigDict(extra="ignore")
+
+
+class ImageCompatibilityMatch(BaseModel):
+    """An appliance definition matched against an image checksum."""
+
+    name: str
+    version: str
+    missing_images: List[str] = Field(default_factory=list)
+    downloadable_images: List[str] = Field(default_factory=list)
+    model_config = ConfigDict(extra="allow")
+
+
+class ImageCompatibilityResult(BaseModel):
+    """Compatibility matches for one MD5 checksum."""
+
+    checksum: str
+    matches: List[ImageCompatibilityMatch]
+    model_config = ConfigDict(extra="allow")
+
+
+class ImageCompatibilityCatalog(BaseModel):
+    """Known appliance image sizes used to avoid needless checksum work."""
+
+    image_sizes: List[int]
+    has_unknown_sizes: bool
+    model_config = ConfigDict(extra="allow")
+
+
+class ImageInstallCreated(BaseModel):
+    """Template created from an image checksum match."""
+
+    template_id: str
+    name: str
+    version: str
+    template_type: str
+    model_config = ConfigDict(extra="allow")
+
+
+class ImageInstallSkipped(BaseModel):
+    """Image candidate skipped by GNS3 during template installation."""
+
+    name: str
+    reason: str
+    model_config = ConfigDict(extra="allow")
+
+
+class ImageInstallResult(BaseModel):
+    """Templates created and candidates skipped by the GNS3 image installer."""
+
+    created: List[ImageInstallCreated]
+    skipped: List[ImageInstallSkipped]
+    model_config = ConfigDict(extra="allow")
+
+
 # Template Models
 
 

@@ -1,0 +1,431 @@
+# Analisi completa della versione corrente di GNS3 MCP
+
+## Identità dell’analisi
+
+| Campo | Valore osservato |
+|---|---|
+| Versione applicativa | 0.61.0 |
+| Commit esaminato | db822e468277c5b374455be0530bf5cdbc274bd8 |
+| Titolo/data commit | chore(plugin): lock gns3-mcp 0.61.0 (GM-107), 2026-11-16 |
+| Data dell’analisi | 2026-11-26 |
+| Ramo | master |
+| File tracciati iniziali | 177 |
+| Stato iniziale della working tree | Due file non tracciati già presenti: EXTENSION_PROPOSAL.md e GUI_EXTENSION_PROPOSAL.md |
+| Versione del pacchetto Python | 0.61.0, in gns3_mcp/__init__.py e pyproject.toml |
+| Versione del plugin Claude | 0.61.0 |
+| Versione dichiarata dal proxy SSH | 0.5.12 |
+
+Questa nota descrive il codice e gli artefatti del checkout sopra identificato, non una release PyPI verificata né un server GNS3 in esecuzione. Le righe indicate nelle mappe si riferiscono a questo checkout. La revisione è statica: non sono stati avviati GNS3, Docker, il proxy SSH o i test, e non è stata fatta alcuna richiesta di rete. Di conseguenza le osservazioni sul comportamento sono derivate dai flussi implementati; quelle dipendenti dalla versione concreta del controller o dalle immagini dei nodi vanno verificate su un ambiente compatibile.
+
+**Nota sugli aggiornamenti successivi:** questa analisi resta la baseline del commit sopra indicato. Il working tree è stato poi esteso con inventario compute read-only, inventari VM VirtualBox/VMware e interfacce di rete per compute e creazione confermata dei rispettivi template da VM verificate, inventario/pull/load/delete Docker per-compute con preview, conferma e riconciliazione, creazione confermata di template Docker dopo controllo immagine sul compute, inventario/compatibilità immagini, upload controllato, creazione confermata di immagini QEMU vuote nel catalogo controller e dischi QEMU locali in working directory di nodi fermi dopo preflight file, oltre a resize e delete con scansione dei riferimenti QEMU sull'inventario controller-wide. Per questi due interventi il client verifica `/v3/access/users/me` e richiede `is_superadmin=true`, perché il controller può filtrare l'elenco progetti degli altri utenti; il resize non può provare la capacità virtuale, non esposta dall'API pubblica, e il delete resta soggetto alla finestra di gara senza token condizionale e agli alias filesystem. L'ultima estensione del working tree consente di aprire/chiudere/cancellare per `project_id`, rifiuta i nomi progetto duplicati se non si fornisce l'ID e non seleziona arbitrariamente un progetto all'avvio quando ne sono aperti più di uno. Seguono template VPCS/hub/switch/Cloud custom con conferma hash, catalogo appliance, creazione confermata di template da appliance/checksum, creazione QEMU/Dynamips/IOU da immagini già indicizzate, mutazioni template e base configuration con anteprima/conferma; attività, stato e limiti sono tracciati in [backlog.md](backlog.md). Questi incrementi non appartengono al commit analizzato e non sono stati verificati contro un controller GNS3 live.
+
+Le sezioni di copertura riportano l’intero intervallo di righe dei file di codice esaminati. Le descrizioni spiegano responsabilità, chiamanti, dati e limiti; non sono una trascrizione del sorgente riga per riga. File di lock, immagini, documentazione storica e proposte sono inventariati separatamente perché non contengono codice applicativo eseguibile.
+
+## Sintesi del prodotto reale
+
+GNS3 MCP è composto da due servizi distinti:
+
+1. Il server MCP Python parla con il controller GNS3 v3 tramite REST/JWT, usa le console Telnet dei nodi e pubblica strumenti, risorse e prompt MCP.
+2. Un servizio FastAPI separato, distribuito come container SSH proxy, apre sessioni Netmiko verso i dispositivi, esegue comandi nel container, gestisce TFTP e richieste HTTP e crea widget grafici nel progetto GNS3.
+
+Il prodotto gestisce progetti, nodi e loro proprietà, link, console, SSH, disegni, README, notifiche, risorse informative, file dei nodi Docker e diagrammi SVG/PNG. L’interfaccia MCP registrata comprende 15 strumenti, 25 URI-risorsa e 5 prompt. Le risorse di snapshot esistono solo in parte nel client e in funzioni non esposte: non sono una funzionalità MCP corrente. Non esiste un ciclo MCP completo di creazione/ripristino/eliminazione degli snapshot.
+
+L’etichetta “batch” non implica atomicità. Le operazioni di link e disegno prevalidano alcuni campi, poi effettuano chiamate REST sequenziali; un errore a metà può lasciare modifiche già applicate. Anche le azioni su console e SSH sono sequenziali. Il controllo che protegge le cancellazioni per pattern e la cancellazione di progetto, invece, è effettivamente implementato come anteprima seguita da conferma esplicita.
+
+## Architettura e flusso di esecuzione
+
+### Avvio, configurazione e trasporto
+
+- Il comando installato è gns3-mcp, entry point gns3_mcp.cli:main. Se il primo argomento è configure, il controllo passa a gns3_mcp.configure.
+- Le impostazioni arrivano da opzioni CLI, variabili d’ambiente, file .env esplicito o locale e file utente ~/.gns3-mcp/.env. I campi GNS3 sono GNS3_HOST, GNS3_PORT, GNS3_USER, GNS3_PASSWORD, GNS3_USE_HTTPS e GNS3_VERIFY_SSL; MCP_API_KEY protegge il trasporto di rete.
+- Il trasporto predefinito è stdio. HTTP Streamable HTTP e SSE legacy sono esposti dal CLI. Per HTTP/SSE il processo rifiuta l’avvio se MCP_API_KEY è assente; il middleware confronta la chiave in tempo costante. /health è l’unico percorso escluso dall’autenticazione. Il trasporto stdio non usa questa chiave.
+- app_lifespan costruisce GNS3Client, ConsoleManager, NotificationManager e AppContext; registra alcuni servizi nel container DI e mette l’app nel contesto globale usato dai tool. Avvia autenticazione/keep-alive e pulizia periodica delle console, poi interrompe task e chiude i client al termine.
+- L’autenticazione REST non blocca l’avvio: un task la riprova con ritardi crescenti. Il progetto corrente è mantenuto nel contesto e non viene rimpiazzato a ogni keep-alive; le API di progetto/nodo che dipendono dal progetto selezionato validano che esista e sia aperto.
+
+### Diagramma dei componenti
+
+Utente/agente → protocollo MCP (FastMCP) → registrazioni in server/main.py → implementazioni in tools/, resources/, prompts/ → AppContext → GNS3Client/ConsoleManager/NotificationManager → controller GNS3 v3.
+
+Per SSH e servizi di laboratorio: tool MCP → ssh_tools.py/tftp_tools.py/http_client_tools.py → HTTP verso SSH proxy:8022 → FastAPI su 127.0.0.1:8080 dietro Nginx, container host-network → Netmiko, shell, TFTP, accesso Docker/ubridge e controller GNS3.
+
+Il plugin Claude avvia localmente il server via uv run --locked; uv.lock del plugin fissa server e dipendenze. Le installazioni uvx usano la CLI registrata nel pacchetto. Docker e lo script Windows server.cmd sono percorsi distinti.
+
+### Stato e dipendenze
+
+- AppContext conserva client REST, manager console, notifier, resource manager, DI e current_project_id. È stato aggiunto un contenitore DI singleton/transient con interfacce astratte, ma la migrazione è parziale: molte implementazioni ricevono o recuperano direttamente AppContext e il singleton globale.
+- ResourceManager converte URI in percorsi con regex ancorate e inoltra alle funzioni resource. Il matching non esegue il percent-decoding generale dei segmenti; gestisce le query in modo essenziale.
+- Il client REST httpx usa una timeout complessiva configurata e una transport wrapper che produce messaggi distinti sui timeout. L’autenticazione genera un token Bearer. Non è implementata una cache dei dati (ADR-001 ne descrive la rimozione).
+- I modelli Pydantic sono usati per dati di progetto/nodi/link e alcuni input, ma batch_models.py dichiara esplicitamente che la validazione dei modelli batch è disabilitata: servono da schema/documentazione, non sono il validatore effettivo dei tool.
+
+## Interfaccia MCP esposta
+
+### Strumenti (15)
+
+Le registrazioni principali sono in gns3_mcp/server/main.py; le implementazioni sono importate da gns3_mcp/server/tools/. Quasi tutti i risultati sono stringhe, spesso JSON serializzato, non oggetti strutturati MCP. Errori possono essere stringhe JSON, eccezioni FastMCP o risultati HTTP tradotti in JSON, quindi la forma non è uniforme.
+
+| Strumento | Azioni e comportamento effettivo |
+|---|---|
+| gns3_connection | check espone stato/autenticazione, versione, progetto corrente e sessioni; può aggiungere update_available dopo il controllo PyPI. retry forza una nuova autenticazione e aggiorna lo stato del progetto. reconnect ricarica l’autenticazione e rimuove le sessioni console e le sottoscrizioni notifiche; non azzera le sessioni SSH mantenute dal processo proxy. |
+| notification | subscribe sceglie gli eventi progetto/controller e avvia il task di lettura; read restituisce diff/all/last con limite e filtri; unsubscribe ferma la sottoscrizione; status mostra stato e backlog. Gli eventi sono mantenuti in memoria. |
+| project | list, open per nome esatto, create (crea e apre), close del progetto corrente, delete per nome. Delete è dry-run senza confirm; con confirm elimina. La creazione può lasciare il progetto creato se l’apertura successiva fallisce. Il wrapper close azzera comunque current_project_id anche se la chiusura restituisce un errore. |
+| node | list; create da template esistente; set di proprietà o stato (start/stop/suspend/reload/restart); delete. La selezione supporta nome esatto, wildcard * e classi di caratteri, o lista JSON di nomi. Delete su pattern mostra i match senza cancellarli finché confirm non è true; nome esatto e lista JSON cancellano subito. Start/stop/suspend multipli possono essere paralleli; le altre operazioni sono prevalentemente seriali. |
+| console | Batch di read, send, send_and_wait e keystroke per console Telnet. La prima chiamata per nodo non visitato esegue soltanto le operazioni read; gli altri comandi nel batch vengono saltati. La lettura supporta buffer diff/all/pagine, regex grep e contesto; send_and_wait attende una regex, con modalità wait-only e gestione paginazione. Le connessioni cadute possono riaprirsi sullo stesso id/sessione e conservano il buffer. |
+| link | list e batch connect/disconnect. La validazione controlla nodi, porte e link iniziali; adapter_* può essere nome porta risolto in indici. Le operazioni valide vengono comunque eseguite in sequenza e l’esecuzione si ferma al primo errore, senza rollback. |
+| node_file | read/write file per nodi Docker e configure_network. La configurazione scrive il file di rete e riavvia il nodo per applicarla. Non è un accesso al filesystem per nodi QEMU. Le richieste richiedono il progetto corrente. |
+| project_docs | get/update README del progetto. Update sovrascrive il contenuto, quindi il chiamante deve fornire il README intero. La risposta legge nuovamente quanto salvato e confronta il contenuto/lunghezze. È uno spazio dove possono essere memorizzate note o credenziali. |
+| export_topology_diagram | Tool importato da export_tools.py e registrato direttamente. Genera SVG, PNG o entrambi sul filesystem del processo. Se manca anche uno solo dei parametri crop, calcola l’intera area dal contenuto; legge icone GNS3, posiziona link/nodi/disegni per z-order. Output path è usato senza confinamento a una directory autorizzata. |
+| drawing | list/create/update/delete e batch per rectangle, ellipse, line, text. Le geometrie vengono convertite in SVG e inviate al controller. Batch valida prima alcuni campi, poi crea sequenzialmente; gli errori JSON restituiti dalla funzione singola non sempre sono interpretati come fallimenti. |
+| ssh | Batch configure/command/disconnect/read attraverso uno o più proxy. Supporta nodo speciale @ per command locale sul proxy; configurazione usa Netmiko e credenziali fornite nella chiamata. Comandi lunghi possono diventare job asincroni. Il ramo read presenta incompatibilità certe descritte nella sezione difetti. |
+| tftp | list/upload/download/delete/status verso l’endpoint TFTP del proxy; il contenuto binario è codificato base64 dal tool MCP. La gestione dei percorsi e l’accesso al proxy sono dettagli di sicurezza rilevanti. |
+| http_client | get/status attraverso il proxy per richieste HTTP(S) verso apparati o URL raggiungibili dalla rete del proxy. L’URL è input del chiamante, quindi può fungere da HTTP client verso destinazioni arbitrarie raggiungibili. |
+| query_resource | Inoltra una URI a ResourceManager. Il parametro format è accettato, ma il wrapper restituisce la stringa formattata dalla risorsa senza convertirla: la scelta table/json non garantisce una trasformazione uniforme. |
+| search_tools | Cerca nei metadati dichiarati dei tool per categoria, capability o URI-risorsa. È discovery descrittiva e non esegue i tool. Le capability sono metadati e possono divergere dalla semantica effettiva (es. atomicità). |
+
+Indice delle registrazioni nel server principale: risorse in main.py:134–504; prompt in 512–654; gns3_connection 666, notification 830, project 928, node 1029, console 1249, link 1370, node_file 1447, project_docs 1533, export_topology_diagram registrato a 1643–1650, drawing 1663, ssh 1813, tftp 1895, http_client 1971, query_resource 2056 e search_tools 2183. I decorator dei 14 tool dichiarati con @mcp.tool sono più la registrazione diretta dell’export importato.
+
+### Risorse (25 URI)
+
+Le risorse sono read-only dal punto di vista MCP, ma alcune fanno richieste al proxy e possono esporre dati operativi; non sono una barriera di autorizzazione separata. URI registrati:
+
+| URI | Contenuto |
+|---|---|
+| projects:// | Elenco sintetico dei progetti |
+| projects://{project_id} | Dettaglio di un progetto |
+| nodes://{project_id}/ | Elenco nodi |
+| nodes://{project_id}/{node_id} | Dettaglio nodo |
+| links://{project_id}/ | Link e endpoint/porte |
+| templates:// | Elenco template |
+| drawings://{project_id}/ | Disegni del progetto |
+| projects://{project_id}/readme | Note/README |
+| projects://{project_id}/topology_report | Report unificato di nodi/link/stato |
+| projects://{project_id}/sessions/console/ | Sessioni console nel progetto |
+| projects://{project_id}/sessions/ssh/ | Sessioni SSH nel progetto |
+| templates://{template_id} | Dettaglio template |
+| nodes://{project_id}/{node_id}/template | Template usato dal nodo |
+| sessions://console/ | Tutte le sessioni console |
+| sessions://console/{node_name} | Dettaglio sessione console |
+| sessions://ssh/ | Tutte le sessioni SSH |
+| sessions://ssh/{node_name} | Dettaglio sessione SSH |
+| sessions://ssh/{node_name}/history | Job/storico SSH |
+| sessions://ssh/{node_name}/buffer | Buffer SSH |
+| proxies:///status | Stato proxy controller |
+| proxies:// | Registry proxy |
+| proxies://sessions | Sessioni sui proxy |
+| proxies://project/{project_id} | Proxy del progetto |
+| proxies://{proxy_id} | Dettaglio proxy |
+| diagrams://{project_id}/topology | Diagramma SVG per lettura diretta |
+
+Le funzioni snapshot list/get sono presenti in project_resources.py ma non hanno route registrate. I vecchi URI snapshot sono stati rimossi dalla superficie pubblica.
+
+### Prompt MCP (5)
+
+| Prompt | Scopo e natura |
+|---|---|
+| ssh_setup | Istruzioni per configurare SSH da console, con esempi specifici per produttore/OS; produce testo procedurale, non invia comandi. |
+| topology_discovery | Sequenza per individuare progetto, nodi, link, report e diagramma. |
+| troubleshooting | Workflow diagnostico per livelli OSI, console/SSH, notifiche e confronto con documentazione. |
+| lab_setup | Calcola coordinate, link e schemi IP per star, mesh, linear, ring, OSPF e BGP e compone istruzioni. Non crea direttamente un laboratorio. |
+| node_setup | Compone istruzioni per creare un nodo, avviarlo, attendere il prompt, configurare IP, aggiornare README e impostare SSH. I generatori specifici sono soprattutto Cisco IOS, Linux e MikroTik; il testo non prova che i comandi funzionino su ogni immagine. |
+
+I prompt sono template e codice Python di generazione, non policy vincolanti. Alcuni esempi dei prompt/documenti sono più vecchi della superficie effettiva; controllare sempre schema e risposta reali.
+
+## Analisi dei componenti del server MCP
+
+### Bootstrap e client GNS3
+
+gns3_mcp/server/main.py è il compositore MCP: importa le funzioni di dominio, registra risorse/prompt/tool, espone /health e costruisce l’ASGI protetto. Prima degli import aggiunge a sys.path la cartella server e l’eventuale lib del bundle MCPB; perciò i moduli interni sono importati con nomi top-level come app, models e tools.* invece di un namespace package uniforme. Questo accoppia gli import alla struttura e all’ordine sys.path. La registrazione dei 15 tool comprende 14 decorator @mcp.tool e una registrazione esplicita del tool export importato.
+
+gns3_client.py incapsula le chiamate REST: login, progetti, nodi, link, template, disegni, file del nodo Docker, simboli e README. I metodi generalmente costruiscono URL sotto /v3, aggiungono token Bearer e sollevano errori HTTP o RuntimeError. GET README considera 404 come README vuoto; update del README si aspetta 204 e ritorna booleano. GET snapshot è implementato, ma non CRUD. Le richieste non rinnovano tutte automaticamente un token scaduto: l’autenticazione esplicita e il background retry sono separati dai singoli metodi.
+
+La mappa delle operazioni client è: POST access/users/authenticate; GET/POST /projects; POST /projects/{id}/open|close; DELETE /projects/{id}; GET /projects/{id}/snapshots; GET nodes/links/drawings per progetto; POST start/stop/suspend/reload per nodo; PUT/DELETE nodo; POST link e DELETE link; GET /templates e /templates/{id}; POST /projects/{id}/templates/{template_id} per instanziare; POST/PUT/DELETE drawings; GET/POST node-files; GET version e symbols/{symbol}/raw; GET/POST README. Il client non fornisce update/delete/create degli snapshot, update template o import/export progetto.
+
+app.py gestisce AppContext, apertura/chiusura lifespan, selezione progetto, keep-alive/autenticazione con backoff e task di pulizia. context.py espone il singleton globale, accessori DI e validate_current_project: se non è selezionato un progetto può scegliere il primo aperto; se quello selezionato non esiste o non è aperto restituisce un errore e lo stato viene invalidato in base al caso. La logica è condivisa da più tool, ma non tutte le funzioni passano attraverso una stessa astrazione.
+
+### Nodi e proprietà
+
+node_tools.py è una delle implementazioni più ricche:
+
+- Il matcher supporta nome esatto (sensibile a maiuscole), pattern wildcard e classi [..]; lista JSON esplicita seleziona i nomi disponibili e ignora quelli assenti in alcuni percorsi.
+- list restituisce tabella o JSON; get dei dettagli e proprietà viene costruito dal dato GNS3.
+- create risolve template per nome, memorizza gli ID esistenti, chiama la creazione e recupera un nodo tardivo dopo timeout. Il timeout è configurabile da GNS3_NODE_CREATE_TIMEOUT (predefinito 180 s); il recupero cerca un nuovo nodo associato al template entro una finestra aggiuntiva. Una richiesta scaduta può avere già creato il nodo: il messaggio invita a controllare, non a ripetere immediatamente.
+- Nomi/coordinate possono essere riparati separatamente dopo la create. Proprietà hardware vengono trattate in modo specifico per QEMU, IOU, Docker e Dynamips; per IOU la mappatura ethernet_adapters/ports_mapping conserva voci esistenti quando possibile.
+- set separa campi standard da proprietà annidate, invia PUT e confronta la risposta GNS3 per segnalare proprietà non applicate. Molte modifiche hardware richiedono nodo fermo; restart tenta stop e poi avvia comunque dopo polling limitato con avviso.
+- start/stop/suspend multipli possono eseguirsi concorrenti con gather; gli errori per elemento sono raccolti nel risultato parziale. delete prova a ripulire sessioni SSH per il nodo; wildcard è dry-run senza conferma.
+
+Il meccanismo è un insieme di chiamate REST e compensazioni, non una transazione. validate_current_project viene chiamato dalle azioni che ne hanno bisogno, ma non in ogni ramo wrapper in modo identico.
+
+### Console Telnet
+
+console_manager.py mantiene sessioni per nome nodo, rileva il node_id per non riusare una sessione verso un nodo ricreato con lo stesso nome, e usa telnetlib3 con task di lettura. Elimina ANSI e normalizza CR, mantiene buffer fino a 10 MiB con trim a circa 5 MiB, correggendo il cursore diff; scade le sessioni inattive dopo circa 30 minuti. La riconnessione mantiene session id, output già acquisito e stato di primo accesso. La protezione di concorrenza è soprattutto sul reopen; accessi concorrenti a buffer e socket non sono serializzati in modo globale.
+
+console_tools.py implementa risoluzione/autoconnessione, invio, attesa regex, lettura e grep con contesto, keystroke mappati (ctrl, escape, navigazione, function keys), sequenze/ripetizione e paginazione. Il batch esegue in ordine, non è atomico. L’accesso iniziale è read-first per nodo; il ramo wait-only consente di osservare il boot senza spedire una stringa. Il parser del batch controlla campi e tipo d’operazione, ma non usa i modelli in batch_models come validazione runtime.
+
+### Link e modello dati
+
+link_validator.py costruisce mappa porte occupate dal topology snapshot iniziale, risolve nomi di adapter/porta e verifica nodi, indici e connessioni. Il batch valida tutte le operazioni rispetto allo stato iniziale, non simula prima le operazioni pianificate. Perciò una liberazione pianificata prima di una connessione non rende automaticamente libera quella porta durante la prevalidazione.
+
+models.py definisce Pydantic per riepiloghi/dettagli progetto, nodi, console, link, operation result, template, configurazione rete, disegni, stato console ed errori. NetworkConfig.to_debian_interfaces produce configurazione Debian testuale; i dati IP non vengono convalidati come indirizzi IP in modo approfondito. validate_connection_operations converte operazioni create/delete in modelli Pydantic.
+
+exceptions.py definisce classi custom di rete/API/auth/nodo/progetto/stato/console/SSH/validazione con dettagli e suggerimenti, ma molti percorsi applicativi continuano a serializzare errori ad hoc o usare error_utils.py. error_utils espone generatori JSON per tipi d’errore e include codici/suggerimenti; non tutte le funzioni usano la stessa risposta. Alcuni helper, tra cui snapshot, non corrispondono a tool oggi registrati.
+
+### Progetti, risorse e discovery
+
+project_tools.py implementa list/open/create/close/delete. Open è per nome esatto. Create controlla duplicati sul risultato del controller e poi apre il progetto creato. Delete seleziona il nome, mostra id/path/stato nel dry-run e richiede confirm per eliminare; un progetto aperto include numero nodi quando disponibile.
+
+project_resources.py forma output testuali/JSON per progetti, nodi, link, template, disegni, README e topology_report. topology_report legge progetto/nodi/link in parallelo, calcola statistiche e descrive collegamenti; alcune porte sono rese con nomi generici basati sugli indici. Il modulo ha anche helper snapshot non registrati.
+
+session_resources.py compone stato di console/SSH e proxy. Risolve URL per host/proxy, riscrive localhost in contesti multi-proxy e aggrega sessioni. I dati proxy sono richiesti in tempo reale, non vengono memorizzati nel ResourceManager.
+
+resource_manager.py contiene regex delle route e inoltro handler. query_resource è un wrapper compatibilità per client MCP senza accesso diretto alle risorse; non trasforma effettivamente i formati.
+
+### Disegni ed esportazione
+
+drawing_tools.py genera SVG elementari e chiama API GNS3 per rectangle/ellipse/line/text; aggiorna soltanto i campi passati, cancella per id e gestisce batch. La funzione create_text_svg in export_tools.py fa escaping dei caratteri XML base, ma i percorsi che interpolano label testuali nel diagramma topology non escapano integralmente i valori.
+
+export_tools.py calcola bounds da icone/label/disegni, incorpora simboli GNS3 come data URI base64, disegna link con stato, nodi e disegni ordinati per z e converte in PNG con CairoSVG. Il formato resource restituisce SVG/PNG in memoria; il tool export scrive file locali. La scrittura usa output_path + estensione senza verifica di directory o traversal. Nomi, label, style e SVG dei disegni provenienti dal controller sono inseriti in markup: un contenuto SVG controllato da progetto può produrre markup non valido o attivo quando il diagramma viene aperto in un renderer. Le dimensioni e gli offset sono stime approssimate.
+
+### Notifiche e update checker
+
+notification_manager.py mantiene un buffer in memoria (fino a 5000 eventi, poi trim verso 3000), fa streaming dal controller, ri-tenta con backoff e ferma i retry su 401/403. Il lettore diff avanza il cursore prima di applicare filtro e limite: eventi non corrispondenti o oltre il limite possono risultare già consumati nella successiva lettura diff. Se una sottoscrizione fallisce, stato e task possono divergere temporaneamente.
+
+update_check.py legge metadata PyPI via HTTPS, limita l’attesa visibile a circa 300 ms, mette in cache l’esito per 6 ore, esegue recuperi lenti in background e può essere disattivato con GNS3_MCP_UPDATE_CHECK=false. Confronta versioni numeriche e ignora prerelease. Un problema di rete non deve bloccare la risposta di check.
+
+### Tool accessori
+
+- template_tools.py converte i template in TemplateInfo e restituisce JSON; è una funzione di lista, non CRUD template.
+- resource_tools.py fornisce wrapper compatibilità per query_resource/list_projects/list_nodes/get_topology. La sua documentazione parla di risorse “25+”, ma il formato non è convertito in modo generico.
+- tftp_tools.py e http_client_tools.py sono wrapper HTTP verso l’URL proxy fissato all’import da SSH_PROXY_URL o GNS3_HOST. La risoluzione URL dinamica è invece implementata più estesamente in ssh_tools.py e session_resources.py: gli endpoint non hanno tutti lo stesso resolver.
+- batch_models.py descrive modelli ConsoleSend/Read/Keystroke, SSH command/disconnect, connection e drawing, ma il docstring avverte che i modelli non sono attivati come validazione.
+
+## Analisi del servizio SSH proxy
+
+### Processo e rete
+
+ssh-proxy/server/main.py costruisce FastAPI, avvia SSHSessionManager, DockerProxyDiscovery e WidgetManager nel lifespan e li ferma alla chiusura. Uvicorn ascolta solo localhost:8080; Nginx pubblica 8022 come proxy unico e il demone tftpd espone 69/UDP. Il container usa network_mode: host e pid: host, monta il socket Docker e /opt/gns3-ssh-proxy. Il socket è montato read-only a livello filesystem, ma la socket Docker stessa permette richieste all’API del daemon e non equivale a una policy di sola lettura sulle operazioni Docker.
+
+### Endpoint HTTP
+
+| Route | Ruolo |
+|---|---|
+| GET /health, GET /version, GET /api/proxy-mode | Liveness, versione e distinzione proxy principale/lab |
+| POST /ssh/configure | Crea o rimpiazza sessione SSH Netmiko |
+| POST /ssh/send_command, POST /ssh/send_config_set | Comando o configurazione sulla sessione |
+| POST /ssh/read_buffer | Legge il buffer sessione |
+| GET /ssh/history/{node_name}, GET /ssh/history/{node_name}/{job_id}, GET /ssh/status/{node_name}, GET /ssh/job/{job_id} | Storico, output job e stato |
+| POST /ssh/cleanup | Rimozione sessioni |
+| GET /proxy/registry | Rileva e descrive proxy host/lab |
+| POST /local/execute | Esegue comando shell nel container |
+| POST /tftp | CRUD/status file nell’area TFTP |
+| POST /http-client | Richieste/controlli HTTP(S) |
+| POST /http-proxy | Registry gestione endpoint reverse proxy |
+| POST/GET /api/widgets, GET /api/widgets/{id} | Gestione/lettura widget traffico |
+| GET /api/bridges, GET /api/topology/{project_id}, GET /api/projects | Discovery ubridge e topology |
+| GET /widgets | UI servita dal processo FastAPI |
+
+FastAPI configura CORS con allow_origins=["*"] e non implementa autenticazione o autorizzazione applicativa. L’API key del server MCP non viene inoltrata né applicata a questo servizio. Va pertanto trattato come un endpoint di amministrazione di rete, non come servizio esponibile a reti non fidate.
+
+### Sessioni, proxy e traffico
+
+session_manager.py classifica errori Netmiko (auth, rifiuto, timeout, host irraggiungibile, altro), mantiene sessioni per node_name, connette con Netmiko in thread, applica TTL/healthcheck, esegue comandi e crea job asincroni con progress/output storico. La cronologia ha limiti configurabili; buffer massimo predefinito 10 MiB con trim a 5 MiB. Non è un database: riavvio del container perde sessioni/job. Il flag persist non costituisce, nel codice esaminato, un backend durevole per segreti e sessioni.
+
+docker_discovery.py individua container proxy attivi filtrando l’immagine, usa Docker SDK e analizza mount/path per project_id/node_id, ricava host/porta console da GNS3 e restituisce registry. Per il controller usa HTTP e credenziali CONTROLLER_*; non è uniforme con GNS3_USE_HTTPS del server MCP. La disponibilità dipende da socket, permessi, convenzioni di naming/mount e API GNS3.
+
+widget_manager.py ispeziona processi ubridge in /proc, risolve porta hypervisor locale e legge statistiche bridge; usa cache breve per discovery/stats. Crea disegni GNS3 ai punti intermedi dei link e aggiorna rate/counter, supporta chart bar/time-series e inversione. Mantiene JSON sotto /opt/gns3-ssh-proxy/widgets.json e polling periodico; shutdown elimina i disegni gestiti dal progetto e azzera lo stato, quindi i widget non sono conservati come contenuti stabili al riavvio. I contatori azzerati possono dare delta negativi.
+
+Nginx esegue reverse proxy dinamico su /http-proxy/{ip}:{port}/..., sceglie HTTPS solo per porta 443 e disabilita verifica TLS backend. Il registry FastAPI è in memoria e non rigenera/ricarica una configurazione Nginx persistente, perciò descrizione/documentazione del proxy dinamico e routing realmente configurato non sono perfettamente allineati.
+
+### Interfaccia web
+
+ssh-proxy/static/index.html e app.js mostrano topology, progetti, bridge, selezione link e creazione/eliminazione widget; D3.js è caricato da CDN e il refresh è ogni 15 secondi. Il codice rileva se il processo è un proxy lab e mostra reindirizzamento/istruzioni. server/static/widgets.html è una seconda UI per selezionare progetto/link, creare, modificare o cancellare widget e leggere versione/stato. style.css definisce il tema. Sono interfacce amministrative senza autenticazione aggiuntiva rispetto alle route.
+
+## Difetti, divergenze e limiti verificati staticamente
+
+Le voci sotto descrivono codice presente, non necessariamente vulnerabilità già sfruttate. Priorità indica l’impatto potenziale in installazioni che espongano le relative superfici.
+
+### Critici per l’esposizione del proxy
+
+1. API SSH proxy non autenticata (ssh-proxy/server/main.py circa righe 150–160; compose e Nginx). CORS wildcard e assenza di auth consentono accesso alle route da chi raggiunge la porta 8022. MCP_API_KEY protegge solo /mcp o /sse del server MCP.
+2. POST /local/execute avvia subprocess.run con shell selezionabile dal client, command e working_dir controllati dalla richiesta (main.py circa 733–820). È esecuzione di comandi sul container; la feature speciale è potente per progetto ma non va esposta a client non fidati.
+3. TFTP API costruisce path come TFTP_ROOT / request.filename senza confinare il risultato alla root (circa 831–966). Un nome assoluto o traversal può uscire dalla directory prevista secondo la semantica Path del sistema.
+4. /http-client e /http-proxy accettano destinazioni arbitrarie raggiungibili dal container (circa 981–1190 e Nginx 106–128); consentono richieste proxy/SSRF. Nginx inoltre disabilita verifica TLS upstream.
+5. Docker socket, pid/host network e discovery ubridge rendono il container privilegiato rispetto a un normale servizio web. Il mount :ro non limita i comandi API del Docker daemon. Impatto dipende da host e rete.
+
+### Errori funzionali e semantica
+
+| Priorità | Riscontro | Effetto |
+|---|---|---|
+| Alta | ssh_tools.py:551–553 definisce ssh_read_buffer_impl con quattro argomenti, ma il batch la invoca con molti argomenti posizionali (circa 1088–1100). | Ogni operazione ssh di tipo read fallisce con TypeError prima di leggere. |
+| Alta | Anche correggendo gli argomenti, ssh_tools.py:576–578 fa GET /ssh/buffer/{node}, mentre il proxy registra POST /ssh/read_buffer con ReadBufferRequest (ssh-proxy/server/main.py:375–376). | Client e server non condividono route/metodo per il read buffer; l’operazione resta inutilizzabile finché entrambi i lati non sono allineati. |
+| Alta | drawing_tools.py:427–439 chiama validation_error con parameter e details, ma la firma error_utils.py:108–110 richiede message, parameter, value e non accetta details. | Batch con drawing_type mancante o non valido genera TypeError durante la prevalidazione invece di un errore JSON controllato. |
+| Alta | link batch valida tutto contro il topology snapshot iniziale e poi invia chiamate sequenziali. | Non c’è transazione né rollback: errori dopo una o più modifiche producono effetto parziale; liberare una porta nel batch può non autorizzare la successiva connessione. |
+| Media-alta | drawing batch crea oggetti uno per volta; interpreta in modo insufficiente risultati JSON di create_drawing_impl che contengono error. | Risultato può indicare successo per elementi non creati e il batch può lasciare disegni parziali. |
+| Media | project(action="close") azzera current_project_id sempre (main.py:1009–1013), anche quando close_project_impl riporta fallimento. | Il progetto può risultare ancora aperto nel controller ma non più selezionato nel server; la selezione successiva può scegliere un altro progetto. |
+| Media | notification_manager.py:160–161 avanza il cursore diff prima di applicare filtro e limite. | Eventi filtrati o oltre il limite possono non essere più visibili alla lettura diff successiva. |
+| Media | query_resource accetta format ma ritorna il contenuto già formattato senza conversione. | Client che richiede JSON non deve presumere che una risorsa testuale/tabellare diventi JSON. |
+| Media | export_tools.py inserisce label, style e SVG senza escaping completo e apre output_path direttamente. | Diagrammi corrotti o markup non sicuro quando provengono da dati di progetto; il tool può scrivere in percorsi scelti dall’agente/utente del tool. |
+| Media | configure_ssh cattura l’HTTPException generata internamente e la converte in HTTP 500 (ssh-proxy/server/main.py:251–285). | Errori di connessione previsti, inizialmente modellati come 400, possono essere riportati come 500. |
+| Media | /http-client action=status intercetta eccezioni e risponde success=True, reachable=False (ssh-proxy/server/main.py:1027–1044). | Il campo success significa che il controllo è stato gestito, non che la destinazione risponde; un consumer che guarda solo success interpreta male il guasto. |
+| Media | Il server MCP, i tool e il proxy restituiscono errori attraverso stringhe JSON, HTTPException e dizionari non uniformi; exceptions.py non è il percorso unico. | Gli agenti devono interpretare molte forme diverse e la metadata capability può non corrispondere al risultato. |
+| Bassa-media | node_file write verifica content con una condizione truthy. | Non consente di scrivere deliberatamente un file vuoto, pur essendo un contenuto valido per molte API file. |
+
+### Limiti di sicurezza e trattamento dati
+
+- La configurazione locale usa password GNS3 in ~/.gns3-mcp/.env; chmod 0600 è applicato su POSIX, non viene impostata una ACL Windows specifica. Il README del plugin può invece ricevere credenziali scritte dall’utente: l’MCP non redige o cifra il contenuto.
+- La CLI server accetta anche --password (gns3_mcp/cli.py), che può finire nella lista argomenti del processo o nella history della shell. configure non offre questo flag e preferisce prompt nascosto/env.
+- La CLI HTTP/SSE ha una protezione concreta: chiave obbligatoria, confronto constant-time e /health pubblico. La vecchia mcp-server/start_mcp.py usa direttamente mcp.streamable_http_app() in HTTP senza build_http_app e quindi non applica il middleware MCP_API_KEY; è un percorso legacy non equivalente al CLI corrente.
+- SSH proxy URL, tftp_tools e http_client_tools in alcuni moduli sono calcolati a import-time da env. Modificare env dopo import non aggiorna tali costanti.
+- HTTP(S) e SSH restituiscono output di dispositivi e comandi al chiamante MCP; l’output può includere dati sensibili, segreti o configurazioni.
+- La stringa IP/configurazione generata per Docker non fa parsing/validazione IP completa e interpola i valori forniti. Evitare input non attendibile e verificare la sintassi della distribuzione container.
+- Python package richiede >=3.10; plugin richiede >=3.12,<3.14 e uv può scaricare un runtime compatibile. Il proxy usa Python 3.13.
+
+## Configurazione, packaging e distribuzione
+
+### Comando configure
+
+configure.py contiene una matrice per Claude Code/Desktop, Cursor, VS Code/Copilot, Windsurf/Devin, Cline, Kiro, OpenCode, Codex e Gemini CLI, più manual. Alias: devin→windsurf, copilot→vscode e claude-code→claude.
+
+- La configurazione utente o progetto genera launch uvx gns3-mcp@latest di default, o versione fissata se auto-update viene disattivato.
+- Gli entry point agent sono aggiornati solo nei campi che il programma gestisce; conserva gli altri server/chiavi. JSONC con commenti o file non validi non viene riscritto, ma viene stampato uno snippet manuale. Backup *.gns3-mcp-backup è creato solo alla prima modifica; file scritti via temporaneo e os.replace.
+- Le regole dell’agente hanno blocchi marcati o file gestiti; configure può aggiornarle. Per Claude Code usa il comando claude quando presente.
+- Settings precedence: flag > env > .env salvato > default. Password non è flag; arriva da env/prompt/salvataggio. check_login testa /v3/access/users/authenticate prima di salvare, salvo skip-check. dry-run non scrive ma può comunque interrogare GNS3.
+- auto-update scarica/risolve release all’avvio tramite uvx, richiede rete e impedisce avvio offline se il pacchetto non è disponibile. Il checker PyPI del tool check è separato e non aggiorna il server.
+
+### Packaging
+
+- pyproject.toml dichiara versione 0.61.0, Python >=3.10, FastMCP, FastAPI, httpx, telnetlib3, Pydantic, dotenv, CairoSVG, Docker e tabulate; uvicorn è extra http.
+- Dockerfile MCP installa dipendenze, copia gns3_mcp, legge package CLI e ascolta HTTP su 8000. Docker Compose aggiunge MCP_API_KEY e SSH proxy; il proxy ha host networking e volume Docker socket.
+- plugin/ è un plugin Claude con pyproject/uv.lock, manifest, skill e icone. skill-plugin/ è il pacchetto solo skill pubblicato in parallelo; i file skill/icon sono sincronizzati da scripts/sync_skill_plugin.py.
+- mcp-server/ è pacchetto MCPB legacy/compatibilità con manifest, entrypoint uv e un vecchio start_mcp.py. La build Windows MCPB usa scripts/prepare_mcpb.py e smoke_test_mcpb.py.
+- SSH proxy ha proprio Dockerfile, requirements, docker-compose, entrypoint shell, Nginx e supervisord. Nginx gestisce web/API/proxy; supervisord mantiene FastAPI, tftpd e Nginx.
+- .github/workflows pubblica PyPI/MCPB, aggiorna lock plugin, costruisce immagini Docker proxy/MCP e deploya sito statico GitHub Pages. Le pipeline non sono state eseguite nell’analisi.
+- scripts/bump_version.py/check_version.py sincronizzano la versione tra package, plugin, skill plugin e manifest; check_changelog.py controlla voce changelog; update_plugin_lock.py cambia versione, rilancia uv lock e verifica pin; render_icon.py genera asset; prepare_mcpb.py prepara bundle; smoke_test_mcpb.py avvia controllo bundle.
+
+## Stato della documentazione e delle proposte
+
+- README.md e CHANGELOG.md sono gli indicatori più vicini alla versione corrente. La testa del changelog è 0.61.0 del 2026-11-16 e descrive auto-update, project selection stabile e riconnessione console.
+- gns3_mcp/server/instructions.md e plugin skill contengono istruzioni operative moderne, ma le regole sono indicazioni all’agente, non validazione server-side. Alcune descrizioni promuovono “tutte validate prima” e batch atomici: la validazione avviene ma non garantisce atomicità.
+- docs/README.md e docs/architecture/README.md dichiarano v0.11.0 e date 2025; ERROR_CODES.md è v0.20.0; docs/DI_USAGE_GUIDE.md è v0.50.0; ADR e component inventory descrivono line count e API storiche. Non assumere che tali numeri o tool menzionati rappresentino il checkout 0.61.0.
+- DEPLOYMENT.md, ssh-proxy/README.md, tests/README.md e PORTABLE_SETUP.md conservano esempi e percorsi di release precedenti; servono come guida storica/operativa ma sono meno autorevoli del codice corrente.
+- EXTENSION_PROPOSAL.md e GUI_EXTENSION_PROPOSAL.md erano file non tracciati prima di questa analisi. Sono proposte, non codice attivo. Il primo propone snapshot completi, capture, export/import, template, inventory e piano dichiarativo; il secondo propone automazione desktop GNS3 separata. Nessuna di queste estensioni è implementata dal checkout corrente.
+
+## Inventario di copertura del codice
+
+Ogni file di codice elencato è stato esaminato per l’intero intervallo indicato. I numeri di riga cambiano quando il file viene modificato; l’intervallo coincide con la lunghezza osservata del file nel commit identificato sopra.
+
+### Pacchetto applicativo Python
+
+| File | Righe esaminate | Area |
+|---|---:|---|
+| gns3_mcp/__init__.py | 1–20 | Versione pubblica |
+| gns3_mcp/cli.py | 1–253 | Parsing opzioni, .env, avvio stdio/http/sse |
+| gns3_mcp/configure.py | 1–1193 | Setup agente, percorsi, JSON/JSONC/TOML, credenziali, dry-run, update pin |
+| gns3_mcp/server/__init__.py | 1–9 | Package/server export |
+| gns3_mcp/server/app.py | 1–286 | AppContext, lifespan, task e progetto corrente |
+| gns3_mcp/server/batch_models.py | 1–114 | Modelli descrittivi input batch |
+| gns3_mcp/server/console_manager.py | 1–594 | Sessioni Telnet, buffer, timeout, reconnect |
+| gns3_mcp/server/context.py | 1–204 | Singleton app, DI accessor, controllo progetto |
+| gns3_mcp/server/di_container.py | 1–208 | Registry singleton/transient |
+| gns3_mcp/server/error_utils.py | 1–354 | JSON error helpers |
+| gns3_mcp/server/exceptions.py | 1–398 | Eccezioni di dominio |
+| gns3_mcp/server/export_tools.py | 1–969 | SVG/PNG, diagramma in memoria e export file |
+| gns3_mcp/server/gns3_client.py | 1–611 | Client REST httpx e auth |
+| gns3_mcp/server/interfaces.py | 1–673 | Contratti client/session/resource/app |
+| gns3_mcp/server/link_validator.py | 1–374 | Risoluzione porte e prevalidazione connessioni |
+| gns3_mcp/server/main.py | 1–2595 | Registrazione MCP, wrappers, health, auth e entrypoint |
+| gns3_mcp/server/models.py | 1–664 | Modelli dominio e validazione operazioni |
+| gns3_mcp/server/notification_manager.py | 1–269 | Sottoscrizione stream, buffer e filtri |
+| gns3_mcp/server/update_check.py | 1–123 | Version lookup/cache PyPI |
+| gns3_mcp/server/prompts/__init__.py | 1–19 | Esportazione prompt |
+| gns3_mcp/server/prompts/lab_setup.py | 1–764 | Coordinate, link, schemi IP, rendering prompt |
+| gns3_mcp/server/prompts/node_setup.py | 1–504 | Workflow e comandi per configurare nodo |
+| gns3_mcp/server/prompts/ssh_setup.py | 1–373 | Sequenze SSH per piattaforma |
+| gns3_mcp/server/prompts/topology_discovery.py | 1–312 | Workflow di discovery |
+| gns3_mcp/server/prompts/troubleshooting.py | 1–311 | Workflow diagnostico |
+| gns3_mcp/server/resources/__init__.py | 1–10 | Package resources |
+| gns3_mcp/server/resources/project_resources.py | 1–865 | Progetti, nodi, link, template, report e README |
+| gns3_mcp/server/resources/resource_manager.py | 1–312 | Router URI |
+| gns3_mcp/server/resources/session_resources.py | 1–642 | Sessioni console/SSH e proxy |
+| gns3_mcp/server/tools/__init__.py | 1 | Package tools |
+| gns3_mcp/server/tools/console_tools.py | 1–1302 | Operazioni console batch |
+| gns3_mcp/server/tools/drawing_tools.py | 1–575 | Disegni e batch |
+| gns3_mcp/server/tools/http_client_tools.py | 1–77 | Wrapper HTTP client proxy |
+| gns3_mcp/server/tools/link_tools.py | 1–335 | List/batch link |
+| gns3_mcp/server/tools/node_tools.py | 1–1564 | Create/set/delete/start node |
+| gns3_mcp/server/tools/project_tools.py | 1–327 | Progetti |
+| gns3_mcp/server/tools/resource_tools.py | 1–251 | Query e wrapper compatibilità |
+| gns3_mcp/server/tools/ssh_tools.py | 1–1138 | Client del servizio SSH proxy |
+| gns3_mcp/server/tools/template_tools.py | 1–50 | Lista template |
+| gns3_mcp/server/tools/tftp_tools.py | 1–76 | Client TFTP proxy |
+
+### Servizio SSH proxy e interfacce web
+
+| File | Righe esaminate | Area |
+|---|---:|---|
+| ssh-proxy/server/docker_discovery.py | 1–236 | Ricerca container proxy e topologia |
+| ssh-proxy/server/main.py | 1–1890 | FastAPI routes, startup, shell/TFTP/HTTP/widgets/UI |
+| ssh-proxy/server/models.py | 1–642 | Request/response, sessioni/job/widget |
+| ssh-proxy/server/session_manager.py | 1–948 | Netmiko, TTL, job e buffer |
+| ssh-proxy/server/widget_manager.py | 1–1255 | ubridge, statistiche e disegni GNS3 |
+| ssh-proxy/server/static/widgets.html | 1–558 | UI CRUD widget |
+| ssh-proxy/static/index.html | 1–110 | UI traffic monitor |
+| ssh-proxy/static/app.js | 1–878 | API browser, D3 topology, selection e refresh |
+| ssh-proxy/static/style.css | 1–604 | Stile UI |
+
+### Script e strumenti di manutenzione
+
+| File | Righe esaminate | Area |
+|---|---:|---|
+| mcp-server/gns3_mcp_server.py | 1–12 | Entrypoint MCPB |
+| mcp-server/start_mcp.py | 1–97 | Wrapper legacy, .env e trasporti |
+| scripts/bump_version.py | 1–233 | Versioning multi-manifest |
+| scripts/check_changelog.py | 1–134 | Validazione changelog |
+| scripts/check_version.py | 1–179 | Coerenza versione/pin |
+| scripts/get_version.py | 1–15 | Lettura versione |
+| scripts/prepare_mcpb.py | 1–63 | Preparazione bundle MCPB |
+| scripts/render_icon.py | 1–131 | Generazione varianti icona |
+| scripts/smoke_test_mcpb.py | 1–62 | Avvio/check bundle |
+| scripts/sync_skill_plugin.py | 1–73 | Copia e confronto skill-plugin |
+| scripts/update_plugin_lock.py | 1–86 | Pin e lock plugin |
+
+### Inventario dei test presenti (non eseguiti)
+
+| File | Righe | Area dichiarata dal test |
+|---|---:|---|
+| tests/conftest.py | 1–133 | Fixture e setup import |
+| tests/unit/test_client_texts.py | 1–182 | Istruzioni, prompt, stringhe e chiamate citate |
+| tests/unit/test_configure.py | 1–578 | Config agent, file, impostazioni, dry-run e cancel |
+| tests/unit/test_console_manager.py | 1–920 | Sessioni, reconnect, buffer, accesso concorrente |
+| tests/unit/test_context.py | 1–261 | Singleton, accessor e progetto |
+| tests/unit/test_current_project.py | 1–94 | Refresh e keep-alive progetto |
+| tests/unit/test_di_container.py | 1–423 | Lifecycle DI, errori e integrazione |
+| tests/unit/test_error_handling.py | 1–558 | Codici, helper e versioni |
+| tests/unit/test_export_tools.py | 1–266 | SVG helpers e diagramma |
+| tests/unit/test_gns3_client.py | 1–536 | Login, header, progetti, nodi, link, template, drawings, timeout |
+| tests/unit/test_http_app.py | 1–63 | API key e health |
+| tests/unit/test_link_validator.py | 1–475 | Porte, risoluzione, connect/disconnect |
+| tests/unit/test_models.py | 1–570 | Modelli e validation |
+| tests/unit/test_packaging.py | 1–227 | Env, manifest, lock, skill e icone |
+| tests/unit/test_project_docs.py | 1–68 | Roundtrip README e perdita contenuto |
+| tests/unit/test_resource_uris.py | 1–150 | Concordanza routes e risorse |
+| tests/unit/test_tool_fixes.py | 1–706 | Timeout create, proprietà, delete pattern, project delete, batch fixes |
+| tests/unit/test_update_check.py | 1–115 | Version compare, cache e notice |
+| tests/unit/test_version.py | 1–95 | Coerenza versioni |
+| tests/test_list_projects_summary.py | 1–123 | Script/integration progetto |
+| tests/test_mcp_console.py | 1–150 | Integrazione console MCP |
+| tests/test_mcp_server.py | 1–246 | Integrazione contro server/nodo GNS3 |
+| tests/test_port_field.py | 1–204 | Test campo porta |
+| tests/interactive_console_test.py | 1–131 | Sessione console manuale |
+| tests/simple_console_test.py | 1–80 | Smoke console |
+| tests/list_nodes_helper.py | 1–94 | Helper lista nodi |
+
+La presenza dei test non prova che passino. In particolare non sono stati eseguiti test unitari o d’integrazione, e questi test non coprono integralmente il proxy SSH, Docker discovery, shell, TFTP traversal, proxy HTTP o la UI.
+
+### Configurazioni, documenti e dati generati
+
+Sono stati esaminati anche i file operativi: pyproject.toml (1–159), requirements.txt (1–22), pytest.ini (1–67), .pre-commit-config.yaml (1–30), justfile (1–264), Dockerfile (1–56), docker-compose.yml (1–58), ssh-proxy/Dockerfile (1–60), ssh-proxy/docker-compose.yml (1–35), ssh-proxy/config/nginx.conf (1–145), ssh-proxy/config/supervisord.conf (1–39), ssh-proxy/docker-entrypoint.sh (1–9), run-uvx.cmd (1–207), server.cmd (1–528), set-env-vars.ps1 (1–126), .env.example (1–80), mcp-server/manifest.json (1–166), plugin/pyproject.toml (1–17), plugin/.claude-plugin/plugin.json (1–51), .claude-plugin/marketplace.json (1–22), i quattro workflow .github/workflows, site/install.md (1–110), site/index.html (1–203) e le skill dei plugin (202 righe + 37 righe reference).
+
+Altri artefatti letti come contesto: README.md (757 righe), CHANGELOG.md (oltre 3.100 righe), CLAUDE.md (620 righe), documentazione docs/, DEPLOYMENT.md, PORTABLE_SETUP.md, PUBLISHING.md, ERROR_CODES.md, GLOBAL_SKILL_INSTALLATION.md, docs/architecture e plugin/README.md. PNG/SVG di icone/preview e file uv.lock/plugin/uv.lock sono asset binari o lock generati: non sono logica applicativa; i lock fissano versioni/hash e sono stati controllati come artefatti di packaging.
+
+## Confini della conclusione
+
+Questa analisi è una fotografia tecnica del commit baseline sopra indicato, non della successiva working tree estesa. Descrive il comportamento osservabile nel codice esaminato e mette in evidenza divergenze verificabili tra componenti; non certifica installabilità, compatibilità con ogni minor di GNS3 3.x, sicurezza del deployment concreto o esito dei test. Le estensioni successive sono descritte e verificate separatamente nel [backlog](backlog.md); nessuna di esse è stata provata contro un controller GNS3 live.

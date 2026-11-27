@@ -50,6 +50,24 @@ from starlette.responses import JSONResponse
 from tools.console_tools import (
     console_batch_impl,
 )
+from tools.compute_tools import compute_inventory_impl
+from tools.compute_network_tools import compute_network_interface_inventory_impl
+from tools.compute_vm_tools import compute_vm_inventory_impl
+from tools.docker_image_tools import (
+    docker_image_delete_impl,
+    docker_image_inventory_impl,
+    docker_image_load_impl,
+    docker_image_pull_impl,
+    docker_image_pull_status_impl,
+)
+from tools.docker_template_tools import create_docker_template_impl
+from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
+from tools.network_template_tools import (
+    create_cloud_template_impl,
+    create_ethernet_hub_template_impl,
+    create_ethernet_switch_template_impl,
+    create_vpcs_template_impl,
+)
 from tools.drawing_tools import (
     create_drawing_impl,
     create_drawings_batch_impl,
@@ -59,6 +77,20 @@ from tools.drawing_tools import (
 from tools.http_client_tools import (
     http_client_impl,
 )
+from tools.image_tools import list_images_impl
+from tools.image_compatibility_tools import image_compatibility_impl
+from tools.qemu_disk_tools import (
+    qemu_image_create_impl,
+    qemu_node_disk_create_impl,
+    qemu_node_disk_delete_impl,
+    qemu_node_disk_resize_impl,
+)
+from tools.image_upload_tools import upload_image_impl
+from tools.appliance_tools import appliance_impl, install_image_templates_impl
+from tools.dynamips_template_tools import create_dynamips_template_impl
+from tools.iou_template_tools import create_iou_template_impl
+from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
+from tools.template_base_config_tools import template_base_config_impl
 from tools.link_tools import set_connection_impl
 from tools.node_tools import (
     configure_node_network_impl,
@@ -861,7 +893,7 @@ async def notification(
         - status: Check subscription status and buffer stats
 
     Event types (action field):
-        Controller: compute.*, project.*, template.*, log.error, log.warning, log.info, ping
+        Controller: compute.*, project.*, template.*, docker.image.pull, log.error, log.warning, log.info, ping
         Project: node.created/updated/deleted, link.created/updated/deleted,
                  drawing.created/updated/deleted, snapshot.restored, ping
 
@@ -920,6 +952,36 @@ async def notification(
 # ============================================================================
 
 
+async def _select_current_project(
+    app: AppContext,
+    project_id: str | None,
+    invalidated_project_id: str | None = None,
+) -> None:
+    """Select a project and discard console/notification state tied to invalid targets."""
+    previous_project_id = app.current_project_id
+    if previous_project_id != project_id:
+        try:
+            await app.console.close_all()
+        except Exception as exc:
+            logger.warning("Could not clear console sessions while changing project: %s", type(exc).__name__)
+
+    notifications = app.notification_manager
+    invalidated_ids = {invalidated_project_id}
+    if previous_project_id != project_id:
+        invalidated_ids.add(previous_project_id)
+    if (
+        notifications.is_subscribed
+        and notifications.scope != "controller"
+        and notifications.scope in invalidated_ids
+    ):
+        try:
+            await notifications.unsubscribe()
+        except Exception as exc:
+            logger.warning("Could not clear project notification stream while changing project: %s", type(exc).__name__)
+
+    app.current_project_id = project_id
+
+
 @mcp.tool(
     name="project",
     tags={"project", "management", "idempotent"},
@@ -932,7 +994,10 @@ async def project(
         "Action: 'list', 'open', 'create', 'close', or 'delete'",
     ],
     name: Annotated[
-        str | None, "Project name, exact (required for 'open', 'create' and 'delete')"
+        str | None, "Exact project name (required for 'create'; unique for 'open'/'delete' when project_id is omitted)"
+    ] = None,
+    project_id: Annotated[
+        str | None, "Exact project UUID for 'open', 'close', or 'delete'; use this when names are duplicated"
     ] = None,
     path: Annotated[str | None, "Optional project directory path (for 'create')"] = None,
     format: Annotated[
@@ -949,16 +1014,17 @@ async def project(
 
     Actions:
         - list: List all projects
-        - open: Open a project by name
+        - open: Open a project by exact UUID or unique exact name
         - create: Create a new project and auto-open it
-        - close: Close the currently opened project
-        - delete: Delete a project by exact name with all its nodes, disks and files
+        - close: Close the selected project or an exact project UUID
+        - delete: Delete a project by exact UUID or unique exact name with all its nodes, disks and files
           (WARNING: cannot be undone). Without confirm=True it is a dry run that deletes
           nothing and returns the project's id, status and path
 
     Args:
         action: Project action to perform
-        name: Project name (required for open/create/delete)
+        name: Exact project name (required for create; unique when used to open/delete)
+        project_id: Exact project UUID for unambiguous open/close/delete targeting
         path: Optional project directory path (create only)
         format: Output format for 'list' action
         confirm: Required (True) for 'delete' to actually delete
@@ -973,6 +1039,7 @@ async def project(
 
         # Open existing project
         >>> project(action="open", name="My Lab")
+        >>> project(action="open", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef")
 
         # Create new project
         >>> project(action="create", name="Production Lab")
@@ -980,44 +1047,54 @@ async def project(
 
         # Close current project
         >>> project(action="close")
+        >>> project(action="close", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef")
 
         # Delete a project (dry run first, then confirm)
         >>> project(action="delete", name="Test Lab")
-        >>> project(action="delete", name="Test Lab", confirm=True)
+        >>> project(action="delete", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", confirm=True)
     """
-    app: IAppContext = ctx.request_context.lifespan_context
+    app: AppContext = ctx.request_context.lifespan_context
 
     if action == "list":
         return await list_projects_impl(app, format)
 
     elif action == "open":
-        if not name:
-            raise ValueError("name parameter is required for 'open' action")
-        result, new_project_id = await open_project_impl(app.gns3, name)
+        result, new_project_id = await open_project_impl(app.gns3, name, project_id)
         if new_project_id:  # Only update if successful (empty string means error)
-            app.current_project_id = new_project_id
+            await _select_current_project(app, new_project_id)
         return result
 
     elif action == "create":
         if not name:
             raise ValueError("name parameter is required for 'create' action")
+        if project_id:
+            raise ValueError("project_id is not valid for the 'create' action")
         result, new_project_id = await create_project_impl(app.gns3, name, path)
         if new_project_id:  # Only update if successful
-            app.current_project_id = new_project_id
+            await _select_current_project(app, new_project_id)
         return result
 
     elif action == "close":
-        result, _ = await close_project_impl(app.gns3, app.current_project_id)
-        # Close always clears current_project_id (returns None)
-        app.current_project_id = None
+        if name:
+            raise ValueError("Use project_id, not name, to close a project explicitly")
+        target_project_id = project_id or app.current_project_id
+        result, closed_project_id = await close_project_impl(app.gns3, target_project_id)
+        if closed_project_id:
+            await _select_current_project(
+                app,
+                None if closed_project_id == app.current_project_id else app.current_project_id,
+                invalidated_project_id=closed_project_id,
+            )
         return result
 
     elif action == "delete":
-        if not name:
-            raise ValueError("name parameter is required for 'delete' action")
-        result, deleted_id = await delete_project_impl(app.gns3, name, confirm)
-        if deleted_id and deleted_id == app.current_project_id:
-            app.current_project_id = None
+        result, deleted_id = await delete_project_impl(app.gns3, name, confirm, project_id=project_id)
+        if deleted_id:
+            await _select_current_project(
+                app,
+                None if deleted_id == app.current_project_id else app.current_project_id,
+                invalidated_project_id=deleted_id,
+            )
         return result
 
 
@@ -1438,6 +1515,1332 @@ async def link(
             return error
 
         return await set_connection_impl(app.gns3, app.current_project_id, connections)
+
+
+@mcp.tool(
+    name="compute_inventory",
+    tags={"compute", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def compute_inventory(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get"],
+        "List controller-known computes or get one compute's runtime state and capabilities",
+    ],
+    compute_id: Annotated[
+        str | None,
+        "For action='get', an ID returned by action='list' (including 'local' when present)",
+    ] = None,
+    name: Annotated[
+        str | None,
+        "For action='list', optional exact case-sensitive compute name filter",
+    ] = None,
+) -> str:
+    """Read compute status, usage, and reported capabilities without changing compute state."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await compute_inventory_impl(
+        app.gns3,
+        action=action,
+        compute_id=compute_id,
+        name=name,
+    )
+
+
+@mcp.tool(
+    name="compute_vm_inventory",
+    tags={"compute", "virtualbox", "vmware", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def compute_vm_inventory(
+    ctx: Context,
+    compute_id: Annotated[str, "Explicit compute ID returned by compute_inventory(action='list')"],
+    vm_type: Annotated[Literal["virtualbox", "vmware"], "VM inventory type to query on that compute"],
+) -> str:
+    """List VirtualBox or VMware VMs reported by one explicit GNS3 compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await compute_vm_inventory_impl(app.gns3, compute_id=compute_id, vm_type=vm_type)
+
+
+@mcp.tool(
+    name="compute_network_interface_inventory",
+    tags={"compute", "network", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def compute_network_interface_inventory(
+    ctx: Context,
+    compute_id: Annotated[str, "Exact compute ID returned by compute_inventory(action='list')"],
+) -> str:
+    """Read host network interface names and safe metadata on one GNS3 compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await compute_network_interface_inventory_impl(app.gns3, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="docker_image_inventory",
+    tags={"docker", "image", "compute", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def docker_image_inventory(
+    ctx: Context,
+    compute_id: Annotated[
+        str,
+        "Explicit GNS3 compute ID from compute_inventory(action='list'); use 'local' only when listed",
+    ],
+) -> str:
+    """List Docker images installed on one explicitly selected GNS3 compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await docker_image_inventory_impl(app.gns3, compute_id)
+
+
+@mcp.tool(
+    name="docker_image_pull",
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    annotations={"read_only": False},
+)
+async def docker_image_pull(
+    ctx: Context,
+    compute_id: Annotated[str, "Explicit compute ID from compute_inventory(action='list')"],
+    image: Annotated[str, "Exact Docker image reference, preferably pinned by digest for reproducibility"],
+    confirm: Annotated[bool, "Set true only after reviewing the preview"] = False,
+    update_existing: Annotated[bool, "Required true to explicitly update this exact reference when already installed"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview, required with confirm=true",
+    ] = None,
+) -> str:
+    """Preview and submit a correlated Docker image pull; completion is reported separately."""
+    app: AppContext = ctx.request_context.lifespan_context
+    return await docker_image_pull_impl(
+        app.gns3,
+        app.notification_manager,
+        compute_id=compute_id,
+        image=image,
+        confirm=confirm,
+        update_existing=update_existing,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="docker_image_pull_status",
+    tags={"docker", "image", "compute", "monitoring", "read-only"},
+    annotations={"read_only": True},
+)
+async def docker_image_pull_status(
+    ctx: Context,
+    compute_id: Annotated[str, "Same explicit compute ID used by docker_image_pull"],
+    image: Annotated[str, "Exact Docker image reference supplied to docker_image_pull"],
+    progress_id: Annotated[str, "Correlation ID returned by docker_image_pull"],
+    wait_seconds: Annotated[float, "Optional bounded wait for the correlated event, from 0 to 30 seconds"] = 0,
+) -> str:
+    """Read correlated Docker pull progress and verify inventory after completion."""
+    app: AppContext = ctx.request_context.lifespan_context
+    return await docker_image_pull_status_impl(
+        app.gns3,
+        app.notification_manager,
+        compute_id=compute_id,
+        image=image,
+        progress_id=progress_id,
+        wait_seconds=wait_seconds,
+    )
+
+
+@mcp.tool(
+    name="docker_image_load",
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    annotations={"read_only": False},
+)
+async def docker_image_load(
+    ctx: Context,
+    compute_id: Annotated[str, "Explicit compute ID from compute_inventory(action='list')"],
+    file_path: Annotated[
+        str,
+        "Local docker save tar/tar.gz archive under GNS3_IMAGE_UPLOAD_ALLOWED_DIRS",
+    ],
+    confirm: Annotated[bool, "Set true only after reviewing the file, compute, size, and checksum preview"] = False,
+    allow_replace: Annotated[
+        bool,
+        "Set true only after reviewing manifest tag collisions; requires a fresh preview",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview, required with confirm=true",
+    ] = None,
+) -> str:
+    """Preview and stream an allowlisted Docker save archive to a selected compute."""
+    app: AppContext = ctx.request_context.lifespan_context
+    return await docker_image_load_impl(
+        app.gns3,
+        compute_id=compute_id,
+        file_path=file_path,
+        confirm=confirm,
+        allow_replace=allow_replace,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="docker_image_delete",
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    annotations={"read_only": False},
+)
+async def docker_image_delete(
+    ctx: Context,
+    compute_id: Annotated[str, "Explicit compute ID from compute_inventory(action='list')"],
+    image: Annotated[str, "Exact Docker image reference returned by docker_image_inventory"],
+    confirm: Annotated[bool, "Set true only after reviewing the image and template references"] = False,
+    force: Annotated[
+        bool,
+        "Set true only to bypass GNS3's template-reference guard; it cannot bypass container usage",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview, required with confirm=true",
+    ] = None,
+) -> str:
+    """Preview and delete one Docker image reference from an explicit compute."""
+    app: AppContext = ctx.request_context.lifespan_context
+    return await docker_image_delete_impl(
+        app.gns3,
+        compute_id=compute_id,
+        image=image,
+        confirm=confirm,
+        force=force,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="image_inventory",
+    tags={"image", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def image_inventory(
+    ctx: Context,
+    image_type: Annotated[
+        Literal["qemu", "ios", "iou"] | None,
+        "Optional image type filter: qemu, ios, or iou",
+    ] = None,
+    availability: Annotated[
+        Literal["unknown", "available", "missing", "unavailable", "invalid"] | None,
+        "Optional availability filter returned by the GNS3 controller",
+    ] = None,
+    name: Annotated[
+        str | None,
+        "Optional exact, case-sensitive image filename filter",
+    ] = None,
+) -> str:
+    """List images indexed by the GNS3 controller.
+
+    This is a read-only inventory. The public API response does not include a
+    compute_id, so results do not prove that an image is present on a specific
+    compute.
+    """
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await list_images_impl(
+        app.gns3,
+        image_type=image_type,
+        availability=availability,
+        name=name,
+    )
+
+
+@mcp.tool(
+    name="qemu_image_create",
+    tags={"qemu", "image", "disk", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def qemu_image_create(
+    ctx: Context,
+    image_name: Annotated[
+        str,
+        "Safe filename-only basename for a new image in GNS3's default QEMU image directory",
+    ],
+    image_format: Annotated[
+        Literal["qcow2", "qcow", "vpc", "vdi", "raw"],
+        "Blank disk format. The broken server enum spelling for VMDK is deliberately not exposed.",
+    ],
+    size_mb: Annotated[int, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
+    preallocation: Annotated[
+        Literal["off", "metadata", "falloc", "full"] | None,
+        "Optional format-specific allocation policy; full may consume the entire disk size immediately",
+    ] = None,
+    cluster_size: Annotated[int | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"] = None,
+    refcount_bits: Annotated[int | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
+    lazy_refcounts: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    subformat: Annotated[
+        Literal[
+            "dynamic",
+            "fixed",
+            "streamOptimized",
+            "twoGbMaxExtentSparse",
+            "twoGbMaxExtentFlat",
+            "monolithicSparse",
+            "monolithicFlat",
+        ]
+        | None,
+        "Optional format-specific subformat",
+    ] = None,
+    static: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    zeroed_grain: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    confirm: Annotated[bool, "Set true only after reviewing the image name, size, format, and warnings"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview, required with confirm=true",
+    ] = None,
+) -> str:
+    """Preview and create a blank QEMU image in the controller image catalog."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await qemu_image_create_impl(
+        app.gns3,
+        image_name=image_name,
+        image_format=image_format,
+        size_mb=size_mb,
+        preallocation=preallocation,
+        cluster_size=cluster_size,
+        refcount_bits=refcount_bits,
+        lazy_refcounts=lazy_refcounts,
+        subformat=subformat,
+        static=static,
+        zeroed_grain=zeroed_grain,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="qemu_node_disk_create",
+    tags={"qemu", "disk", "node", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def qemu_node_disk_create(
+    ctx: Context,
+    node_name: Annotated[str, "Exact name of a stopped QEMU node in the current project"],
+    disk_name: Annotated[
+        str,
+        "Safe filename-only basename for a new disk in the selected node's working directory",
+    ],
+    image_format: Annotated[
+        Literal["qcow2", "qcow", "vpc", "vdi", "raw"],
+        "Blank disk format. VMDK is omitted because the server passes its broken 'vdmk' enum to qemu-img.",
+    ],
+    size_mb: Annotated[int, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
+    preallocation: Annotated[
+        Literal["off", "metadata", "falloc", "full"] | None,
+        "Optional format-specific allocation policy; full may consume the entire disk size immediately",
+    ] = None,
+    cluster_size: Annotated[int | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"] = None,
+    refcount_bits: Annotated[int | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
+    lazy_refcounts: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    subformat: Annotated[
+        Literal[
+            "dynamic",
+            "fixed",
+            "streamOptimized",
+            "twoGbMaxExtentSparse",
+            "twoGbMaxExtentFlat",
+            "monolithicSparse",
+            "monolithicFlat",
+        ]
+        | None,
+        "Optional format-specific subformat",
+    ] = None,
+    static: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    zeroed_grain: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
+    confirm: Annotated[bool, "Set true only after reviewing the stopped node, filename, size, and warnings"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview, required with confirm=true",
+    ] = None,
+) -> str:
+    """Preview and create a blank QEMU disk inside one node's working directory."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await qemu_node_disk_create_impl(
+        app.gns3,
+        app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        image_format=image_format,
+        size_mb=size_mb,
+        preallocation=preallocation,
+        cluster_size=cluster_size,
+        refcount_bits=refcount_bits,
+        lazy_refcounts=lazy_refcounts,
+        subformat=subformat,
+        static=static,
+        zeroed_grain=zeroed_grain,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="qemu_node_disk_resize",
+    tags={"qemu", "disk", "node", "modifies-state", "admin-only"},
+    annotations={"modifies_state": True},
+)
+async def qemu_node_disk_resize(
+    ctx: Context,
+    node_name: Annotated[str, "Exact name of a stopped QEMU node in the current project; operation requires a GNS3 superadmin identity"],
+    disk_name: Annotated[str, "Safe filename-only basename of an existing disk in that node's working directory"],
+    extend_mb: Annotated[int, "Positive additive extension in MiB; the MCP limit is 1048576 MiB per operation"],
+    confirm: Annotated[bool, "Set true only after reviewing the superadmin-wide reference scan, file, and extension preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview; required with confirm=true",
+    ] = None,
+) -> str:
+    """Superadmin-only preview and extension of a QEMU node-local disk after controller-wide reference and stopped-node checks."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await qemu_node_disk_resize_impl(
+        app.gns3,
+        app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        extend_mb=extend_mb,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="qemu_node_disk_delete",
+    tags={"qemu", "disk", "node", "modifies-state", "destructive", "admin-only"},
+    annotations={"modifies_state": True},
+)
+async def qemu_node_disk_delete(
+    ctx: Context,
+    node_name: Annotated[str, "Exact name of a stopped QEMU node in the current project; operation requires a GNS3 superadmin identity"],
+    disk_name: Annotated[str, "Safe filename-only basename of an existing disk in that node's working directory"],
+    confirm: Annotated[bool, "Set true only after reviewing the superadmin-wide reference scan, file, and sidecar"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview; required with confirm=true",
+    ] = None,
+) -> str:
+    """Superadmin-only preview and deletion of a QEMU node-local disk after a controller-wide reference scan."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await qemu_node_disk_delete_impl(
+        app.gns3,
+        app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="image_compatibility",
+    tags={"image", "compatibility", "read-only"},
+    annotations={"read_only": True},
+)
+async def image_compatibility(
+    ctx: Context,
+    action: Annotated[
+        Literal["catalog", "check"],
+        "Use 'catalog' for known appliance image sizes or 'check' for MD5 checksum matches",
+    ],
+    checksums: Annotated[
+        List[str] | None,
+        "For 'check', 1 to 1000 MD5 checksums, each exactly 32 hexadecimal characters",
+    ] = None,
+) -> str:
+    """Read GNS3 appliance image size/compatibility data without transferring files."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await image_compatibility_impl(app.gns3, action=action, checksums=checksums)
+
+
+@mcp.tool(
+    name="image_upload",
+    tags={"image", "upload", "file-transfer", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def image_upload(
+    ctx: Context,
+    file_path: Annotated[
+        str,
+        "Local path readable by the MCP process and inside GNS3_IMAGE_UPLOAD_ALLOWED_DIRS",
+    ],
+    confirm: Annotated[
+        bool,
+        "False returns a preflight preview; True performs the image upload",
+    ] = False,
+    overwrite: Annotated[
+        bool,
+        "Must be True to replace an image with the same filename",
+    ] = False,
+    install_appliances: Annotated[
+        bool,
+        "Ask GNS3 to install matching appliance templates during upload; requires confirm=True",
+    ] = False,
+) -> str:
+    """Preview or upload one allowlisted local image file to the configured GNS3 controller."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await upload_image_impl(
+        app.gns3,
+        file_path=file_path,
+        confirm=confirm,
+        overwrite=overwrite,
+        install_appliances=install_appliances,
+    )
+
+
+@mcp.tool(
+    name="appliance",
+    tags={"appliance", "template", "inventory", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def appliance(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get", "install"],
+        "List local definitions, read one appliance, or preview/install it as a template",
+    ],
+    appliance_id: Annotated[
+        str | None,
+        "Appliance UUID (required for 'get' and 'install')",
+    ] = None,
+    version: Annotated[
+        str | None,
+        "Exact appliance version to install; required when multiple versions exist",
+    ] = None,
+    search: Annotated[
+        str | None,
+        "Optional case-insensitive search across name, description, vendor, product, and category",
+    ] = None,
+    limit: Annotated[int, "Maximum results for 'list' (1 to 200)"] = 50,
+    confirm: Annotated[
+        bool,
+        "False previews template creation; True creates the appliance template",
+    ] = False,
+) -> str:
+    """Inspect locally known appliance definitions or create their GNS3 template."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await appliance_impl(
+        app.gns3,
+        action=action,
+        appliance_id=appliance_id,
+        version=version,
+        search=search,
+        limit=limit,
+        confirm=confirm,
+    )
+
+
+@mcp.tool(
+    name="image_template_install",
+    tags={"image", "template", "install", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def image_template_install(
+    ctx: Context,
+    confirm: Annotated[
+        bool,
+        "False previews matching images; True creates templates for the confirmed checksum set",
+    ] = False,
+    expected_checksums: Annotated[
+        List[str] | None,
+        "On confirmation, repeat the candidate_checksums returned by the preview unchanged",
+    ] = None,
+) -> str:
+    """Preview or create templates from appliance definitions matching existing images."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await install_image_templates_impl(
+        app.gns3,
+        confirm=confirm,
+        expected_checksums=expected_checksums,
+    )
+
+
+@mcp.tool(
+    name="qemu_template_create",
+    tags={"template", "qemu", "image", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def qemu_template_create(
+    ctx: Context,
+    name: Annotated[str, "Name for the new QEMU template"],
+    hda_disk_image_path: Annotated[
+        str | None,
+        "Optional exact QEMU image path for the HDA disk; use a path from image_inventory",
+    ] = None,
+    hdb_disk_image_path: Annotated[
+        str | None, "Optional exact QEMU image path for the HDB disk from image_inventory"
+    ] = None,
+    hdc_disk_image_path: Annotated[
+        str | None, "Optional exact QEMU image path for the HDC disk from image_inventory"
+    ] = None,
+    hdd_disk_image_path: Annotated[
+        str | None, "Optional exact QEMU image path for the HDD disk from image_inventory"
+    ] = None,
+    cdrom_image_path: Annotated[
+        str | None, "Optional exact QEMU image path for the first CD-ROM from image_inventory"
+    ] = None,
+    cdrom2_image_path: Annotated[
+        str | None, "Optional exact QEMU image path for the second CD-ROM from image_inventory"
+    ] = None,
+    kernel_image_path: Annotated[
+        str | None, "Optional exact QEMU kernel image path from image_inventory"
+    ] = None,
+    initrd_path: Annotated[str | None, "Optional exact QEMU initrd path from image_inventory"] = None,
+    bios_image_path: Annotated[
+        str | None, "Optional exact QEMU BIOS image path from image_inventory"
+    ] = None,
+    version: Annotated[str | None, "Optional template version"] = None,
+    ram: Annotated[int, "Template RAM in MB (1 to 1048576)"] = 1024,
+    cpus: Annotated[int, "Number of virtual CPUs (1 to 255)"] = 1,
+    adapters: Annotated[int, "Number of network adapters (0 to 275)"] = 2,
+    adapter_type: Annotated[str, "GNS3 QEMU adapter type, for example e1000 or virtio"] = "e1000",
+    platform: Annotated[str, "QEMU platform from the GNS3 API platform enum"] = "x86_64",
+    console_type: Annotated[
+        Literal["telnet", "ssh", "vnc", "spice", "spice+agent", "none"],
+        "QEMU console type",
+    ] = "telnet",
+    hda_disk_interface: Annotated[
+        Literal["ide", "sata", "nvme", "scsi", "sd", "mtd", "floppy", "pflash", "virtio", "none"],
+        "Interface for the primary HDA disk",
+    ] = "ide",
+    hdb_disk_interface: Annotated[
+        Literal["ide", "sata", "nvme", "scsi", "sd", "mtd", "floppy", "pflash", "virtio", "none"]
+        | None,
+        "Optional interface for the HDB disk",
+    ] = None,
+    hdc_disk_interface: Annotated[
+        Literal["ide", "sata", "nvme", "scsi", "sd", "mtd", "floppy", "pflash", "virtio", "none"]
+        | None,
+        "Optional interface for the HDC disk",
+    ] = None,
+    hdd_disk_interface: Annotated[
+        Literal["ide", "sata", "nvme", "scsi", "sd", "mtd", "floppy", "pflash", "virtio", "none"]
+        | None,
+        "Optional interface for the HDD disk",
+    ] = None,
+    cdrom_interface: Annotated[Literal["ide", "sata"] | None, "Optional first CD-ROM interface"] = None,
+    cdrom2_interface: Annotated[Literal["ide", "sata"] | None, "Optional second CD-ROM interface"] = None,
+    boot_priority: Annotated[
+        Literal["c", "d", "n", "cn", "cd", "dn", "dc", "nc", "nd"],
+        "QEMU boot priority sequence",
+    ] = "c",
+    kernel_command_line: Annotated[str, "Optional QEMU kernel command line"] = "",
+    uefi: Annotated[bool | None, "Enable UEFI boot, when needed"] = None,
+    tpm: Annotated[bool | None, "Enable a TPM device, when needed"] = None,
+    linked_clone: Annotated[bool, "Whether nodes should use linked clones of the disk"] = True,
+    category: Annotated[
+        Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
+    ] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes for this template"] = "",
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[
+        bool, "False previews; True creates the template after a matching preview"
+    ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a QEMU template from images already in GNS3."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_qemu_template_impl(
+        app.gns3,
+        name=name,
+        hda_disk_image_path=hda_disk_image_path,
+        hdb_disk_image_path=hdb_disk_image_path,
+        hdc_disk_image_path=hdc_disk_image_path,
+        hdd_disk_image_path=hdd_disk_image_path,
+        cdrom_image_path=cdrom_image_path,
+        cdrom2_image_path=cdrom2_image_path,
+        kernel_image_path=kernel_image_path,
+        initrd_path=initrd_path,
+        bios_image_path=bios_image_path,
+        version=version,
+        ram=ram,
+        cpus=cpus,
+        adapters=adapters,
+        adapter_type=adapter_type,
+        platform=platform,
+        console_type=console_type,
+        hda_disk_interface=hda_disk_interface,
+        hdb_disk_interface=hdb_disk_interface,
+        hdc_disk_interface=hdc_disk_interface,
+        hdd_disk_interface=hdd_disk_interface,
+        cdrom_interface=cdrom_interface,
+        cdrom2_interface=cdrom2_interface,
+        boot_priority=boot_priority,
+        kernel_command_line=kernel_command_line,
+        uefi=uefi,
+        tpm=tpm,
+        linked_clone=linked_clone,
+        category=category,
+        usage=usage,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="dynamips_template_create",
+    tags={"template", "dynamips", "image", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def dynamips_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 template name"],
+    image_path: Annotated[str, "Exact IOS image path from image_inventory(image_type='ios')"],
+    platform: Annotated[
+        Literal["c7200", "c3725", "c3745", "c3600", "c2691", "c2600", "c1700"],
+        "Dynamips router platform; platform-specific options are validated",
+    ],
+    version: Annotated[str | None, "Optional template version"] = None,
+    compute_id: Annotated[
+        str | None,
+        "Optional default compute ID; omit to select the compute when creating each node",
+    ] = None,
+    ram: Annotated[int | None, "Optional RAM in MB; GNS3 defaults depend on platform"] = None,
+    nvram: Annotated[int | None, "Optional NVRAM in KB; GNS3 defaults depend on platform"] = None,
+    iomem: Annotated[int | None, "Optional I/O memory percentage (not applicable to c7200)"] = None,
+    chassis: Annotated[str | None, "Optional chassis for c3600, c2600, or c1700"] = None,
+    npe: Annotated[
+        Literal["npe-100", "npe-150", "npe-175", "npe-200", "npe-225", "npe-300", "npe-400", "npe-g2"]
+        | None,
+        "Optional c7200 NPE model",
+    ] = None,
+    midplane: Annotated[Literal["std", "vxr"] | None, "Optional c7200 midplane"] = None,
+    slot_modules: Annotated[
+        dict[str, str] | None,
+        "Optional map of slot0..slot6 to Dynamips module names, e.g. {'slot0':'PA-4T+'}",
+    ] = None,
+    wics: Annotated[
+        dict[str, str] | None,
+        "Optional map of wic0..wic2 to WIC-1ENET, WIC-1T, WIC-2T, or empty",
+    ] = None,
+    console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional console type"] = None,
+    aux_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional AUX console type"] = None,
+    mmap: Annotated[bool | None, "Optional MMAP setting"] = None,
+    sparsemem: Annotated[bool | None, "Optional sparse memory setting"] = None,
+    exec_area: Annotated[int | None, "Optional exec area size in MB"] = None,
+    idlepc: Annotated[str | None, "Optional Dynamips Idle-PC value, e.g. 0x60000000"] = None,
+    idlemax: Annotated[int | None, "Optional Dynamips idlemax setting"] = None,
+    idlesleep: Annotated[int | None, "Optional Dynamips idlesleep setting"] = None,
+    disk0: Annotated[int | None, "Optional disk0 size in MB"] = None,
+    disk1: Annotated[int | None, "Optional disk1 size in MB"] = None,
+    auto_delete_disks: Annotated[bool | None, "Optional automatic deletion of node disks"] = None,
+    mac_addr: Annotated[str | None, "Optional base MAC in Cisco dotted format"] = None,
+    system_id: Annotated[str | None, "Optional Dynamips system ID"] = None,
+    console_auto_start: Annotated[bool | None, "Whether to auto-start the console"] = None,
+    startup_config: Annotated[str | None, "Optional safe basename of the template startup config file"] = None,
+    private_config: Annotated[str | None, "Optional safe basename of the template private config file"] = None,
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    category: Annotated[
+        Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
+    ] = "router",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after a matching preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a Dynamips template from an IOS image in GNS3."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_dynamips_template_impl(
+        app.gns3,
+        name=name,
+        image_path=image_path,
+        platform=platform,
+        version=version,
+        compute_id=compute_id,
+        ram=ram,
+        nvram=nvram,
+        iomem=iomem,
+        chassis=chassis,
+        npe=npe,
+        midplane=midplane,
+        slot_modules=slot_modules,
+        wics=wics,
+        console_type=console_type,
+        aux_type=aux_type,
+        mmap=mmap,
+        sparsemem=sparsemem,
+        exec_area=exec_area,
+        idlepc=idlepc,
+        idlemax=idlemax,
+        idlesleep=idlesleep,
+        disk0=disk0,
+        disk1=disk1,
+        auto_delete_disks=auto_delete_disks,
+        mac_addr=mac_addr,
+        system_id=system_id,
+        console_auto_start=console_auto_start,
+        startup_config=startup_config,
+        private_config=private_config,
+        default_name_format=default_name_format,
+        category=category,
+        usage=usage,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="iou_template_create",
+    tags={"template", "iou", "image", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def iou_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 template name"],
+    image_path: Annotated[str, "Exact IOL image path from image_inventory(image_type='iou')"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    compute_id: Annotated[
+        str | None,
+        "Optional default compute ID; omit to select the compute when creating each node",
+    ] = None,
+    ram: Annotated[int | None, "Optional RAM in MB; GNS3 default is 1024 MB"] = None,
+    nvram: Annotated[int | None, "Optional NVRAM in KB; GNS3 default is 256 KB"] = None,
+    ethernet_adapters: Annotated[int | None, "Optional Ethernet adapter count"] = None,
+    serial_adapters: Annotated[int | None, "Optional serial adapter count"] = None,
+    use_default_iou_values: Annotated[bool | None, "Use GNS3's default IOU values"] = None,
+    startup_config: Annotated[str | None, "Optional safe basename of the startup config file"] = None,
+    private_config: Annotated[str | None, "Optional safe basename of the private config file"] = None,
+    l1_keepalives: Annotated[bool | None, "Enable IOU Layer 1 keepalives"] = None,
+    console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional console type"] = None,
+    console_auto_start: Annotated[bool | None, "Whether to auto-start the console"] = None,
+    category: Annotated[
+        Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
+    ] = "router",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after a matching preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create an IOU template from an indexed IOL image."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_iou_template_impl(
+        app.gns3,
+        name=name,
+        image_path=image_path,
+        version=version,
+        compute_id=compute_id,
+        ram=ram,
+        nvram=nvram,
+        ethernet_adapters=ethernet_adapters,
+        serial_adapters=serial_adapters,
+        use_default_iou_values=use_default_iou_values,
+        startup_config=startup_config,
+        private_config=private_config,
+        l1_keepalives=l1_keepalives,
+        console_type=console_type,
+        console_auto_start=console_auto_start,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="vpcs_template_create",
+    tags={"template", "vpcs", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def vpcs_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 VPCS template name"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    compute_id: Annotated[str | None, "Optional default compute ID; omit to choose when creating a node"] = None,
+    base_script_file: Annotated[
+        str | None,
+        "Optional safe basename for this template's startup script; manage the content with template_base_config",
+    ] = None,
+    console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional VPCS console type"] = None,
+    console_auto_start: Annotated[bool | None, "Automatically start the console when the node starts"] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a typed VPCS template with an optional base startup script."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_vpcs_template_impl(
+        app.gns3,
+        name=name,
+        version=version,
+        compute_id=compute_id,
+        base_script_file=base_script_file,
+        console_type=console_type,
+        console_auto_start=console_auto_start,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="ethernet_hub_template_create",
+    tags={"template", "ethernet", "hub", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def ethernet_hub_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 Ethernet hub template name"],
+    ports_mapping: Annotated[List[Dict[str, Any]], "Ordered port objects with only port_number and name; 1 to 64 contiguous ports"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    compute_id: Annotated[str | None, "Optional default compute ID"] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "switch",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
+) -> str:
+    """Preview or create an Ethernet hub template with a custom port layout."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_ethernet_hub_template_impl(
+        app.gns3,
+        name=name,
+        ports_mapping=ports_mapping,
+        version=version,
+        compute_id=compute_id,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="ethernet_switch_template_create",
+    tags={"template", "ethernet", "switch", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def ethernet_switch_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 Ethernet switch template name"],
+    ports_mapping: Annotated[
+        List[Dict[str, Any]],
+        "Port objects with port_number, name, type (access/dot1q/qinq), vlan, and optional ethertype; 1 to 64 contiguous ports",
+    ],
+    version: Annotated[str | None, "Optional template version"] = None,
+    compute_id: Annotated[str | None, "Optional default compute ID"] = None,
+    console_type: Annotated[Literal["none", "telnet"] | None, "Optional switch console type"] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "switch",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
+) -> str:
+    """Preview or create an Ethernet switch template with VLAN and QinQ port settings."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_ethernet_switch_template_impl(
+        app.gns3,
+        name=name,
+        ports_mapping=ports_mapping,
+        version=version,
+        compute_id=compute_id,
+        console_type=console_type,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="cloud_template_create",
+    tags={"template", "cloud", "compute", "network", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def cloud_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 Cloud template name"],
+    compute_id: Annotated[str, "Explicit compute ID whose host interfaces are checked before creation"],
+    ports_mapping: Annotated[
+        List[Dict[str, Any]],
+        "Ethernet, TAP, or UDP port objects with type-specific fields; indexes must be unique and contiguous",
+    ],
+    version: Annotated[str | None, "Optional template version"] = None,
+    remote_console_host: Annotated[str | None, "Optional remote console host name or IP"] = None,
+    remote_console_port: Annotated[int | None, "Optional remote console TCP port, 1 to 65535"] = None,
+    remote_console_type: Annotated[
+        Literal["telnet", "ssh", "vnc", "spice", "http", "https", "none"] | None,
+        "Optional Cloud remote console type",
+    ] = None,
+    remote_console_http_path: Annotated[str | None, "Optional remote web console path"] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after matching compute/interface preview"] = False,
+    expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
+) -> str:
+    """Preview or create a Cloud template after checking mappings on its target compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_cloud_template_impl(
+        app.gns3,
+        name=name,
+        compute_id=compute_id,
+        ports_mapping=ports_mapping,
+        version=version,
+        remote_console_host=remote_console_host,
+        remote_console_port=remote_console_port,
+        remote_console_type=remote_console_type,
+        remote_console_http_path=remote_console_http_path,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="docker_template_create",
+    tags={"template", "docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def docker_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 Docker template name"],
+    image: Annotated[str, "Exact Docker image reference from docker_image_inventory(compute_id=...)"],
+    compute_id: Annotated[str, "Explicit target compute ID; its Docker inventory is checked before creation"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    category: Annotated[
+        Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
+    ] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    adapters: Annotated[int | None, "Optional Docker network adapter count (0 to 100)"] = None,
+    memory: Annotated[int | None, "Optional Docker memory limit in MB (0 means unlimited)"] = None,
+    cpus: Annotated[float | None, "Optional Docker CPU limit (0 means unlimited)"] = None,
+    mac_address: Annotated[str | None, "Optional base MAC address, colon-separated"] = None,
+    start_command: Annotated[str | None, "Optional Docker CMD override"] = None,
+    environment: Annotated[
+        str | None,
+        "Optional Docker environment lines; values are included in the plan hash and stored, but redacted from output",
+    ] = None,
+    console_type: Annotated[
+        Literal["telnet", "vnc", "http", "https", "none"] | None, "Optional Docker console type"
+    ] = None,
+    console_auto_start: Annotated[bool | None, "Whether to auto-start the Docker console"] = None,
+    console_http_port: Annotated[int | None, "Internal HTTP/HTTPS console port, 1 to 65535"] = None,
+    console_http_path: Annotated[str | None, "Optional path for an HTTP/HTTPS console"] = None,
+    console_resolution: Annotated[str | None, "Optional VNC resolution, for example 1024x768"] = None,
+    aux_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional auxiliary console type"] = None,
+    extra_hosts: Annotated[str | None, "Optional hostname:IP mapping per line; only real IPv4/IPv6 addresses"] = None,
+    extra_volumes: Annotated[
+        List[str] | None,
+        "Optional persistent absolute container paths; no host paths, '..', or NUL are accepted",
+    ] = None,
+    extra_configs: Annotated[
+        List[Dict[str, str]] | None,
+        "Optional injected files with target and content; targets are container paths and content is redacted in output",
+    ] = None,
+    custom_adapters: Annotated[
+        List[Dict[str, Any]] | None,
+        "Optional adapter objects limited to adapter_number, port_name, adapter_type, and mac_address",
+    ] = None,
+    confirm: Annotated[bool, "False previews; True creates after rechecking compute and image"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a Docker template from an image present on its selected compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_docker_template_impl(
+        app.gns3,
+        name=name,
+        image=image,
+        compute_id=compute_id,
+        version=version,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        adapters=adapters,
+        memory=memory,
+        cpus=cpus,
+        mac_address=mac_address,
+        start_command=start_command,
+        environment=environment,
+        console_type=console_type,
+        console_auto_start=console_auto_start,
+        console_http_port=console_http_port,
+        console_http_path=console_http_path,
+        console_resolution=console_resolution,
+        aux_type=aux_type,
+        extra_hosts=extra_hosts,
+        extra_volumes=extra_volumes,
+        extra_configs=extra_configs,
+        custom_adapters=custom_adapters,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="virtualbox_template_create",
+    tags={"template", "virtualbox", "compute", "vm", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def virtualbox_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 VirtualBox template name"],
+    vmname: Annotated[str, "Exact VM name returned by compute_vm_inventory(vm_type='virtualbox')"],
+    compute_id: Annotated[str, "Explicit compute ID where that VM is inventoried"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    ram: Annotated[int | None, "Optional template RAM in MB; omitted values use the GNS3 schema default"] = None,
+    linked_clone: Annotated[bool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"] = None,
+    adapters: Annotated[int | None, "VirtualBox network adapters, 0 to 36"] = None,
+    use_any_adapter: Annotated[bool | None, "Allow GNS3 to use any VirtualBox adapter"] = None,
+    adapter_type: Annotated[
+        Literal[
+            "PCnet-PCI II (Am79C970A)",
+            "PCNet-FAST III (Am79C973)",
+            "Intel PRO/1000 MT Desktop (82540EM)",
+            "Intel PRO/1000 T Server (82543GC)",
+            "Intel PRO/1000 MT Server (82545EM)",
+            "Paravirtualized Network (virtio-net)",
+        ] | None,
+        "Optional VirtualBox adapter type from GNS3 3.1 schema",
+    ] = None,
+    first_port_name: Annotated[str | None, "Optional first port label"] = None,
+    port_name_format: Annotated[str | None, "Optional network port naming format"] = None,
+    port_segment_size: Annotated[int | None, "Optional adapter port segment size, 0 to 65535"] = None,
+    headless: Annotated[bool | None, "Run the VirtualBox VM headless"] = None,
+    on_close: Annotated[
+        Literal["power_off", "shutdown_signal", "save_vm_state"] | None,
+        "Action when the VM is closed",
+    ] = None,
+    console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VirtualBox console type"] = None,
+    console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
+    custom_adapters: Annotated[
+        List[Dict[str, Any]] | None,
+        "Optional adapters with adapter_number and optional port_name, adapter_type, mac_address",
+    ] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after rechecking compute and VM inventory"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a VirtualBox template from a VM verified on its compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_virtualbox_template_impl(
+        app.gns3,
+        name=name,
+        vmname=vmname,
+        compute_id=compute_id,
+        version=version,
+        ram=ram,
+        linked_clone=linked_clone,
+        adapters=adapters,
+        use_any_adapter=use_any_adapter,
+        adapter_type=adapter_type,
+        first_port_name=first_port_name,
+        port_name_format=port_name_format,
+        port_segment_size=port_segment_size,
+        headless=headless,
+        on_close=on_close,
+        console_type=console_type,
+        console_auto_start=console_auto_start,
+        custom_adapters=custom_adapters,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="vmware_template_create",
+    tags={"template", "vmware", "compute", "vm", "modifies-state", "requires-confirmation"},
+    annotations={"modifies_state": True},
+)
+async def vmware_template_create(
+    ctx: Context,
+    name: Annotated[str, "New GNS3 VMware template name"],
+    vmx_path: Annotated[str, "Exact compute-side VMX path returned by compute_vm_inventory(vm_type='vmware')"],
+    compute_id: Annotated[str, "Explicit compute ID where that VMX path is inventoried"],
+    version: Annotated[str | None, "Optional template version"] = None,
+    linked_clone: Annotated[bool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"] = None,
+    adapters: Annotated[int | None, "VMware network adapters, 0 to 10"] = None,
+    adapter_type: Annotated[
+        Literal["default", "e1000", "e1000e", "flexible", "vlance", "vmxnet", "vmxnet2", "vmxnet3"] | None,
+        "Optional VMware adapter type from GNS3 3.1 schema",
+    ] = None,
+    use_any_adapter: Annotated[bool | None, "Allow GNS3 to use any VMware adapter"] = None,
+    first_port_name: Annotated[str | None, "Optional first port label"] = None,
+    port_name_format: Annotated[str | None, "Optional network port naming format"] = None,
+    port_segment_size: Annotated[int | None, "Optional adapter port segment size, 0 to 65535"] = None,
+    headless: Annotated[bool | None, "Run the VMware VM headless"] = None,
+    on_close: Annotated[
+        Literal["power_off", "shutdown_signal", "save_vm_state"] | None,
+        "Action when the VM is closed",
+    ] = None,
+    console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VMware console type"] = None,
+    console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
+    custom_adapters: Annotated[
+        List[Dict[str, Any]] | None,
+        "Optional adapters with adapter_number and optional port_name, adapter_type, mac_address",
+    ] = None,
+    category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
+    usage: Annotated[str, "Optional setup or usage notes"] = "",
+    default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
+    tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
+    confirm: Annotated[bool, "False previews; True creates after rechecking compute and VM inventory"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or create a VMware template from a VMX file verified on its compute."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await create_vmware_template_impl(
+        app.gns3,
+        name=name,
+        vmx_path=vmx_path,
+        compute_id=compute_id,
+        version=version,
+        linked_clone=linked_clone,
+        adapters=adapters,
+        adapter_type=adapter_type,
+        use_any_adapter=use_any_adapter,
+        first_port_name=first_port_name,
+        port_name_format=port_name_format,
+        port_segment_size=port_segment_size,
+        headless=headless,
+        on_close=on_close,
+        console_type=console_type,
+        console_auto_start=console_auto_start,
+        custom_adapters=custom_adapters,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="template_manage",
+    tags={"template", "metadata", "duplicate", "delete", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def template_manage(
+    ctx: Context,
+    action: Annotated[
+        Literal["update", "duplicate", "delete"],
+        "Update metadata, duplicate, or delete a non-built-in GNS3 template",
+    ],
+    template_id: Annotated[str, "UUID of a template from the GNS3 template inventory"],
+    name: Annotated[str | None, "Optional new template name (action='update')"] = None,
+    version: Annotated[str | None, "Optional new template version (action='update')"] = None,
+    category: Annotated[
+        Literal["router", "switch", "guest", "firewall"] | None,
+        "Optional template category (action='update')",
+    ] = None,
+    usage: Annotated[str | None, "Optional usage notes; pass an empty string to clear"] = None,
+    netmiko_device_type: Annotated[
+        str | None,
+        "Optional lowercase Netmiko device type (action='update')",
+    ] = None,
+    tags: Annotated[
+        List[str] | None, "Optional replacement list of template tags (action='update')"
+    ] = None,
+    confirm: Annotated[bool, "False previews; True applies the matching plan"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """Preview or manage a template; image files are preserved on deletion."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await manage_template_impl(
+        app.gns3,
+        action=action,
+        template_id=template_id,
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        netmiko_device_type=netmiko_device_type,
+        tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="template_base_config",
+    tags={"template", "base-config", "configuration", "modifies-state"},
+    annotations={"modifies_state": True},
+)
+async def template_base_config(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get", "update"],
+        "List or read base configs, or preview and update/create one safe basename",
+    ],
+    template_id: Annotated[str, "UUID of a GNS3 template"],
+    filename: Annotated[
+        str | None,
+        "Listed filename for get/update, or a new safe basename when creating a config",
+    ] = None,
+    content: Annotated[
+        str | None,
+        "New UTF-8 text for update (up to 256 KiB); may contain credentials",
+    ] = None,
+    confirm: Annotated[bool, "False previews writes; True applies the same plan"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
+    ] = None,
+) -> str:
+    """List, read, or preview/update a template's base configuration files."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await template_base_config_impl(
+        app.gns3,
+        action=action,
+        template_id=template_id,
+        filename=filename,
+        content=content,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
 
 
 @mcp.tool(
@@ -2086,7 +3489,7 @@ TOOL_REGISTRY = {
         "categories": ["project", "management"],
         "capabilities": ["CRUD", "idempotent"],
         "resources": ["projects://"],
-        "description": "Manage GNS3 projects (list, open, create, close, delete)",
+        "description": "Manage GNS3 projects by exact project ID or unique name; multiple open projects require explicit selection",
         "actions": ["list", "open", "create", "close", "delete"],
     },
     "node": {
@@ -2116,6 +3519,132 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "Manage Docker node files (read, write, configure network)",
         "actions": ["read", "write", "configure_network"],
+    },
+    "docker_image_inventory": {
+        "categories": ["docker", "image", "compute"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "List Docker images installed on one explicit GNS3 compute",
+        "actions": ["list"],
+    },
+    "qemu_image_create": {
+        "categories": ["qemu", "image", "disk"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a blank QEMU image in the controller catalog",
+        "actions": ["preview", "create"],
+    },
+    "qemu_node_disk_create": {
+        "categories": ["qemu", "disk", "node"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a blank disk in a stopped QEMU node's working directory",
+        "actions": ["preview", "create"],
+    },
+    "qemu_node_disk_resize": {
+        "categories": ["qemu", "disk", "node"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "admin"],
+        "resources": [],
+        "description": "Superadmin-only preview and extension of a node-local QEMU disk after controller-wide reference checks",
+        "actions": ["preview", "resize"],
+    },
+    "qemu_node_disk_delete": {
+        "categories": ["qemu", "disk", "node"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive", "admin"],
+        "resources": [],
+        "description": "Superadmin-only preview and deletion of an unreferenced QEMU node-local disk after controller-wide reference checks",
+        "actions": ["preview", "delete"],
+    },
+    "compute_vm_inventory": {
+        "categories": ["compute", "virtualbox", "vmware", "inventory"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "List VirtualBox or VMware VMs on one explicit GNS3 compute",
+        "actions": ["list"],
+    },
+    "compute_network_interface_inventory": {
+        "categories": ["compute", "network", "inventory"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "List safe host-interface properties from one explicit GNS3 compute",
+        "actions": ["list"],
+    },
+    "vpcs_template_create": {
+        "categories": ["template", "vpcs", "network"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a custom VPCS template with typed startup script and console settings",
+        "actions": ["preview", "create"],
+    },
+    "ethernet_hub_template_create": {
+        "categories": ["template", "ethernet", "hub", "network"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create an Ethernet hub template with a typed custom port layout",
+        "actions": ["preview", "create"],
+    },
+    "ethernet_switch_template_create": {
+        "categories": ["template", "ethernet", "switch", "network"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create an Ethernet switch template with typed VLAN and QinQ port mappings",
+        "actions": ["preview", "create"],
+    },
+    "cloud_template_create": {
+        "categories": ["template", "cloud", "compute", "network"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a Cloud template after preflighting mappings on an explicit compute",
+        "actions": ["preview", "create"],
+    },
+    "virtualbox_template_create": {
+        "categories": ["template", "virtualbox", "compute", "vm"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a VirtualBox template from an exact inventoried VM on an explicit compute",
+        "actions": ["preview", "create"],
+    },
+    "vmware_template_create": {
+        "categories": ["template", "vmware", "compute", "vm"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a VMware template from an exact inventoried VMX path on an explicit compute",
+        "actions": ["preview", "create"],
+    },
+    "docker_image_pull": {
+        "categories": ["docker", "image", "compute"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and submit an image pull on an explicit GNS3 compute",
+        "actions": ["preview", "pull"],
+    },
+    "docker_image_pull_status": {
+        "categories": ["docker", "image", "compute", "monitoring"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "Read progress events and verify a correlated Docker image pull",
+        "actions": ["status"],
+    },
+    "docker_image_load": {
+        "categories": ["docker", "image", "compute", "file-transfer"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming"],
+        "resources": [],
+        "description": "Preview and stream a docker save archive to an explicit GNS3 compute",
+        "actions": ["preview", "load"],
+    },
+    "docker_image_delete": {
+        "categories": ["docker", "image", "compute"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and remove an exact Docker image reference from an explicit compute",
+        "actions": ["preview", "delete"],
+    },
+    "docker_template_create": {
+        "categories": ["template", "docker", "image", "compute"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a Docker template after verifying an exact image reference on its compute",
+        "actions": ["preview", "create"],
     },
     "project_docs": {
         "categories": ["docs", "project"],
