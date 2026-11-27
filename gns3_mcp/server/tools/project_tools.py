@@ -585,6 +585,348 @@ async def delete_project_impl(
     return json.dumps(result, indent=2), project_id
 
 
+def _project_delete_plan_fingerprint(plan: dict) -> str:
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class _ProjectDeleteTargetError(ValueError):
+    """The caller did not identify one project unambiguously."""
+
+
+class _ProjectDeleteNotFoundError(LookupError):
+    """The requested project is not visible in the current project inventory."""
+
+
+def _project_delete_preview(
+    plan: dict,
+    plan_sha256: str,
+    *,
+    status: str = "preview",
+    message: str | None = None,
+) -> str:
+    project = plan["project"]
+    nodes = plan["nodes"]
+    response = {
+        "status": status,
+        "dry_run": True,
+        "target": {
+            "server": plan["server"],
+            "project_id": project["project_id"],
+            "project_name": project.get("name"),
+            "path": project.get("path"),
+            "project_status": project.get("status"),
+            "locked": project.get("locked"),
+            "selected_project_before": plan["selected_project_before"],
+            "selection_will_be_cleared": plan["selection_will_be_cleared"],
+        },
+        "impact": {
+            "node_count": nodes["count"],
+            "node_inventory": nodes["status"],
+            "contents": "All project nodes, disks, and files are removed with the project.",
+        },
+        "effects": [
+            "Delete this exact GNS3 project and its stored contents",
+            "Clear this MCP process's project selection and related sessions if this is the selected project",
+        ],
+        "caveats": [
+            "Project deletion is irreversible; GNS3 does not provide rollback for nodes, disks, or files removed with it.",
+            "Node count is unknown for a closed project because its node inventory is not observable through the current flow.",
+            "GNS3 exposes no conditional DELETE tied to this fingerprint; another client can change the project after the final read.",
+            "A DELETE error can follow partial filesystem removal; inspect the project and server logs before retrying.",
+        ],
+        "plan_sha256": plan_sha256,
+        "message": message or "No project was deleted.",
+        "next_action": (
+            "Review the target and impact, then repeat with confirm=True and "
+            "expected_plan_sha256 set to this plan_sha256."
+        ),
+    }
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+async def _build_project_delete_plan(
+    gns3: "IGns3Client",
+    name: str | None,
+    project_id: str | None,
+    current_project_id: str | None,
+) -> tuple[dict, list[str]]:
+    if name and project_id:
+        raise _ProjectDeleteTargetError("Provide either project_id or name, not both")
+    if not name and not project_id:
+        raise _ProjectDeleteTargetError("A project_id or exact project name is required")
+
+    projects = await gns3.get_projects()
+    if not isinstance(projects, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("project_id"), str)
+        or not isinstance(item.get("name"), str)
+        for item in projects
+    ):
+        raise ValueError("GNS3 project inventory is incomplete")
+    if project_id:
+        try:
+            target_id = str(UUID(project_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _ProjectDeleteTargetError("project_id must be a valid UUID") from exc
+        matches = [
+            item for item in projects if str(UUID(item["project_id"])) == target_id
+        ]
+    else:
+        matches = [item for item in projects if item.get("name") == name]
+    if not matches:
+        raise _ProjectDeleteNotFoundError(
+            "The selected project is no longer visible to this GNS3 user"
+        )
+    if len(matches) != 1:
+        raise _ProjectDeleteTargetError(
+            "The selected project name/ID is ambiguous; pass an exact project_id"
+        )
+
+    project = matches[0]
+    target_id = project.get("project_id")
+    if not isinstance(target_id, str) or not target_id:
+        raise ValueError("GNS3 project record has no valid project_id")
+    if not isinstance(project.get("name"), str):
+        raise ValueError("GNS3 project record has no valid name")
+    project_state = {
+        key: project.get(key)
+        for key in ("project_id", "name", "path", "status", "locked")
+        if key in project
+    }
+    status = str(project.get("status", "")).casefold()
+    blockers: list[str] = []
+    if status in {"opened", "open"}:
+        try:
+            raw_nodes = await gns3.get_nodes(target_id)
+            if not isinstance(raw_nodes, list) or any(
+                not isinstance(node, dict)
+                or not isinstance(node.get("node_id"), str)
+                or not isinstance(node.get("name"), str)
+                for node in raw_nodes
+            ):
+                raise ValueError("GNS3 node inventory is incomplete")
+            nodes = sorted(
+                (
+                    {
+                        "node_id": node["node_id"],
+                        "name": node["name"],
+                        "template_id": node.get("template_id"),
+                        "compute_id": node.get("compute_id"),
+                        "status": node.get("status"),
+                    }
+                    for node in raw_nodes
+                ),
+                key=lambda item: (item["node_id"], item["name"]),
+            )
+            node_state = {
+                "status": "observed",
+                "count": len(raw_nodes),
+                "fingerprint": _project_delete_plan_fingerprint({"nodes": nodes}),
+            }
+        except Exception as exc:
+            blockers.append(
+                f"Open project node inventory is incomplete ({type(exc).__name__}); deletion is blocked."
+            )
+            node_state = {"status": "unavailable", "count": None, "fingerprint": None}
+    elif status == "closed":
+        node_state = {"status": "unknown_closed_project", "count": None, "fingerprint": None}
+    else:
+        blockers.append("Project status is unknown; deletion is blocked until it can be verified.")
+        node_state = {"status": "unknown_project_status", "count": None, "fingerprint": None}
+
+    server = getattr(gns3, "base_url", None)
+    if not isinstance(server, str):
+        server = None
+    plan = {
+        "operation": "project.delete",
+        "server": server,
+        "project": project_state,
+        "selected_project_before": current_project_id,
+        "selection_will_be_cleared": current_project_id == target_id,
+        "nodes": node_state,
+    }
+    return plan, blockers
+
+
+async def delete_project_plan_impl(
+    gns3: "IGns3Client",
+    name: str | None = None,
+    confirm: bool = False,
+    project_id: str | None = None,
+    current_project_id: str | None = None,
+    expected_plan_sha256: str | None = None,
+) -> tuple[str, str | None]:
+    """Preview, confirm, delete, and reconcile one exact project target."""
+    try:
+        plan, blockers = await _build_project_delete_plan(
+            gns3, name, project_id, current_project_id
+        )
+    except Exception as exc:
+        if isinstance(exc, _ProjectDeleteNotFoundError):
+            return project_not_found_error(name or project_id or "unknown"), None
+        invalid_target = isinstance(exc, _ProjectDeleteTargetError)
+        return (
+            create_error_response(
+                error="Failed to prepare project deletion plan",
+                error_code=(
+                    ErrorCode.INVALID_PARAMETER.value
+                    if invalid_target
+                    else ErrorCode.OPERATION_FAILED.value
+                ),
+                details=(
+                    str(exc)
+                    if invalid_target
+                    else f"Required project/node state could not be read ({type(exc).__name__})."
+                ),
+                suggested_action=(
+                    "Select one exact project_id and retry."
+                    if invalid_target
+                    else "Refresh project inventory, select one exact project_id, and request a new preview."
+                ),
+            ),
+            None,
+        )
+
+    plan_sha256 = _project_delete_plan_fingerprint(plan)
+    if blockers:
+        return (
+            _project_delete_preview(
+                plan,
+                plan_sha256,
+                status="blocked",
+                message="No project was deleted. " + " ".join(blockers),
+            ),
+            None,
+        )
+    if not confirm:
+        return _project_delete_preview(plan, plan_sha256), None
+    if expected_plan_sha256 is None:
+        return (
+            _project_delete_preview(
+                plan,
+                plan_sha256,
+                status="confirmation_required",
+                message="Project deletion requires the exact fingerprint from the latest preview.",
+            ),
+            None,
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return (
+            create_error_response(
+                error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                context={"project_id": plan["project"]["project_id"]},
+            ),
+            None,
+        )
+    if expected_plan_sha256.casefold() != plan_sha256:
+        return (
+            _project_delete_preview(
+                plan,
+                plan_sha256,
+                status="plan_changed",
+                message="Project metadata, node inventory, or selection changed; nothing was deleted.",
+            ),
+            None,
+        )
+
+    project = plan["project"]
+    target_id = project["project_id"]
+    delete_error: Exception | None = None
+    try:
+        await gns3.delete_project(target_id)
+    except Exception as exc:
+        delete_error = exc
+
+    try:
+        projects_after = await gns3.get_projects()
+        if not isinstance(projects_after, list) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("project_id"), str)
+            or not isinstance(item.get("name"), str)
+            for item in projects_after
+        ):
+            raise ValueError("GNS3 project inventory is incomplete")
+        still_visible = any(
+            str(UUID(item["project_id"])) == target_id
+            for item in projects_after
+        )
+    except Exception as exc:
+        result = {
+            "status": "unknown",
+            "project_id": target_id,
+            "project_name": project.get("name"),
+            "delete_request_error": type(delete_error).__name__ if delete_error else None,
+            "verification_error": type(exc).__name__,
+            "message": (
+                "The delete request may have changed project data, but the follow-up project inventory "
+                "could not verify the outcome. Do not retry blindly; inspect GNS3 first."
+            ),
+            "selection_invalidated": True,
+        }
+        return json.dumps(result, indent=2, ensure_ascii=False), target_id
+
+    if not still_visible:
+        result = {
+            "status": "success" if delete_error is None else "success_with_warning",
+            "project_id": target_id,
+            "project_name": project.get("name"),
+            "verification": "project_absent_from_visible_inventory",
+            "message": (
+                "Project deletion was accepted and the project is absent from the follow-up inventory."
+                if delete_error is None
+                else "The DELETE response failed, but the project is absent from the follow-up inventory."
+            ),
+        }
+        return json.dumps(result, indent=2, ensure_ascii=False), target_id
+
+    if delete_error is not None:
+        try:
+            error_result = json.loads(
+                _delete_error(
+                    str(project.get("name") or target_id),
+                    delete_error,
+                    ErrorCode.OPERATION_FAILED.value,
+                    target_id,
+                    project.get("path"),
+                )
+            )
+        except Exception:
+            error_result = {"error": "Project delete request failed"}
+        error_result.update(
+            {
+                "status": "failed_or_partial",
+                "project_still_visible": True,
+                "message": (
+                    "The project remains visible; GNS3 may have removed some files before failing. "
+                    "Inspect the project and server logs before requesting another delete."
+                ),
+            }
+        )
+        return json.dumps(error_result, indent=2, ensure_ascii=False), None
+
+    return (
+        json.dumps(
+            {
+                "status": "unverified",
+                "project_id": target_id,
+                "project_name": project.get("name"),
+                "project_still_visible": True,
+                "message": (
+                    "GNS3 accepted DELETE but the project remains in the visible inventory. "
+                    "Inspect the controller before retrying."
+                ),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        None,
+    )
+
+
 # GM-104: deleting a project fails with "[Errno 13] Permission denied" on GNS3 3.0.x / 2.2.x when
 # - a deleted node's folder was left at mode 0200 (its deletion raced a checksum write;
 #   gns3-server PR #2876), or

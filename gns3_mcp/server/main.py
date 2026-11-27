@@ -113,7 +113,7 @@ from tools.node_tools import (
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
-    delete_project_impl,
+    delete_project_plan_impl,
     open_project_impl,
 )
 from tools.resource_tools import (
@@ -994,7 +994,7 @@ async def _select_current_project(
 
 @mcp.tool(
     name="project",
-    tags={"project", "management", "plan", "mutates-state", "requires-confirmation"},
+    tags={"project", "management", "plan", "mutates-state"},
 )
 async def project(
     ctx: Context,
@@ -1014,11 +1014,11 @@ async def project(
     ] = "table",
     confirm: Annotated[
         bool,
-        "Required for 'create' and 'delete'. For create, also pass expected_plan_sha256 from the latest preview; for delete, True deletes the exact project.",
+        "Required for 'create' and 'delete'. Each action also needs expected_plan_sha256 from its latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "SHA-256 from the latest 'create' preview; required with confirm=True for project creation",
+        "Fingerprint from the latest 'create' or 'delete' preview; required with confirm=True",
     ] = None,
 ) -> str:
     """Manage GNS3 projects
@@ -1031,8 +1031,8 @@ async def project(
         - create: Preview creation/opening, then create and auto-open only after plan confirmation
         - close: Close the selected project or an exact project UUID
         - delete: Delete a project by exact UUID or unique exact name with all its nodes, disks and files
-          (WARNING: cannot be undone). Without confirm=True it is a dry run that deletes
-          nothing and returns the project's id, status and path
+          (WARNING: cannot be undone). Preview first, then confirm with the exact expected_plan_sha256;
+          the plan is reread before DELETE and the project list is reconciled afterwards.
 
     Args:
         action: Project action to perform
@@ -1041,7 +1041,7 @@ async def project(
         path: Optional project directory path (create only)
         format: Output format for 'list' action
         confirm: Required (True) for 'create' and 'delete' to apply their mutations
-        expected_plan_sha256: Required for confirmed project creation; copy from its preview
+        expected_plan_sha256: Required for confirmed create/delete; copy from that action's preview
 
     Returns:
         JSON project list, preview, or operation result. A partial create/open result preserves
@@ -1065,9 +1065,9 @@ async def project(
         >>> project(action="close")
         >>> project(action="close", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef")
 
-        # Delete a project (dry run first, then confirm)
+        # Delete a project (preview first, then confirm with its exact fingerprint)
         >>> project(action="delete", name="Test Lab")
-        >>> project(action="delete", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", confirm=True)
+        >>> project(action="delete", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: AppContext = ctx.request_context.lifespan_context
 
@@ -1111,7 +1111,14 @@ async def project(
         return result
 
     elif action == "delete":
-        result, deleted_id = await delete_project_impl(app.gns3, name, confirm, project_id=project_id)
+        result, deleted_id = await delete_project_plan_impl(
+            app.gns3,
+            name,
+            confirm,
+            project_id=project_id,
+            current_project_id=app.current_project_id,
+            expected_plan_sha256=expected_plan_sha256,
+        )
         if deleted_id:
             await _select_current_project(
                 app,
@@ -3584,9 +3591,9 @@ TOOL_REGISTRY = {
     },
     "project": {
         "categories": ["project", "management"],
-        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["CRUD", "plan", "mutating"],
         "resources": ["projects://"],
-        "description": "Manage GNS3 projects by exact ID or unique name; creation uses preview and plan confirmation, and deletion requires explicit confirmation",
+        "description": "Manage projects by exact ID or unique name; create/delete use plan confirmation, while open/close update process context",
         "actions": ["list", "open", "create", "close", "delete"],
     },
     "node": {

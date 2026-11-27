@@ -14,12 +14,13 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 - **Trust what results say.** `unapplied_properties` (create) or `Warning: not applied by GNS3` (set) means GNS3 ignored those keys for that node type. Error `details` carry GNS3's reason (missing image, connected switch, node must be stopped).
 - **Record what you build** with `project_docs(action="update", content=...)`.
 - **Create a project deliberately.** `project(action="create", name=..., path=...)` is a read-only preview and returns the server, requested name/path, current project selection, effects, and `plan_sha256`. Review it, then repeat with `confirm=True` and `expected_plan_sha256` copied exactly from that preview. MCP rereads visible project names and the selected project before applying; if the plan changed, review the new preview and confirm it again. The name check is limited to projects visible to this GNS3 user and cannot reserve the name against another client. Creation and opening are separate GNS3 requests: if creation succeeds but opening fails, the result preserves the created `project_id` and says not to repeat create.
+- **Delete a project deliberately.** `project(action="delete", project_id=...)` previews the exact project, path/status, current MCP selection, and node count when the project is open. Confirm only by repeating with `confirm=True` and the exact `expected_plan_sha256`; MCP rereads project metadata and node inventory and returns a new preview if they changed. A closed project's node count is unknown. Deletion irreversibly removes nodes, disks, and files. After DELETE the tool checks the visible project inventory; if the response or verification is uncertain, inspect GNS3 and its server log before retrying because filesystem cleanup can be partial.
 
 ## Tools
 
 | Tool | Actions / operations |
 |---|---|
-| `project` | `list`, `open`, `create` (preview, then confirm with `plan_sha256`; auto-opens), `close`, `delete` (dry run unless `confirm=True`); use `project_id` for close or duplicate names |
+| `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview and exact fingerprint confirmation); use `project_id` for close or duplicate names |
 | `node` | `list`, `create` (from template), `delete`, `set` (properties; `state_action` start/stop/suspend/reload/restart) |
 | `link` | `list`, `batch` of `connect` / `disconnect` (prevalidated against the initial snapshot, then applied sequentially; a later failure can leave earlier changes in place) |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
