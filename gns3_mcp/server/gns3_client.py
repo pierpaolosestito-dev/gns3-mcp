@@ -985,22 +985,27 @@ class GNS3Client(IGns3Client):
         Returns:
             README content as string, empty string if doesn't exist
         """
+        _, content = await self.get_project_readme_state(project_id)
+        return content
+
+    async def get_project_readme_state(self, project_id: str) -> tuple[bool, str]:
+        """Get README state without conflating a missing file and an empty file."""
         try:
             response = await self.client.get(
                 f"{self.base_url}/v3/projects/{project_id}/files/README.txt",
                 headers=self._headers(),
             )
             if response.status_code == 404:
-                return ""  # README doesn't exist yet
+                return False, ""
             response.raise_for_status()
-            return response.text
+            return True, response.text
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
-                return ""
-            logger.error(f"Failed to get README: {e}")
+                return False, ""
+            logger.error("Failed to get README (HTTP %s)", e.response.status_code)
             raise
         except Exception as e:
-            logger.error(f"Error reading README: {e}")
+            logger.error("Error reading README (%s)", type(e).__name__)
             raise
 
     async def update_project_readme(self, project_id: str, content: str) -> bool:
@@ -1023,7 +1028,7 @@ class GNS3Client(IGns3Client):
             )
             return response.status_code == 204
         except Exception as e:
-            logger.error(f"Failed to update README: {e}")
+            logger.error("Failed to update README (%s)", type(e).__name__)
             return False
 
     async def close(self):

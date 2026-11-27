@@ -431,6 +431,16 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_project_readme_state(self, project_id: str) -> tuple[bool, str]:
+        """GET the project README and distinguish a missing file from empty content.
+
+        Returns:
+            A tuple of (exists, content). A missing README is (False, ""); an
+            existing empty README is (True, "").
+        """
+        pass
+
+    @abstractmethod
     async def update_project_readme(self, project_id: str, content: str) -> bool:
         """POST /v3/projects/{project_id}/files/README.txt - update project README/notes
 

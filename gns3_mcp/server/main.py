@@ -79,6 +79,7 @@ from tools.network_template_tools import (
     create_vpcs_template_impl,
 )
 from tools.drawing_plan_tools import drawing_plan_impl
+from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.http_client_tools import (
     http_client_impl,
 )
@@ -3067,7 +3068,7 @@ async def node_file(
 
 @mcp.tool(
     name="project_docs",
-    tags={"documentation", "project", "modifies-state"},
+    tags={"documentation", "project", "plan", "mutating", "requires-confirmation"},
 )
 async def project_docs(
     ctx: Context,
@@ -3076,14 +3077,20 @@ async def project_docs(
     ],
     content: Annotated[str | None, "Markdown content (required for 'update')"] = None,
     project_id: Annotated[str | None, "Project ID (uses current project if not specified)"] = None,
+    confirm: Annotated[bool, "Set true only after reviewing the update preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact plan_sha256 from the latest update preview"
+    ] = None,
 ) -> str:
-    """Manage project documentation (CRUD operations)
+    """Read or safely update project README documentation.
 
-    v0.47.0: CRUD-style consolidation of get_project_readme and update_project_readme.
+    Update returns a redacted plan first and requires its exact hash for confirmation.
+    README text can contain credentials, so update previews/results include only hashes
+    and sizes. The get action returns the requested README text.
 
     Actions:
         - get: Read project README/notes (markdown format)
-        - update: Write project README/notes
+        - update: Preview, confirm and verify a README overwrite
 
     Project documentation typically includes:
         - IP addressing schemes and VLANs
@@ -3093,9 +3100,7 @@ async def project_docs(
         - Troubleshooting notes and runbooks
 
     Returns:
-        JSON with project_id and markdown content, or for 'update' a confirmation with
-        content_length (sent), previous_length and stored_length (read back after the
-        write; a 'warning' is added if the stored text differs from what was sent)
+        JSON with README content for 'get', or a content-redacted plan/result for 'update'
 
     Examples:
         # Get README
@@ -3109,6 +3114,8 @@ async def project_docs(
         ... - B-Rec1: 10.2.0.1/24
         ... - B-Rec2: 10.2.0.2/24
         ... \"\"\")
+        >>> project_docs(action="update", content="...", confirm=True,
+        ...              expected_plan_sha256="<hash from preview>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -3143,40 +3150,13 @@ async def project_docs(
             )
 
     elif action == "update":
-        # Update project README
-        if not content:
-            raise ValueError("content is required for 'update' action")
-
-        try:
-            previous = await app.gns3.get_project_readme(project_id)
-            success = await app.gns3.update_project_readme(project_id, content)
-            if success:
-                # Read back so the confirmation proves what GNS3 stored (GM-96): a caller
-                # that thought it sent more text can see previous vs stored length
-                stored = await app.gns3.get_project_readme(project_id)
-                result = {
-                    "success": True,
-                    "project_id": project_id,
-                    "message": "README updated successfully",
-                    "content_length": len(content),
-                    "previous_length": len(previous),
-                    "stored_length": len(stored),
-                }
-                if stored != content:
-                    result["warning"] = (
-                        "README read back differs from the content sent - "
-                        "check it with project_docs(action='get')"
-                    )
-                return json.dumps(result, indent=2)
-            else:
-                return json.dumps(
-                    {"error": "Failed to update README", "project_id": project_id}, indent=2
-                )
-        except Exception as e:
-            return json.dumps(
-                {"error": "Failed to update README", "project_id": project_id, "details": str(e)},
-                indent=2,
-            )
+        return await project_docs_plan_impl(
+            app.gns3,
+            project_id,
+            content,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
 
 
 # export_topology_diagram tool now registered from export_tools module
@@ -3806,9 +3786,9 @@ TOOL_REGISTRY = {
     },
     "project_docs": {
         "categories": ["docs", "project"],
-        "capabilities": ["CRUD"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
         "resources": ["projects://{id}/readme"],
-        "description": "Manage project documentation/README (get, update)",
+        "description": "Read a project README or preview, confirm and verify a redacted README update",
         "actions": ["get", "update"],
     },
     "console": {
