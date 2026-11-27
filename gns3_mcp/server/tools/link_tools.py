@@ -120,11 +120,12 @@ async def get_links_impl(gns3: "IGns3Client", project_id: str) -> str:
 async def set_connection_impl(
     gns3: "IGns3Client", current_project_id: str, connections: List[Dict[str, Any]]
 ) -> str:
-    """Manage network connections (links) in batch with two-phase validation
+    """Manage network connections (links) in batch with prevalidation.
 
-    Two-phase execution prevents partial topology changes:
-    1. VALIDATE ALL operations (check nodes exist, ports free, adapters valid)
-    2. EXECUTE ALL operations (only if all valid - atomic)
+    The batch validates every operation against one initial topology snapshot, then
+    applies operations sequentially. GNS3 does not provide a transaction or rollback;
+    failure after one or more successful calls leaves those changes in place, and
+    operations after the first execution failure are not attempted.
 
     Workflow:
         1. Call link(action="list") to see current topology

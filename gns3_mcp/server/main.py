@@ -994,8 +994,7 @@ async def _select_current_project(
 
 @mcp.tool(
     name="project",
-    tags={"project", "management", "idempotent"},
-    annotations={"idempotent": True},
+    tags={"project", "management", "plan", "mutates-state", "requires-confirmation"},
 )
 async def project(
     ctx: Context,
@@ -1015,8 +1014,12 @@ async def project(
     ] = "table",
     confirm: Annotated[
         bool,
-        "'delete': True deletes the project; False (default) only describes what would be deleted",
+        "Required for 'create' and 'delete'. For create, also pass expected_plan_sha256 from the latest preview; for delete, True deletes the exact project.",
     ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "SHA-256 from the latest 'create' preview; required with confirm=True for project creation",
+    ] = None,
 ) -> str:
     """Manage GNS3 projects
 
@@ -1025,7 +1028,7 @@ async def project(
     Actions:
         - list: List all projects
         - open: Open a project by exact UUID or unique exact name
-        - create: Create a new project and auto-open it
+        - create: Preview creation/opening, then create and auto-open only after plan confirmation
         - close: Close the selected project or an exact project UUID
         - delete: Delete a project by exact UUID or unique exact name with all its nodes, disks and files
           (WARNING: cannot be undone). Without confirm=True it is a dry run that deletes
@@ -1037,10 +1040,12 @@ async def project(
         project_id: Exact project UUID for unambiguous open/close/delete targeting
         path: Optional project directory path (create only)
         format: Output format for 'list' action
-        confirm: Required (True) for 'delete' to actually delete
+        confirm: Required (True) for 'create' and 'delete' to apply their mutations
+        expected_plan_sha256: Required for confirmed project creation; copy from its preview
 
     Returns:
-        JSON with ProjectInfo for created project, or list of projects
+        JSON project list, preview, or operation result. A partial create/open result preserves
+        the created project ID when the project could not be opened.
 
     Examples:
         # List all projects
@@ -1053,6 +1058,7 @@ async def project(
 
         # Create new project
         >>> project(action="create", name="Production Lab")
+        >>> project(action="create", name="Production Lab", confirm=True, expected_plan_sha256="<preview hash>")
         >>> project(action="create", name="Test Lab", path="/opt/gns3/projects")
 
         # Close current project
@@ -1079,7 +1085,14 @@ async def project(
             raise ValueError("name parameter is required for 'create' action")
         if project_id:
             raise ValueError("project_id is not valid for the 'create' action")
-        result, new_project_id = await create_project_impl(app.gns3, name, path)
+        result, new_project_id = await create_project_impl(
+            app.gns3,
+            name,
+            path,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            current_project_id=app.current_project_id,
+        )
         if new_project_id:  # Only update if successful
             await _select_current_project(app, new_project_id)
         return result
@@ -1473,9 +1486,9 @@ async def link(
         - list: List all links in a project
         - batch: Execute multiple connect/disconnect operations with two-phase validation
 
-    Two-phase execution for batch operations prevents partial topology changes:
-    1. VALIDATE ALL operations (check nodes exist, ports free, adapters valid)
-    2. EXECUTE ALL operations (only if all valid - atomic)
+    Two phases: validate all operations against the initial topology, then execute
+    sequentially. The GNS3 API has no batch transaction or rollback; if execution
+    fails, earlier completed operations remain applied and later ones are unattempted.
 
     Connection Operations (for 'batch' action):
         Connect: {action: "connect", node_a, node_b, port_a, port_b, adapter_a, adapter_b}
@@ -3300,9 +3313,9 @@ async def ssh(
     - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8023/http-proxy/<ip>:<port>/
     - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool)
 
-    Two-phase execution prevents partial failures:
-    1. VALIDATE ALL operations (check required params, valid types)
-    2. EXECUTE ALL operations (only if all valid, sequential execution)
+    Two phases: validate required parameters and operation types, then execute
+    sequentially. A later operation can fail after earlier guest commands have run;
+    no transaction or rollback is provided.
 
     Supported operation types:
     - "configure": Configure SSH session (equivalent to old ssh_configure)
@@ -3556,9 +3569,9 @@ TOOL_REGISTRY = {
     },
     "project": {
         "categories": ["project", "management"],
-        "capabilities": ["CRUD", "idempotent"],
+        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation"],
         "resources": ["projects://"],
-        "description": "Manage GNS3 projects by exact project ID or unique name; multiple open projects require explicit selection",
+        "description": "Manage GNS3 projects by exact ID or unique name; creation uses preview and plan confirmation, and deletion requires explicit confirmation",
         "actions": ["list", "open", "create", "close", "delete"],
     },
     "node": {

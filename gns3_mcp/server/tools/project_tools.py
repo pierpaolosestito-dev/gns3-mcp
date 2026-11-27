@@ -3,7 +3,9 @@
 Provides tools for listing, opening, creating, closing and deleting GNS3 projects.
 """
 
+import hashlib
 import json
+import re
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -160,45 +162,245 @@ async def open_project_impl(
         return (error_response, "")
 
 
+def _project_create_plan(
+    gns3: "IGns3Client",
+    name: str,
+    path: str | None,
+    current_project_id: str | None,
+    projects: list[dict],
+) -> tuple[dict, str]:
+    """Build a stable, target-aware fingerprint for create-and-open."""
+    project_names = sorted(
+        project.get("name")
+        for project in projects
+        if isinstance(project, dict) and isinstance(project.get("name"), str)
+    )
+    current_project = next(
+        (
+            project
+            for project in projects
+            if isinstance(project, dict)
+            and project.get("project_id") == current_project_id
+        ),
+        None,
+    )
+    server = getattr(gns3, "base_url", None)
+    if not isinstance(server, str):
+        server = None
+
+    plan = {
+        "operation": "project.create_and_open",
+        "server": server,
+        "name": name,
+        "path": path,
+        "visible_project_names": project_names,
+        "selected_project_before": {
+            "project_id": current_project_id,
+            "name": current_project.get("name") if current_project else None,
+            "status": current_project.get("status") if current_project else None,
+        },
+        "visible_project_count": len(projects),
+        "effects": [
+            "Create one GNS3 project",
+            "Open the created project",
+            "Select it as the current project in this MCP process",
+        ],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return plan, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _project_create_preview(
+    plan: dict, plan_sha256: str, *, status: str = "preview", message: str | None = None
+) -> str:
+    response = {
+        "status": status,
+        "dry_run": True,
+        "target": {
+            "server": plan["server"],
+            "project_name": plan["name"],
+            "path": plan["path"],
+            "selected_project_before": plan["selected_project_before"],
+            "visible_project_count": plan["visible_project_count"],
+            "project_name_available": True,
+        },
+        "effects": plan["effects"],
+        "caveats": [
+            "The name check covers projects visible to this GNS3 user and is not an atomic reservation; another client may create a project after the final read.",
+            "GNS3 create and open are separate requests; an open failure can leave the project created but closed.",
+        ],
+        "plan_sha256": plan_sha256,
+        "message": message or "No project was created or opened.",
+        "next_action": "Review the target and effects, then repeat with confirm=True and this plan_sha256.",
+    }
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
 async def create_project_impl(
-    gns3: "IGns3Client", name: str, path: str | None = None
+    gns3: "IGns3Client",
+    name: str,
+    path: str | None = None,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+    current_project_id: str | None = None,
 ) -> tuple[str, str]:
-    """Create a new GNS3 project and auto-open it
+    """Preview or confirm creation and opening of a new GNS3 project.
 
     Args:
         gns3: GNS3 API client
         name: Project name
         path: Optional project directory path
 
+        confirm: Apply only when true and the supplied fingerprint still matches.
+        expected_plan_sha256: Exact hash returned by the latest preview.
+        current_project_id: Current MCP selection, included in the preview fingerprint.
+
     Returns:
-        Tuple of (JSON with ProjectInfo for created project, new project_id)
+        Tuple of (JSON preview/result, project_id if the created project is open)
     """
     try:
-        # Check if project with same name already exists
+        # Check current state before previewing or applying the plan.
         projects = await gns3.get_projects()
-        existing = next((p for p in projects if p["name"] == name), None)
+        existing = next(
+            (p for p in projects if isinstance(p, dict) and p.get("name") == name), None
+        )
 
         if existing:
             error_response = create_error_response(
                 error=f"Project '{name}' already exists",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
-                details=f"Project with ID {existing['project_id']} already has this name",
+                details=f"Project with ID {existing.get('project_id')} already has this name",
                 suggested_action='Use project(action="open", name=...) to open the existing project, or choose a different name',
-                context={"project_name": name, "existing_project_id": existing["project_id"]},
+                context={"project_name": name, "existing_project_id": existing.get("project_id")},
             )
             return (error_response, "")
 
+        plan, plan_sha256 = _project_create_plan(
+            gns3, name, path, current_project_id, projects
+        )
+        if not confirm:
+            return (_project_create_preview(plan, plan_sha256), "")
+
+        if expected_plan_sha256 is None:
+            return (
+                _project_create_preview(
+                    plan,
+                    plan_sha256,
+                    status="confirmation_required",
+                    message="The create-and-open action needs the exact plan hash from its preview.",
+                ),
+                "",
+            )
+        if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+            r"[a-fA-F0-9]{64}", expected_plan_sha256
+        ) is None:
+            return (
+                create_error_response(
+                    error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    context={"project_name": name},
+                ),
+                "",
+            )
+        if expected_plan_sha256.casefold() != plan_sha256:
+            return (
+                _project_create_preview(
+                    plan,
+                    plan_sha256,
+                    status="plan_changed",
+                    message="The visible project state or selected project changed since preview; nothing was created.",
+                ),
+                "",
+            )
+
         # Create project
         result = await gns3.create_project(name, path)
+        new_project_id = result.get("project_id") if isinstance(result, dict) else None
+        if not isinstance(new_project_id, str) or not new_project_id:
+            return (
+                json.dumps(
+                    {
+                        "status": "unknown",
+                        "created": "unknown",
+                        "opened": False,
+                        "message": "GNS3 returned no project_id after the create request; inspect the project list before retrying.",
+                        "project_name": name,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                "",
+            )
 
         # Auto-open the project
-        await gns3.open_project(result["project_id"])
-        new_project_id = result["project_id"]
+        try:
+            await gns3.open_project(new_project_id)
+        except Exception as open_error:
+            # The create is already durable. Reconcile the open state, but never hide
+            # the created ID or report the whole action as if nothing happened.
+            opened = False
+            open_state = "unknown"
+            try:
+                latest_projects = await gns3.get_projects()
+                created_state = next(
+                    (
+                        project
+                        for project in latest_projects
+                        if isinstance(project, dict)
+                        and project.get("project_id") == new_project_id
+                    ),
+                    None,
+                )
+                if created_state is not None and created_state.get("status") == "opened":
+                    opened = True
+                    open_state = "opened"
+                elif created_state is not None and created_state.get("status") == "closed":
+                    open_state = "closed"
+            except Exception:
+                pass
+
+            if opened:
+                project_info = ProjectInfo(
+                    project_id=new_project_id,
+                    name=result.get("name", name),
+                    status="opened",
+                    path=result.get("path"),
+                    filename=result.get("filename"),
+                )
+                return (
+                    json.dumps(
+                        {
+                            "status": "success_with_warning",
+                            "project": project_info.model_dump(),
+                            "warning": "The open request returned an error, but a follow-up read confirmed the project is open.",
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    new_project_id,
+                )
+
+            return (
+                json.dumps(
+                    {
+                        "status": "partial_success",
+                        "created": True,
+                        "opened": open_state,
+                        "project_id": new_project_id,
+                        "project_name": result.get("name", name),
+                        "message": "The project was created, but opening it did not complete. Use this project_id to inspect or open it; do not repeat create.",
+                        "open_error": _http_error_detail(open_error),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                "",
+            )
 
         # Return ProjectInfo
         project_info = ProjectInfo(
-            project_id=result["project_id"],
-            name=result["name"],
+            project_id=new_project_id,
+            name=result.get("name", name),
             status="opened",
             path=result.get("path"),
             filename=result.get("filename"),
@@ -211,7 +413,10 @@ async def create_project_impl(
             error=f"Failed to create project '{name}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
             details=str(e),
-            suggested_action="Verify GNS3 server is running and you have write permissions",
+            suggested_action=(
+                "Inspect project(action='list', format='json') before retrying; a timed-out "
+                "create request may have reached GNS3 even if MCP received no response"
+            ),
             context={"project_name": name, "path": path, "exception": str(e)},
         )
         return (error_response, "")

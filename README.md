@@ -138,7 +138,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
-| `project` | `list`, `open`, `create`, `close`, `delete`; use exact `project_id` for unambiguous targeting, and confirm deletes with `confirm=True` |
+| `project` | `list`, `open`, `create` (preview, then confirm with `plan_sha256`; auto-opens), `close`, `delete`; use exact `project_id` for unambiguous targeting and confirm deletes with `confirm=True` |
 | `node` | `list`, `create`, `delete` (pattern deletes need `confirm=True`), `set` (properties and start/stop/suspend/reload/restart) |
 | `link` | `list`, `batch` (connect / disconnect) |
 | `drawing` | `list`, `create`, `update`, `delete`, `batch` |

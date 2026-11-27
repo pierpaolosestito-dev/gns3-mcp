@@ -455,3 +455,19 @@ Aggiunto il tool read-only `lab_link_preflight(project_id=..., links=[...])`, re
 Il tool legge le liste visibili di progetti, nodi e link, riusa `LinkValidator` per risolvere i selettori e confronta endpoint richiesti con porte descritte e link correnti. Una porta esplicitamente assente dalla lista completa o già occupata è bloccante; metadata assenti, malformati o ambigui restano `unknown`. Le prenotazioni vengono simulate per tutta la richiesta e ogni endpoint fisico richiesto più volte viene segnalato, inclusa una richiesta che usa la stessa porta a entrambe le estremità. Progetto non visibile è `unknown`, perché il filtro del controller può dipendere dai permessi.
 
 Le GET di progetto, nodi e link sono richieste separate e non forniscono una snapshot atomica; una porta osservata libera può diventare occupata prima di una successiva mutazione. L'esito del preflight non riserva porte e non dimostra l'applicabilità del link da parte del controller o lo stato del guest. Verifica statica: `python -m compileall -q gns3_mcp/server/tools/lab_link_preflight_tools.py gns3_mcp/server/main.py`, `git diff --check` e controllo whitespace del nuovo modulo passano. Nessun test automatico o controller GNS3 live è stato eseguito.
+
+## Aggiornamento working tree successivo alla baseline - A3 (2026-11-27)
+
+### A3a - Contratti esistenti di conferma, policy e batch
+
+La revisione di `project_tools.py`, `node_tools.py`, `link_tools.py`, `drawing_tools.py`, `console_tools.py`, `ssh_tools.py` e `main.py` ha rilevato contratti non uniformi. I tool recenti per immagini, template, Docker e dischi QEMU usano spesso preview, fingerprint SHA-256 e riletture; `project(delete)` ha un dry-run senza fingerprint. `project(create)`, le principali operazioni di mutazione dei nodi, link, drawing e file, e molti comandi guest non condividono lo stesso gate di conferma.
+
+I batch non sono transazioni. Link applica le operazioni in sequenza e, al primo errore di esecuzione, restituisce i completati e il primo fallimento; le operazioni successive non sono tentate e non c'e rollback. Il batch drawing puo interpretare una risposta JSON contenente `error` come successo perche controlla soprattutto le eccezioni. Il batch SSH `read` passa a `ssh_read_buffer_impl` piu argomenti di quelli accettati dalla sua firma e fallisce con `TypeError`. Console e SSH restituiscono esiti per indice, ma la sola policy read-first della console non e una policy generale di sola lettura. Tags, annotations MCP e `TOOL_REGISTRY` descrivono capabilities, non bloccano le chiamate.
+
+### A3b1 - Preview e conferma per la creazione del progetto
+
+`project(action="create")` ora restituisce prima una preview read-only con server, nome/path, numero di progetti visibili, progetto MCP selezionato, effetti create/open/cambio contesto e `plan_sha256`. La mutazione richiede `confirm=True` e l'hash esatto; prima di applicare rilegge progetti e selezione, e restituisce un nuovo piano senza mutare se il fingerprint cambia. L'output dichiara che la verifica usa i soli progetti visibili e non prenota atomicamente il nome contro altri client.
+
+Creazione e apertura restano due richieste GNS3 separate. Se la create risponde con un ID ma l'apertura fallisce, il tool rilegge lo stato: se aperto, restituisce successo con warning; altrimenti restituisce `partial_success`, conserva l'ID e dice di non ripetere la create. I metadata del tool `project` non lo dichiarano piu idempotente e la discovery espone `plan`, `mutating` e conferma; istruzioni/README documentano il flusso.
+
+Sono state corrette anche le descrizioni del batch link/SSH che lasciavano intendere un'esecuzione atomica. Verifica statica: `python -m compileall -q gns3_mcp/server/tools/project_tools.py gns3_mcp/server/main.py gns3_mcp/server/tools/link_tools.py` e `git diff --check` passano. Nessun test automatico o controller GNS3 live e stato eseguito.

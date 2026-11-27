@@ -13,14 +13,15 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 - **Dropped consoles reopen by themselves.** If a node's console connection closed (node restart, network reset), the next `console` operation reopens it and keeps the read-first state; that result has a `warnings` entry. `CONSOLE_DISCONNECTED` means reopening failed.
 - **Trust what results say.** `unapplied_properties` (create) or `Warning: not applied by GNS3` (set) means GNS3 ignored those keys for that node type. Error `details` carry GNS3's reason (missing image, connected switch, node must be stopped).
 - **Record what you build** with `project_docs(action="update", content=...)`.
+- **Create a project deliberately.** `project(action="create", name=..., path=...)` is a read-only preview and returns the server, requested name/path, current project selection, effects, and `plan_sha256`. Review it, then repeat with `confirm=True` and `expected_plan_sha256` copied exactly from that preview. MCP rereads visible project names and the selected project before applying; if the plan changed, review the new preview and confirm it again. The name check is limited to projects visible to this GNS3 user and cannot reserve the name against another client. Creation and opening are separate GNS3 requests: if creation succeeds but opening fails, the result preserves the created `project_id` and says not to repeat create.
 
 ## Tools
 
 | Tool | Actions / operations |
 |---|---|
-| `project` | `list`, `open`, `create` (auto-opens), `close`, `delete` (dry run unless `confirm=True`); use `project_id` for close or duplicate names |
+| `project` | `list`, `open`, `create` (preview, then confirm with `plan_sha256`; auto-opens), `close`, `delete` (dry run unless `confirm=True`); use `project_id` for close or duplicate names |
 | `node` | `list`, `create` (from template), `delete`, `set` (properties; `state_action` start/stop/suspend/reload/restart) |
-| `link` | `list`, `batch` of `connect` / `disconnect` (all validated before any change) |
+| `link` | `list`, `batch` of `connect` / `disconnect` (prevalidated against the initial snapshot, then applied sequentially; a later failure can leave earlier changes in place) |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` (Netmiko, via SSH proxy) |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
