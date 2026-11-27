@@ -549,3 +549,25 @@ After POST the planner reads the file back even when the client reports failure/
 GNS3 v3.1.0a7 project-file GET requires `Project.Audit`, POST requires `Project.Modify`, GET returns 404 when the file is absent, and POST returns 204. The contract exposes no `If-Match`: a race remains between final GET and POST. Guest node files are outside this task. Updated `IGns3Client`, `GNS3Client`, `main.py`, `TOOL_REGISTRY`, README, instructions, and backlog. Static verification: `python -m compileall -q gns3_mcp/server/tools/project_docs_plan_tools.py gns3_mcp/server/main.py gns3_mcp/server/gns3_client.py gns3_mcp/server/interfaces.py` and `git diff --check` pass. No tests or live GNS3 controller were used.
 
 Primary GNS3 v3.1.0a7 reference: [project routes, GET/POST files and status 404/204](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/projects.py#L865-L942). The next activity is A3c, per the [backlog](backlog.md).
+
+## Aggiornamento working tree successivo alla baseline - A3c1-A3c5 (2026-11-27)
+
+### A3c1 - Helper batch drawing legacy
+
+`create_drawings_batch_impl` è ancora un helper interno non registrato come tool MCP. Ora valida l'intero input prima di qualunque richiesta REST, riusando il normalizzatore sicuro e tipizzato del planner pubblico (`_build_create_payload`) e il limite di 64 elementi. Riconosce `error` sia al livello esterno sia nel record `drawing`, estrae `drawing_id` dal livello corretto e restituisce esiti per indice/target, ID creati e operazioni successive `not_attempted`. Si ferma su errore, eccezione o risultato non verificabile; non dichiara il rollback e non restituisce l'SVG completo nel risultato sintetico. L'inventario drawing non viene riletto da questo percorso legacy, quindi una risposta d'errore può lasciare effetto incerto: controllare il progetto prima di ripetere. Il tool MCP continua a usare il planner A3b2g.
+
+### A3c2/A3c3/A3c5 - Contratto ed esiti SSH
+
+`ssh_read_buffer_impl` invia ora i filtri completi a `POST /ssh/read_buffer`; se `proxy` è omesso, usa il mapping associato al nodo e un override esplicito viene risolto tramite il registry del proxy. Le risposte JSON che contengono errori (incluso regex non valido) non vengono presentate come output valido. Il timeout predefinito di sessione del batch è stato allineato a 14400 secondi.
+
+Il batch SSH valida tipi, campi e limiti di tutte le operazioni prima di inviare richieste, poi esegue in sequenza e riporta status per indice, tipo e nodo. Distingue completato, fallito, pending, incerto e non tentato; conserva `job_id` quando presente e interrompe l'invio dopo fallimento, job ancora attivo o risultato incerto. Le operazioni precedenti non vengono annullate. `configure`, `command`, `read`, `job_status` e `disconnect` hanno classificazioni basate sulle rispettive forme di risposta, non sulla sola assenza di eccezioni.
+
+`job_status` è esposto come operazione read-only nel batch: usa il proxy mappato per `node_name`, richiede un `job_id` UUID canonico e confronta il nodo restituito con quello richiesto. Un job mancante sul proxy (404) è distinto da un errore di trasporto o da un job terminato con errore. Per default vengono restituiti solo stato, timestamp e byte di output; comando e output non sono inclusi. `include_output=true` richiede esplicitamente l'output completo disponibile e l'eventuale errore del job. L'endpoint proxy restituisce internamente il modello Job completo; il wrapper MCP lo filtra prima di costruire la risposta.
+
+### A3c4 - Discovery, istruzioni e metadata
+
+Aggiornati schema e docstring del tool `ssh`, tabella README/instructions e `TOOL_REGISTRY` per elencare `read` e `job_status` e descrivere stop/assenza di rollback. Rimosse le annotation globali non valide per tutte le action di `link` e `drawing`; export diagrammi ora dichiara la scrittura di file locali e non è marcato idempotente/read-only. La discovery evidenzia come mutativi SSH, console, node files, TFTP e strumenti node e segnala `http_client` come read-only.
+
+Verifica eseguita: compilazione statica dei moduli Python modificati e `git diff --check`. Nessun test automatico e nessun controller GNS3 o proxy live sono stati eseguiti.
+
+La specifica di polling è limitata alla versione implementata del servizio SSH proxy nel repository: `ssh-proxy/server/main.py` espone `GET /ssh/job/{job_id}` e `Job` include comando/output completi. La route non filtra per nodo lato server; il wrapper MCP applica il controllo di associazione e la redazione d'output.

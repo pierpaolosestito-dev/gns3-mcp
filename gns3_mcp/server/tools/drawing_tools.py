@@ -324,11 +324,11 @@ async def delete_drawing_impl(gns3: "IGns3Client", current_project_id: str, draw
 async def create_drawings_batch_impl(
     gns3: "IGns3Client", current_project_id: str, drawings: list[dict]
 ) -> str:
-    """Create multiple drawing objects in batch with validation
+    """Create multiple drawing objects after validating the complete request.
 
-    Two-phase execution:
-    1. VALIDATE ALL drawings (check required params, valid types)
-    2. CREATE ALL drawings (only if all valid, sequential execution)
+    Creation is sequential and non-transactional. The helper stops after the first
+    failed or unverified result and reports later drawings as not attempted; it
+    cannot roll back drawings already created.
 
     Args:
         drawings: List of drawing dicts, each containing:
@@ -382,23 +382,8 @@ async def create_drawings_batch_impl(
                 z (int, optional): Z-order/layer (default: 1)
 
     Returns:
-        JSON with execution results:
-        {
-            "completed": [0, 1, 2],  // Indices of successful drawings
-            "failed": [3],  // Indices of failed drawings
-            "results": [
-                {
-                    "drawing_index": 0,
-                    "success": true,
-                    "drawing_type": "rectangle",
-                    "drawing_id": "abc-123-def",
-                    "result": {...}  // Drawing info
-                },
-                ...
-            ],
-            "total_drawings": 4,
-            "execution_time": 2.3
-        }
+        JSON with an indexed outcome for every requested drawing, created drawing
+        IDs, and counts for completed, failed, uncertain, and not-attempted items.
 
     Examples:
         # Create multiple shapes:
@@ -417,90 +402,72 @@ async def create_drawings_batch_impl(
     import time
 
     start_time = time.time()
+    request_drawings = drawings if isinstance(drawings, list) else []
 
-    # Validation: Check all drawings first
-    VALID_TYPES = {"rectangle", "ellipse", "line", "text"}
+    def invalid_request(index: int | None, message: str) -> str:
+        outcomes = [
+            {
+                "index": item_index,
+                "action": "create",
+                "target": {"project_id": current_project_id},
+                "drawing_type": (
+                    item.get("drawing_type") if isinstance(item, dict) else None
+                ),
+                "status": "not_attempted",
+                "reason": "The complete batch failed validation before any drawing was created.",
+            }
+            for item_index, item in enumerate(request_drawings)
+        ]
+        return json.dumps(
+            {
+                "status": "invalid_request",
+                "dry_run": True,
+                "target": {"project_id": current_project_id},
+                "validation_error": {"index": index, "message": message},
+                "outcomes": outcomes,
+                "completed_count": 0,
+                "failed_count": 0,
+                "uncertain_count": 0,
+                "not_attempted_count": len(outcomes),
+                "warnings": ["No drawing was created because batch validation failed."],
+            },
+            indent=2,
+        )
+
+    if not isinstance(drawings, list):
+        return invalid_request(None, "drawings must be a list.")
+
+    if not drawings:
+        return invalid_request(None, "At least one drawing is required.")
+    if len(drawings) > 64:
+        return invalid_request(None, "A drawing batch may contain at most 64 items.")
+
+    # Reuse the public planner's typed and bounded drawing validation so every
+    # item is checked before the first legacy REST mutation.
+    from tools.drawing_plan_tools import _build_create_payload
 
     for idx, drawing in enumerate(drawings):
-        # Check required fields
-        if "drawing_type" not in drawing:
-            return validation_error(
-                parameter="drawings",
-                details=f"Drawing {idx} missing required field 'drawing_type'",
-                valid_values=list(VALID_TYPES),
-            )
-
-        drawing_type = drawing["drawing_type"].lower()
-        if drawing_type not in VALID_TYPES:
-            return validation_error(
-                parameter=f"drawings[{idx}].drawing_type",
-                details=f"Invalid drawing type: {drawing['drawing_type']}",
-                valid_values=list(VALID_TYPES),
-            )
-
-        if "x" not in drawing:
-            return create_error_response(
-                error=f"Drawing {idx} missing required field 'x'",
-                error_code=ErrorCode.MISSING_PARAMETER.value,
-                details="All drawings must specify 'x' coordinate",
-                suggested_action="Add 'x' field to drawing",
-                context={"drawing_index": idx, "drawing": drawing},
-            )
-
-        if "y" not in drawing:
-            return create_error_response(
-                error=f"Drawing {idx} missing required field 'y'",
-                error_code=ErrorCode.MISSING_PARAMETER.value,
-                details="All drawings must specify 'y' coordinate",
-                suggested_action="Add 'y' field to drawing",
-                context={"drawing_index": idx, "drawing": drawing},
-            )
-
-        # Type-specific validation
-        if drawing_type == "rectangle":
-            if "width" not in drawing or "height" not in drawing:
-                return create_error_response(
-                    error=f"Drawing {idx} (type='rectangle') missing required parameters",
-                    error_code=ErrorCode.MISSING_PARAMETER.value,
-                    details="Rectangle requires 'width' and 'height' parameters",
-                    suggested_action="Add width and height fields to drawing",
-                    context={"drawing_index": idx, "drawing_type": drawing_type},
-                )
-
-        elif drawing_type == "ellipse":
-            if "rx" not in drawing or "ry" not in drawing:
-                return create_error_response(
-                    error=f"Drawing {idx} (type='ellipse') missing required parameters",
-                    error_code=ErrorCode.MISSING_PARAMETER.value,
-                    details="Ellipse requires 'rx' and 'ry' parameters",
-                    suggested_action="Add rx and ry fields to drawing",
-                    context={"drawing_index": idx, "drawing_type": drawing_type},
-                )
-
-        elif drawing_type == "line":
-            if "x2" not in drawing or "y2" not in drawing:
-                return create_error_response(
-                    error=f"Drawing {idx} (type='line') missing required parameters",
-                    error_code=ErrorCode.MISSING_PARAMETER.value,
-                    details="Line requires 'x2' and 'y2' parameters",
-                    suggested_action="Add x2 and y2 fields to drawing",
-                    context={"drawing_index": idx, "drawing_type": drawing_type},
-                )
-
-        elif drawing_type == "text":
-            if "text" not in drawing:
-                return create_error_response(
-                    error=f"Drawing {idx} (type='text') missing required parameter",
-                    error_code=ErrorCode.MISSING_PARAMETER.value,
-                    details="Text drawing requires 'text' parameter",
-                    suggested_action="Add text field to drawing",
-                    context={"drawing_index": idx, "drawing_type": drawing_type},
-                )
+        try:
+            _build_create_payload(drawing)
+        except (TypeError, ValueError) as exc:
+            return invalid_request(idx, str(exc))
 
     # Validation passed - create all drawings sequentially
-    results = []
-    completed_indices = []
-    failed_indices = []
+    outcomes: list[dict] = []
+    created_ids: list[str] = []
+
+    def mark_not_attempted(start: int, reason: str) -> None:
+        outcomes.extend(
+            {
+                "index": item_index,
+                "action": "create",
+                "target": {"project_id": current_project_id},
+                "drawing_type": drawings[item_index]["drawing_type"],
+                "status": "not_attempted",
+                "reason": reason,
+            }
+            for item_index in range(start, len(drawings))
+        )
 
     for idx, drawing in enumerate(drawings):
         drawing_type = drawing["drawing_type"]
@@ -533,43 +500,119 @@ async def create_drawings_batch_impl(
                 color=drawing.get("color", "#000000"),
             )
 
-            # Parse result to extract drawing_id
-            result_data = json.loads(result) if isinstance(result, str) else result
-            drawing_id = result_data.get("drawing_id")
+            try:
+                result_data = json.loads(result) if isinstance(result, str) else result
+            except (json.JSONDecodeError, TypeError):
+                result_data = None
 
-            # Drawing created successfully
-            results.append(
+            if not isinstance(result_data, dict):
+                outcomes.append(
+                    {
+                        "index": idx,
+                        "action": "create",
+                        "target": {"project_id": current_project_id},
+                        "drawing_type": drawing_type,
+                        "status": "uncertain",
+                        "reason": "The create helper returned an unparseable result; inspect drawings before retrying.",
+                    }
+                )
+                mark_not_attempted(idx + 1, "A preceding create result could not be verified.")
+                break
+
+            drawing_data = result_data.get("drawing")
+            error_value = result_data.get("error")
+            if not error_value and isinstance(drawing_data, dict):
+                error_value = drawing_data.get("error")
+
+            if error_value:
+                outcomes.append(
+                    {
+                        "index": idx,
+                        "action": "create",
+                        "target": {"project_id": current_project_id},
+                        "drawing_type": drawing_type,
+                        "status": "uncertain",
+                        "error": error_value,
+                        "error_code": result_data.get("error_code")
+                        or (drawing_data.get("error_code") if isinstance(drawing_data, dict) else None),
+                        "effect_reconciled": False,
+                        "reason": "The helper returned an error; this legacy path does not verify whether GNS3 applied an effect.",
+                    }
+                )
+                mark_not_attempted(idx + 1, "A preceding create returned an error.")
+                break
+
+            drawing_id = (
+                drawing_data.get("drawing_id") if isinstance(drawing_data, dict) else None
+            )
+            if not isinstance(drawing_id, str) or not drawing_id:
+                outcomes.append(
+                    {
+                        "index": idx,
+                        "action": "create",
+                        "target": {"project_id": current_project_id},
+                        "drawing_type": drawing_type,
+                        "status": "uncertain",
+                        "reason": "The create response did not include drawing.drawing_id; inspect drawings before retrying.",
+                    }
+                )
+                mark_not_attempted(idx + 1, "A preceding create returned no verifiable drawing ID.")
+                break
+
+            created_ids.append(drawing_id)
+            outcomes.append(
                 {
-                    "drawing_index": idx,
-                    "success": True,
+                    "index": idx,
+                    "action": "create",
+                    "target": {"project_id": current_project_id, "drawing_id": drawing_id},
                     "drawing_type": drawing_type,
+                    "status": "completed",
                     "drawing_id": drawing_id,
-                    "result": result_data,
+                    "result": {
+                        "message": result_data.get("message"),
+                        "drawing_id": drawing_id,
+                    },
                 }
             )
-            completed_indices.append(idx)
 
         except Exception as e:
-            # Drawing creation failed
-            results.append(
+            outcomes.append(
                 {
-                    "drawing_index": idx,
-                    "success": False,
+                    "index": idx,
+                    "action": "create",
+                    "target": {"project_id": current_project_id},
                     "drawing_type": drawing_type,
-                    "error": str(e),
+                    "status": "uncertain",
+                    "error_type": type(e).__name__,
+                    "reason": "The create call raised an exception; inspect drawings before retrying.",
                 }
             )
-            failed_indices.append(idx)
+            mark_not_attempted(idx + 1, "A preceding create outcome is uncertain.")
+            break
 
     execution_time = time.time() - start_time
+    completed_count = sum(item["status"] == "completed" for item in outcomes)
+    failed_count = sum(item["status"] == "failed" for item in outcomes)
+    uncertain_count = sum(item["status"] == "uncertain" for item in outcomes)
+    not_attempted_count = sum(item["status"] == "not_attempted" for item in outcomes)
 
     return json.dumps(
         {
-            "completed": completed_indices,
-            "failed": failed_indices,
-            "results": results,
+            "status": "success" if completed_count == len(drawings) else "partial_or_uncertain",
+            "dry_run": False,
+            "target": {"project_id": current_project_id},
+            "outcomes": outcomes,
+            "created_drawing_ids": created_ids,
+            "completed_count": completed_count,
+            "failed_count": failed_count,
+            "uncertain_count": uncertain_count,
+            "not_attempted_count": not_attempted_count,
             "total_drawings": len(drawings),
             "execution_time": round(execution_time, 2),
+            "warnings": [
+                "Drawing creates are sequential REST requests; earlier completed creations remain applied after a later failure.",
+                "This legacy helper does not reconcile drawing inventory after an error; inspect the project before retrying.",
+            ],
         },
         indent=2,
     )

@@ -143,7 +143,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `link` | `list`, `batch` (connect / disconnect; exact plan preview and confirmation) |
 | `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
-| `ssh` | batch of `configure`, `command`, `read`, `disconnect` |
+| `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |

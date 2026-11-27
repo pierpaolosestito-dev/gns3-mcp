@@ -12,8 +12,10 @@ Workflow:
 """
 
 import json
+import math
 import os
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
+from uuid import UUID
 
 import httpx
 from error_utils import create_error_response, validation_error
@@ -549,7 +551,17 @@ async def ssh_send_config_set_impl(
 
 
 async def ssh_read_buffer_impl(
-    app: "IAppContext", node_name: str, mode: str = "diff", pages: int = 1
+    app: "IAppContext",
+    node_name: str,
+    mode: str = "diff",
+    pages: int = 1,
+    pattern: str | None = None,
+    case_insensitive: bool = False,
+    invert: bool = False,
+    before: int = 0,
+    after: int = 0,
+    context: int = 0,
+    proxy: str | None = None,
 ) -> str:
     """
     Read continuous buffer (all commands combined)
@@ -559,35 +571,77 @@ async def ssh_read_buffer_impl(
     - last_page: Last ~25 lines
     - num_pages: Last N pages (~25 lines per page)
     - all: Entire buffer (WARNING: May be very large!)
+    - Optional grep-style pattern, case, inversion, and context filters are supported.
 
     Args:
         node_name: Node identifier
         mode: Output mode
         pages: Number of pages (only valid with mode='num_pages')
+        pattern: Optional regular expression applied to the selected buffer output
+        case_insensitive: Ignore case when matching pattern
+        invert: Return non-matching lines
+        before: Lines of context before each match
+        after: Lines of context after each match
+        context: Lines of context before and after each match; overrides before/after
+        proxy: Optional proxy ID or "host" override; omitted uses the node's configured proxy
 
     Returns:
         JSON with output and buffer_size
     """
-    # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    try:
+        proxy_url = (
+            _get_proxy_url_for_node(app, node_name)
+            if proxy is None
+            else await _resolve_proxy_url(proxy)
+        )
+    except ValueError as e:
+        return json.dumps(
+            {"error": "Proxy resolution failed", "details": str(e)}, indent=2
+        )
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         try:
-            response = await client.get(
-                f"{proxy_url}/ssh/buffer/{node_name}", params={"mode": mode, "pages": pages}
+            response = await client.post(
+                f"{proxy_url}/ssh/read_buffer",
+                json={
+                    "node_name": node_name,
+                    "mode": mode,
+                    "pages": pages,
+                    "pattern": pattern,
+                    "case_insensitive": case_insensitive,
+                    "invert": invert,
+                    "before": before,
+                    "after": after,
+                    "context": context,
+                },
             )
 
             if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
-            else:
+                result = response.json()
+                output = result.get("output") if isinstance(result, dict) else None
+                if isinstance(output, str) and output.startswith("Error: Invalid regex pattern:"):
+                    return json.dumps(
+                        {"error": "Invalid regex pattern", "details": output}, indent=2
+                    )
+                if not isinstance(result, dict) or not isinstance(output, str):
+                    return json.dumps(
+                        {"error": "Invalid buffer response", "details": "Expected output text from SSH proxy."},
+                        indent=2,
+                    )
+                return json.dumps(result, indent=2)
+
+            try:
                 error_data = response.json()
-                return json.dumps(
-                    {
-                        "error": error_data.get("detail", {}).get("error", "Buffer read failed"),
-                        "details": error_data.get("detail", {}).get("details"),
-                    },
-                    indent=2,
-                )
+            except Exception:
+                error_data = {}
+            detail = error_data.get("detail") if isinstance(error_data, dict) else None
+            if isinstance(detail, dict):
+                error = detail.get("error", "Buffer read failed")
+                details = detail.get("details")
+            else:
+                error = "Buffer read failed"
+                details = detail if isinstance(detail, str) else response.text
+            return json.dumps({"error": error, "details": details}, indent=2)
 
         except Exception as e:
             return json.dumps({"error": "Buffer read failed", "details": str(e)}, indent=2)
@@ -837,17 +891,21 @@ async def ssh_cleanup_sessions_impl(
 # ============================================================================
 
 
-async def ssh_get_job_status_impl(app: "IAppContext", job_id: str) -> str:
+async def ssh_get_job_status_impl(
+    app: "IAppContext", node_name: str, job_id: str, include_output: bool = False
+) -> str:
     """
-    Check job status by job_id (for async polling)
+    Check job status by job_id through the proxy associated with a node.
 
     Use this to poll long-running commands that returned job_id.
 
     Args:
-        job_id: Job ID from ssh_send_command or ssh_send_config_set
+        node_name: Node whose configured SSH proxy owns the job
+        job_id: Job ID from a pending SSH command/config operation
+        include_output: Include command output and error text only when explicitly requested
 
     Returns:
-        JSON with job status, output, execution_time
+        JSON with status, timestamps, and output byte count; output is opt-in
 
     Example:
         # 1. Start long-running command
@@ -855,27 +913,96 @@ async def ssh_get_job_status_impl(app: "IAppContext", job_id: str) -> str:
         job_id = result['job_id']
 
         # 2. Poll for completion
-        status = ssh_get_job_status(job_id)
-        # Check status['status'] == 'completed'
+        status = ssh(operations=[{"type": "job_status", "node_name": "R1", "job_id": "..."}])
     """
+    if not isinstance(node_name, str) or not node_name:
+        return json.dumps({"error": "Job status requires a non-empty node_name"}, indent=2)
+    if not isinstance(job_id, str) or not job_id:
+        return json.dumps({"error": "Job status requires a non-empty job_id"}, indent=2)
+    try:
+        if str(UUID(job_id)) != job_id:
+            raise ValueError("job_id must use canonical lowercase UUID format")
+    except (ValueError, AttributeError):
+        return json.dumps({"error": "Job status requires a canonical UUID job_id"}, indent=2)
+    if not isinstance(include_output, bool):
+        return json.dumps({"error": "include_output must be a boolean"}, indent=2)
+
+    proxy_url = _get_proxy_url_for_node(app, node_name)
     async with httpx.AsyncClient(timeout=30.0) as client:
         try:
-            response = await client.get(f"{SSH_PROXY_URL}/ssh/job/{job_id}")
+            response = await client.get(f"{proxy_url}/ssh/job/{job_id}")
 
             if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
-            else:
+                job = response.json()
+                if not isinstance(job, dict) or job.get("job_id") != job_id:
+                    return json.dumps({"error": "Invalid job status response"}, indent=2)
+                if job.get("node_name") != node_name:
+                    return json.dumps(
+                        {
+                            "error": "Job not found for the requested node",
+                            "error_code": "job_not_found",
+                            "status": "not_found",
+                            "job_id": job_id,
+                            "node_name": node_name,
+                        },
+                        indent=2,
+                    )
+                output = job.get("output")
+                result = {
+                    "job_id": job_id,
+                    "node_name": node_name,
+                    "status": job.get("status"),
+                    "started_at": job.get("started_at"),
+                    "completed_at": job.get("completed_at"),
+                    "execution_time": job.get("execution_time"),
+                    "output_size_bytes": (
+                        len(output.encode("utf-8", errors="replace"))
+                        if isinstance(output, str)
+                        else 0
+                    ),
+                }
+                if include_output:
+                    if isinstance(output, str):
+                        result["output"] = output
+                    if isinstance(job.get("error"), str) and job["error"]:
+                        result["error"] = job["error"]
+                return json.dumps(result, indent=2)
+
+            try:
                 error_data = response.json()
-                return json.dumps(
-                    {
-                        "error": error_data.get("detail", {}).get("error", "Job not found"),
-                        "details": error_data.get("detail", {}).get("details"),
-                    },
-                    indent=2,
-                )
+            except Exception:
+                error_data = {}
+            detail = error_data.get("detail") if isinstance(error_data, dict) else None
+            if isinstance(detail, dict):
+                error = detail.get("error", "Job not found")
+                details = detail.get("details")
+            else:
+                error = "Job not found"
+                details = detail if isinstance(detail, str) else response.text
+            return json.dumps(
+                {
+                    "error": error,
+                    "error_code": "job_not_found" if response.status_code == 404 else "proxy_error",
+                    "status": "not_found" if response.status_code == 404 else "unknown",
+                    "job_id": job_id,
+                    "node_name": node_name,
+                    "details": details,
+                },
+                indent=2,
+            )
 
         except Exception as e:
-            return json.dumps({"error": "Job status check failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Job status check failed",
+                    "error_code": "proxy_error",
+                    "status": "unknown",
+                    "job_id": job_id,
+                    "node_name": node_name,
+                    "details": str(e),
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -884,91 +1011,62 @@ async def ssh_get_job_status_impl(app: "IAppContext", job_id: str) -> str:
 
 
 async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
-    """Execute multiple SSH operations in batch with validation
+    """Validate and execute an ordered SSH batch with per-operation outcomes.
 
     Two-phase execution:
     1. VALIDATE ALL operations (check required params, valid types)
-    2. EXECUTE ALL operations (only if all valid, sequential execution)
+    2. EXECUTE sequentially, stopping after the first failed, pending, or uncertain result
+
+    This batch is not transactional. Earlier guest/session effects are not rolled back.
 
     Args:
         app: Application context
         operations: List of operation dicts, each containing:
             {
-                "type": "send_command" | "send_config_set" | "read_buffer",
+                "type": "configure" | "command" | "read" | "job_status" | "disconnect",
                 "node_name": "NodeName",
                 ...other parameters specific to operation type
             }
 
-            Operation types and their parameters:
+            Operation types and parameters:
 
-            - "send_command": Execute show command
-                node_name (str): Node name
-                command (str): Command to execute
-                expect_string (str, optional): Regex pattern to wait for
-                read_timeout (float, optional): Max time to wait (default: 30.0)
-                wait_timeout (int, optional): Polling timeout (default: 30)
-                strip_prompt (bool, optional): Remove trailing prompt (default: True)
-                strip_command (bool, optional): Remove command echo (default: True)
-                proxy (str, optional): Proxy ID (default: "host")
-
-            - "send_config_set": Send configuration commands
-                node_name (str): Node name
-                config_commands (list): List of configuration commands
-                wait_timeout (int, optional): Polling timeout (default: 30)
-                exit_config_mode (bool, optional): Exit config mode (default: True)
-                proxy (str, optional): Proxy ID (default: "host")
-
-            - "read_buffer": Read SSH buffer with optional grep
-                node_name (str): Node name
-                mode (str, optional): "diff" (default), "last_page", "num_pages", "all"
-                pages (int, optional): Number of pages (only with mode="num_pages")
-                pattern (str, optional): Grep regex pattern
-                case_insensitive (bool, optional): Case insensitive grep
-                invert (bool, optional): Invert grep match
-                before (int, optional): Context lines before match
-                after (int, optional): Context lines after match
-                context (int, optional): Context lines before AND after
-                proxy (str, optional): Proxy ID (default: "host")
+            - "configure": node_name, device_dict; optional persist, force, proxy,
+              and session_timeout (default 14400 seconds).
+            - "command": node_name and command (string for one command, list of
+              strings for configuration mode); optional expect_string, read_timeout,
+              and wait_timeout. Commands may change guest state.
+            - "read": node_name plus optional mode/pages/pattern/case_insensitive/
+              invert/before/after/context. Proxy defaults to the node mapping; an
+              explicit proxy value overrides it.
+            - "job_status": node_name and job_id; include_output is false by default.
+              Running jobs are reported as pending and stop the batch.
+            - "disconnect": node_name.
 
     Returns:
-        JSON with execution results:
-        {
-            "completed": [0, 1, 2],  // Indices of successful operations
-            "failed": [3],  // Indices of failed operations
-            "results": [
-                {
-                    "operation_index": 0,
-                    "success": true,
-                    "operation_type": "send_command",
-                    "node_name": "R1",
-                    "result": {...}  // Operation-specific result
-                },
-                ...
-            ],
-            "total_operations": 4,
-            "execution_time": 5.3
-        }
+        JSON with completed, failed, pending, uncertain, and not-attempted indices;
+        each result includes its operation index and node target. Command job IDs are
+        preserved so pending work can be inspected without submitting another command.
 
     Examples:
         # Multiple commands on one node:
         ssh_batch([
-            {"type": "send_command", "node_name": "R1", "command": "show version"},
-            {"type": "send_command", "node_name": "R1", "command": "show ip route"}
+            {"type": "command", "node_name": "R1", "command": "show version"},
+            {"type": "command", "node_name": "R1", "command": "show ip route"}
         ])
 
         # Same command on multiple nodes:
         ssh_batch([
-            {"type": "send_command", "node_name": "R1", "command": "show ip int brief"},
-            {"type": "send_command", "node_name": "R2", "command": "show ip int brief"},
-            {"type": "send_command", "node_name": "R3", "command": "show ip int brief"}
+            {"type": "command", "node_name": "R1", "command": "show ip int brief"},
+            {"type": "command", "node_name": "R2", "command": "show ip int brief"},
+            {"type": "command", "node_name": "R3", "command": "show ip int brief"}
         ])
 
         # Configuration commands:
         ssh_batch([
             {
-                "type": "send_config_set",
+                "type": "command",
                 "node_name": "R1",
-                "config_commands": [
+                "command": [
                     "interface GigabitEthernet0/0",
                     "ip address 10.1.1.1 255.255.255.0",
                     "no shutdown"
@@ -979,75 +1077,171 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     import time
 
     start_time = time.time()
+    operations_is_list = isinstance(operations, list)
+    valid_types = {"configure", "command", "read", "job_status", "disconnect"}
+    operations = operations if operations_is_list else []
 
-    # Validation: Check all operations first
-    # v0.47.4: Updated to match documented API (configure/command/read/disconnect)
-    VALID_TYPES = {"configure", "command", "read", "disconnect"}
+    def _target(op: Any) -> dict[str, Any]:
+        node_name = op.get("node_name") if isinstance(op, dict) else None
+        return {"node_name": node_name} if isinstance(node_name, str) else {}
+
+    def _invalid_batch(index: int | None, message: str) -> str:
+        results = [
+            {
+                "operation_index": item_index,
+                "operation_type": op.get("type") if isinstance(op, dict) else None,
+                "node_name": op.get("node_name") if isinstance(op, dict) else None,
+                "target": _target(op),
+                "success": False,
+                "status": "not_attempted",
+                "skipped": True,
+                "reason": "The batch failed validation before any SSH request was sent.",
+            }
+            for item_index, op in enumerate(operations)
+        ]
+        skipped = list(range(len(operations)))
+        return json.dumps(
+            {
+                "status": "invalid_request",
+                "validation_error": {"operation_index": index, "message": message},
+                "completed": [],
+                "failed": [],
+                "pending": [],
+                "uncertain": [],
+                "not_attempted": skipped,
+                "skipped": skipped,
+                "results": results,
+                "total_operations": len(operations),
+                "execution_time": round(time.time() - start_time, 2),
+                "warnings": ["No operation was attempted because the batch was invalid."],
+            },
+            indent=2,
+        )
+
+    def _is_int(value: Any, minimum: int = 0) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+    def _is_timeout(value: Any, *, allow_zero: bool) -> bool:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        number = float(value)
+        return math.isfinite(number) and (number >= 0 if allow_zero else number > 0)
+
+    def _optional_field_is(value: Any, expected_type: type) -> bool:
+        return value is None or isinstance(value, expected_type)
+
+    if not operations_is_list:
+        return _invalid_batch(None, "operations must be a list.")
 
     for idx, op in enumerate(operations):
-        # Check required fields
-        if "type" not in op:
-            return validation_error(
-                message=f"Operation {idx} missing required field 'type'",
-                parameter="operations",
-                value=op,
-                valid_values=list(VALID_TYPES),
-            )
-
-        if op["type"] not in VALID_TYPES:
-            return validation_error(
-                message=f"Invalid operation type: {op['type']}",
-                parameter=f"operations[{idx}].type",
-                value=op["type"],
-                valid_values=list(VALID_TYPES),
-            )
-
-        if "node_name" not in op:
-            return create_error_response(
-                error=f"Operation {idx} missing required field 'node_name'",
-                error_code=ErrorCode.INVALID_PARAMETER.value,
-                details="All operations must specify 'node_name'",
-                suggested_action="Add 'node_name' field to operation",
-                context={"operation_index": idx, "operation": op},
-            )
-
-        # Type-specific validation
-        op_type = op["type"]
-        node_name = op["node_name"]
-
+        if not isinstance(op, dict):
+            return _invalid_batch(idx, f"Operation {idx} must be an object.")
+        op_type = op.get("type")
+        if not isinstance(op_type, str) or op_type not in valid_types:
+            return _invalid_batch(idx, f"Operation {idx} has unsupported type {op_type!r}.")
+        node_name = op.get("node_name")
+        if not isinstance(node_name, str) or not node_name:
+            return _invalid_batch(idx, f"Operation {idx} must specify a non-empty node_name.")
         if op_type == "configure":
-            if "device_dict" not in op:
-                return create_error_response(
-                    error=f"Operation {idx} (type='configure') missing required parameter 'device_dict'",
-                    error_code=ErrorCode.INVALID_PARAMETER.value,
-                    details="configure operations require 'device_dict' parameter (Netmiko device config)",
-                    suggested_action="Add 'device_dict' field with device_type, host, username, password",
-                    context={"operation_index": idx, "node_name": node_name},
-                )
+            if not isinstance(op.get("device_dict"), dict):
+                return _invalid_batch(idx, f"Configure operation {idx} requires device_dict as an object.")
+            if not isinstance(op.get("persist", True), bool) or not isinstance(op.get("force", False), bool):
+                return _invalid_batch(idx, f"Configure operation {idx} persist and force must be booleans.")
+            if not isinstance(op.get("proxy", "host"), str) or not op.get("proxy", "host"):
+                return _invalid_batch(idx, f"Configure operation {idx} proxy must be a non-empty string.")
+            if not _is_int(op.get("session_timeout", 14400), minimum=1):
+                return _invalid_batch(idx, f"Configure operation {idx} session_timeout must be a positive integer.")
+        if op_type == "command":
+            command = op.get("command")
+            if not isinstance(command, str) and not (
+                isinstance(command, list) and all(isinstance(item, str) for item in command)
+            ):
+                return _invalid_batch(idx, f"Command operation {idx} requires a command string or list of strings.")
+            if isinstance(command, list) and not command:
+                return _invalid_batch(idx, f"Command operation {idx} command list must not be empty.")
+            if not _optional_field_is(op.get("expect_string"), str):
+                return _invalid_batch(idx, f"Command operation {idx} expect_string must be a string when supplied.")
+            if not _is_timeout(op.get("read_timeout", 30.0), allow_zero=False):
+                return _invalid_batch(idx, f"Command operation {idx} read_timeout must be a finite positive number.")
+            if not _is_int(op.get("wait_timeout", 30)):
+                return _invalid_batch(idx, f"Command operation {idx} wait_timeout must be a non-negative integer.")
+        if op_type == "read":
+            mode = op.get("mode", "diff")
+            if not isinstance(mode, str) or mode not in {"diff", "last_page", "num_pages", "all"}:
+                return _invalid_batch(idx, f"Read operation {idx} mode must be diff, last_page, num_pages, or all.")
+            if not _is_int(op.get("pages", 1), minimum=1):
+                return _invalid_batch(idx, f"Read operation {idx} pages must be a positive integer.")
+            if not _optional_field_is(op.get("pattern"), str):
+                return _invalid_batch(idx, f"Read operation {idx} pattern must be a string when supplied.")
+            if any(not isinstance(op.get(key, False), bool) for key in ("case_insensitive", "invert")):
+                return _invalid_batch(idx, f"Read operation {idx} case_insensitive and invert must be booleans.")
+            if any(not _is_int(op.get(key, 0)) for key in ("before", "after", "context")):
+                return _invalid_batch(idx, f"Read operation {idx} context line counts must be non-negative integers.")
+            if op.get("proxy") is not None and (not isinstance(op["proxy"], str) or not op["proxy"]):
+                return _invalid_batch(idx, f"Read operation {idx} proxy must be a non-empty string when supplied.")
+        if op_type == "job_status":
+            if not isinstance(op.get("job_id"), str) or not op["job_id"]:
+                return _invalid_batch(idx, f"Job status operation {idx} requires a non-empty job_id.")
+            try:
+                if str(UUID(op["job_id"])) != op["job_id"]:
+                    raise ValueError("job_id must use canonical lowercase UUID format")
+            except (ValueError, AttributeError):
+                return _invalid_batch(idx, f"Job status operation {idx} job_id must be a canonical UUID.")
+            if not isinstance(op.get("include_output", False), bool):
+                return _invalid_batch(idx, f"Job status operation {idx} include_output must be a boolean.")
 
-        elif op_type == "command":
-            if "command" not in op:
-                return create_error_response(
-                    error=f"Operation {idx} (type='command') missing required parameter 'command'",
-                    error_code=ErrorCode.INVALID_PARAMETER.value,
-                    details="command operations require 'command' parameter (string or list)",
-                    suggested_action="Add 'command' field to operation",
-                    context={"operation_index": idx, "node_name": node_name},
-                )
+    outcomes: list[dict[str, Any]] = []
 
-        # disconnect and read have no required parameters beyond node_name
+    def _decode_result(result: Any) -> Any:
+        if isinstance(result, str):
+            try:
+                return json.loads(result)
+            except (json.JSONDecodeError, TypeError):
+                return None
+        return result
 
-    # Validation passed - execute all operations sequentially
-    results = []
-    completed_indices = []
-    failed_indices = []
+    def _classify(op_type: str, node_name: str, result_data: Any) -> str:
+        if not isinstance(result_data, dict):
+            return "uncertain"
+        if op_type == "job_status":
+            if result_data.get("status") == "not_found" or result_data.get("error_code") == "job_not_found":
+                return "failed"
+            if result_data.get("error"):
+                return "uncertain"
+            if result_data.get("status") == "completed":
+                return "completed"
+            if result_data.get("status") == "failed":
+                return "failed"
+            if result_data.get("status") == "running":
+                return "pending"
+            return "uncertain"
+        if result_data.get("error"):
+            return "failed"
+        if op_type == "configure":
+            return "completed" if result_data.get("connected") is True else "uncertain"
+        if op_type == "command":
+            if node_name == "@" and isinstance(result_data.get("success"), bool):
+                return "completed" if result_data["success"] else "failed"
+            if result_data.get("completed") is True:
+                return "completed"
+            if result_data.get("completed") is False and result_data.get("job_id"):
+                return "pending"
+            return "uncertain"
+        if op_type == "read":
+            return (
+                "completed"
+                if isinstance(result_data.get("output"), str)
+                and isinstance(result_data.get("buffer_size"), int)
+                else "uncertain"
+            )
+        if op_type == "disconnect":
+            return "completed" if result_data.get("status") == "success" else "uncertain"
+        return "uncertain"
 
     for idx, op in enumerate(operations):
         op_type = op["type"]
         node_name = op["node_name"]
-
         try:
-            # Execute operation based on type
             if op_type == "configure":
                 result = await configure_ssh_impl(
                     app,
@@ -1056,14 +1250,11 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                     op.get("persist", True),
                     op.get("force", False),
                     op.get("proxy", "host"),
-                    op.get("session_timeout", 1800),
+                    op.get("session_timeout", 14400),
                 )
-
             elif op_type == "command":
-                # Auto-detect: list = config commands, string = show command
                 command = op["command"]
                 if isinstance(command, list):
-                    # Config commands - use send_config_set
                     result = await ssh_send_config_set_impl(
                         app,
                         node_name,
@@ -1071,7 +1262,6 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                         op.get("wait_timeout", 30),
                     )
                 else:
-                    # Show command - use send_command
                     result = await ssh_send_command_impl(
                         app,
                         node_name,
@@ -1080,59 +1270,132 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                         op.get("read_timeout", 30.0),
                         op.get("wait_timeout", 30),
                     )
-
-            elif op_type == "disconnect":
-                result = await ssh_disconnect_impl(app, node_name)
-
             elif op_type == "read":
                 result = await ssh_read_buffer_impl(
                     app,
                     node_name,
-                    op.get("mode", "diff"),
-                    op.get("pages", 1),
-                    op.get("pattern"),
-                    op.get("case_insensitive", False),
-                    op.get("invert", False),
-                    op.get("before", 0),
-                    op.get("after", 0),
-                    op.get("context", 0),
-                    op.get("proxy", "host"),
+                    mode=op.get("mode", "diff"),
+                    pages=op.get("pages", 1),
+                    pattern=op.get("pattern"),
+                    case_insensitive=op.get("case_insensitive", False),
+                    invert=op.get("invert", False),
+                    before=op.get("before", 0),
+                    after=op.get("after", 0),
+                    context=op.get("context", 0),
+                    proxy=op.get("proxy"),
                 )
+            elif op_type == "job_status":
+                result = await ssh_get_job_status_impl(
+                    app,
+                    node_name,
+                    op["job_id"],
+                    include_output=op.get("include_output", False),
+                )
+            else:
+                result = await ssh_disconnect_impl(app, node_name)
 
-            # Operation succeeded
-            results.append(
+            result_data = _decode_result(result)
+            status = _classify(op_type, node_name, result_data)
+            outcome: dict[str, Any] = {
+                "operation_index": idx,
+                "operation_type": op_type,
+                "node_name": node_name,
+                "target": _target(op),
+                "success": status == "completed",
+                "status": status,
+            }
+            if isinstance(result_data, dict) and result_data.get("job_id"):
+                outcome["job_id"] = result_data["job_id"]
+            if op_type == "job_status" and isinstance(result_data, dict):
+                outcome["job_status"] = result_data.get("status")
+                if result_data.get("error_code"):
+                    outcome["error_code"] = result_data["error_code"]
+            if status == "failed":
+                outcome["error"] = result_data.get("error") or (
+                    "SSH job reached terminal failed status."
+                    if op_type == "job_status" and result_data.get("status") == "failed"
+                    else None
+                )
+                if result_data.get("details") is not None:
+                    outcome["details"] = result_data["details"]
+                outcome["result"] = result_data
+            elif status in {"completed", "pending"}:
+                outcome["result"] = result_data
+            else:
+                outcome["error"] = "SSH helper returned a response that could not be classified."
+                outcome["result"] = result_data if result_data is not None else result
+            outcomes.append(outcome)
+        except Exception as exc:
+            outcomes.append(
                 {
                     "operation_index": idx,
-                    "success": True,
                     "operation_type": op_type,
                     "node_name": node_name,
-                    "result": json.loads(result) if isinstance(result, str) else result,
-                }
-            )
-            completed_indices.append(idx)
-
-        except Exception as e:
-            # Operation failed
-            results.append(
-                {
-                    "operation_index": idx,
+                    "target": _target(op),
                     "success": False,
-                    "operation_type": op_type,
-                    "node_name": node_name,
-                    "error": str(e),
+                    "status": "uncertain",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
                 }
             )
-            failed_indices.append(idx)
+            status = "uncertain"
 
-    execution_time = time.time() - start_time
+        if outcomes[-1]["status"] in {"failed", "pending", "uncertain"}:
+            stop_reason = (
+                "A command is still running; later commands were not sent to avoid overlapping work."
+                if outcomes[-1]["status"] == "pending"
+                else "A preceding operation failed or has an uncertain outcome."
+            )
+            outcomes.extend(
+                {
+                    "operation_index": later_index,
+                    "operation_type": later_op.get("type"),
+                    "node_name": later_op.get("node_name"),
+                    "target": _target(later_op),
+                    "success": False,
+                    "status": "not_attempted",
+                    "skipped": True,
+                    "reason": stop_reason,
+                }
+                for later_index, later_op in enumerate(operations[idx + 1 :], start=idx + 1)
+            )
+            break
+
+    completed = [item["operation_index"] for item in outcomes if item["status"] == "completed"]
+    failed = [item["operation_index"] for item in outcomes if item["status"] == "failed"]
+    pending = [item["operation_index"] for item in outcomes if item["status"] == "pending"]
+    uncertain = [item["operation_index"] for item in outcomes if item["status"] == "uncertain"]
+    not_attempted = [
+        item["operation_index"] for item in outcomes if item["status"] == "not_attempted"
+    ]
+    if len(completed) == len(operations):
+        overall_status = "success"
+    elif completed:
+        overall_status = "partial_or_uncertain"
+    elif pending:
+        overall_status = "pending"
+    elif uncertain:
+        overall_status = "uncertain"
+    else:
+        overall_status = "failure"
 
     return json.dumps(
         {
-            "completed": completed_indices,
-            "failed": failed_indices,
-            "results": results,
+            "status": overall_status,
+            "completed": completed,
+            "failed": failed,
+            "pending": pending,
+            "uncertain": uncertain,
+            "not_attempted": not_attempted,
+            "skipped": not_attempted,
+            "results": outcomes,
             "total_operations": len(operations),
-            "execution_time": round(execution_time, 2),
+            "execution_time": round(time.time() - start_time, 2),
+            "warnings": [
+                "SSH operations are sequential and non-transactional; completed operations are not rolled back.",
+                "A completed command response does not prove the desired device configuration; failed commands may still have partial effects.",
+                "Pending commands include their job_id and stop later operations until the job is inspected.",
+            ],
         },
         indent=2,
     )

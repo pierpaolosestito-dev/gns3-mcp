@@ -1505,7 +1505,6 @@ async def console(
 @mcp.tool(
     name="link",
     tags={"network", "topology", "bulk", "plan", "requires-confirmation", "modifies-state"},
-    annotations={"modifies_topology": True, "requires_confirmation": True},
 )
 async def link(
     ctx: Context,
@@ -3164,8 +3163,8 @@ async def project_docs(
 mcp.tool(
     name="export_topology_diagram",
     description="Export topology diagram to SVG/PNG files on disk. For agents: use diagrams://{project_id}/topology resource for direct access without saving files.",
-    tags={"topology", "visualization", "export", "file-io", "idempotent"},
-    annotations={"idempotent": True, "read_only": True, "creates_resource": True},
+    tags={"topology", "visualization", "export", "file-io", "mutating", "writes-local-files"},
+    annotations={"read_only": False, "creates_resource": True},
 )(export_topology_diagram)
 
 
@@ -3177,7 +3176,6 @@ mcp.tool(
 @mcp.tool(
     name="drawing",
     tags={"drawing", "topology", "visualization", "bulk", "plan", "mutating", "requires-confirmation"},
-    annotations={"creates_resource": True},
 )
 async def drawing(
     ctx: Context,
@@ -3329,9 +3327,14 @@ from tools.ssh_tools import (
 )
 
 
-@mcp.tool(name="ssh", tags={"ssh", "device-access", "bulk", "automation"})
+@mcp.tool(name="ssh", tags={"ssh", "device-access", "bulk", "automation", "mutating"})
 async def ssh(
-    ctx: Context, operations: Annotated[list[dict], "List of SSH operations (command/disconnect)"]
+    ctx: Context,
+    operations: Annotated[
+        list[dict],
+        "Ordered SSH operations: configure, command, read, job_status, or disconnect. "
+        "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
+    ],
 ) -> str:
     """Execute SSH operations (BATCH-ONLY)
 
@@ -3348,14 +3351,22 @@ async def ssh(
     - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8023/http-proxy/<ip>:<port>/
     - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool)
 
-    Two phases: validate required parameters and operation types, then execute
-    sequentially. A later operation can fail after earlier guest commands have run;
-    no transaction or rollback is provided.
+    Two phases: validate the complete request, then execute operations sequentially.
+    The batch stops on failed, pending, or uncertain outcomes and marks later items
+    not_attempted. A later operation can fail after earlier guest commands have run;
+    no transaction or rollback is provided. A completed command response does not
+    prove that the intended device configuration is in effect.
 
     Supported operation types:
     - "configure": Configure SSH session (equivalent to old ssh_configure)
     - "command": Execute command (equivalent to old ssh_command, supports local with "@")
+    - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
+    - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
     - "disconnect": Disconnect SSH session
+
+    Read operation fields: mode, pages, pattern, case_insensitive, invert, before,
+    after, context, and optional proxy override. Job status returns status, timestamps,
+    and output size by default. A running job remains pending and stops later items.
 
     Args:
         operations: List of operation dicts, each with:
@@ -3597,7 +3608,7 @@ async def query_resource(
 TOOL_REGISTRY = {
     "gns3_connection": {
         "categories": ["connection", "management"],
-        "capabilities": ["CRUD"],
+        "capabilities": ["CRUD", "mutating"],
         "resources": [],
         "description": "Manage GNS3 server connection (check, retry, reconnect with session cleanup)",
         "actions": ["check", "retry", "reconnect"],
@@ -3611,7 +3622,7 @@ TOOL_REGISTRY = {
     },
     "node": {
         "categories": ["node", "topology"],
-        "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan"],
+        "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan", "mutating"],
         "resources": ["nodes://{project_id}/"],
         "description": "Manage GNS3 nodes; create/delete/set preview and require an exact plan fingerprint before applying",
         "actions": ["list", "create", "delete", "set"],
@@ -3632,7 +3643,7 @@ TOOL_REGISTRY = {
     },
     "node_file": {
         "categories": ["docker", "node"],
-        "capabilities": ["CRUD"],
+        "capabilities": ["CRUD", "mutating"],
         "resources": [],
         "description": "Manage Docker node files (read, write, configure network)",
         "actions": ["read", "write", "configure_network"],
@@ -3793,28 +3804,28 @@ TOOL_REGISTRY = {
     },
     "console": {
         "categories": ["console", "device-access"],
-        "capabilities": ["batch"],
+        "capabilities": ["batch", "mutating"],
         "resources": ["sessions://console/"],
         "description": "Execute console operations in batch (send, read, keystroke, send_and_wait)",
         "actions": ["batch"],
     },
     "ssh": {
         "categories": ["ssh", "device-access"],
-        "capabilities": ["batch"],
+        "capabilities": ["batch", "mutating"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute SSH operations in batch (configure, command, disconnect)",
+        "description": "Execute ordered SSH operations (configure, command, read, job_status, disconnect); stops on failure or pending job without rollback",
         "actions": ["batch"],
     },
     "tftp": {
         "categories": ["tftp", "file-transfer"],
-        "capabilities": ["CRUD"],
+        "capabilities": ["CRUD", "mutating"],
         "resources": [],
         "description": "Manage TFTP server files (list, upload, download, delete, status)",
         "actions": ["list", "upload", "download", "delete", "status"],
     },
     "http_client": {
         "categories": ["http", "https", "web"],
-        "capabilities": ["CRUD"],
+        "capabilities": ["read-only"],
         "resources": [],
         "description": "HTTP/HTTPS client for device web interfaces (get, status). Reverse proxy available at http://proxy:8023/http-proxy/",
         "actions": ["get", "status"],
@@ -3835,9 +3846,9 @@ TOOL_REGISTRY = {
     },
     "export_topology_diagram": {
         "categories": ["topology", "visualization", "export"],
-        "capabilities": ["idempotent"],
+        "capabilities": ["mutating", "writes-local-files"],
         "resources": ["diagrams://{project_id}/topology"],
-        "description": "Export topology diagram to SVG/PNG files on disk",
+        "description": "Read project topology and write SVG/PNG diagram files to local disk",
         "actions": [],
     },
 }

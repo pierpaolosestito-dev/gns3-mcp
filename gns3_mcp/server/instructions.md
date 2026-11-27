@@ -26,7 +26,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `node` | `list`, `create`, `delete` and `set` (preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `link` | `list`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
-| `ssh` | batch of `configure`, `command`, `read`, `disconnect` (Netmiko, via SSH proxy) |
+| `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
 | `compute_vm_inventory` | Read-only VirtualBox/VMware VM list on an explicit compute |
@@ -198,9 +198,12 @@ ssh(operations=[
 ssh(operations=[{"type": "command", "node_name": "@", "command": "ping -c 2 10.1.0.1"}])  # on the proxy
 ```
 
-- `host` is the device's lab IP. `proxy` (default `host`) picks a lab proxy for isolated networks: `query_resource("proxies://")`.
+- `host` is the device's lab IP. `proxy` on `configure` (default `host`) picks a lab proxy for isolated networks: `query_resource("proxies://")`. Later operations, including `read` and `job_status`, follow the proxy mapped to that node; `read` may override it explicitly.
 - Options: `force: True` for a fresh session (after a lab restart), `session_timeout`; per command `expect_string`, `read_timeout`, `wait_timeout` (long jobs report progress).
 - Sessions expire after 30 min idle and are recreated on the next `configure`.
+- `read` uses the SSH output buffer and accepts `mode`, `pages`, `pattern`, `case_insensitive`, `invert`, `before`, `after`, and `context` filters.
+- Poll a long command with `{"type": "job_status", "node_name": "R1", "job_id": "<job_id>"}`. A running result is `pending`; the default includes status, timestamps, and output size only. Set `include_output: true` only when the full job output is needed.
+- The tool validates the complete batch before execution, runs operations sequentially, and stops on the first failed, pending, or uncertain result. Later operations are `not_attempted`; completed guest/session effects are not rolled back. Inspect a pending job before submitting another command to that node.
 
 ## Notifications
 
