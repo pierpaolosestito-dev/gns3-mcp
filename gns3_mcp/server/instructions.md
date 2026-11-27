@@ -114,10 +114,14 @@ node(action="create", template_name="Cisco IOSv", node_name="R1", x=0, y=0)
 node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=200, y=0,
      ram=8192, cpus=4, adapters=2, hda_disk_image="ops1-60G.qcow2",
      cdrom_image="seed.iso", options="-cpu host")
+# Repeat the exact Ubuntu call with these confirmation fields from its preview:
+# confirm=True, expected_plan_sha256="<preview plan_sha256>"
 node(action="set", node_name="ops1", properties={"adapter_type": "virtio-net-pci"})
 node(action="set", node_name="*", state_action="start")        # all nodes, in parallel
 ```
 
+- `node(action="create")` is preview-only until repeated with `confirm=True` and the exact `expected_plan_sha256` from the latest preview. Select a template by exact `template_id`, or by a unique exact `template_name`; duplicate names require the ID. The preview binds project, template record, compute record, current node inventory, coordinates, requested name, and property values. Property values are omitted from the response. The fingerprint uses a process-local HMAC key, so a server restart requires a fresh preview. A disconnected compute or duplicate requested node name blocks creation; unknown compute connectivity is shown as a warning.
+- GNS3 creates the node before some name/position/property follow-up updates. Those requests are not transactional; if an update fails, the node can remain. The result includes its ID when known. Inspect the node before retrying; do not assume the preview adds rollback.
 - Hardware params apply on `create` and `set` (most need the node stopped). Disk slots: `hda` boot, `hdb` second, `hdc` via `properties`, `hdd` fourth.
 - Patterns for `set`/`delete`: `*`, `R*`, `*-Core`, `R[123]`, JSON array `'["R1","R2"]'`. Several nodes return a batch result with `succeeded_items` / `failed_items`.
 - `delete` with a pattern deletes nothing and returns `matched_nodes`; repeat with `confirm=True` to delete them. A name or a JSON array of names deletes at once.

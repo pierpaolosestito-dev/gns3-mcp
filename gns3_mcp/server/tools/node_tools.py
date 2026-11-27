@@ -4,10 +4,13 @@ Provides tools for listing, creating, modifying, and deleting GNS3 nodes.
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import time
 from typing import TYPE_CHECKING, Any, Dict, List
 
@@ -30,6 +33,113 @@ logger = logging.getLogger(__name__)
 # SSH Proxy API URL (defaults to GNS3 host IP)
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
+_NODE_CREATE_PLAN_KEY = secrets.token_bytes(32)
+
+
+def _node_plan_fingerprint(value: Any) -> str:
+    canonical = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(_NODE_CREATE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _node_project_state(project: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: project.get(key)
+        for key in ("project_id", "name", "path", "status")
+        if key in project
+    }
+
+
+def _node_compute_state(compute: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: compute.get(key)
+        for key in (
+            "compute_id",
+            "name",
+            "protocol",
+            "host",
+            "port",
+            "connected",
+            "capabilities",
+        )
+        if key in compute
+    }
+
+
+def _node_property_keys(properties: Any) -> list[str]:
+    if not isinstance(properties, dict):
+        return []
+    return sorted(str(key) for key in properties)
+
+
+def _node_properties_summary(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "keys": _node_property_keys(properties),
+        "values_redacted": True,
+        "fingerprint": _node_plan_fingerprint(properties),
+    }
+
+
+def _node_property_key_is_sensitive(key: str) -> bool:
+    return re.search(
+        r"password|passwd|secret|token|credential|community|private|environment|config|script|options?",
+        key,
+        re.IGNORECASE,
+    ) is not None
+
+
+def _node_properties_contain_sensitive_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            _node_property_key_is_sensitive(str(key))
+            or _node_properties_contain_sensitive_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_node_properties_contain_sensitive_key(item) for item in value)
+    return False
+
+
+def _node_property_string_values(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        return [
+            found
+            for item in value.values()
+            for found in _node_property_string_values(item)
+        ]
+    if isinstance(value, list):
+        return [found for item in value for found in _node_property_string_values(item)]
+    return [value] if isinstance(value, str) else []
+
+
+def _node_property_error_detail(error: Exception, properties: dict[str, Any]) -> str:
+    if _node_properties_contain_sensitive_key(properties):
+        return "GNS3 rejected the node property update; response details were redacted."
+    details = _http_error_detail(error)
+    for value in sorted(set(_node_property_string_values(properties)), key=len, reverse=True):
+        if len(value) >= 3:
+            details = details.replace(value, "[redacted]")
+    return details
+
+
+def _redact_unapplied_node_properties(
+    unapplied: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    redacted = {}
+    for key, details in unapplied.items():
+        redacted[key] = {
+            "values_redacted": True,
+            "requested_fingerprint": _node_plan_fingerprint(details.get("requested")),
+            "actual_fingerprint": _node_plan_fingerprint(details.get("actual")),
+        }
+        if details.get("reason"):
+            redacted[key]["reason"] = details["reason"]
+    return redacted
 
 
 # v0.40.0: Wildcard and bulk operations support
@@ -963,6 +1073,293 @@ async def _apply_name_and_position(
     return node
 
 
+def _node_create_preview(
+    plan: dict[str, Any],
+    plan_sha256: str,
+    *,
+    status: str = "preview",
+    message: str | None = None,
+) -> str:
+    project = plan["project"]
+    template = plan["template"]
+    compute = plan["compute"]
+    request = plan["request"]
+    properties = plan["properties"]
+    warnings = []
+    if compute["connected"] is None:
+        warnings.append(
+            "Compute connection state is unknown; the controller may still reject node placement."
+        )
+    response = {
+        "status": status,
+        "dry_run": True,
+        "target": {
+            "server": plan["server"],
+            "project_id": project["project_id"],
+            "project_name": project["name"],
+            "project_status": project["status"],
+            "template_id": template["template_id"],
+            "template_name": template["name"],
+            "template_type": template["template_type"],
+            "compute_id": compute["compute_id"],
+            "compute_name": compute["name"],
+            "compute_connected": compute["connected"],
+        },
+        "requested_node": {
+            "name": request["name"],
+            "name_assignment": "requested" if request["name"] else "assigned by GNS3",
+            "x": request["x"],
+            "y": request["y"],
+            "existing_node_count": plan["existing_node_count"],
+        },
+        "requested_properties": {
+            "keys": properties["keys"],
+            "count": len(properties["keys"]),
+            "values_redacted": True,
+            "values_fingerprint": properties["fingerprint"],
+        },
+        "effects": [
+            "Create one node from the selected template on the selected compute",
+            "Apply a requested node name/position or property overrides with follow-up update calls when needed",
+        ],
+        "warnings": warnings,
+        "caveats": [
+            "GNS3 does not reserve a node name between preview and create; another client can change the project after the final read.",
+            "Node creation and follow-up name/position/property updates are separate requests, not a transaction. A failed follow-up can leave the node created; inspect its node_id before retrying.",
+            "Property values are omitted from this preview. Review the values in the original request; the fingerprint binds them without exposing them in the response.",
+            "The fingerprint is authenticated with a process-local key. If the MCP process restarts, request a fresh preview.",
+        ],
+        "plan_sha256": plan_sha256,
+        "message": message or "No node was created.",
+        "next_action": (
+            "Review the target and requested settings, then repeat with confirm=True and "
+            "expected_plan_sha256 set to this plan_sha256."
+        ),
+    }
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+async def _build_node_create_plan(
+    gns3: "IGns3Client",
+    project_id: str,
+    template_name: str | None,
+    template_id: str | None,
+    x: int,
+    y: int,
+    node_name: str | None,
+    compute_id: str,
+    properties: Dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    projects = await gns3.get_projects()
+    if not isinstance(projects, list):
+        raise ValueError("GNS3 project inventory is not an array")
+    project = next(
+        (
+            item
+            for item in projects
+            if isinstance(item, dict) and item.get("project_id") == project_id
+        ),
+        None,
+    )
+    if project is None:
+        raise ValueError("The selected project is no longer visible to this GNS3 user")
+
+    templates = await gns3.get_templates()
+    if not isinstance(templates, list) or any(not isinstance(item, dict) for item in templates):
+        raise ValueError("GNS3 template inventory is not an array of objects")
+    if template_id:
+        matches = [item for item in templates if item.get("template_id") == template_id]
+    elif template_name:
+        matches = [item for item in templates if item.get("name") == template_name]
+    else:
+        raise ValueError("template_id or template_name is required for node creation")
+    if not matches:
+        raise ValueError("The selected template is no longer present in the GNS3 inventory")
+    if len(matches) != 1:
+        raise ValueError("The template name is ambiguous; pass its exact template_id")
+    template = matches[0]
+    if template_name and template.get("name") != template_name:
+        raise ValueError("template_id and template_name identify different templates")
+    if not isinstance(template.get("template_id"), str) or not isinstance(
+        template.get("name"), str
+    ):
+        raise ValueError("The selected template has no valid ID or name")
+
+    raw_compute = await gns3.get_compute(compute_id)
+    if not isinstance(raw_compute, dict) or raw_compute.get("compute_id") != compute_id:
+        raise ValueError("The selected compute is not present in the controller inventory")
+    connected = raw_compute.get("connected")
+    if connected not in (True, False, None):
+        raise ValueError("GNS3 returned an invalid compute connection state")
+
+    nodes = await gns3.get_nodes(project_id)
+    if not isinstance(nodes, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("node_id"), str)
+        or not isinstance(item.get("name"), str)
+        for item in nodes
+    ):
+        raise ValueError("GNS3 node inventory is incomplete; safe name checks are unavailable")
+
+    requested_name = (
+        node_name.strip() if isinstance(node_name, str) and node_name.strip() else None
+    )
+    name_collisions = []
+    if requested_name:
+        name_collisions = [
+            item
+            for item in nodes
+            if item["name"].casefold() == requested_name.casefold()
+        ]
+    normalized_properties = dict(properties or {})
+    properties_fingerprint = _node_plan_fingerprint(normalized_properties)
+    node_inventory = sorted(
+        (
+            {
+                "node_id": item["node_id"],
+                "name": item["name"],
+                "template_id": item.get("template_id"),
+                "compute_id": item.get("compute_id"),
+                "status": item.get("status"),
+            }
+            for item in nodes
+        ),
+        key=lambda item: (item["node_id"], item["name"]),
+    )
+    server = getattr(gns3, "base_url", None)
+    if not isinstance(server, str):
+        server = None
+
+    plan = {
+        "operation": "node.create",
+        "server": server,
+        "project": {
+            "project_id": project_id,
+            "name": project.get("name"),
+            "status": project.get("status"),
+            "record_fingerprint": _node_plan_fingerprint(_node_project_state(project)),
+        },
+        "template": {
+            "template_id": template["template_id"],
+            "name": template["name"],
+            "template_type": template.get("template_type"),
+            "version": template.get("version"),
+            "record_fingerprint": _node_plan_fingerprint(template),
+        },
+        "compute": {
+            "compute_id": compute_id,
+            "name": raw_compute.get("name"),
+            "connected": connected,
+            "record_fingerprint": _node_plan_fingerprint(_node_compute_state(raw_compute)),
+        },
+        "request": {"name": requested_name, "x": x, "y": y},
+        "properties": {
+            "keys": sorted(normalized_properties),
+            "fingerprint": properties_fingerprint,
+            "values": normalized_properties,
+        },
+        "node_inventory_fingerprint": _node_plan_fingerprint(node_inventory),
+        "existing_node_count": len(nodes),
+    }
+    blockers = []
+    if str(project.get("status", "")).casefold() not in {
+        "opened",
+        "open",
+    }:
+        blockers.append("The selected project is not confirmed open.")
+    if connected is False:
+        blockers.append("The selected compute is disconnected.")
+    if name_collisions:
+        blockers.append(
+            "The requested node name already exists: "
+            + ", ".join(sorted(item["name"] for item in name_collisions))
+        )
+    return plan, template, blockers
+
+
+async def node_create_plan_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    template_name: str | None,
+    x: int,
+    y: int,
+    node_name: str | None = None,
+    compute_id: str = "local",
+    properties: Dict[str, Any] | None = None,
+    *,
+    template_id: str | None = None,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview or apply one node create after a fresh read and exact confirmation."""
+    try:
+        plan, template, blockers = await _build_node_create_plan(
+            gns3,
+            project_id,
+            template_name,
+            template_id,
+            x,
+            y,
+            node_name,
+            compute_id,
+            properties,
+        )
+        plan_sha256 = _node_plan_fingerprint(plan)
+    except Exception as exc:
+        return create_error_response(
+            error="Failed to prepare node creation plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project, template, compute, or node state could not be read ({type(exc).__name__}).",
+            suggested_action="Refresh lab_inventory and lab_preflight, resolve exact template/compute IDs, then request a new node preview.",
+            context={"project_id": project_id, "compute_id": compute_id},
+        )
+
+    if blockers:
+        return _node_create_preview(
+            plan,
+            plan_sha256,
+            status="blocked",
+            message="No node was created. " + " ".join(blockers),
+        )
+    if not confirm:
+        return _node_create_preview(plan, plan_sha256)
+    if expected_plan_sha256 is None:
+        return _node_create_preview(
+            plan,
+            plan_sha256,
+            status="confirmation_required",
+            message="Node creation requires the exact fingerprint from the latest preview.",
+        )
+    if re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None:
+        return create_error_response(
+            error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": project_id, "template_id": template["template_id"]},
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan_sha256):
+        return _node_create_preview(
+            plan,
+            plan_sha256,
+            status="plan_changed",
+            message="Project, template, compute, node inventory, or requested properties changed since preview; nothing was created.",
+        )
+
+    return await create_node_impl(
+        gns3,
+        project_id,
+        template["name"],
+        x,
+        y,
+        node_name,
+        compute_id,
+        properties,
+        template_id=template["template_id"],
+        expected_template_fingerprint=plan["template"]["record_fingerprint"],
+        expected_project_fingerprint=plan["project"]["record_fingerprint"],
+        expected_compute_fingerprint=plan["compute"]["record_fingerprint"],
+    )
+
+
 async def create_node_impl(
     gns3: "IGns3Client",
     current_project_id: str,
@@ -972,6 +1369,11 @@ async def create_node_impl(
     node_name: str | None = None,
     compute_id: str = "local",
     properties: Dict[str, Any] | None = None,
+    *,
+    template_id: str | None = None,
+    expected_template_fingerprint: str | None = None,
+    expected_project_fingerprint: str | None = None,
+    expected_compute_fingerprint: str | None = None,
 ) -> str:
     """Create a new node from a template
 
@@ -994,13 +1396,75 @@ async def create_node_impl(
     """
     try:
         templates = await gns3.get_templates()
-        template = next((t for t in templates if t["name"] == template_name), None)
+        if template_id:
+            template = next((t for t in templates if t.get("template_id") == template_id), None)
+            if template is not None and template.get("name") != template_name:
+                return create_error_response(
+                    error="Template ID and name identify different templates",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    context={"template_id": template_id},
+                )
+        else:
+            matches = [t for t in templates if t.get("name") == template_name]
+            template = matches[0] if len(matches) == 1 else None
+            if len(matches) > 1:
+                return create_error_response(
+                    error=f"Template name '{template_name}' is ambiguous",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details="Pass the exact template_id to select one template version.",
+                    context={"template_name": template_name},
+                )
 
         if not template:
             available_templates = [t["name"] for t in templates]
             return template_not_found_error(
                 template_name=template_name, available_templates=available_templates
             )
+        if expected_template_fingerprint and not hmac.compare_digest(
+            expected_template_fingerprint,
+            _node_plan_fingerprint(template),
+        ):
+            return create_error_response(
+                error="Template changed after the confirmed node plan was read",
+                error_code=ErrorCode.OPERATION_FAILED.value,
+                suggested_action="Request a new node(action='create') preview before retrying.",
+                context={"template_id": template["template_id"]},
+            )
+
+        if expected_project_fingerprint:
+            projects = await gns3.get_projects()
+            project = next(
+                (
+                    item
+                    for item in projects
+                    if isinstance(item, dict)
+                    and item.get("project_id") == current_project_id
+                ),
+                None,
+            )
+            if project is None or not hmac.compare_digest(
+                expected_project_fingerprint,
+                _node_plan_fingerprint(_node_project_state(project)),
+            ):
+                return create_error_response(
+                    error="Project changed after the confirmed node plan was read",
+                    error_code=ErrorCode.OPERATION_FAILED.value,
+                    suggested_action="Request a new node(action='create') preview before retrying.",
+                    context={"project_id": current_project_id},
+                )
+
+        if expected_compute_fingerprint:
+            compute = await gns3.get_compute(compute_id)
+            if not isinstance(compute, dict) or not hmac.compare_digest(
+                expected_compute_fingerprint,
+                _node_plan_fingerprint(_node_compute_state(compute)),
+            ):
+                return create_error_response(
+                    error="Compute changed after the confirmed node plan was read",
+                    error_code=ErrorCode.OPERATION_FAILED.value,
+                    suggested_action="Request a new node(action='create') preview before retrying.",
+                    context={"compute_id": compute_id},
+                )
 
         # TemplateUsage accepts only x/y/name/compute_id - overrides are applied below
         requested_name = node_name.strip() if node_name else None
@@ -1010,7 +1474,25 @@ async def create_node_impl(
 
         # Nodes that exist now: a node of this template that appears after a timed-out
         # create is the one we asked for (GM-98)
-        known_ids = {n["node_id"] for n in await gns3.get_nodes(current_project_id)}
+        current_nodes = await gns3.get_nodes(current_project_id)
+        if not isinstance(current_nodes, list) or any(
+            not isinstance(n, dict) for n in current_nodes
+        ):
+            raise ValueError("GNS3 node inventory is incomplete before create")
+        if requested_name and any(
+            isinstance(node.get("name"), str)
+            and node["name"].casefold() == requested_name.casefold()
+            for node in current_nodes
+        ):
+            return create_error_response(
+                error=f"Node name '{requested_name}' already exists in the selected project",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                suggested_action="Choose another node_name and request a fresh create preview.",
+                context={"project_id": current_project_id},
+            )
+        known_ids = {
+            n["node_id"] for n in current_nodes if isinstance(n.get("node_id"), str)
+        }
         create_timeout = _env_seconds("GNS3_NODE_CREATE_TIMEOUT", DEFAULT_NODE_CREATE_TIMEOUT)
         warnings: List[str] = []
         try:
@@ -1082,7 +1564,7 @@ async def create_node_impl(
                 return create_error_response(
                     error=f"Node '{result.get('name')}' created, but properties were not applied",
                     error_code=ErrorCode.OPERATION_FAILED.value,
-                    details=_http_error_detail(e),
+                    details=_node_property_error_detail(e, props),
                     suggested_action=(
                         "Fix the values and retry with node(action='set', properties=...), "
                         "or delete the node"
@@ -1090,7 +1572,7 @@ async def create_node_impl(
                     context={
                         "node_id": result.get("node_id"),
                         "node_name": result.get("name"),
-                        "properties": props,
+                        "properties": _node_properties_summary(props),
                     },
                 )
             unapplied = _find_unapplied_properties(top, nested, result)
@@ -1116,7 +1598,7 @@ async def create_node_impl(
             response["warnings"] = warnings
         if unapplied:
             response["message"] = "Node created, but some properties were not applied"
-            response["unapplied_properties"] = unapplied
+            response["unapplied_properties"] = _redact_unapplied_node_properties(unapplied)
             response["warning"] = (
                 "GNS3 ignored or changed these values; check names against the node type "
                 "(query_resource nodes://{project_id}/{node_id})"

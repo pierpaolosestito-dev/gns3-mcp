@@ -185,10 +185,16 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 ### Example
 
 ```python
-# Ubuntu VM with a bigger boot disk, cloud-init ISO and host CPU model
+# Preview, then create an Ubuntu VM with a bigger boot disk and cloud-init ISO.
+# Copy plan_sha256 from the preview into the confirmed call; property values are
+# omitted from the preview response and remain bound to its process-local fingerprint.
 node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0, y=0,
      ram=8192, cpus=4, adapters=2, hda_disk_image="ops1-60G.qcow2",
      cdrom_image="ops1-seed.iso", options="-cpu host")
+node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0, y=0,
+     ram=8192, cpus=4, adapters=2, hda_disk_image="ops1-60G.qcow2",
+     cdrom_image="ops1-seed.iso", options="-cpu host", confirm=True,
+     expected_plan_sha256="<preview plan_sha256>")
 
 # Wire it to switch port Ethernet2, start it, wait for the login prompt
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",

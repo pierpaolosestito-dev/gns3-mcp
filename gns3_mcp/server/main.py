@@ -104,9 +104,9 @@ from tools.template_base_config_tools import template_base_config_impl
 from tools.link_tools import set_connection_impl
 from tools.node_tools import (
     configure_node_network_impl,
-    create_node_impl,
     delete_node_impl,
     get_node_file_impl,
+    node_create_plan_impl,
     set_node_impl,
     write_node_file_impl,
 )
@@ -1123,8 +1123,7 @@ async def project(
 
 @mcp.tool(
     name="node",
-    tags={"node", "topology", "modifies-state", "bulk", "idempotent"},
-    annotations={"idempotent": True},
+    tags={"node", "topology", "mutates-state", "bulk", "plan"},
 )
 async def node(
     ctx: Context,
@@ -1138,7 +1137,11 @@ async def node(
         "Node name, wildcard pattern ('*', 'Router*', 'R[123]'), or JSON array ('[\"R1\",\"R2\"]'). Required for 'delete' and 'set'",
     ] = None,
     template_name: Annotated[
-        str | None, "Template name (required for 'create', e.g., 'Alpine Linux', 'Cisco IOSv')"
+        str | None, "Exact template name for 'create'; must be unique unless template_id is supplied"
+    ] = None,
+    template_id: Annotated[
+        str | None,
+        "Exact template ID for 'create'; use lab_inventory to resolve a specific template version",
     ] = None,
     state_action: Annotated[
         str | None,
@@ -1179,9 +1182,13 @@ async def node(
     ] = True,
     confirm: Annotated[
         bool,
-        "'delete' with a wildcard pattern: True deletes every match; False (default) only "
-        "lists the matches",
+        "Required for 'create' together with expected_plan_sha256. For 'delete' with a wildcard pattern, "
+        "True deletes every match; False (default) only lists the matches",
     ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Fingerprint from the latest 'create' preview; required with confirm=True for node creation",
+    ] = None,
 ) -> str:
     """Manage GNS3 nodes (CRUD operations)
 
@@ -1190,7 +1197,7 @@ async def node(
 
     Actions:
         - list: List nodes in a project
-        - create: Create new node from template at specified coordinates
+        - create: Preview, then create a node from an exact template at specified coordinates
         - delete: Delete node(s) from project (WARNING: destructive, cannot be undone)
         - set: Configure node properties and/or control state (supports wildcards/bulk)
 
@@ -1229,7 +1236,8 @@ async def node(
 
         # Create new node
         >>> node(action="create", template_name="Alpine Linux", x=100, y=200)
-        >>> node(action="create", template_name="Cisco IOSv", x=300, y=400, node_name="R1", properties={"ram": 1024})
+        >>> node(action="create", template_id="<template-id>", x=300, y=400, node_name="R1")
+        >>> node(action="create", template_name="Cisco IOSv", x=300, y=400, node_name="R1", properties={"ram": 1024}, confirm=True, expected_plan_sha256="<preview hash>")
         >>> node(action="create", template_name="Ubuntu Cloud Guest", x=0, y=0, node_name="ops1",
         ...      ram=12288, cpus=6, adapters=2, hda_disk_image="ops1.qcow2", cdrom_image="seed.iso")
 
@@ -1271,8 +1279,12 @@ async def node(
 
     elif action == "create":
         # Create new node from template
-        if not template_name:
-            raise ValueError("template_name is required for 'create' action")
+        if not template_name and not template_id:
+            raise ValueError("template_name or template_id is required for 'create' action")
+        if template_name and not template_name.strip():
+            raise ValueError("template_name cannot be empty")
+        if template_id and not template_id.strip():
+            raise ValueError("template_id cannot be empty")
         if x is None or y is None:
             raise ValueError("x and y coordinates are required for 'create' action")
 
@@ -1294,7 +1306,7 @@ async def node(
         }
         create_props = {**(raw_properties or {}), **create_props} or None
 
-        return await create_node_impl(
+        return await node_create_plan_impl(
             app.gns3,
             app.current_project_id,
             template_name,
@@ -1303,6 +1315,9 @@ async def node(
             node_name,
             compute_id,
             create_props,
+            template_id=template_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
 
     elif action == "delete":
@@ -3576,9 +3591,9 @@ TOOL_REGISTRY = {
     },
     "node": {
         "categories": ["node", "topology"],
-        "capabilities": ["CRUD", "bulk", "wildcard", "parallel"],
+        "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan"],
         "resources": ["nodes://{project_id}/"],
-        "description": "Manage GNS3 nodes (list, create, delete, configure/control)",
+        "description": "Manage GNS3 nodes; create previews and requires an exact plan fingerprint before applying",
         "actions": ["list", "create", "delete", "set"],
     },
     "link": {
