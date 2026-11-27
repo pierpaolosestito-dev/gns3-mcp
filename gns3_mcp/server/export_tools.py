@@ -568,6 +568,7 @@ async def export_topology_diagram(
     import logging
 
     from main import validate_current_project
+    from mutation_policy import ensure_mutations_allowed
 
     logger = logging.getLogger(__name__)
     app = ctx.request_context.lifespan_context
@@ -575,6 +576,9 @@ async def export_topology_diagram(
     error = await validate_current_project(app)
     if error:
         return error
+
+    if format in {"svg", "png", "both"}:
+        ensure_mutations_allowed("local topology diagram export")
 
     try:
         # Get all topology data

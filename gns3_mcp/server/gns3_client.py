@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import httpx
 from interfaces import IGns3Client
+from mutation_policy import guard_controller_mutation
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +246,7 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 current-user response must be a JSON object")
         return data
 
+    @guard_controller_mutation
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project
 
@@ -265,6 +267,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def open_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/open - open a project"""
         response = await self.client.post(
@@ -273,6 +276,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def close_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/close - close a project"""
         response = await self.client.post(
@@ -284,6 +288,7 @@ class GNS3Client(IGns3Client):
             return {}
         return response.json()
 
+    @guard_controller_mutation
     async def delete_project(self, project_id: str) -> None:
         """DELETE /v3/projects/{id} - delete a project and its files (GNS3 answers 204)"""
         response = await self.client.delete(
@@ -330,6 +335,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
         response = await self.client.post(
@@ -343,6 +349,7 @@ class GNS3Client(IGns3Client):
             return {}
         return response.json()
 
+    @guard_controller_mutation
     async def stop_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/stop - stop a node"""
         response = await self.client.post(
@@ -356,6 +363,7 @@ class GNS3Client(IGns3Client):
             return {}
         return response.json()
 
+    @guard_controller_mutation
     async def suspend_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/suspend - suspend a node"""
         response = await self.client.post(
@@ -369,6 +377,7 @@ class GNS3Client(IGns3Client):
             return {}
         return response.json()
 
+    @guard_controller_mutation
     async def reload_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/reload - reload a node"""
         response = await self.client.post(
@@ -382,6 +391,7 @@ class GNS3Client(IGns3Client):
             return {}
         return response.json()
 
+    @guard_controller_mutation
     async def update_node(
         self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:
@@ -400,6 +410,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:
@@ -422,6 +433,7 @@ class GNS3Client(IGns3Client):
         except Exception as e:
             raise RuntimeError(f"Failed to create link: {self._extract_error(e)}") from e
 
+    @guard_controller_mutation
     async def delete_link(self, project_id: str, link_id: str, timeout: float = 10.0) -> None:
         """DELETE /v3/projects/{id}/links/{link_id} - delete a link
 
@@ -440,6 +452,7 @@ class GNS3Client(IGns3Client):
         except Exception as e:
             raise RuntimeError(f"Failed to delete link {link_id}: {self._extract_error(e)}") from e
 
+    @guard_controller_mutation
     async def delete_node(self, project_id: str, node_id: str) -> None:
         """DELETE /v3/projects/{id}/nodes/{node_id} - delete a node"""
         response = await self.client.delete(
@@ -473,6 +486,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
         """POST /v3/images/qemu/{image_path} - create a blank QEMU catalog image."""
         encoded_path = quote(image_path, safe="")
@@ -489,6 +503,7 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 QEMU image create response must be a JSON object")
         return result
 
+    @guard_controller_mutation
     async def create_qemu_node_disk_image(
         self, project_id: str, node_id: str, disk_name: str, options: Dict[str, Any]
     ) -> None:
@@ -503,6 +518,7 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    @guard_controller_mutation
     async def resize_qemu_node_disk_image(
         self, project_id: str, node_id: str, disk_name: str, extend_mb: int
     ) -> None:
@@ -517,6 +533,7 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    @guard_controller_mutation
     async def delete_qemu_node_disk_image(self, project_id: str, node_id: str, disk_name: str) -> None:
         """DELETE /v3/projects/{id}/nodes/{node_id}/qemu/disk_image/{disk_name}."""
         encoded_project_id, encoded_node_id, encoded_disk_name = (
@@ -561,6 +578,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def upload_image(
         self,
         image_file: BinaryIO,
@@ -620,6 +638,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def install_appliance(
         self, appliance_id: str, version: str | None = None
     ) -> Dict[str, Any]:
@@ -634,6 +653,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def install_image_templates(self) -> Dict[str, Any]:
         """POST /v3/images/install - create templates from matching image checksums."""
         response = await self.client.post(
@@ -709,6 +729,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def pull_compute_docker_image(self, compute_id: str, image: str, progress_id: str) -> None:
         """POST /v3/computes/{compute_id}/docker/images/pull - start a correlated pull."""
         encoded_compute_id = quote(compute_id, safe="")
@@ -720,6 +741,7 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    @guard_controller_mutation
     async def load_compute_docker_image(
         self,
         compute_id: str,
@@ -759,6 +781,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return hasher.hexdigest()
 
+    @guard_controller_mutation
     async def delete_compute_docker_image(self, compute_id: str, image: str, force: bool = False) -> None:
         """DELETE a Docker image from one compute; force only bypasses template reference guard."""
         encoded_compute_id = quote(compute_id, safe="")
@@ -770,6 +793,7 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    @guard_controller_mutation
     async def create_template(self, template: Dict[str, Any]) -> Dict[str, Any]:
         """POST /v3/templates - create a template from validated settings."""
         response = await self.client.post(
@@ -780,6 +804,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def update_template(self, template_id: str, changes: Dict[str, Any]) -> Dict[str, Any]:
         """PUT /v3/templates/{template_id} - update template metadata."""
         response = await self.client.put(
@@ -790,6 +815,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def duplicate_template(self, template_id: str) -> Dict[str, Any]:
         """POST /v3/templates/{template_id}/duplicate - duplicate a template."""
         response = await self.client.post(
@@ -799,6 +825,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def delete_template(self, template_id: str, prune_images: bool = False) -> None:
         """DELETE /v3/templates/{template_id}, preserving images by default."""
         response = await self.client.delete(
@@ -829,6 +856,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def update_template_base_config(
         self, template_id: str, filename: str, content: str
     ) -> Dict[str, Any]:
@@ -851,6 +879,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def create_node_from_template(
         self,
         project_id: str,
@@ -880,6 +909,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def create_drawing(self, project_id: str, drawing_data: Dict[str, Any]) -> Dict[str, Any]:
         """POST /v3/projects/{id}/drawings - create a drawing"""
         response = await self.client.post(
@@ -890,6 +920,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def update_drawing(
         self, project_id: str, drawing_id: str, drawing_data: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -902,6 +933,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    @guard_controller_mutation
     async def delete_drawing(self, project_id: str, drawing_id: str) -> None:
         """DELETE /v3/projects/{id}/drawings/{drawing_id} - delete a drawing"""
         response = await self.client.delete(
@@ -928,6 +960,7 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.text
 
+    @guard_controller_mutation
     async def write_node_file(
         self, project_id: str, node_id: str, file_path: str, content: str
     ) -> None:
@@ -1008,6 +1041,7 @@ class GNS3Client(IGns3Client):
             logger.error("Error reading README (%s)", type(e).__name__)
             raise
 
+    @guard_controller_mutation
     async def update_project_readme(self, project_id: str, content: str) -> bool:
         """Update project README/notes
 

@@ -14,6 +14,7 @@ import os
 from typing import TYPE_CHECKING, Literal
 
 import httpx
+from mutation_policy import ensure_mutations_allowed
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -48,6 +49,10 @@ async def http_client_impl(
         JSON response from SSH proxy HTTP client endpoint
     """
     try:
+        # The caller chooses an arbitrary URL and GET semantics are not guaranteed
+        # to be read-only by the target service, so deny in read-only mode.
+        ensure_mutations_allowed("HTTP request to an arbitrary target URL")
+
         # Prepare request
         request_data = {"action": action, "url": url, "timeout": timeout, "verify_ssl": verify_ssl}
 

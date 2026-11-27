@@ -43,6 +43,7 @@ from interfaces import IAppContext
 from models import (
     ErrorResponse,
 )
+from mutation_policy import policy_status
 from notification_manager import NotificationManager
 from prompts import (
     render_lab_setup_prompt,
@@ -706,7 +707,7 @@ async def gns3_connection(
     action: Annotated[
         Literal["check", "retry", "reconnect"],
         "Action: 'check' (status, current project, newer gns3-mcp release), 'retry' (re-auth only), "
-        "'reconnect' (re-auth + clear all console/SSH/notification sessions)",
+        "'reconnect' (re-auth + clear all console/SSH/notification sessions); check also reports the active mutation policy",
     ],
 ) -> str:
     """Manage GNS3 server connection
@@ -715,7 +716,7 @@ async def gns3_connection(
 
     Actions:
         - check: Check connection status (connection state, error details, last attempt time,
-          current project, server version; `update_available` with the update command when
+          current project, server version and mutation policy; `update_available` with the update command when
           PyPI has a newer release - looked up within 300 ms, omitted otherwise)
         - retry: Force immediate re-authentication (bypasses exponential backoff)
         - reconnect: Full reconnect - re-authenticate AND clear all console/SSH/notification sessions.
@@ -763,6 +764,7 @@ async def gns3_connection(
         status = {
             "connected": gns3.is_connected,
             "server": gns3.base_url,
+            **policy_status(),
             "error": gns3.connection_error,
             "last_attempt": (
                 gns3.last_auth_attempt.strftime("%H:%M:%S %d.%m.%Y")
@@ -1385,7 +1387,7 @@ async def node(
         )
 
 
-@mcp.tool(name="console", tags={"console", "device-access", "bulk", "automation"})
+@mcp.tool(name="console", tags={"console", "device-access", "bulk", "automation", "mutating"})
 async def console(
     ctx: Context,
     operations: Annotated[
@@ -3349,7 +3351,7 @@ async def ssh(
     SSH Proxy Services (v0.3.0):
     - **TFTP Server**: Available on port 69/udp at /opt/gns3-ssh-proxy/tftp (use tftp tool)
     - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8023/http-proxy/<ip>:<port>/
-    - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool)
+    - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool); read-only policy blocks caller-selected targets
 
     Two phases: validate the complete request, then execute operations sequentially.
     The batch stops on failed, pending, or uncertain outcomes and marks later items
@@ -3422,7 +3424,7 @@ async def ssh(
 # ============================================================================
 
 
-@mcp.tool(name="tftp", tags={"tftp", "file-transfer", "automation"})
+@mcp.tool(name="tftp", tags={"tftp", "file-transfer", "automation", "potentially-mutating"})
 async def tftp(
     ctx: Context,
     action: Annotated[
@@ -3498,7 +3500,7 @@ async def tftp(
 # ============================================================================
 
 
-@mcp.tool(name="http_client", tags={"http", "https", "web", "automation"})
+@mcp.tool(name="http_client", tags={"http", "https", "web", "automation", "potentially-mutating"})
 async def http_client(
     ctx: Context,
     action: Annotated[str, "Action: 'get' (HTTP GET request), 'status' (check reachability)"],
@@ -3517,6 +3519,9 @@ async def http_client(
     Actions:
         - get: Send HTTP GET request to device and return response
         - status: Check if device web interface is reachable (HEAD request)
+
+    The target URL is caller-selected, so the request's side effects cannot be
+    classified reliably. GNS3_MCP_MUTATION_POLICY=read_only blocks both actions.
 
     SSL Certificate Handling:
         - verify_ssl=False (default): Ignore self-signed certificates
@@ -3825,9 +3830,9 @@ TOOL_REGISTRY = {
     },
     "http_client": {
         "categories": ["http", "https", "web"],
-        "capabilities": ["read-only"],
+        "capabilities": ["potentially-mutating", "unclassified-target"],
         "resources": [],
-        "description": "HTTP/HTTPS client for device web interfaces (get, status). Reverse proxy available at http://proxy:8023/http-proxy/",
+        "description": "HTTP/HTTPS requests to caller-selected targets; request effects are unclassified, so read-only policy blocks this tool",
         "actions": ["get", "status"],
     },
     "notification": {
@@ -3865,7 +3870,7 @@ async def search_tools(
         "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
-        str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, admin"
+        str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, unclassified-target, admin"
     ] = None,
     resource_uri: Annotated[
         str | None,

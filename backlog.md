@@ -26,9 +26,9 @@
 
 - **Goal:** rendere GNS3 MCP capace di preparare e gestire laboratori end-to-end, mantenendo questo backlog aggiornato.
 - **Baseline:** versione 0.61.0, commit db822e468277c5b374455be0530bf5cdbc274bd8; analisi completa in [GNS3-MCP-ACTUAL-VERSION.md](GNS3-MCP-ACTUAL-VERSION.md).
-- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A2a (`lab_inventory`), A2b (`lab_preflight`) e A2c (`lab_link_preflight`) implementate/documentate e verificate staticamente. A3a, A3b1, A3b2a-d, A3b2f-h e A3c1-c5 implementate/documentate e verificate staticamente; A3b2e audit completato. A3d è ora attiva. A1a3 resta futura per sessioni HTTP indipendenti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
-- **Attivita corrente:** [~] A3d - policy server-side per mutazioni GNS3 e guest.
-- **Prossima attivita:** A3d: mappare ogni entrypoint mutativo e introdurre policy runtime fail-closed; poi C1 piano dichiarativo/diff/apply, quindi E1/E2 e prerequisiti H2/H3/H5.
+- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A2a (`lab_inventory`), A2b (`lab_preflight`) e A2c (`lab_link_preflight`) implementate/documentate e verificate staticamente. A3a, A3b1, A3b2a-d, A3b2f-h, A3c1-c5 e A3d1-d5 implementate/documentate e verificate staticamente; A3b2e audit completato. C1 è la prossima attività attiva. A1a3 resta futura per sessioni HTTP indipendenti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
+- **Attivita corrente:** [~] C1 - piano dichiarativo, diff e applicazione idempotente del laboratorio.
+- **Prossima attivita:** C1: inventariare primitive e definire schema versionato, identità degli oggetti, diff e ripresa prima di implementare; poi E1/E2 e prerequisiti H2/H3/H5.
 - **Ultimo aggiornamento:** 2026-11-27.
 
 ## Registro attività
@@ -75,7 +75,7 @@
 - [ ] A1a3 - Isolamento per MCP session nel medesimo processo HTTP: stato di progetto, console, notifiche, risorse e SSH proxy separati e teardown/eviction affidabile. Opzionale; non necessario finché si mantiene il modello single-operator.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
-- [~] A2 — Inventario unificato e preflight dei prerequisiti.
+- [x] A2 — Inventario unificato e preflight dei prerequisiti; A2a/A2b/A2c completate e verificate staticamente.
 - [x] A2a — Snapshot read-only aggregato di progetto, topologia, template, immagini, appliance locali e compute; estensioni per-compute soltanto su target esplicito. `lab_inventory` implementata, discovery/docs aggiornati; `compileall` e `git diff --check` passano; nessun test/controller live.
 - [x] A2b - Preflight tipizzato dei candidati per template, compute, capability, risorse dichiarate e asset supportati; evidenze e limiti di readiness espliciti, nessuna mutazione. Verifica statica con `compileall` e `git diff --check`; nessun test o controller live.
 - [x] A2b1 - Input tipizzato `{node_name, template_id, compute_id}`, risoluzione esatta template/compute, stato connessione/capability e contesto CPU/RAM dichiarato; nessuna stima di capacita libera. `lab_preflight` registrato e documentato; compilazione e diff check statici passano.
@@ -83,7 +83,7 @@
 - [x] A2c - Preflight read-only di link e porte per nodi esistenti, con progetto esplicito e simulazione di occupazioni; `lab_link_preflight` completa e verificata staticamente.
 - [x] A2c1 - Risolvere gli endpoint da node_id e selettore porta esplicito; distinguere esistenza porta osservata da metadata assenti. `lab_link_preflight` implementato, registrato e documentato; compilazione e `git diff --check` passano.
 - [x] A2c2 - Confrontare occupazione link esistenti e prenotazioni dell'intera richiesta; link occupati e conflitti batch bloccano, endpoint/link incompleti restano unknown. `compileall`, `git diff --check` e controllo whitespace passano.
-- [~] A3 — Piano, anteprima, policy e conferme uniformi; A3a/A3b/A3c completate; resta la policy server-side A3d.
+- [x] A3 — Piano, anteprima, policy e conferme uniformi; A3a/A3b/A3c/A3d completate e verificate staticamente.
 - [x] A3a — Mappatura read-only dei contratti di preview/confirm, mutazioni e batch. Evidenza: `project_tools.py`, `node_tools.py`, `link_tools.py`, `drawing_tools.py`, `console_tools.py`, `ssh_tools.py`, `main.py` e `TOOL_REGISTRY`; nessun endpoint mutativo chiamato.
 - [x] A3b1 — Preview e conferma con fingerprint per creazione progetto, includendo l'effetto di auto-open e cambio contesto MCP. Criteri: niente mutazione senza `confirm` e hash del piano; collisione nome e stato progetto riletti; piano cambiato richiede una nuova conferma; create riuscita/open fallita riportata come esito parziale senza perdere l'ID creato. Verifica: compileall e git diff --check passano; nessun test/controller live. Resta la gara sul nome non prenotabile atomicamente.
 - [x] A3b2 - Mappate le mutazioni legacy di progetto/nodo/link/drawing/file e classificati target, impatto, reversibilita e rischio; task separati per i diversi contratti senza duplicare i flussi hashati.
@@ -101,8 +101,13 @@
 - [x] A3c3 - SSH batch valida l'intera richiesta prima di eseguire, interpreta error JSON e forme di risposta per operation type, restituisce completed/failed/pending/uncertain/not_attempted con target e job_id; arresto dopo errore/job attivo/incertezza; nessun rollback.
 - [x] A3c4 - Descrizioni, discovery e metadata allineati; annotations globali rimosse dai tool a action miste; export è riconosciuto come scrittura di file locale e non è etichettato idempotente/read-only.
 - [x] A3c5 - Polling `job_status` disponibile nel batch SSH sul proxy mappato al nodo; UUID richiesto, stato/timestamp/byte output per default, output completo solo con `include_output=true`; job mancante e fallimento terminale distinti.
-- [ ] A3d — Policy server-side configurabile per bloccare mutazioni, includendo operazioni GNS3 e comandi che possono cambiare lo stato del guest su console/SSH. Criterio: enforcement runtime su ogni tool/action mutativo e fail-closed per comandi guest non classificabili; tag/istruzioni da soli non valgono come controllo.
-- [ ] C1 — Specifica dichiarativa, diff e applicazione idempotente del laboratorio.
+- [x] A3d — Policy server-side configurabile su mutazioni controller e guest completata con A3d1-A3d5 e verificata staticamente; accesso diretto al proxy SSH resta in H1.
+- [x] A3d1 — `GNS3_MCP_MUTATION_POLICY=allow|read_only`, default `allow`, errore startup su valori sconosciuti, guard comune e policy visibile nella diagnosi `gns3_connection(check)`.
+- [x] A3d2 — Guard ai confini client per 33/33 metodi GNS3 mutativi mappati; preview e POST read-only di compatibilità non sono bloccati.
+- [x] A3d3 — Console, SSH command e HTTP a URL arbitrari fail-closed in read-only; batch misti rifiutati integralmente prima dell'esecuzione.
+- [x] A3d4 — TFTP upload/delete ed export diagramma locale bloccati; node_file e project_docs coperti dal guard GNS3Client. Route proxy dirette registrate in H1.
+- [x] A3d5 — README, instructions, `.env.example`, diagnosi e registry aggiornati; audit statico di tool/action e chiamate scriventi completato.
+- [~] C1 — Analisi delle primitive e specifica del piano dichiarativo, diff e applicazione idempotente del laboratorio.
 - [ ] E1/E2 — Workflow verificabili e attese strutturate su eventi/stato.
 - [ ] H1/H2/H3/H4/H5 — Hardening del proxy, validazione, retry, segreti e compatibilità.
 - [x] H1a — Tutti gli entrypoint MCP HTTP/SSE passano dalla factory con controllo `MCP_API_KEY`; `/health` resta l'unico percorso pubblico. Verificato staticamente anche il wrapper legacy `mcp-server/start_mcp.py`.
@@ -142,7 +147,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [ ] A1a3 - Isolamento effettivo per sessione MCP nello stesso processo HTTP, inclusi stato progetto, sessioni console/notifiche/SSH e cleanup. La API `Context.session_id` esiste nella dipendenza minima, ma serve riprogettare ownership e lifecycle di tutti i manager.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
-- [~] A2 — Inventario e controllo prerequisiti.
+- [x] A2 — Inventario e controllo prerequisiti.
 - [x] A2a — Inventario aggregato read-only con fonti, timestamp, stato parziale e redazione dei campi sensibili; verificato staticamente e documentato.
 - [x] A2b - Preflight tipizzato dei candidati per template, compute, capability, risorse dichiarate e asset supportati; evidenze e limiti di readiness espliciti, nessuna mutazione. Verifica statica con `compileall` e `git diff --check`; nessun test o controller live.
 - [x] A2b1 - Input tipizzato `{node_name, template_id, compute_id}`, risoluzione esatta template/compute, stato connessione/capability e contesto CPU/RAM dichiarato; nessuna stima di capacita libera. `lab_preflight` registrato e documentato; compilazione e diff check statici passano.
@@ -150,7 +155,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [x] A2c - Preflight read-only di link e porte per nodi esistenti, con progetto esplicito e simulazione di occupazioni; `lab_link_preflight` completa e verificata staticamente.
 - [x] A2c1 - Risolvere gli endpoint da node_id e selettore porta esplicito; distinguere esistenza porta osservata da metadata assenti. `lab_link_preflight` implementato, registrato e documentato; compilazione e `git diff --check` passano.
 - [x] A2c2 - Confrontare occupazione link esistenti e prenotazioni dell'intera richiesta; link occupati e conflitti batch bloccano, endpoint/link incompleti restano unknown. `compileall`, `git diff --check` e controllo whitespace passano.
-- [~] A3 - Anteprima, applicazione e policy; A3a/A3b1/A3b2a-h e A3c1-A3c5 completate; A3d attiva.
+- [x] A3 - Anteprima, applicazione e policy; A3a/A3b1/A3b2a-h e A3c1-A3c5 e A3d1-A3d5 completate.
 - [x] B1 — Inventario immagini controller-level.
 - [-] B1b — Localizzazione immagini non-Docker per compute: non attestata dall'API pubblica esaminata; si mantiene il catalogo controller-level. Docker resta in F3.
 - [x] B2 — Compatibilità e requisiti immagini: tool catalog/check, validazione checksum e risposta tipizzata.
@@ -212,8 +217,13 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [x] A3c3 - SSH batch pre-valida tipi/campi, interpreta gli esiti per operation type e si ferma su failed/pending/uncertain, mantenendo target e job_id; nessuna transazione/rollback.
 - [x] A3c4 - Tool schema, discovery, istruzioni e annotazioni coerenti con action miste e scrittura locale export.
 - [x] A3c5 - Polling job SSH per nodo con job UUID, default redatto, output opt-in e distinzione fra job assente, proxy error e terminal failure.
-- [ ] A3d — Policy read-only server-side su tutte le mutazioni GNS3 e guest console/SSH, con blocco fail-closed dei comandi guest non classificabili e copertura di file, project docs, TFTP e tool mutativi.
-- [ ] C1 — Piano dichiarativo, diff e apply idempotente.
+- [x] A3d — Policy read-only server-side su scritture GNS3, guest e file invocati dai tool MCP completata; comandi guest e HTTP arbitrari sono fail-closed.
+- [x] A3d1 — Configurazione `GNS3_MCP_MUTATION_POLICY=allow|read_only`, helper comune, default `allow` e invalidità fail-fast all'avvio.
+- [x] A3d2 — Guard runtime su 33/33 metodi GNS3Client scriventi; preview e letture restano disponibili.
+- [x] A3d3 — Guard console/SSH/HTTP e rifiuto completo dei batch che contengono input guest o comandi non classificabili.
+- [x] A3d4 — TFTP upload/delete ed export locale protetti; node_file/project_docs passano dal guard GNS3Client. Route proxy dirette restano in H1.
+- [x] A3d5 — Configurazione, documentazione, diagnosi e registry riallineati; audit statico delle scritture completato.
+- [~] C1 — Analisi/schema per piano dichiarativo, diff e apply idempotente.
 - [ ] C2 — Duplicazione progetto e manifest dipendenze.
 - [ ] C3 — Export/import e backup/restore progetto.
 - [ ] C4 — Statistiche, metadati e lock progetto.
@@ -252,7 +262,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 
 1. **Immagini read-only:** B1 controller-level, B1b limitazione per-compute registrata, poi B2. Prima si scopre cosa esiste e a quale livello è visibile, poi si verifica la compatibilità.
 2. **Upload e creazione dispositivi:** B3a, B4a/B4b, B5a1/B5a2/B5a1b/B5b, B5a3a-f e le estensioni per-compute F1/F3/F3b/B7a-d sono completate o scartate come registrato sopra. B5a3e3 Cloud e B6a sono completati; B6a1 VMDK resta scartato. B6b0-b3 (create/resize/delete disco QEMU locale con guard superadmin) sono completati; resta la sincronizzazione immagini B3b, dipendente dalle API per-compute.
-3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a (password server mai in argv), H4b (test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE), A1a2 (modello single-operator HTTP), A2a (inventario aggregato), A2b (preflight candidati) e A2c (preflight porte/occupazioni) sono completati. A1a3 resta opzionale e differita per isolamento MCP-session. A3a, A3b1, A3b2a-h e A3c1-A3c5 sono completate; A3d è attiva prima di C1, quindi E1/E2 e i prerequisiti H2/H3/H5.
+3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a (password server mai in argv), H4b (test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE), A1a2 (modello single-operator HTTP), A2a (inventario aggregato), A2b (preflight candidati), A2c (preflight porte/occupazioni), A3a, A3b1, A3b2a-h, A3c1-A3c5 e A3d1-A3d5 sono completati. A1a3 resta opzionale e differita per isolamento MCP-session. C1 è ora in analisi/schema, seguita da E1/E2 e prerequisiti H2/H3/H5.
 4. **Recupero e portabilità:** C5, C2, C3, C4.
 5. **Operazioni avanzate di laboratorio:** D1–D6, E3–E5, F2 e inventari VM F3; F1 è anticipato come prerequisito.
 6. **Amministrazione e funzioni opzionali:** F4, G1–G3, I1–I4.
@@ -354,6 +364,8 @@ Se un item dipende da un altro, annotare la dipendenza nel diario e aggiornarne 
 - 2026-11-27 - Estensione dinamica A3c5: il batch SSH ora deve fermarsi e restituire job_id se una richiesta non e terminata; l helper `ssh_get_job_status_impl` esiste ma non e registrato nel tool e usa sempre il proxy host. La route proxy `GET /ssh/job/{job_id}` cerca il job nelle sessioni locali e restituisce il modello completo Job. Aggiunto polling `job_status` legato a node_name/proxy mapping, con status e tempi senza command/output per default; output solo su richiesta esplicita.
 - 2026-11-27 - Raffinamento dinamico A3c3: la validazione preliminare esistente controllava solo alcuni campi; un parametro opzionale malformato in un'operazione successiva poteva far fallire una richiesta dopo gli effetti delle precedenti. Prima dell'esecuzione SSH si validano quindi tipi e limiti dei parametri per tutti gli elementi, oltre a classificare i risultati JSON per tipo di operazione. Nessuna chiamata al controller/proxy per questa analisi.
 - 2026-11-27 - Completate A3c1-A3c5: il batch drawing legacy usa la validazione tipizzata del planner e restituisce esiti/ID/stop; SSH read usa la POST e i filtri corretti con proxy per nodo; il batch pre-valida tutti i parametri e classifica completati/falliti/pending/incerti/non tentati; job_status interroga il proxy associato, redige output di default e distingue job assente, errori proxy e fallimento terminale. Allineati docstring, schema tool, discovery, README/instructions e annotation dei tool misti/export. `python -m compileall -q gns3_mcp/server/tools/drawing_tools.py gns3_mcp/server/tools/ssh_tools.py gns3_mcp/server/main.py` e `git diff --check` passano. Nessun test o controller/proxy live. Attivata A3d.
+- 2026-11-27 - Mappatura dinamica A3d: l'AST dei tool MCP ha individuato azioni controller mutative in project/node/link/drawing, immagini, dischi, template, base-config, node_file e project_docs; le chiamate HTTP scriventi sono metodi distinti di `GNS3Client`, mentre POST di autenticazione e compatibilità sono letture/handshake e non vanno bloccati. Console/SSH sono batch misti, TFTP usa upload/delete sul proxy e l'HTTP client effettua GET verso URL scelti dal chiamante; export_topology_diagram scrive file locali. A3d viene suddivisa in policy comune, guard client GNS3, canali guest non classificabili, file/proxy/export e audit/docs. In read-only si nega un batch prima dell'esecuzione se contiene una singola azione mutativa; le route del proxy chiamate direttamente restano in H1 e non devono essere dichiarate coperte dalla policy MCP. Nessuna mutazione, test o controller/proxy live.
+- 2026-11-27 - Riletto integralmente backlog.md dopo la compattazione: confermati A3d completata e C1 come prossima attivita; riallineati gli stati storici residui A2/A3, e avviata l'analisi C1 prima di modificare codice.
 ---
 
 ## Catalogo tecnico delle estensioni
@@ -452,7 +464,7 @@ Le verifiche devono distinguere tra “dato letto dal controller”, “dato sti
 - **A2c (completata, verifica statica):** `lab_link_preflight` risolve porte, controlla link correnti e simula prenotazioni batch per 1-64 connessioni candidate senza mutare il progetto. `port="auto"` è escluso perché la porta viene scelta al momento della creazione. Nodi e link sono letture separate, non atomiche; il risultato non prenota la porta. Registrazione e documentazione sono incluse.
 - **Criteri di accettazione A2:** nessuna mutazione; target di progetto/compute non ambiguo; risultati parziali preservano le fonti leggibili; ogni conclusione distingue `observed`, `estimated` e `unknown`; nessun segreto passa nel riepilogo; i controlli specifici esistenti restano fonte di verità e vengono riusati, non duplicati.
 
-#### A3. Anteprima, applicazione e policy - A3a/A3b1/A3b2a-h/A3c1-A3c5 completate; A3d attiva
+#### A3. Anteprima, applicazione e policy - completata con A3a/A3b1/A3b2a-h/A3c1-A3c5/A3d1-A3d5
 
 Standardizzare tre modalità: ispezione, piano/anteprima e applicazione. Ogni batch restituisce l'esito di ciascuna operazione, gli ID creati, gli errori e le azioni già applicate prima del fallimento. L'anteprima deve indicare cosa cambierà e su quale target.
 
@@ -477,7 +489,12 @@ Aggiungere una modalità sola lettura configurabile e regole per le azioni modif
 - **A3c3 (completata, verifica statica):** SSH batch valida tipi e limiti dei parametri di tutte le operazioni prima di inviare richieste. Poi classifica configure, command/job, read, job_status e disconnect secondo la risposta di ciascuna helper; restituisce target e outcome per indice in `completed`, `failed`, `pending`, `uncertain`, `not_attempted`, conserva `job_id` e si ferma a errore/pending/incertezza. Sequenza non transazionale, senza rollback o retry impliciti.
 - **A3c4 (completata, verifica statica):** aggiornati wrapper/schema/docstring SSH, `TOOL_REGISTRY`, README e instructions. Rimosse annotations globali fuorvianti da link/drawing a action miste; export SVG/PNG è dichiarato come scrittura locale e non idempotente. Discovery marca mutativi console/SSH/node/node_file/TFTP, e read-only HTTP client.
 - **A3c5 (completata, verifica statica):** aggiunta l'operazione SSH `job_status` che richiede node_name e UUID job canonico e usa il proxy associato al nodo. Default include stato, timestamp e byte output, non command/output; `include_output=true` abilita contenuto/error. Job running resta `pending`; 404 job assente, errore proxy incerto e job terminal failed sono distinti. L'endpoint proxy restituisce internamente il modello Job completo, filtrato dal wrapper MCP prima della risposta.
-- **A3d (da fare):** applicare una policy server-side configurabile a controller e guest. Le operazioni console di invio/keystroke e i comandi/configurazioni SSH sono potenzialmente mutativi; in modalita read-only un comando guest arbitrario deve essere bloccato se non esiste una classificazione attendibile. Includere file, project docs, TFTP e ogni azione mutativa MCP; tags/descrizioni non sostituiscono il controllo runtime.
+- **A3d (completata, verifica statica):** la policy process-level blocca mutazioni controller, guest e file invocate dai tool MCP. Preview/letture restano disponibili; `project(open/close)` e lifecycle nodi sono cambi di stato GNS3. Comandi guest e HTTP a URL arbitrari sono fail-closed. Configurazione/disconnessione sessioni e subscription locali restano consentite. L'accesso diretto alle route SSH-proxy non ricade nella policy MCP e resta in H1.
+- **A3d1 (completata):** `GNS3_MCP_MUTATION_POLICY=allow|read_only`, default `allow` per compatibilità; valori sconosciuti impediscono l'avvio. `mutation_policy.py` fornisce helper e `guard_controller_mutation`; `app_lifespan` valida e logga lo stato.
+- **A3d2 (completata):** tutti i 33 metodi GNS3Client con POST/PUT/DELETE mutativi sono guardati (audit AST 33/33). Coperti project create/open/close/delete; nodi/lifecycle; link/drawing; immagini/upload/install, Docker, dischi QEMU; template/base-config; file nodo e README. Authentication e compatibility check sono POST non mutativi e restano consentiti. Le preview non chiamano metodi scriventi.
+- **A3d3 (completata):** in read-only console `send`, `keystroke`, `send_and_wait` con comando o auto-paginazione sono bloccati; SSH `command` anche su `node_name="@"` è bloccato senza classificare show/config; HTTP client è interamente bloccato per URL arbitrari. Un batch console/SSH che include una sola operazione bloccata viene rifiutato prima di connessioni/esecuzioni. Letture, wait-only e gestione locale sessioni sono consentiti.
+- **A3d4 (completata):** TFTP upload/delete ed export SVG/PNG locale sono bloccati; list/status/download TFTP restano letture. `node_file` e `project_docs` sono protetti dai guard dei metodi GNS3Client. Direct proxy routes non ereditano la policy del processo MCP; usarle richiede H1.
+- **A3d5 (completata):** `.env.example`, README, instructions, status `gns3_connection(check)`, tags e `TOOL_REGISTRY` descrivono policy, default e scope. Verifiche: `compileall -q gns3_mcp/server`, `git diff --check`, audit AST 33/33 e ricerca di richieste/file writer diretti; nessun test/controller/proxy live.
 
 ### B. Immagini, appliance e template
 
@@ -590,7 +607,7 @@ L'API sorgente 3.1 dichiara `Compute.Modify` per pull/load/delete e il flusso ev
 
 ### C. Preparazione e portabilità dei progetti
 
-#### C1. Piano dichiarativo del laboratorio — Mancante
+#### C1. Piano dichiarativo del laboratorio — In analisi/schema
 
 Definire uno schema versionato per descrivere progetto, nodi, template, proprietà, coordinate, collegamenti, note, configurazioni e verifiche attese. Il comando “crea da zero” deve essere un workflow che:
 

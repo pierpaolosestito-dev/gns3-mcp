@@ -12,6 +12,7 @@ import os
 from typing import TYPE_CHECKING, Literal
 
 import httpx
+from mutation_policy import ensure_mutations_allowed
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -42,6 +43,9 @@ async def tftp_impl(
         JSON response from SSH proxy TFTP endpoint
     """
     try:
+        if action in {"upload", "delete"}:
+            ensure_mutations_allowed(f"TFTP {action} on the SSH proxy")
+
         # Prepare request
         request_data = {"action": action}
 

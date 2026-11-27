@@ -19,6 +19,7 @@ from error_utils import (
     validation_error,
 )
 from models import ConsoleStatus, ErrorCode
+from mutation_policy import ensure_mutations_allowed, get_mutation_policy
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -141,6 +142,8 @@ async def send_console_impl(
         await 1 second
         read_console("R1", diff=True)  # See what prompt appeared
     """
+    ensure_mutations_allowed("console send to guest")
+
     # Auto-connect if needed
     error = await _auto_connect_console(app, node_name)
     if error:
@@ -572,6 +575,9 @@ async def send_and_wait_console_impl(
         )
         # Returns when "login:" appears in console output
     """
+    if command or handle_pagination:
+        ensure_mutations_allowed("console command sent to guest")
+
     # Auto-connect
     error = await _auto_connect_console(app, node_name)
     if error:
@@ -797,6 +803,8 @@ async def send_keystroke_impl(
         send_keystroke("R1", "esc")
         send_console("R1", ":wq\n")
     """
+    ensure_mutations_allowed("console keystroke sent to guest")
+
     # Auto-connect if needed
     error = await _auto_connect_console(app, node_name)
     if error:
@@ -1144,6 +1152,48 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                     suggested_action="Add 'key' field to operation",
                     context={"operation_index": idx, "node_name": node_name},
                 )
+
+    if get_mutation_policy() == "read_only":
+        blocked_operations = [
+            idx
+            for idx, op in enumerate(operations)
+            if op["type"] in {"send", "keystroke"}
+            or (
+                op["type"] == "send_and_wait"
+                and (bool(op.get("command")) or bool(op.get("handle_pagination", False)))
+            )
+        ]
+        if blocked_operations:
+            blocked_set = set(blocked_operations)
+            return json.dumps(
+                {
+                    "status": "blocked_by_policy",
+                    "mutation_policy": "read_only",
+                    "message": "No console operation was attempted because this batch contains guest input.",
+                    "blocked_operations": blocked_operations,
+                    "completed": [],
+                    "failed": [],
+                    "skipped": list(range(len(operations))),
+                    "results": [
+                        {
+                            "operation_index": idx,
+                            "operation_type": op["type"],
+                            "node_name": op["node_name"],
+                            "success": False,
+                            "status": "not_attempted",
+                            "reason": (
+                                "Blocked by read-only policy."
+                                if idx in blocked_set
+                                else "The entire batch was stopped before execution because another operation was blocked."
+                            ),
+                        }
+                        for idx, op in enumerate(operations)
+                    ],
+                    "total_operations": len(operations),
+                    "execution_time": round(time.time() - start_time, 2),
+                },
+                indent=2,
+            )
 
     # Validation passed - check for first-time access safety
     # Safety: If terminal never accessed before, only allow read operations

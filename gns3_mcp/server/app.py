@@ -18,6 +18,7 @@ from di_container import Dependencies
 from fastmcp import FastMCP
 from gns3_client import GNS3Client
 from interfaces import IAppContext, IConsoleManager, IGns3Client, IResourceManager
+from mutation_policy import get_mutation_policy
 from notification_manager import NotificationManager
 from resources import ResourceManager
 
@@ -181,6 +182,9 @@ async def background_authentication(gns3: GNS3Client, context: AppContext):
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     """Manage application lifecycle"""
+
+    mutation_policy = get_mutation_policy()
+    logger.info("GNS3 mutation policy: %s", mutation_policy)
 
     # Get server args
     args = server.get_args()

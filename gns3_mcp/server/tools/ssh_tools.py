@@ -21,6 +21,7 @@ import httpx
 from error_utils import create_error_response, validation_error
 from fastmcp import Context
 from models import ErrorCode
+from mutation_policy import ensure_mutations_allowed, get_mutation_policy
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -373,6 +374,8 @@ async def ssh_send_command_impl(
     Returns:
         JSON with completed, job_id, output, execution_time
     """
+    ensure_mutations_allowed("SSH command sent to guest or local proxy")
+
     # Local execution mode (v0.28.0)
     if node_name == "@":
         return await execute_local_command(SSH_PROXY_URL, command, read_timeout)
@@ -480,6 +483,8 @@ async def ssh_send_config_set_impl(
             'ls -la backups/'
         ])
     """
+    ensure_mutations_allowed("SSH configuration commands sent to guest or local proxy")
+
     # Local execution mode (v0.28.0)
     if node_name == "@":
         return await execute_local_command(SSH_PROXY_URL, config_commands, wait_timeout)
@@ -1189,6 +1194,49 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 return _invalid_batch(idx, f"Job status operation {idx} job_id must be a canonical UUID.")
             if not isinstance(op.get("include_output", False), bool):
                 return _invalid_batch(idx, f"Job status operation {idx} include_output must be a boolean.")
+
+    if get_mutation_policy() == "read_only":
+        blocked_operations = [
+            idx for idx, op in enumerate(operations) if op["type"] == "command"
+        ]
+        if blocked_operations:
+            blocked_set = set(blocked_operations)
+            results = [
+                {
+                    "operation_index": idx,
+                    "operation_type": op["type"],
+                    "node_name": op["node_name"],
+                    "target": _target(op),
+                    "success": False,
+                    "status": "not_attempted",
+                    "skipped": True,
+                    "reason": (
+                        "Blocked by read-only policy because arbitrary commands cannot be classified safely."
+                        if idx in blocked_set
+                        else "The entire batch was stopped before execution because another operation was blocked."
+                    ),
+                }
+                for idx, op in enumerate(operations)
+            ]
+            skipped = list(range(len(operations)))
+            return json.dumps(
+                {
+                    "status": "blocked_by_policy",
+                    "mutation_policy": "read_only",
+                    "message": "No SSH operation was attempted because the batch contains an arbitrary command.",
+                    "blocked_operations": blocked_operations,
+                    "completed": [],
+                    "failed": [],
+                    "pending": [],
+                    "uncertain": [],
+                    "not_attempted": skipped,
+                    "skipped": skipped,
+                    "results": results,
+                    "total_operations": len(operations),
+                    "execution_time": round(time.time() - start_time, 2),
+                },
+                indent=2,
+            )
 
     outcomes: list[dict[str, Any]] = []
 

@@ -735,6 +735,7 @@ docker-compose up -d
 | `GNS3_MCP_UPDATE_CHECK` | No | `true` | `false`: `gns3_connection check` does not look up newer releases on PyPI |
 | `GNS3_USE_HTTPS` | No | `false` | Use HTTPS for GNS3 |
 | `GNS3_VERIFY_SSL` | No | `true` | Verify SSL certs |
+| `GNS3_MCP_MUTATION_POLICY` | No | `allow` | `read_only`: allow previews and reads while blocking GNS3 writes, guest input/commands, arbitrary HTTP client requests, TFTP upload/delete, and local diagram export; invalid values prevent startup |
 | `GNS3_NODE_CREATE_TIMEOUT` | No | `180` | Seconds `node create` waits for GNS3 (first use of a template with big images is slow) |
 | `GNS3_NODE_CREATE_RECOVERY_WAIT` | No | `60` | Seconds to keep looking for the node after that timeout, then name and place it |
 | `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS` | No | Disabled | Local directories the MCP may read for GNS3 image uploads and Docker archive loads; separated by the OS path separator |
@@ -742,6 +743,8 @@ docker-compose up -d
 | `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
 
 See [.env.example](.env.example) for complete list.
+
+Set `GNS3_MCP_MUTATION_POLICY=read_only` to run the MCP with writes disabled. Previews and observed reads remain available; project open/close and node lifecycle changes count as GNS3 state changes. Console sends/keystrokes, arbitrary SSH commands (including local proxy execution), and HTTP requests to caller-selected URLs are blocked because their effects cannot be classified reliably. A mixed console or SSH batch containing one blocked command is rejected before any element runs. SSH session setup/status/read/disconnect and TFTP list/status/download remain available. TFTP upload/delete and topology diagram export to local files are blocked. The selected policy appears in `gns3_connection(action="check")`. The policy covers calls through MCP tools; direct access to SSH-proxy routes must be restricted separately at the proxy/network boundary. The default `allow` preserves existing behavior, and unsupported policy values stop server startup.
 
 ### Multiple GNS3 Controllers
 
