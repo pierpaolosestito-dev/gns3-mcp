@@ -13,6 +13,7 @@ import re
 import secrets
 import time
 from typing import TYPE_CHECKING, Any, Dict, List
+from uuid import UUID
 
 import httpx
 from error_utils import (
@@ -1701,7 +1702,11 @@ async def delete_node_impl(
     node_name: str,
     confirm: bool = False,
 ) -> str:
-    """Delete one or more nodes from the current project
+    """Legacy direct deletion helper retained for internal compatibility.
+
+    The registered MCP tool uses delete_node_plan_impl, which requires a fingerprinted
+    preview for every delete. This helper preserves the historical call contract for
+    existing internal callers and tests; keep it out of MCP registration.
 
     node_name is resolved like in set_node_impl: exact name, wildcard pattern or JSON array.
     A pattern can match more than the caller expects (GM-100), so pattern deletes only list
@@ -1709,7 +1714,7 @@ async def delete_node_impl(
     and delete at once. Also cleans up SSH sessions on all registered proxies.
 
     Returns:
-        Exact name: JSON confirmation message
+        Exact name: direct operation result
         Pattern without confirm: JSON preview with matched_nodes, nothing deleted
         Pattern with confirm / JSON array: BatchOperationResult JSON
     """
@@ -1799,6 +1804,665 @@ async def _delete_single_node(
     await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, node_name)
 
     return json.dumps({"message": f"Node '{node_name}' deleted successfully"}, indent=2)
+
+
+class _NodeDeleteInputError(ValueError):
+    """The node deletion request is malformed or ambiguous."""
+
+
+class _NodeDeleteProjectNotFound(LookupError):
+    """The selected project is no longer visible to the current GNS3 user."""
+
+
+class _NodeDeleteNodesNotFound(LookupError):
+    def __init__(self, node_spec: str, available_names: list[str]):
+        super().__init__(f"No nodes match {node_spec!r}")
+        self.node_spec = node_spec
+        self.available_names = available_names
+
+
+def _validate_node_delete_records(
+    raw_nodes: Any, raw_links: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not isinstance(raw_nodes, list) or any(
+        not isinstance(node, dict)
+        or not isinstance(node.get("node_id"), str)
+        or not isinstance(node.get("name"), str)
+        or not isinstance(node.get("node_type"), str)
+        or not isinstance(node.get("status"), str)
+        for node in raw_nodes
+    ):
+        raise ValueError("GNS3 node inventory is incomplete")
+    node_ids = [node["node_id"] for node in raw_nodes]
+    node_names = [node["name"] for node in raw_nodes]
+    if len(set(node_ids)) != len(node_ids) or len(set(node_names)) != len(node_names):
+        raise ValueError("GNS3 node inventory has duplicate IDs or names")
+
+    if not isinstance(raw_links, list) or any(
+        not isinstance(link, dict)
+        or not isinstance(link.get("link_id"), str)
+        or not isinstance(link.get("nodes"), list)
+        or any(
+            not isinstance(endpoint, dict)
+            or not isinstance(endpoint.get("node_id"), str)
+            for endpoint in link["nodes"]
+        )
+        for link in raw_links
+    ):
+        raise ValueError("GNS3 link inventory is incomplete")
+    link_ids = [link["link_id"] for link in raw_links]
+    if len(set(link_ids)) != len(link_ids):
+        raise ValueError("GNS3 link inventory has duplicate IDs")
+    return raw_nodes, raw_links
+
+
+async def _read_node_delete_snapshot(
+    gns3: "IGns3Client", project_id: str
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    try:
+        project_uuid = str(UUID(project_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise _NodeDeleteInputError("The selected project ID is not a valid UUID") from exc
+
+    projects = await gns3.get_projects()
+    if not isinstance(projects, list) or any(
+        not isinstance(project, dict)
+        or not isinstance(project.get("project_id"), str)
+        or not isinstance(project.get("name"), str)
+        or not isinstance(project.get("status"), str)
+        for project in projects
+    ):
+        raise ValueError("GNS3 project inventory is incomplete")
+    try:
+        project_matches = [
+            project
+            for project in projects
+            if str(UUID(project["project_id"])) == project_uuid
+        ]
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("GNS3 project inventory contains an invalid project ID") from exc
+    if not project_matches:
+        raise _NodeDeleteProjectNotFound("The selected project is no longer visible")
+    if len(project_matches) != 1:
+        raise ValueError("GNS3 project inventory contains duplicate project IDs")
+    project = project_matches[0]
+    project_state = {
+        key: project.get(key)
+        for key in ("project_id", "name", "path", "status", "locked")
+        if key in project
+    }
+
+    raw_nodes, raw_links = _validate_node_delete_records(
+        await gns3.get_nodes(project_uuid), await gns3.get_links(project_uuid)
+    )
+    return project_state, raw_nodes, raw_links
+
+
+def _node_delete_safe_node(node: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_id": node["node_id"],
+        "name": node["name"],
+        "node_type": node["node_type"],
+        "status": node["status"],
+        "compute_id": node.get("compute_id"),
+        "template_id": node.get("template_id"),
+        "locked": node.get("locked"),
+    }
+
+
+def _node_delete_safe_link(link: dict[str, Any]) -> dict[str, Any]:
+    endpoints = [
+        {
+            "node_id": endpoint["node_id"],
+            "adapter_number": endpoint.get("adapter_number"),
+            "port_number": endpoint.get("port_number"),
+        }
+        for endpoint in link["nodes"]
+    ]
+    endpoints.sort(
+        key=lambda endpoint: (
+            endpoint["node_id"],
+            endpoint["adapter_number"] if isinstance(endpoint["adapter_number"], int) else -1,
+            endpoint["port_number"] if isinstance(endpoint["port_number"], int) else -1,
+        )
+    )
+    return {"link_id": link["link_id"], "endpoints": endpoints}
+
+
+def _node_delete_link_fingerprint(link: dict[str, Any]) -> str:
+    canonical = dict(link)
+    canonical["nodes"] = sorted(
+        link["nodes"],
+        key=lambda endpoint: (
+            endpoint["node_id"],
+            endpoint.get("adapter_number")
+            if isinstance(endpoint.get("adapter_number"), int)
+            else -1,
+            endpoint.get("port_number")
+            if isinstance(endpoint.get("port_number"), int)
+            else -1,
+        ),
+    )
+    return _node_plan_fingerprint(canonical)
+
+
+async def _build_node_delete_plan(
+    gns3: "IGns3Client", project_id: str, node_spec: str
+) -> tuple[dict[str, Any], list[str]]:
+    project, raw_nodes, raw_links = await _read_node_delete_snapshot(gns3, project_id)
+    blockers: list[str] = []
+    if project.get("status") != "opened":
+        blockers.append("The project is not open; GNS3 only permits node deletion in an open project.")
+
+    requested_names = _json_name_list(node_spec)
+    if requested_names is not None:
+        if any(not isinstance(name, str) or not name for name in requested_names):
+            raise _NodeDeleteInputError("A JSON node-name list may contain only non-empty strings")
+        requested_names = list(dict.fromkeys(requested_names))
+        resolved_names = [
+            name for name in requested_names if any(node["name"] == name for node in raw_nodes)
+        ]
+        missing_requested_names = [
+            name for name in requested_names if name not in resolved_names
+        ]
+        selector_kind = "explicit_name_list"
+    else:
+        try:
+            resolved_names = resolve_node_names(node_spec, raw_nodes)
+        except re.error as exc:
+            raise _NodeDeleteInputError("The node pattern is not a valid pattern") from exc
+        missing_requested_names = []
+        selector_kind = "pattern" if _is_node_pattern(node_spec) else "exact_name"
+        if selector_kind == "pattern":
+            resolved_names.sort(key=lambda name: (name.casefold(), name))
+
+    if not resolved_names:
+        raise _NodeDeleteNodesNotFound(node_spec, [node["name"] for node in raw_nodes])
+
+    nodes_by_name = {node["name"]: node for node in raw_nodes}
+    selected_records = [nodes_by_name[name] for name in resolved_names]
+    selected_ids = {node["node_id"] for node in selected_records}
+    selected_nodes: list[dict[str, Any]] = []
+    for node in selected_records:
+        if node.get("locked") is True:
+            blockers.append(f"Node '{node['name']}' is locked and cannot be deleted by GNS3.")
+        elif not isinstance(node.get("locked"), bool):
+            blockers.append(
+                f"Node '{node['name']}' lock state is unknown; deletion is blocked until it can be verified."
+            )
+        selected_nodes.append(
+            {
+                "record": node,
+                "record_fingerprint": _node_plan_fingerprint(node),
+                "summary": _node_delete_safe_node(node),
+            }
+        )
+
+    affected_links = [
+        link
+        for link in raw_links
+        if any(endpoint["node_id"] in selected_ids for endpoint in link["nodes"])
+    ]
+    affected_links.sort(key=lambda link: link["link_id"])
+    plan = {
+        "operation": "node.delete",
+        "server": getattr(gns3, "base_url", None),
+        "project": project,
+        "selector": node_spec,
+        "selector_kind": selector_kind,
+        "missing_requested_names": missing_requested_names,
+        "nodes": selected_nodes,
+        "links": [
+            {
+                "record": link,
+                "record_fingerprint": _node_delete_link_fingerprint(link),
+                "summary": _node_delete_safe_link(link),
+            }
+            for link in affected_links
+        ],
+        "inventory_counts": {
+            "nodes": len(raw_nodes),
+            "links": len(raw_links),
+        },
+    }
+    return plan, blockers
+
+
+def _node_delete_preview(
+    plan: dict[str, Any],
+    plan_sha256: str,
+    *,
+    status: str = "preview",
+    message: str | None = None,
+    blockers: list[str] | None = None,
+) -> str:
+    project = plan["project"]
+    nodes = [item["summary"] for item in plan["nodes"]]
+    links = [item["summary"] for item in plan["links"]]
+    response = {
+        "status": status,
+        "dry_run": True,
+        "target": {
+            "server": plan["server"],
+            "project_id": project["project_id"],
+            "project_name": project.get("name"),
+            "project_path": project.get("path"),
+            "project_status": project.get("status"),
+            "selector": plan["selector"],
+            "selector_kind": plan["selector_kind"],
+        },
+        "impact": {
+            "node_count": len(nodes),
+            "nodes": nodes,
+            "link_count": len(links),
+            "links": links,
+            "missing_requested_names": plan["missing_requested_names"],
+        },
+        "effects": [
+            "Delete the selected node IDs from this exact project",
+            "Delete every GNS3 link attached to a selected node",
+            "Attempt SSH session cleanup for each node verified absent after deletion",
+        ],
+        "caveats": [
+            "GNS3 refuses to delete locked nodes and may reject mutations while a project is frozen.",
+            "Project, node, and link inventories are separate GET requests, not an atomic snapshot.",
+            "The controller deletes attached links before destroying each node; a failure can leave links removed while the node remains.",
+            "Batch deletion is sequential and has no rollback; later items are not attempted after an uncertain result.",
+            "GNS3 provides no conditional DELETE tied to this fingerprint, so concurrent changes can race after the final read.",
+            "A timeout followed by an absent node proves only the current inventory; inspect or reopen the project before relying on persistence.",
+        ],
+        "plan_sha256": plan_sha256,
+        "message": message or "No node was deleted.",
+        "next_action": (
+            "Review the selected nodes and attached links, then repeat with confirm=True and "
+            "expected_plan_sha256 set to this plan_sha256."
+        ),
+    }
+    if blockers:
+        response["blockers"] = blockers
+    if plan["missing_requested_names"]:
+        response["warnings"] = [
+            "Some explicitly requested node names are absent and will be reported as skipped."
+        ]
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+def _node_delete_links_for(node_id: str, raw_links: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        link
+        for link in raw_links
+        if any(endpoint["node_id"] == node_id for endpoint in link["nodes"])
+    ]
+
+
+async def delete_node_plan_impl(
+    gns3: "IGns3Client",
+    current_project_id: str,
+    ssh_proxy_mapping: Dict[str, str],
+    node_spec: str,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm, delete, and reconcile exact node IDs and attached links."""
+    try:
+        plan, blockers = await _build_node_delete_plan(gns3, current_project_id, node_spec)
+    except _NodeDeleteNodesNotFound as exc:
+        return node_not_found_error(
+            node_name=exc.node_spec,
+            project_id=current_project_id,
+            available_nodes=exc.available_names,
+        )
+    except _NodeDeleteProjectNotFound:
+        return project_not_found_error(current_project_id)
+    except _NodeDeleteInputError as exc:
+        return create_error_response(
+            error="Invalid node deletion request",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details=str(exc),
+            context={"project_id": current_project_id},
+        )
+    except Exception as exc:
+        return create_error_response(
+            error="Failed to prepare node deletion plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project/node/link state could not be read ({type(exc).__name__}).",
+            suggested_action="Refresh the project and node inventories, then request a new preview.",
+            context={"project_id": current_project_id},
+        )
+
+    plan_sha256 = _node_plan_fingerprint(plan)
+    if blockers:
+        return _node_delete_preview(
+            plan,
+            plan_sha256,
+            status="blocked",
+            message="No node was deleted. " + " ".join(blockers),
+            blockers=blockers,
+        )
+    if not confirm:
+        return _node_delete_preview(plan, plan_sha256)
+    if expected_plan_sha256 is None:
+        return _node_delete_preview(
+            plan,
+            plan_sha256,
+            status="confirmation_required",
+            message="Node deletion requires the exact fingerprint from the latest preview.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return create_error_response(
+            error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": current_project_id},
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan_sha256):
+        return _node_delete_preview(
+            plan,
+            plan_sha256,
+            status="plan_changed",
+            message="Project, selected nodes, or attached links changed; nothing was deleted.",
+        )
+
+    # The plan already contains the fresh, complete snapshot used for the confirmation check.
+    planned_node_ids = {item["summary"]["node_id"] for item in plan["nodes"]}
+    planned_links_by_id = {item["summary"]["link_id"]: item for item in plan["links"]}
+    deleted_node_ids: set[str] = set()
+    results: list[dict[str, Any]] = []
+    stopped = False
+    final_nodes: list[dict[str, Any]] | None = None
+    final_links: list[dict[str, Any]] | None = None
+    attributed_removed_link_ids: set[str] = set()
+
+    for index, target in enumerate(plan["nodes"]):
+        node = target["record"]
+        node_id = node["node_id"]
+        name = node["name"]
+
+        # After the first deletion, verify each remaining target and its expected links
+        # against the approved snapshot before touching it.
+        if index > 0:
+            try:
+                project_now, nodes_now, links_now = await _read_node_delete_snapshot(
+                    gns3, current_project_id
+                )
+                final_nodes, final_links = nodes_now, links_now
+                node_now = next((item for item in nodes_now if item["node_id"] == node_id), None)
+                if node_now is None:
+                    results.append(
+                        {
+                            "node_id": node_id,
+                            "name": name,
+                            "status": "absent_before_attempt",
+                            "verification": "node_absent_from_current_inventory",
+                            "message": "The target disappeared before this request; no DELETE was sent.",
+                        }
+                    )
+                    stopped = True
+                else:
+                    expected_links = {
+                        link_id
+                        for link_id, link_plan in planned_links_by_id.items()
+                        if any(ep["node_id"] == node_id for ep in link_plan["record"]["nodes"])
+                        and not any(
+                            ep["node_id"] in deleted_node_ids
+                            for ep in link_plan["record"]["nodes"]
+                        )
+                    }
+                    current_links_for_target = _node_delete_links_for(node_id, links_now)
+                    current_link_ids_for_target = {
+                        link["link_id"] for link in current_links_for_target
+                    }
+                    expected_project = plan["project"]
+                    project_unchanged = all(
+                        project_now.get(key) == value
+                        for key, value in expected_project.items()
+                    )
+                    node_unchanged = _node_plan_fingerprint(node_now) == target["record_fingerprint"]
+                    links_unchanged = current_link_ids_for_target == expected_links and all(
+                        _node_delete_link_fingerprint(link)
+                        == planned_links_by_id[link["link_id"]]["record_fingerprint"]
+                        for link in current_links_for_target
+                    )
+                    if not project_unchanged or not node_unchanged or not links_unchanged:
+                        results.append(
+                            {
+                                "node_id": node_id,
+                                "name": name,
+                                "status": "plan_changed_before_attempt",
+                                "message": "Project, node, or attached-link state changed during the batch; no DELETE was sent for this or later nodes.",
+                            }
+                        )
+                        stopped = True
+                    else:
+                        final_nodes, final_links = nodes_now, links_now
+            except Exception as exc:
+                results.append(
+                    {
+                        "node_id": node_id,
+                        "name": name,
+                        "status": "unknown_before_attempt",
+                        "verification_error": type(exc).__name__,
+                        "message": "Pre-delete state could not be verified; no DELETE was sent for this or later nodes.",
+                    }
+                )
+                stopped = True
+
+        if stopped:
+            for remaining in plan["nodes"][index + 1 :]:
+                results.append(
+                    {
+                        "node_id": remaining["summary"]["node_id"],
+                        "name": remaining["summary"]["name"],
+                        "status": "not_attempted",
+                        "reason": "A previous node deletion or preflight could not be reconciled safely.",
+                    }
+                )
+            break
+
+        delete_error: Exception | None = None
+        try:
+            await gns3.delete_node(current_project_id, node_id)
+        except Exception as exc:
+            delete_error = exc
+
+        try:
+            _project_after, nodes_after, links_after = await _read_node_delete_snapshot(
+                gns3, current_project_id
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "node_id": node_id,
+                    "name": name,
+                    "status": "unknown",
+                    "delete_error": type(delete_error).__name__ if delete_error else None,
+                    "verification_error": type(exc).__name__,
+                    "message": "The request may have changed the project, but node/link inventory could not verify the outcome. Inspect GNS3 before retrying.",
+                }
+            )
+            stopped = True
+            for remaining in plan["nodes"][index + 1 :]:
+                results.append(
+                    {
+                        "node_id": remaining["summary"]["node_id"],
+                        "name": remaining["summary"]["name"],
+                        "status": "not_attempted",
+                        "reason": "A previous node deletion could not be reconciled.",
+                    }
+                )
+            break
+
+        final_nodes, final_links = nodes_after, links_after
+        node_still_present = any(item["node_id"] == node_id for item in nodes_after)
+        remaining_links = _node_delete_links_for(node_id, links_after)
+        planned_target_link_ids = {
+            link_id
+            for link_id, link_plan in planned_links_by_id.items()
+            if any(ep["node_id"] == node_id for ep in link_plan["record"]["nodes"])
+        }
+        link_ids_after = {link["link_id"] for link in links_after}
+        removed_link_ids = sorted(
+            (planned_target_link_ids - link_ids_after) - attributed_removed_link_ids
+        )
+        attributed_removed_link_ids.update(removed_link_ids)
+        if not node_still_present and not remaining_links:
+            deleted_node_ids.add(node_id)
+            await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, name)
+            if delete_error is None:
+                results.append(
+                    {
+                        "node_id": node_id,
+                        "name": name,
+                        "status": "deleted",
+                        "verification": "node_and_incident_links_absent_from_current_inventory",
+                        "removed_link_ids": removed_link_ids,
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "node_id": node_id,
+                        "name": name,
+                        "status": "absent_after_error",
+                        "delete_error": type(delete_error).__name__,
+                        "verification": "node_and_incident_links_absent_from_current_inventory",
+                        "removed_link_ids": removed_link_ids,
+                        "message": "The target is absent from the current inventory, but the failed request does not prove persistence; inspect or reopen the project before relying on the result.",
+                    }
+                )
+                stopped = True
+                for remaining in plan["nodes"][index + 1 :]:
+                    results.append(
+                        {
+                            "node_id": remaining["summary"]["node_id"],
+                            "name": remaining["summary"]["name"],
+                            "status": "not_attempted",
+                            "reason": "A delete response was uncertain even though the target is absent from the current inventory.",
+                        }
+                    )
+                break
+        else:
+            details = _http_error_detail(delete_error) if delete_error is not None else None
+            results.append(
+                {
+                    "node_id": node_id,
+                    "name": name,
+                    "status": "failed_or_partial" if delete_error is not None else "unverified",
+                    "delete_error": type(delete_error).__name__ if delete_error else None,
+                    "error_details": details,
+                    "node_still_present": node_still_present,
+                    "remaining_incident_link_ids": sorted(link["link_id"] for link in remaining_links),
+                    "removed_link_ids": removed_link_ids,
+                    "message": "The node or one of its attached links remains visible; inspect GNS3 and server logs before retrying.",
+                }
+            )
+            stopped = True
+            for remaining in plan["nodes"][index + 1 :]:
+                results.append(
+                    {
+                        "node_id": remaining["summary"]["node_id"],
+                        "name": remaining["summary"]["name"],
+                        "status": "not_attempted",
+                        "reason": "A previous node deletion remained uncertain or partial.",
+                    }
+                )
+            break
+
+    for missing_name in plan["missing_requested_names"]:
+        results.append(
+            {
+                "name": missing_name,
+                "status": "skipped",
+                "reason": "not found in the confirmed project inventory",
+            }
+        )
+
+    unexpected_matches: list[dict[str, Any]] = []
+    if final_nodes is not None and final_links is not None:
+        requested_names = _json_name_list(plan["selector"])
+        if requested_names is not None:
+            final_matches = [
+                node
+                for node in final_nodes
+                if node["name"] in requested_names
+            ]
+        elif _is_node_pattern(plan["selector"]):
+            final_matches = [
+                node
+                for node in final_nodes
+                if match_node_pattern(plan["selector"], node["name"])
+            ]
+        else:
+            final_matches = [
+                node for node in final_nodes if node["name"] == plan["selector"]
+            ]
+        unexpected_matches = [
+            _node_delete_safe_node(node)
+            for node in final_matches
+            if node["node_id"] not in planned_node_ids
+        ]
+        if unexpected_matches:
+            results.append(
+                {
+                    "status": "new_matching_nodes_remain",
+                    "nodes": unexpected_matches,
+                    "message": "Additional nodes now match the selector but were not in the confirmed plan; review and request a new preview if they should be removed.",
+                }
+            )
+
+    outcome_statuses = {item["status"] for item in results}
+    if outcome_statuses <= {"deleted"}:
+        overall_status = "success"
+    elif outcome_statuses <= {"deleted", "absent_after_error", "skipped"}:
+        overall_status = "success_with_warning"
+    elif deleted_node_ids:
+        overall_status = "partial_success"
+    elif "unknown" in outcome_statuses or "unknown_before_attempt" in outcome_statuses:
+        overall_status = "unknown"
+    else:
+        overall_status = "failure"
+
+    return json.dumps(
+        {
+            "operation": "delete_node",
+            "status": overall_status,
+            "target": {
+                "server": plan["server"],
+                "project_id": current_project_id,
+                "project_name": plan["project"].get("name"),
+                "project_path": plan["project"].get("path"),
+            },
+            "selector": plan["selector"],
+            "plan_sha256": plan_sha256,
+            "summary": {
+                "selected": len(planned_node_ids),
+                "deleted_or_observed_absent": len(deleted_node_ids),
+                "failed_or_uncertain": sum(
+                    item["status"]
+                    in {
+                        "absent_before_attempt",
+                        "plan_changed_before_attempt",
+                        "unknown_before_attempt",
+                        "unknown",
+                        "absent_after_error",
+                        "failed_or_partial",
+                        "unverified",
+                        "new_matching_nodes_remain",
+                    }
+                    for item in results
+                ),
+                "not_attempted": sum(item["status"] == "not_attempted" for item in results),
+                "missing_requested_names": plan["missing_requested_names"],
+            },
+            "results": results,
+            "warnings": [
+                "Node and link changes are sequential, not transactional; verify the final project topology after partial outcomes."
+            ],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 async def get_node_file_impl(

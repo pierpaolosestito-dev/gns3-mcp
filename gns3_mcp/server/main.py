@@ -104,7 +104,7 @@ from tools.template_base_config_tools import template_base_config_impl
 from tools.link_tools import set_connection_impl
 from tools.node_tools import (
     configure_node_network_impl,
-    delete_node_impl,
+    delete_node_plan_impl,
     get_node_file_impl,
     node_create_plan_impl,
     set_node_impl,
@@ -1189,12 +1189,11 @@ async def node(
     ] = True,
     confirm: Annotated[
         bool,
-        "Required for 'create' together with expected_plan_sha256. For 'delete' with a wildcard pattern, "
-        "True deletes every match; False (default) only lists the matches",
+        "Required for 'create' and every 'delete'. Copy expected_plan_sha256 from the latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "Fingerprint from the latest 'create' preview; required with confirm=True for node creation",
+        "Fingerprint from the latest 'create' or 'delete' preview; required with confirm=True for either action",
     ] = None,
 ) -> str:
     """Manage GNS3 nodes (CRUD operations)
@@ -1217,10 +1216,11 @@ async def node(
         - JSON array: '["Router1", "Router2", "Switch1"]'
 
     Delete safety:
-        - A pattern delete without confirm=True deletes nothing and returns
-          'matched_nodes' (dry run); repeat with confirm=True to delete them
-        - A single name or a JSON array of names deletes at once
-        - Several nodes return a BatchOperationResult; names not in the project are skipped
+        - Every delete (exact name, JSON array, or pattern) first returns a plan and requires
+          confirm=True with the exact expected_plan_sha256 from that preview
+        - The plan lists exact node IDs/states and all attached links; locked nodes or a closed
+          project block the deletion
+        - After each delete, the tool rereads nodes and links; it stops on an uncertain/partial result
 
     Validation Rules:
         - name parameter requires node to be stopped
@@ -1233,8 +1233,8 @@ async def node(
         - state_action values: start, stop, suspend, reload, restart
 
     Returns:
-        Single node: Status message
-        Multiple nodes: BatchOperationResult JSON with per-node success/failure
+        Create/delete: Plan preview or JSON with per-node results and reconciliation status.
+        List/set: Existing list or operation result for the selected project.
 
     Examples:
         # List nodes in project
@@ -1250,9 +1250,9 @@ async def node(
 
         # Delete nodes
         >>> node(action="delete", node_name="Router1")
+        >>> node(action="delete", node_name="Router1", confirm=True, expected_plan_sha256="<preview hash>")
         >>> node(action="delete", node_name='["R1", "R2"]')
-        >>> node(action="delete", node_name="*")                  # lists matches only
-        >>> node(action="delete", node_name="*", confirm=True)    # deletes every node
+        >>> node(action="delete", node_name="*", confirm=True, expected_plan_sha256="<preview hash>")
 
         # Start all nodes
         >>> node(action="set", node_name="*", state_action="start")
@@ -1336,8 +1336,13 @@ async def node(
         if error:
             return error
 
-        return await delete_node_impl(
-            app.gns3, app.current_project_id, app.ssh_proxy_mapping, node_name, confirm
+        return await delete_node_plan_impl(
+            app.gns3,
+            app.current_project_id,
+            app.ssh_proxy_mapping,
+            node_name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
 
     elif action == "set":
@@ -3600,7 +3605,7 @@ TOOL_REGISTRY = {
         "categories": ["node", "topology"],
         "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan"],
         "resources": ["nodes://{project_id}/"],
-        "description": "Manage GNS3 nodes; create previews and requires an exact plan fingerprint before applying",
+        "description": "Manage GNS3 nodes; create/delete preview and require an exact plan fingerprint before applying",
         "actions": ["list", "create", "delete", "set"],
     },
     "link": {
