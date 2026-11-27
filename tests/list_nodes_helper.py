@@ -79,15 +79,14 @@ async def main():
         "--port", type=int, default=int(os.getenv("GNS3_PORT", "80")), help="GNS3 port"
     )
     parser.add_argument("--username", default=os.getenv("USER", "admin"), help="Username")
-    parser.add_argument("--password", default=os.getenv("PASSWORD"), help="Password")
-
     args = parser.parse_args()
+    password = os.getenv("GNS3_PASSWORD") or os.getenv("PASSWORD")
 
-    if not args.password:
-        logger.error("Password required (--password or PASSWORD env var)")
+    if not password:
+        logger.error("Set GNS3_PASSWORD in the environment before running this helper")
         return
 
-    await list_nodes(args.host, args.port, args.username, args.password)
+    await list_nodes(args.host, args.port, args.username, password)
 
 
 if __name__ == "__main__":

@@ -192,10 +192,10 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     # USER stays as a fallback for older .env files and the Windows service config.
     username = os.getenv("GNS3_USER") or os.getenv("USER") or args.username
 
-    # Read password from environment with fallback (CWE-214 fix - no password in process args)
-    password = args.password or os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")
+    # Read secrets from the process environment; passwords must not be passed in argv.
+    password = os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")
     if not password:
-        raise ValueError("Password required: use --password arg or PASSWORD/GNS3_PASSWORD env var")
+        raise ValueError("GNS3 password required: set PASSWORD or GNS3_PASSWORD in the environment")
 
     # Read HTTPS settings from environment if not provided as arguments
     use_https = args.use_https or os.getenv("GNS3_USE_HTTPS", "").lower() == "true"

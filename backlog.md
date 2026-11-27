@@ -26,9 +26,9 @@
 
 - **Goal:** rendere GNS3 MCP capace di preparare e gestire laboratori end-to-end, mantenendo questo backlog aggiornato.
 - **Baseline:** versione 0.61.0, commit db822e468277c5b374455be0530bf5cdbc274bd8; analisi completa in [GNS3-MCP-ACTUAL-VERSION.md](GNS3-MCP-ACTUAL-VERSION.md).
-- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1b implementato e verificato staticamente. Compilazione Python e controllo whitespace eseguiti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
-- **Attivita corrente:** [~] A1a - definire profili controller nominati senza condividere stato o credenziali tra contesti MCP.
-- **Prossima attivita:** verificare lifecycle FastMCP, configurazione per processo/sessione e confini dello stato (client, AppContext, console, notifiche, SSH); scegliere un modello di profilo isolato e registrare prima le sue sotto-attivita.
+- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1a1, A1b, A1c, H4a e H4b implementati/documentati e verificati staticamente. Compilazione Python e controllo whitespace eseguiti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
+- **Attivita corrente:** [~] A1a2 - isolare o limitare lo stato per i client HTTP dello stesso processo MCP.
+- **Prossima attivita:** mappare tutte le letture/scritture di AppContext, current_project_id, manager e globali da tool/resources; scegliere isolamento per MCP session oppure dichiarare un server HTTP per singolo contesto/operatore.
 - **Ultimo aggiornamento:** 2026-11-27.
 
 ## Registro attività
@@ -70,13 +70,19 @@
 - [x] B6b3 - Delete disco locale: superadmin richiesto, scansione globale fail-closed, target QEMU fermo, riferimenti/overlay bloccanti, conferma SHA-256, DELETE e verifica assenza disco + sidecar. Resta documentata la gara senza ETag e l'impossibilita di provare alias filesystem; `py_compile` e `git diff --check` passano, nessun controller live.
 - [~] A1 — Profili controller e target server/progetto/compute espliciti.
 - [~] A1a - Profili controller nominati; supportare piu endpoint senza condividere stato o credenziali tra contesti MCP.
+- [x] A1a1 - Un processo MCP per profilo controller fisso; configurazione e manager restano confinati al processo. Docs: profili separati per processo/server entry; ogni processo resta legato a un controller.
+- [~] A1a2 - Isolare project selection e session state per client HTTP; oggi i client di un server condividono AppContext e current_project_id.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
-- [ ] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente.
+- [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
 - [ ] A2 — Inventario unificato e preflight dei prerequisiti.
 - [ ] A3 — Piano, anteprima, policy e conferme uniformi.
 - [ ] C1 — Specifica dichiarativa, diff e applicazione idempotente del laboratorio.
 - [ ] E1/E2 — Workflow verificabili e attese strutturate su eventi/stato.
 - [ ] H1/H2/H3/H4/H5 — Hardening del proxy, validazione, retry, segreti e compatibilità.
+- [x] H4a - Nessuna password GNS3 in argv o messaggi help; configurazione via environment/.env/secret store, senza segreti nei tool. Tre entrypoint server: password solo via environment/.env; compileall e ricerca statica passano.
+- [x] H4b - Helper di test e guide devono leggere il segreto da GNS3_PASSWORD; nessuna password di test in argv o command line subprocess. Secret letto da env e inoltrato ai processi figli via env; ricerca residui, compileall e diff check passano.
+- [x] H4a - Rimuovere password GNS3 da argv: eliminare --password dai tre entrypoint server, mantenere environment/.env/secret store e aggiornare help/docs. Tre entrypoint server: password solo via environment/.env; compileall e ricerca statica passano.
+- [x] H4b - Helper di test e guide devono leggere il segreto da GNS3_PASSWORD; nessuna password di test in argv o command line subprocess. Secret letto da env e inoltrato ai processi figli via env; ricerca residui, compileall e diff check passano.
 - [ ] C2/C3/C4/C5 — Duplica/export/import/backup, metadati progetto e snapshot.
 - [ ] D1/D3/D4 — Operazioni aggiuntive nodi/link e catture PCAP.
 - [ ] E3/E4/E5 — File nodo, trasferimenti configurazione e report/audit.
@@ -106,8 +112,10 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 
 - [~] A1 — Profili di connessione e destinazione esplicita.
 - [~] A1a - Profili controller nominati; supportare piu endpoint senza condividere stato o credenziali tra contesti MCP.
+- [x] A1a1 - Un processo MCP per profilo controller fisso; configurazione e manager restano confinati al processo. Docs: profili separati per processo/server entry; ogni processo resta legato a un controller.
+- [~] A1a2 - Isolare project selection e session state per client HTTP; oggi i client di un server condividono AppContext e current_project_id.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
-- [ ] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente.
+- [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
 - [ ] A2 — Inventario e controllo prerequisiti.
 - [ ] A3 — Anteprima, applicazione e policy.
 - [x] B1 — Inventario immagini controller-level.
@@ -192,7 +200,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 
 1. **Immagini read-only:** B1 controller-level, B1b limitazione per-compute registrata, poi B2. Prima si scopre cosa esiste e a quale livello è visibile, poi si verifica la compatibilità.
 2. **Upload e creazione dispositivi:** B3a, B4a/B4b, B5a1/B5a2/B5a1b/B5b, B5a3a-f e le estensioni per-compute F1/F3/F3b/B7a-d sono completate o scartate come registrato sopra. B5a3e3 Cloud e B6a sono completati; B6a1 VMDK resta scartato. B6b0-b3 (create/resize/delete disco QEMU locale con guard superadmin) sono completati; resta la sincronizzazione immagini B3b, dipendente dalle API per-compute.
-3. **Flusso completo da zero:** A1, A2, A3, C1, E1, E2 e i prerequisiti H2/H3/H5.
+3. **Profili e flusso da zero:** A1a1 (processo fisso per profilo), H4a (password server mai in argv), H4b (test helper mai in argv), A1a2 (isolare o limitare il contesto HTTP), poi A1/A2/A3/C1/E1/E2 e i prerequisiti H2/H3/H5.
 4. **Recupero e portabilità:** C5, C2, C3, C4.
 5. **Operazioni avanzate di laboratorio:** D1–D6, E3–E5, F2 e inventari VM F3; F1 è anticipato come prerequisito.
 6. **Amministrazione e funzioni opzionali:** F4, G1–G3, I1–I4.
@@ -253,6 +261,12 @@ Se un item dipende da un altro, annotare la dipendenza nel diario e aggiornarne 
 - 2026-11-27 - Avviata A1 dopo il completamento di B6b0-b3. Prima di scegliere la forma dei profili, mappare come configurazione, AppContext, autenticazione, ConsoleManager, notifiche e project selection dipendono dall'unica istanza GNS3Client. Nessun parametro di tool deve contenere password/token e il cambio target non deve riusare stato di progetto o console di un altro server.
 - 2026-11-27 - Scomposta dinamicamente A1 dopo aver mappato l'architettura: il server costruisce una sola GNS3Client/AppContext globale; il progetto selezionato, ConsoleManager e NotificationManager condividono quello stato. A1a richiede quindi isolamento prima del cambio dinamico di server; A1b separa subito la destinazione progetto tramite UUID; A1c deve riusare `gns3_connection(check)` e non duplicarne lo stato. F2 resta la fonte per il posizionamento compute. Avvio A1b.
 - 2026-11-27 - Completata A1b: `project(open)` risolve ID esatto o nome univoco; close e delete accettano UUID espliciti e il delete per nome fallisce in caso di omonimi. L'avvio non sceglie un progetto arbitrario se ne trova piu di uno. Il cambio target chiude sessioni console e cancella solo la subscription di progetto lasciata/invalidata, preservando controller e stream indipendenti. Error guidance, instructions, README, tool schema e baseline aggiornati. `python -m compileall -q gns3_mcp/server`, `git diff --check` e whitespace passano; nessun test/controller live. Attivata A1a per definire isolamento/configurazione dei profili prima di qualsiasi selezione controller.
+- 2026-11-27 - Analisi A1a: il codice registra un solo FastMCP e crea un solo GNS3Client/AppContext nel server lifespan; ConsoleManager, NotificationManager, stato SSH e risorse usano manager/globali di processo. Le docs ufficiali FastMCP descrivono il lifespan come eseguito una volta per server, indipendentemente dai client: https://gofastmcp.com/docs/v3/servers/lifespan. La strada immediata e un processo MCP per profilo nominato, ciascuno con environment/credenziali distinti; un server HTTP condiviso non isola il current_project_id tra client. Aggiunta A1a2 per l isolamento HTTP e A1a1 come attivita corrente.
+- 2026-11-27 - Completata A1a1: README e instructions descrivono un MCP server/processo per controller fisso, configurato con environment e manager indipendenti; per altri controller si registra un altra voce MCP. Documentato che un processo HTTP condivide progetto corrente e session manager tra i suoi client, quindi non va usato come profili isolati. `gns3_connection(check)` identifica il target tramite server URL, percio A1c e stata riallineata a gia presente. Verifica: revisione statica docs, `git diff --check`; nessun client MCP esterno avviato. Prossima: H4a.
+- 2026-11-27 - Scoperta dinamica H4a durante l analisi profili: `gns3_mcp/cli.py`, `gns3_mcp/server/main.py` e il wrapper legacy `mcp-server/start_mcp.py` accettano `--password`, anche se README raccomanda di tenere la password in `.env` perche argv e visibile agli altri processi. H4a aggiunta al registro; pianificata dopo la documentazione A1a1 e prima di A1a2.
+- 2026-11-27 - Completata H4a: rimossi i flag `--password` da `gns3_mcp/cli.py`, `gns3_mcp/server/main.py` e `mcp-server/start_mcp.py`; app_lifespan legge solo l environment, il modulo diretto carica la configurazione prima dei tool, e README/help aggiornati. `python -m compileall -q gns3_mcp/server gns3_mcp/cli.py mcp-server/start_mcp.py`, `git diff --check` e ricerca statica dei flag negli entrypoint passano; nessun test/controller live.
+- 2026-11-27 - Scoperta dinamica H4b: gli helper `tests/test_mcp_server.py` e `tests/list_nodes_helper.py` accettano password con `--password`; alcune guide di test ripetono questa forma e un subprocess concatena il valore in argv. Aggiunto task per passare il segreto in environment e correggere guide/workflow; non verranno eseguiti test.
+- 2026-11-27 - Completata H4b: `tests/test_mcp_server.py` legge `GNS3_PASSWORD` e la passa al subprocess tramite environment, `tests/list_nodes_helper.py` usa environment/.env, e README/ALPINE guide/CI snippet non espongono piu `--password`. `python -m compileall -q` sui due helper, `git diff --check`, whitespace e ricerca `--password` nei helper/docs passano. Nessun test e stato aggiunto o eseguito. Prossima attivita: A1a2.
 ---
 
 ## Catalogo tecnico delle estensioni
@@ -325,12 +339,15 @@ La lettura degli snapshot esiste in parte nel client/codice risorse, ma non è u
 #### A1. Profili di connessione e destinazione esplicita — In corso
 
 Scomposizione dinamica: **A1a** profili controller e isolamento dello stato per sessione; **A1b** project_id esplicito nella selezione/apertura, chiusura e cancellazione (completato); **A1c** etichetta diagnostica del server senza credenziali. Il compute_id rimane un target esplicito nelle API specializzate B7/F3; il posizionamento dei nodi resta F2 per evitare doppioni.
+- **A1a1 (completata, documentata):** ogni controller/profile viene avviato come una voce MCP e un processo dedicato, con il proprio environment e AppContext; non esiste selezione dinamica del controller dentro un processo.
+- **A1a2 (attiva):** valutare isolamento per sessione MCP su HTTP, perche FastMCP lifespan e condiviso tra i client e i tool/resources usano stato server-level. In alternativa, dichiarare e applicare il modello single-tenant per processo.
+- **A1c (gia coperta):** `gns3_connection` restituisce `server` (schema/host/porta) in check, retry e reconnect; evitare di duplicare questa identita con un secondo campo.
 Permettere di nominare e selezionare controller diversi (locale, GNS3 VM, remoti), mantenendo credenziali fuori dai parametri dei tool. Rendere espliciti gli identificatori di server, progetto e, quando serve, compute nelle operazioni sensibili.
 
 Il risultato e l'anteprima devono riportare sempre destinazione, nome e ID del progetto. Il progetto corrente può restare una scorciatoia compatibile, ma operazioni multi-progetto, export/import, ripristino o cancellazione devono ricevere un target non ambiguo. Impedire che due progetti omonimi su server diversi vengano confusi.
 
 - **A1b (completata, verifica statica):** `project(open)` accetta UUID o nome esatto univoco; `close` accetta un UUID esplicito o il progetto selezionato; `delete` accetta UUID o nome esatto univoco con la conferma esistente. Specificare nome e UUID insieme e fornire nomi duplicati sono errori. All?avvio viene selezionato automaticamente solo l?unico progetto aperto. Al cambio di progetto si chiudono le sessioni console condivise; si preserva lo stream controller e si rimuove solo lo stream del progetto lasciato/invalidato. Compilazione Python e `git diff --check` passano; nessuna prova runtime su controller.
-- **A1a (attiva):** verificare se la separazione deve avvenire per server MCP/processo o per sessione MCP. Una selezione dinamica per richiesta non ? accettabile finch? AppContext, client, autenticazione, console, notifiche, stato SSH e risorse non sono isolati.
+
 
 #### A2. Inventario e controllo dei prerequisiti — Parziale
 
@@ -602,6 +619,9 @@ Classificare errori di rete, timeout, autorizzazione, conflitto e controller. No
 #### H4. Credenziali e dati sensibili — Da completare
 
 Rivedere parametri di tool, log, cronologia SSH/console, README, report ed export. Usare input credenziali sicuri e riferimenti a segreti configurati; consentire redazione dei risultati e retention configurabile per buffer e audit.
+
+- **H4a (completata, verifica statica):** rimossi `--password` dai tre entrypoint (`gns3_mcp/cli.py`, `gns3_mcp/server/main.py`, `mcp-server/start_mcp.py`). Password solo via environment/.env; il modulo diretto carica il config prima dei tool. Ricerca statica senza flag/password CLI, `compileall` e `git diff --check` passano; nessun test/controller live.
+- **H4b (completata, verifica statica):** `tests/test_mcp_server.py` e `tests/list_nodes_helper.py` non accettano password CLI; usano `GNS3_PASSWORD` e inoltrano il segreto al subprocess via `env`, mai in `args`. README di test, guida Alpine e snippet CI aggiornati. Ricerca senza `--password` nei helper/docs, `compileall`, whitespace e `git diff --check` passano. Nessun test aggiunto o eseguito.
 
 #### H5. Compatibilità e capacità dichiarate — Mancante
 

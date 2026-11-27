@@ -153,7 +153,7 @@ cd "<path-to-gns3-mcp>\tests"
 python simple_console_test.py --host 192.168.1.20 --port 5000 --duration 5
 
 # Full MCP test (once MCP client implemented)
-python test_mcp_server.py --password admin --test-node "Alpine Linux Test"
+python test_mcp_server.py --test-node "Alpine Linux Test"
 ```
 
 ## Device States

@@ -583,7 +583,7 @@ python gns3_mcp\cli.py
 claude mcp add --transport stdio gns3-mcp --scope project -- python "C:\full\path\to\gns3_mcp\cli.py"
 ```
 
-> Keep the password in `.env` rather than `--password`: command-line arguments are visible to other processes.
+> Set the password through `GNS3_PASSWORD` in the environment or `.env`; server entrypoints do not accept it as a command-line argument.
 
 **Quality checks and tests:**
 ```powershell
@@ -723,6 +723,12 @@ docker-compose up -d
 | `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
 
 See [.env.example](.env.example) for complete list.
+
+### Multiple GNS3 Controllers
+
+Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, `GNS3_USER`, and `GNS3_PASSWORD` environment. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL for the active entry.
+
+Do not switch controller profiles inside one running process. The HTTP transport also shares one application context among clients connected to that process; use separate server processes, listener ports, and API keys when those clients must not share project or session state. Keep passwords in environment or a credential store, never in tool arguments.
 
 ### Architecture
 

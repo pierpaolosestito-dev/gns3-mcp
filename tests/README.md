@@ -8,8 +8,10 @@ Test infrastructure for the GNS3 MCP server.
 
 ### Usage
 
+Set `GNS3_PASSWORD` in the environment or a secret store before starting the helper.
+
 ```bash
-python test_mcp_server.py --password YOUR_PASSWORD --test-node "Alpine-Test"
+python test_mcp_server.py --test-node "Alpine-Test"
 ```
 
 ### Options
@@ -17,7 +19,6 @@ python test_mcp_server.py --password YOUR_PASSWORD --test-node "Alpine-Test"
 - `--host` - GNS3 server host (default: localhost)
 - `--port` - GNS3 server port (default: 80)
 - `--username` - GNS3 username (default: admin)
-- `--password` - GNS3 password (required)
 - `--test-node` - Node name to test console operations (required)
 
 ### What It Tests
@@ -112,13 +113,11 @@ Good test device should have:
 ```bash
 # Run full test suite
 python tests/test_mcp_server.py \
-  --password admin \
   --test-node "Alpine-Test"
 
 # Test against remote GNS3
 python tests/test_mcp_server.py \
   --host 192.168.1.20 \
-  --password admin \
   --test-node "Alpine-Test"
 ```
 
@@ -157,12 +156,13 @@ jobs:
     steps:
       - uses: actions/checkout@v2
       - name: Run MCP tests
+        env:
+          GNS3_PASSWORD: ${{ secrets.GNS3_PASSWORD }}
         run: |
           python -m venv venv
           source venv/bin/activate
           pip install -r requirements.txt
           python tests/test_mcp_server.py \
             --host ${{ secrets.GNS3_HOST }} \
-            --password ${{ secrets.GNS3_PASSWORD }} \
             --test-node "Alpine-Test"
 ```

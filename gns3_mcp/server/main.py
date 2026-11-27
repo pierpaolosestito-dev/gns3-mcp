@@ -26,6 +26,13 @@ import secrets
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal
 
+# Direct module execution still loads the same environment/.env configuration as the console script.
+# Do this before importing tools, some of which capture connection settings at module import.
+if __name__ == "__main__":
+    from gns3_mcp.cli import load_config_env
+
+    load_config_env()
+
 from app import AppContext, app_lifespan, refresh_current_project
 from context import get_app, validate_current_project
 from export_tools import (
@@ -4050,9 +4057,6 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="localhost", help="GNS3 server host")
     parser.add_argument("--port", type=int, default=80, help="GNS3 server port")
     parser.add_argument("--username", default="admin", help="GNS3 username")
-    parser.add_argument(
-        "--password", default="", help="GNS3 password (or use PASSWORD/GNS3_PASSWORD env var)"
-    )
     parser.add_argument(
         "--use-https",
         action="store_true",

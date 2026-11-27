@@ -98,8 +98,8 @@ Examples:
   # Custom .env file
   gns3-mcp --env-file /path/to/.env
 
-  # Override .env settings
-  gns3-mcp --host 10.0.0.1 --port 443 --username user --password pass
+  # Override non-secret .env settings
+  gns3-mcp --host 10.0.0.1 --port 443 --username user
 
 Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
   GNS3_HOST          GNS3 server hostname/IP (default: localhost)
@@ -117,7 +117,6 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
     )
     parser.add_argument("--port", type=int, help="GNS3 server API port (default: from .env or 80)")
     parser.add_argument("--username", help="GNS3 username (default: from .env or 'admin')")
-    parser.add_argument("--password", help="GNS3 password (default: from .env)")
     parser.add_argument(
         "--use-https",
         action="store_true",
@@ -168,14 +167,11 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
         args.port = int(os.getenv("GNS3_PORT", "80"))
     if args.username is None:
         args.username = os.getenv("GNS3_USER", "admin")
-    if args.password is None:
-        args.password = os.getenv("GNS3_PASSWORD", "")
-
     # Validate required parameters
-    if not args.password:
+    if not (os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")):
         print(
             "Error: GNS3 password required - set GNS3_PASSWORD in the environment, "
-            f"./.env or {user_env_file()} (or use --password)",
+            f"./.env or {user_env_file()}",
             file=sys.stderr,
         )
         sys.exit(1)

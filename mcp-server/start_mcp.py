@@ -33,7 +33,6 @@ if __name__ == '__main__':
     parser.add_argument("--host", default=os.getenv('GNS3_HOST', 'localhost'), help="GNS3 server host")
     parser.add_argument("--port", type=int, default=int(os.getenv('GNS3_PORT', '80')), help="GNS3 server port")
     parser.add_argument("--username", default=os.getenv('GNS3_USER', 'admin'), help="GNS3 username")
-    parser.add_argument("--password", default=os.getenv('GNS3_PASSWORD', ''), help="GNS3 password")
 
     # MCP transport mode arguments (NEW in v0.21.0)
     parser.add_argument(

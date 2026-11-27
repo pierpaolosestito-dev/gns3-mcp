@@ -8,6 +8,7 @@ Run this script to verify server functionality.
 import argparse
 import asyncio
 import logging
+import os
 import sys
 
 # Configure logging
@@ -42,6 +43,18 @@ class GNS3MCPTester:
         """Initialize MCP client connection"""
         logger.info("Setting up MCP client connection...")
 
+        server_env = os.environ.copy()
+        server_env.update(
+            {
+                "GNS3_HOST": self.host,
+                "GNS3_PORT": str(self.port),
+                "GNS3_USER": self.username,
+                "GNS3_PASSWORD": self.password,
+                "PYTHONPATH": "C:/HOME/1. Scripts/008. GNS3 MCP/mcp-server/lib;"
+                "C:/HOME/1. Scripts/008. GNS3 MCP/mcp-server/server",
+            }
+        )
+
         server_params = StdioServerParameters(
             command="python",
             args=[
@@ -49,11 +62,8 @@ class GNS3MCPTester:
                 f"--host={self.host}",
                 f"--port={self.port}",
                 f"--username={self.username}",
-                f"--password={self.password}",
             ],
-            env={
-                "PYTHONPATH": "C:/HOME/1. Scripts/008. GNS3 MCP/mcp-server/lib;C:/HOME/1. Scripts/008. GNS3 MCP/mcp-server/server"
-            },
+            env=server_env,
         )
 
         # Note: Actual client connection would go here
@@ -221,13 +231,16 @@ async def main():
     parser.add_argument("--host", default="localhost", help="GNS3 server host")
     parser.add_argument("--port", type=int, default=80, help="GNS3 server port")
     parser.add_argument("--username", default="admin", help="GNS3 username")
-    parser.add_argument("--password", required=True, help="GNS3 password")
     parser.add_argument("--test-node", required=True, help="Node name to test console with")
 
     args = parser.parse_args()
+    password = os.getenv("GNS3_PASSWORD") or os.getenv("PASSWORD")
+    if not password:
+        logger.error("Set GNS3_PASSWORD in the environment before running this helper")
+        sys.exit(1)
 
     tester = GNS3MCPTester(
-        host=args.host, port=args.port, username=args.username, password=args.password
+        host=args.host, port=args.port, username=args.username, password=password
     )
 
     try:
