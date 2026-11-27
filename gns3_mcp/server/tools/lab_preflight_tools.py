@@ -1,0 +1,898 @@
+"""Read-only preflight for candidate GNS3 nodes and their prerequisites."""
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from error_utils import create_error_response
+from models import (
+    ComputeDockerImageInfo,
+    ComputeNetworkInterfaceInfo,
+    ComputeVMwareVMInfo,
+    ComputeVirtualBoxVMInfo,
+    ErrorCode,
+)
+from tools.lab_inventory_tools import (
+    _collect,
+    _inventory_models,
+    _object_list,
+    _safe_compute,
+    _safe_image,
+    _safe_template,
+)
+from tools.network_template_tools import _cloud_interface_preflight
+
+if TYPE_CHECKING:
+    from interfaces import IAppContext
+
+
+class LabNodeCandidate(BaseModel):
+    """One desired node identity and its explicit template/compute targets."""
+
+    node_name: str = Field(min_length=1, max_length=128)
+    template_id: str = Field(min_length=1, max_length=255)
+    compute_id: str = Field(min_length=1, max_length=255)
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
+    return create_error_response(
+        error=message,
+        error_code=code.value,
+        details=details,
+        suggested_action=(
+            "Use lab_inventory and the specialized template/compute inventory tools to select exact IDs, "
+            "then retry this read-only preflight."
+        ),
+    )
+
+
+def _convert_templates(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_template(item) for item in _object_list(raw, "template inventory")]
+
+
+def _convert_images(raw: Any) -> list[dict[str, Any]]:
+    return [_safe_image(item) for item in _object_list(raw, "image inventory")]
+
+
+def _convert_compute(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("GNS3 compute detail must be an object")
+    return _safe_compute(raw)
+
+
+def _convert_docker(raw: Any) -> list[dict[str, Any]]:
+    return _inventory_models(raw, ComputeDockerImageInfo)
+
+
+def _convert_virtualbox(raw: Any) -> list[dict[str, Any]]:
+    return _inventory_models(raw, ComputeVirtualBoxVMInfo)
+
+
+def _convert_vmware(raw: Any) -> list[dict[str, Any]]:
+    return _inventory_models(raw, ComputeVMwareVMInfo)
+
+
+def _convert_interfaces(raw: Any) -> list[dict[str, Any]]:
+    return [
+        ComputeNetworkInterfaceInfo.model_validate(item).model_dump(
+            mode="json", exclude_none=False
+        )
+        for item in _object_list(raw, "network interface inventory")
+    ]
+
+
+def _candidate_check(
+    name: str,
+    status: Literal["pass", "blocked", "unknown", "not_applicable"],
+    evidence: Literal["observed", "estimated", "unknown"],
+    message: str,
+    **details: Any,
+) -> dict[str, Any]:
+    return {
+        "check": name,
+        "status": status,
+        "evidence": evidence,
+        "message": message,
+        **details,
+    }
+
+
+def _candidate_status(checks: list[dict[str, Any]]) -> str:
+    if any(check["status"] == "blocked" for check in checks):
+        return "blocked"
+    if any(check["status"] == "unknown" for check in checks):
+        return "unknown"
+    return "prerequisites_observed"
+
+
+def _source_summary(source: dict[str, Any]) -> dict[str, Any]:
+    """Keep provenance and result counts without echoing full inventories twice."""
+    fields = (
+        "status",
+        "evidence",
+        "observed_at",
+        "api",
+        "scope",
+        "count",
+        "error_type",
+        "message",
+    )
+    return {key: source[key] for key in fields if key in source}
+
+
+def _needed_controller_images(template: dict[str, Any]) -> list[dict[str, str]]:
+    if not isinstance(template, dict):
+        return []
+    template_type = template.get("template_type")
+    references = template.get("asset_references") or {}
+    slots: list[tuple[str, str]] = []
+    if template_type == "qemu":
+        for key in (
+            "hda_disk_image",
+            "hdb_disk_image",
+            "hdc_disk_image",
+            "hdd_disk_image",
+            "cdrom_image",
+            "cdrom2_image",
+            "cdrom_image2",
+            "kernel_image",
+            "initrd",
+            "bios_image",
+        ):
+            value = references.get(key)
+            if isinstance(value, str) and value:
+                slots.append((key, value))
+        image_type = "qemu"
+    elif template_type == "dynamips":
+        value = references.get("image")
+        if isinstance(value, str) and value:
+            slots.append(("image", value))
+        image_type = "ios"
+    elif template_type == "iou":
+        value = references.get("path")
+        if isinstance(value, str) and value:
+            slots.append(("path", value))
+        image_type = "iou"
+    else:
+        return []
+    return [{"slot": slot, "path": path, "image_type": image_type} for slot, path in slots]
+
+
+def _is_printable(value: str) -> bool:
+    return not any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+async def lab_preflight_impl(
+    app: "IAppContext", candidates: list[LabNodeCandidate] | list[dict[str, Any]]
+) -> str:
+    """Check candidate node template/compute/asset prerequisites without mutations."""
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
+        return _error(
+            "Invalid node candidates",
+            "candidates must contain between 1 and 32 node objects.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+
+    parsed: list[LabNodeCandidate] = []
+    errors: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates):
+        try:
+            item = (
+                candidate
+                if isinstance(candidate, LabNodeCandidate)
+                else LabNodeCandidate.model_validate(candidate)
+            )
+            if not all(_is_printable(value) for value in (item.node_name, item.template_id, item.compute_id)):
+                raise ValueError("candidate identifiers must not contain control characters")
+            parsed.append(item)
+        except (ValidationError, ValueError, TypeError) as exc:
+            if isinstance(exc, ValidationError):
+                safe_errors = [
+                    {key: value for key, value in issue.items() if key in {"loc", "msg", "type"}}
+                    for issue in exc.errors(include_input=False)
+                ]
+            else:
+                safe_errors = [{"message": str(exc)}]
+            errors.append({"index": index, "errors": safe_errors})
+    if errors:
+        return _error(
+            "Invalid node candidate fields",
+            json.dumps(errors, ensure_ascii=False),
+            ErrorCode.INVALID_PARAMETER,
+        )
+    duplicate_names: set[str] = set()
+    names_seen: set[str] = set()
+    for item in parsed:
+        normalized = item.node_name.casefold()
+        if normalized in names_seen:
+            duplicate_names.add(item.node_name)
+        names_seen.add(normalized)
+    if duplicate_names:
+        return _error(
+            "Duplicate candidate node names",
+            f"node_name values must be unique case-insensitively: {', '.join(sorted(duplicate_names))}",
+            ErrorCode.INVALID_PARAMETER,
+        )
+
+    gns3 = app.gns3
+    template_source = await _collect(
+        api="GET /v3/templates",
+        scope="controller_templates",
+        loader=gns3.get_templates,
+        convert=_convert_templates,
+    )
+    templates = template_source.get("data", []) if template_source["status"] == "observed" else []
+    template_by_candidate: dict[int, dict[str, Any] | None] = {}
+    for index, item in enumerate(parsed):
+        matches = [
+            template
+            for template in templates
+            if template.get("template_id") == item.template_id
+        ]
+        template_by_candidate[index] = matches[0] if len(matches) == 1 else None
+
+    compute_ids = sorted({item.compute_id for item in parsed})
+    async def read_compute(compute_id: str) -> tuple[str, dict[str, Any]]:
+        source = await _collect(
+            api=f"GET /v3/computes/{compute_id}",
+            scope=f"compute:{compute_id}",
+            loader=lambda: gns3.get_compute(compute_id),
+            convert=_convert_compute,
+        )
+        if source["status"] == "observed" and source["data"]["compute_id"] != compute_id:
+            source = {
+                "status": "error",
+                "evidence": "unknown",
+                "api": f"GET /v3/computes/{compute_id}",
+                "scope": f"compute:{compute_id}",
+                "error_type": "TargetMismatch",
+                "message": "The returned compute ID did not match the requested target.",
+            }
+        return compute_id, source
+
+    compute_results = await asyncio.gather(*(read_compute(compute_id) for compute_id in compute_ids))
+    compute_sources = dict(compute_results)
+
+    def type_asset_kind(template: dict[str, Any] | None) -> str | None:
+        if template is None:
+            return None
+        return {
+            "docker": "docker",
+            "virtualbox": "virtualbox",
+            "vmware": "vmware",
+            "cloud": "network_interfaces",
+        }.get(str(template.get("template_type", "")).casefold())
+
+    asset_targets = {
+        (candidate.compute_id, asset_kind)
+        for index, candidate in enumerate(parsed)
+        if (asset_kind := type_asset_kind(template_by_candidate[index])) is not None
+        and compute_sources.get(candidate.compute_id, {}).get("status") == "observed"
+        and compute_sources[candidate.compute_id]["data"].get("connected") is not False
+    }
+
+    async def read_compute_asset(
+        compute_id: str, kind: str
+    ) -> tuple[tuple[str, str], dict[str, Any]]:
+        if kind == "docker":
+            api = f"GET /v3/computes/{compute_id}/docker/images"
+            loader = lambda: gns3.get_compute_docker_images(compute_id)
+            convert = _convert_docker
+            node_type = "docker"
+        elif kind == "virtualbox":
+            api = f"GET /v3/computes/{compute_id}/virtualbox/vms"
+            loader = lambda: gns3.get_compute_virtualbox_vms(compute_id)
+            convert = _convert_virtualbox
+            node_type = "virtualbox"
+        elif kind == "vmware":
+            api = f"GET /v3/computes/{compute_id}/vmware/vms"
+            loader = lambda: gns3.get_compute_vmware_vms(compute_id)
+            convert = _convert_vmware
+            node_type = "vmware"
+        else:
+            api = f"GET /v3/computes/{compute_id}/compute/network/interfaces"
+            loader = lambda: gns3.get_compute_network_interfaces(compute_id)
+            convert = _convert_interfaces
+            node_type = "cloud"
+
+        capabilities = (compute_sources[compute_id]["data"].get("capabilities") or {})
+        node_types = capabilities.get("node_types")
+        if isinstance(node_types, list) and all(isinstance(value, str) for value in node_types) and node_type not in node_types:
+            return (compute_id, kind), {
+                "status": "unsupported",
+                "evidence": "observed",
+                "api": api,
+                "scope": f"compute:{compute_id}",
+                "message": f"Reported compute capabilities do not include {node_type}.",
+            }
+        source = await _collect(
+            api=api,
+            scope=f"compute:{compute_id}",
+            loader=loader,
+            convert=convert,
+        )
+        return (compute_id, kind), source
+
+    asset_results = await asyncio.gather(
+        *(read_compute_asset(compute_id, kind) for compute_id, kind in sorted(asset_targets))
+    )
+    asset_sources = dict(asset_results)
+
+    needs_image_catalog = any(
+        _needed_controller_images(template_by_candidate[index])
+        for index in range(len(parsed))
+        if template_by_candidate[index] is not None
+    )
+    image_source = (
+        await _collect(
+            api="GET /v3/images",
+            scope="controller_image_catalog_only",
+            loader=gns3.get_images,
+            convert=_convert_images,
+        )
+        if needs_image_catalog
+        else {
+            "status": "not_requested",
+            "evidence": "unknown",
+            "message": "No candidate template references a catalog image slot.",
+        }
+    )
+
+    candidate_results: list[dict[str, Any]] = []
+    for index, candidate in enumerate(parsed):
+        template = template_by_candidate[index]
+        compute_source = compute_sources[candidate.compute_id]
+        checks: list[dict[str, Any]] = []
+        if template_source["status"] != "observed":
+            checks.append(
+                _candidate_check(
+                    "template_exists",
+                    "unknown",
+                    "unknown",
+                    "The controller template inventory could not be read or validated.",
+                )
+            )
+        elif template is None:
+            matches = [
+                item for item in templates if item.get("template_id") == candidate.template_id
+            ]
+            message = (
+                "The template ID is not present in the controller inventory."
+                if not matches
+                else "The template ID is not unique in the controller inventory."
+            )
+            checks.append(_candidate_check("template_exists", "blocked", "observed", message))
+        else:
+            checks.append(
+                _candidate_check(
+                    "template_exists",
+                    "pass",
+                    "observed",
+                    "The exact template ID exists in the controller inventory.",
+                    template_name=template.get("name"),
+                    template_type=template.get("template_type"),
+                )
+            )
+
+        if compute_source["status"] != "observed":
+            checks.append(
+                _candidate_check(
+                    "compute_exists",
+                    "unknown",
+                    "unknown",
+                    "The exact compute target could not be read or validated.",
+                    compute_id=candidate.compute_id,
+                )
+            )
+            compute = None
+        else:
+            compute = compute_source["data"]
+            checks.append(
+                _candidate_check(
+                    "compute_exists",
+                    "pass",
+                    "observed",
+                    "The exact compute ID returned matching compute details.",
+                    compute_name=compute.get("name"),
+                )
+            )
+            if compute.get("connected") is False:
+                checks.append(
+                    _candidate_check(
+                        "compute_connected",
+                        "blocked",
+                        "observed",
+                        "The selected compute is disconnected.",
+                    )
+                )
+            elif compute.get("connected") is True:
+                checks.append(
+                    _candidate_check(
+                        "compute_connected",
+                        "pass",
+                        "observed",
+                        "The selected compute reports connected.",
+                    )
+                )
+            else:
+                checks.append(
+                    _candidate_check(
+                        "compute_connected",
+                        "unknown",
+                        "unknown",
+                        "The selected compute did not report a connection state.",
+                    )
+                )
+
+        properties = template.get("safe_properties", {}) if template else {}
+        template_type = template.get("template_type") if template else None
+        if template and compute:
+            node_types = (compute.get("capabilities") or {}).get("node_types")
+            if isinstance(node_types, list) and all(isinstance(value, str) for value in node_types):
+                if isinstance(template_type, str) and template_type in node_types:
+                    checks.append(
+                        _candidate_check(
+                            "node_type_capability",
+                            "pass",
+                            "observed",
+                            "The compute reports support for this template type.",
+                            template_type=template_type,
+                        )
+                    )
+                elif isinstance(template_type, str):
+                    checks.append(
+                        _candidate_check(
+                            "node_type_capability",
+                            "blocked",
+                            "observed",
+                            "The compute's reported capabilities do not include this template type.",
+                            template_type=template_type,
+                        )
+                    )
+                else:
+                    checks.append(
+                        _candidate_check(
+                            "node_type_capability",
+                            "unknown",
+                            "unknown",
+                            "The template type is not reported in a usable form.",
+                        )
+                    )
+            else:
+                checks.append(
+                    _candidate_check(
+                        "node_type_capability",
+                        "unknown",
+                        "unknown",
+                        "The compute did not provide a usable node_types capability list.",
+                        template_type=template_type,
+                    )
+                )
+
+            configured_resources = {
+                key: properties[key]
+                for key in ("cpus", "maxcpus", "ram")
+                if key in properties
+            }
+            capabilities = compute.get("capabilities") or {}
+            declared_cpus = {
+                key: configured_resources[key]
+                for key in ("cpus", "maxcpus")
+                if key in configured_resources
+            }
+            if declared_cpus:
+                total_cpus = capabilities.get("cpus")
+                checks.append(
+                    _candidate_check(
+                        "cpu_resource_context",
+                        "unknown",
+                        "observed" if type(total_cpus) is int else "unknown",
+                        "Template CPU settings and compute CPU count are reported for context only; the API does not document this count as a hard allocatable limit or prove free capacity.",
+                        template_cpu_settings=declared_cpus,
+                        compute_total_cpus=total_cpus,
+                    )
+                )
+            if "ram" in configured_resources:
+                checks.append(
+                    _candidate_check(
+                        "memory_headroom",
+                        "unknown",
+                        "observed" if capabilities.get("memory") is not None else "unknown",
+                        "Template RAM and raw compute memory/usage are reported for context; the compute API unit and allocatable free memory are not established here.",
+                        template_ram=configured_resources["ram"],
+                        template_ram_unit="MB" if template_type == "qemu" else "as_reported_by_template",
+                        compute_memory_raw=capabilities.get("memory"),
+                        compute_memory_usage_percent=compute.get("memory_usage_percent"),
+                    )
+                )
+
+            template_compute_id = template.get("compute_id")
+            if template_compute_id and template_compute_id != candidate.compute_id:
+                checks.append(
+                    _candidate_check(
+                        "template_default_compute",
+                        "unknown",
+                        "observed",
+                        "The template names a different default compute; this preflight checks the explicitly selected target and does not infer whether every GNS3 template type can be relocated.",
+                        template_compute_id=template_compute_id,
+                        selected_compute_id=candidate.compute_id,
+                    )
+                )
+
+        asset_checks: list[dict[str, Any]] = []
+        if template is not None:
+            if template_type in {"qemu", "dynamips", "iou"}:
+                required_images = _needed_controller_images(template)
+                if not required_images:
+                    asset_checks.append(
+                        _candidate_check(
+                            "controller_image_reference",
+                            "unknown",
+                            "unknown",
+                            "The template type normally references a controller image, but no recognized image path is present.",
+                            template_type=template_type,
+                        )
+                    )
+                for requirement in required_images:
+                    if image_source["status"] != "observed":
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "unknown",
+                                "unknown",
+                                "The controller image inventory could not be checked.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                            )
+                        )
+                        continue
+                    matches = [
+                        image
+                        for image in image_source["data"]
+                        if image.get("path") == requirement["path"]
+                        and str(image.get("image_type", "")).casefold() == requirement["image_type"]
+                    ]
+                    if not matches:
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "blocked",
+                                "observed",
+                                "The exact image path and type are absent from the controller catalog.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                                image_type=requirement["image_type"],
+                            )
+                        )
+                    elif len(matches) != 1:
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "unknown",
+                                "observed",
+                                "The controller catalog contains multiple exact path/type matches, so availability is ambiguous.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                                image_type=requirement["image_type"],
+                                match_count=len(matches),
+                            )
+                        )
+                    elif str(matches[0].get("availability", "unknown")).casefold() == "available":
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "pass",
+                                "observed",
+                                "The exact image path is marked available in the controller catalog.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                                image_type=requirement["image_type"],
+                                checksum=matches[0].get("checksum"),
+                            )
+                        )
+                    elif str(matches[0].get("availability", "unknown")).casefold() in {
+                        "missing",
+                        "unavailable",
+                        "invalid",
+                    }:
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "blocked",
+                                "observed",
+                                "The exact controller catalog entry reports an image state that is not usable.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                                image_type=requirement["image_type"],
+                                availability=matches[0].get("availability"),
+                            )
+                        )
+                    else:
+                        asset_checks.append(
+                            _candidate_check(
+                                "controller_image_available",
+                                "unknown",
+                                "observed",
+                                "The exact controller catalog entry exists, but its availability is unknown or unrecognized.",
+                                slot=requirement["slot"],
+                                path=requirement["path"],
+                                image_type=requirement["image_type"],
+                                availability=matches[0].get("availability"),
+                            )
+                        )
+                    asset_checks.append(
+                        _candidate_check(
+                            "non_docker_image_on_compute",
+                            "unknown",
+                            "unknown",
+                            "The public controller image catalog does not prove that this file is present or readable on the selected compute.",
+                            slot=requirement["slot"],
+                            compute_id=candidate.compute_id,
+                        )
+                    )
+            else:
+                kind = type_asset_kind(template)
+                source = asset_sources.get((candidate.compute_id, kind)) if kind else None
+                if kind in {"docker", "virtualbox", "vmware"}:
+                    if source is None or source["status"] != "observed":
+                        asset_checks.append(
+                            _candidate_check(
+                                "compute_asset_inventory",
+                                "unknown",
+                                "unknown",
+                                "The compute-specific asset inventory could not be verified.",
+                                asset_type=kind,
+                                compute_id=candidate.compute_id,
+                            )
+                        )
+                    else:
+                        references = template.get("asset_references") or {}
+                        field = {"docker": "image", "virtualbox": "vmname", "vmware": "vmx_path"}[kind]
+                        requested_reference = references.get(field)
+                        inventory = source["data"]
+                        matches = [
+                            entry
+                            for entry in inventory
+                            if entry.get(field) == requested_reference
+                        ] if isinstance(requested_reference, str) else []
+                        if len(matches) == 1:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "compute_asset_present",
+                                    "pass",
+                                    "observed",
+                                    f"The exact {field} reference is present in the selected compute inventory.",
+                                    asset_type=kind,
+                                    reference=requested_reference,
+                                    compute_id=candidate.compute_id,
+                                )
+                            )
+                        elif len(matches) > 1:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "compute_asset_present",
+                                    "unknown",
+                                    "observed",
+                                    f"The selected compute inventory contains multiple exact {field} matches.",
+                                    asset_type=kind,
+                                    reference=requested_reference,
+                                    compute_id=candidate.compute_id,
+                                    match_count=len(matches),
+                                )
+                            )
+                        elif isinstance(requested_reference, str) and requested_reference:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "compute_asset_present",
+                                    "blocked",
+                                    "observed",
+                                    f"The exact {field} reference is not present in the selected compute inventory.",
+                                    asset_type=kind,
+                                    reference=requested_reference,
+                                    compute_id=candidate.compute_id,
+                                )
+                            )
+                        else:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "compute_asset_reference",
+                                    "unknown",
+                                    "unknown",
+                                    f"The template does not expose a usable {field} reference.",
+                                    asset_type=kind,
+                                    compute_id=candidate.compute_id,
+                                )
+                            )
+                elif kind == "network_interfaces":
+                    mapping = template.get("ports_mapping")
+                    if source is None or source["status"] != "observed":
+                        asset_checks.append(
+                            _candidate_check(
+                                "cloud_interfaces",
+                                "unknown",
+                                "unknown",
+                                "The selected compute's safe interface inventory could not be verified.",
+                                compute_id=candidate.compute_id,
+                            )
+                        )
+                    elif not mapping:
+                        asset_checks.append(
+                            _candidate_check(
+                                "cloud_interfaces",
+                                "unknown",
+                                "unknown",
+                                "The Cloud template does not expose a usable port mapping.",
+                                compute_id=candidate.compute_id,
+                            )
+                        )
+                    else:
+                        try:
+                            mapping_result = _cloud_interface_preflight(
+                                {"compute_id": candidate.compute_id, "ports_mapping": mapping},
+                                source["data"],
+                            )
+                            warnings = mapping_result.get("warnings", [])
+                            asset_checks.append(
+                                _candidate_check(
+                                    "cloud_interface_mapping",
+                                    "unknown" if warnings else "pass",
+                                    "unknown" if warnings else "observed",
+                                    "Cloud mappings were compared with the selected compute interface inventory.",
+                                    verified_interfaces=mapping_result.get("verified_interfaces", []),
+                                    warnings=warnings,
+                                )
+                            )
+                            if any(port.get("type") == "udp" for port in mapping):
+                                asset_checks.append(
+                                    _candidate_check(
+                                        "cloud_udp_peer_reachability",
+                                        "unknown",
+                                        "unknown",
+                                        "The remote UDP peer is not probed by the compute interface inventory.",
+                                    )
+                                )
+                        except LookupError as exc:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "cloud_interface_mapping",
+                                    "blocked",
+                                    "observed",
+                                    "A required Cloud Ethernet interface or TAP bridge is absent from the selected compute inventory.",
+                                    reason=str(exc),
+                                )
+                            )
+                        except ValueError as exc:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "cloud_interface_mapping",
+                                    "blocked",
+                                    "observed",
+                                    "A Cloud mapping conflicts with the selected compute interface metadata.",
+                                    reason=str(exc),
+                                )
+                            )
+                        except Exception:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "cloud_interface_mapping",
+                                    "unknown",
+                                    "unknown",
+                                    "The Cloud mapping could not be safely interpreted against the selected compute inventory.",
+                                )
+                            )
+
+        checks.extend(asset_checks)
+        known_builtin_types = {
+            "vpcs",
+            "ethernet_hub",
+            "ethernet_switch",
+            "nat",
+            "frame_relay_switch",
+            "atm_switch",
+            "trace_ng",
+        }
+        handled_asset_types = {"qemu", "dynamips", "iou", "docker", "virtualbox", "vmware", "cloud"}
+        if template and template_type not in handled_asset_types:
+            if template_type in known_builtin_types:
+                checks.append(
+                    _candidate_check(
+                        "external_asset_requirement",
+                        "not_applicable",
+                        "observed",
+                        "This built-in network template type has no external image/VM asset check in this preflight.",
+                        template_type=template_type,
+                    )
+                )
+            else:
+                checks.append(
+                    _candidate_check(
+                        "external_asset_requirement",
+                        "unknown",
+                        "unknown",
+                        "This template type has no implemented asset preflight, so no readiness conclusion is made.",
+                        template_type=template_type,
+                    )
+                )
+        if template_type == "iou":
+            checks.append(
+                _candidate_check(
+                    "iou_runtime_license",
+                    "unknown",
+                    "unknown",
+                    "The compute inventory does not prove the IOU license or executable/runtime configuration.",
+                )
+            )
+        candidate_results.append(
+            {
+                "index": index,
+                "node_name": candidate.node_name,
+                "template_id": candidate.template_id,
+                "compute_id": candidate.compute_id,
+                "template": template,
+                "configured_resources": {
+                    key: properties[key]
+                    for key in ("cpus", "maxcpus", "ram")
+                    if key in properties
+                },
+                "compute_reported_resources": (
+                    {
+                        key: (compute.get("capabilities") or {}).get(key)
+                        for key in ("cpus", "memory", "disk_size")
+                    }
+                    | {"cpu_usage_percent": compute.get("cpu_usage_percent")}
+                    | {"memory_usage_percent": compute.get("memory_usage_percent")}
+                    if compute
+                    else None
+                ),
+                "checks": checks,
+                "status": _candidate_status(checks),
+                "runtime_readiness": "not_proven",
+            }
+        )
+
+    sources: dict[str, Any] = {
+        "templates": _source_summary(template_source),
+        "images": _source_summary(image_source),
+        "compute_details": {
+            compute_id: _source_summary(source)
+            for compute_id, source in compute_sources.items()
+        },
+        "compute_assets": {
+            f"{compute_id}:{kind}": _source_summary(source)
+            for (compute_id, kind), source in asset_sources.items()
+        },
+    }
+    overall_status = (
+        "partial"
+        if any(
+            check["status"] == "unknown"
+            for item in candidate_results
+            for check in item["checks"]
+        )
+        else "blocked"
+        if any(item["status"] == "blocked" for item in candidate_results)
+        else "completed"
+    )
+    return json.dumps(
+        {
+            "status": overall_status,
+            "read_only": True,
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "candidates": candidate_results,
+            "sources": sources,
+            "interpretation_limits": [
+                "The tool checks current prerequisites and does not create/open projects, nodes, links, or templates.",
+                "prerequisites_observed is not a guarantee that a node will start, stay running, or be guest-configured.",
+                "Non-Docker image catalogs are controller-scoped and do not prove file presence/readability on the selected compute.",
+                "Compute usage percentages and raw memory/disk capabilities do not identify reserved or free capacity.",
+                "A separate link preflight checks current-project nodes and ports; this tool does not validate topology links.",
+            ],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )

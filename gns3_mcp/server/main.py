@@ -61,6 +61,7 @@ from tools.compute_tools import compute_inventory_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.lab_inventory_tools import lab_inventory_impl
+from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1603,6 +1604,23 @@ async def lab_inventory(
     """Aggregate project, topology, template, image, and compute inventories without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="lab_preflight",
+    tags={"lab", "project", "compute", "image", "template", "preflight", "read-only"},
+    annotations={"read_only": True},
+)
+async def lab_preflight(
+    ctx: Context,
+    candidates: Annotated[
+        list[LabNodeCandidate],
+        "One to 32 candidate nodes. Each object requires node_name, exact template_id, and explicit compute_id.",
+    ],
+) -> str:
+    """Check candidate node templates, compute support, assets, and evidence limits without mutations."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await lab_preflight_impl(app, candidates)
 
 
 @mcp.tool(
@@ -3604,6 +3622,13 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
+    },
+    "lab_preflight": {
+        "categories": ["lab", "project", "compute", "image", "template", "preflight"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "Check exact template, compute, capability, and asset prerequisites for candidate nodes without creating them",
+        "actions": ["check"],
     },
     "vpcs_template_create": {
         "categories": ["template", "vpcs", "network"],
