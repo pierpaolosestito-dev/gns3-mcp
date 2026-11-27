@@ -411,13 +411,17 @@ NODE_UPDATE_TOP_LEVEL_FIELDS = frozenset(
         "console_auto_start",
         "console_type",
         "custom_adapters",
+        "default_password",
+        "default_username",
         "first_port_name",
         "label",
         "locked",
         "name",
+        "netmiko_device_type",
         "port_name_format",
         "port_segment_size",
         "symbol",
+        "tags",
         "x",
         "y",
         "z",
@@ -473,6 +477,80 @@ def _http_error_detail(e: Exception) -> str:
     return str(e) or type(e).__name__
 
 
+def _prepare_node_update_payload(
+    node: Dict[str, Any],
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    z: int | None = None,
+    locked: bool | None = None,
+    ports: int | None = None,
+    name: str | None = None,
+    ram: int | None = None,
+    cpus: int | None = None,
+    hdd_disk_image: str | None = None,
+    adapters: int | None = None,
+    console_type: str | None = None,
+    properties: Dict[str, Any] | None = None,
+) -> tuple[
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, Any],
+    List[str],
+    List[Dict[str, Any]] | None,
+]:
+    """Build the same typed NodeUpdate payload used by the legacy set helper."""
+    node_type = node.get("node_type", "")
+    raw_top, raw_nested = _split_node_properties(properties or {})
+    update_payload: Dict[str, Any] = dict(raw_top)
+    hardware_props: Dict[str, Any] = {}
+    warnings: List[str] = []
+
+    for key, value in (("x", x), ("y", y), ("z", z), ("locked", locked), ("name", name)):
+        if value is not None:
+            update_payload[key] = value
+
+    nested_types = {"qemu", "iou", "docker", "dynamips"}
+    if ram is not None:
+        hardware_props["ram"] = ram
+    if cpus is not None:
+        hardware_props["cpus"] = cpus
+    if hdd_disk_image is not None:
+        hardware_props["hdd_disk_image"] = hdd_disk_image
+    if adapters is not None:
+        hardware_props["ethernet_adapters" if node_type == "iou" else "adapters"] = adapters
+    if console_type is not None:
+        update_payload["console_type"] = console_type
+
+    ports_mapping = None
+    if ports is not None:
+        if node_type == "ethernet_switch":
+            current_ports = (node.get("properties") or {}).get("ports_mapping") or []
+            current = {port["port_number"]: port for port in current_ports}
+            ports_mapping = [
+                current.get(
+                    index,
+                    {"name": f"Ethernet{index}", "port_number": index, "type": "access", "vlan": 1},
+                )
+                for index in range(ports)
+            ]
+        else:
+            warnings.append("Port configuration only supported for ethernet switches")
+
+    nested_props = dict(raw_nested)
+    if hardware_props and node_type in nested_types:
+        nested_props.update(hardware_props)
+    elif hardware_props:
+        update_payload.update(hardware_props)
+    if ports_mapping is not None:
+        nested_props["ports_mapping"] = ports_mapping
+    if nested_props:
+        update_payload["properties"] = nested_props
+
+    return update_payload, raw_top, raw_nested, hardware_props, warnings, ports_mapping
+
+
 async def _set_single_node_impl(
     gns3: "IGns3Client",
     current_project_id: str,
@@ -491,6 +569,7 @@ async def _set_single_node_impl(
     console_type: str | None = None,
     ctx: Context | None = None,
     properties: Dict[str, Any] | None = None,
+    if_match: str | None = None,
 ) -> List[str]:
     """Perform set_node operation on a single node.
 
@@ -524,6 +603,12 @@ async def _set_single_node_impl(
         "nat",
     }
 
+    # Validate the state action before any configuration can be written.
+    if action is not None and action.lower() not in {"start", "stop", "suspend", "reload", "restart"}:
+        raise ValueError(
+            f"Invalid action '{action}'. Valid: start, stop, suspend, reload, restart"
+        )
+
     # Validate stopped state for properties that require it
     requires_stopped = []
     if name is not None:
@@ -534,85 +619,39 @@ async def _set_single_node_impl(
     if requires_stopped and node_status != "stopped":
         raise ValueError(f"Node must be stopped to change: {', '.join(requires_stopped)}")
 
-    # Handle property updates
-    raw_top, raw_nested = _split_node_properties(properties or {})
-    update_payload: Dict[str, Any] = dict(raw_top)
-    hardware_props: Dict[str, Any] = {}
-
-    # Top-level properties
-    if x is not None:
-        update_payload["x"] = x
-    if y is not None:
-        update_payload["y"] = y
-    if z is not None:
-        update_payload["z"] = z
-    if locked is not None:
-        update_payload["locked"] = locked
-    if name is not None:
-        update_payload["name"] = name
-
-    # Node types that use nested 'properties' object in the GNS3 API
-    PROPERTIES_NESTED_TYPES = {"qemu", "iou", "docker", "dynamips"}
-
-    # Hardware properties
-    if ram is not None:
-        hardware_props["ram"] = ram
-    if cpus is not None:
-        hardware_props["cpus"] = cpus
-    if hdd_disk_image is not None:
-        hardware_props["hdd_disk_image"] = hdd_disk_image
-    if adapters is not None:
-        # IOU uses ethernet_adapters/serial_adapters instead of generic adapters
-        if node_type == "iou":
-            hardware_props["ethernet_adapters"] = adapters
-        else:
-            hardware_props["adapters"] = adapters
-    if console_type is not None:
-        # Top-level NodeUpdate field for every node type; nested it was silently dropped
-        update_payload["console_type"] = console_type
-
-    # Special handling for ethernet switches
-    ports_mapping = None
-    if ports is not None:
-        if node["node_type"] == "ethernet_switch":
-            # Keep settings of existing ports (VLAN, type, name); only add/remove ports
-            current = {
-                p["port_number"]: p
-                for p in (node.get("properties") or {}).get("ports_mapping") or []
-            }
-            ports_mapping = [
-                current.get(
-                    i, {"name": f"Ethernet{i}", "port_number": i, "type": "access", "vlan": 1}
-                )
-                for i in range(ports)
-            ]
-        else:
-            results.append("Warning: Port configuration only supported for ethernet switches")
-
-    # Wrap hardware properties in 'properties' for node types that use nested structure
-    nested_props = dict(raw_nested)
-    if hardware_props and node_type in PROPERTIES_NESTED_TYPES:
-        nested_props.update(hardware_props)
-    elif hardware_props:
-        update_payload.update(hardware_props)
-    if ports_mapping is not None:
-        # ports_mapping is a switch property; sent top-level it was silently dropped
-        nested_props["ports_mapping"] = ports_mapping
-    if nested_props:
-        update_payload["properties"] = nested_props
+    update_payload, raw_top, _, hardware_props, preparation_warnings, ports_mapping = (
+        _prepare_node_update_payload(
+            node,
+            x=x,
+            y=y,
+            z=z,
+            locked=locked,
+            ports=ports,
+            name=name,
+            ram=ram,
+            cpus=cpus,
+            hdd_disk_image=hdd_disk_image,
+            adapters=adapters,
+            console_type=console_type,
+            properties=properties,
+        )
+    )
+    results.extend(f"Warning: {warning}" for warning in preparation_warnings)
 
     if update_payload:
-        updated_node = await gns3.update_node(current_project_id, node_id, update_payload)
+        updated_node = await gns3.update_node(
+            current_project_id, node_id, update_payload, if_match=if_match
+        )
 
-        # Verify what goes through 'properties', console_type and the raw passthrough;
-        # flattened legacy fields (non-nested node types) are not echoed back the same way
+        # Read back every field in the actual payload. NodeUpdate top-level fields
+        # and nested properties are both represented in the returned node record.
         updated_node = updated_node if isinstance(updated_node, dict) else {}
-        verify_top = {k: update_payload[k] for k in raw_top}
-        if console_type is not None:
-            verify_top["console_type"] = console_type
+        verify_top = {key: value for key, value in update_payload.items() if key != "properties"}
+        verify_nested = dict(update_payload.get("properties") or {})
+        verify_nested.pop("ports_mapping", None)
         unapplied = _find_unapplied_properties(
             verify_top,
-            {k: v for k, v in nested_props.items() if k != "ports_mapping"},
+            verify_nested,
             updated_node,
         )
         if ports_mapping is not None:
@@ -931,6 +970,962 @@ async def set_node_impl(
                 )
 
     return result.to_json()
+
+
+class _NodeSetInputError(ValueError):
+    """The set request is malformed or unsupported for the selected nodes."""
+
+
+class _NodeSetProjectNotFound(LookupError):
+    """The selected project is no longer visible to the current GNS3 user."""
+
+
+class _NodeSetNodesNotFound(LookupError):
+    def __init__(self, node_spec: str, available_names: list[str]):
+        super().__init__(f"No nodes match {node_spec!r}")
+        self.node_spec = node_spec
+        self.available_names = available_names
+
+
+_NODE_CONTROLLER_ONLY_UPDATE_FIELDS = {
+    "x",
+    "y",
+    "z",
+    "locked",
+    "symbol",
+    "label",
+    "console_host",
+    "port_name_format",
+    "first_port_name",
+    "port_segment_size",
+    "ports",
+    "console_auto_start",
+    "netmiko_device_type",
+    "default_username",
+    "default_password",
+}
+
+
+def _node_set_payload_fields(payload: Dict[str, Any]) -> list[str]:
+    fields = set(payload) - {"properties"}
+    properties = payload.get("properties") or {}
+    fields.update(properties)
+    if "ports_mapping" in fields:
+        fields.remove("ports_mapping")
+        fields.add("ports")
+    return sorted(fields)
+
+
+def _node_set_attached_link_ids(raw_links: Any, node_ids: set[str]) -> dict[str, list[str]]:
+    """Return link IDs per selected node, failing closed on an incomplete link list."""
+    if not isinstance(raw_links, list) or any(
+        not isinstance(link, dict)
+        or not isinstance(link.get("link_id"), str)
+        or not isinstance(link.get("nodes"), list)
+        or len(link["nodes"]) != 2
+        or any(
+            not isinstance(endpoint, dict)
+            or not isinstance(endpoint.get("node_id"), str)
+            for endpoint in link["nodes"]
+        )
+        for link in raw_links
+    ):
+        raise ValueError("GNS3 link inventory is incomplete")
+    link_ids = [link["link_id"] for link in raw_links]
+    if len(set(link_ids)) != len(link_ids):
+        raise ValueError("GNS3 link inventory contains duplicate IDs")
+
+    attached = {node_id: [] for node_id in node_ids}
+    for link in raw_links:
+        endpoint_ids = [endpoint["node_id"] for endpoint in link["nodes"]]
+        if len(set(endpoint_ids)) != len(endpoint_ids):
+            raise ValueError("GNS3 link inventory contains duplicate endpoints")
+        for node_id in set(endpoint_ids) & node_ids:
+            attached[node_id].append(link["link_id"])
+    return {node_id: sorted(ids) for node_id, ids in attached.items()}
+
+
+def _node_set_request_summary(plan: Dict[str, Any]) -> Dict[str, Any]:
+    request = plan["request"]
+    safe_value_fields = (
+        "x",
+        "y",
+        "z",
+        "locked",
+        "ports",
+        "ram",
+        "cpus",
+        "adapters",
+        "console_type",
+        "name",
+    )
+    safe_values = {
+        "new_name" if key == "name" else key: request[key]
+        for key in safe_value_fields
+        if request.get(key) is not None
+    }
+    fields = plan["configuration_fields"]
+    return {
+        "execution_order": "configuration first, then state transition",
+        "configuration": {
+            "requested": bool(fields),
+            "fields": fields,
+            "safe_values": safe_values,
+            "arbitrary_property_keys": sorted((request.get("properties") or {}).keys()),
+            "other_values_redacted": True,
+        },
+        "state_transition": request.get("action"),
+        "batch_execution": plan["execution_mode"],
+        "parallel_requested": request["parallel"],
+    }
+
+
+async def _build_node_set_plan(
+    gns3: "IGns3Client",
+    project_id: str,
+    node_spec: str,
+    *,
+    action: str | None,
+    x: int | None,
+    y: int | None,
+    z: int | None,
+    locked: bool | None,
+    ports: int | None,
+    name: str | None,
+    ram: int | None,
+    cpus: int | None,
+    hdd_disk_image: str | None,
+    adapters: int | None,
+    console_type: str | None,
+    parallel: bool,
+    properties: Dict[str, Any] | None,
+) -> tuple[Dict[str, Any], list[str]]:
+    try:
+        project_uuid = str(UUID(project_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise _NodeSetInputError("The selected project ID is not a valid UUID") from exc
+    if not isinstance(node_spec, str) or not node_spec:
+        raise _NodeSetInputError("node_name must be a non-empty node name, pattern, or JSON array")
+    if properties is not None and not isinstance(properties, dict):
+        raise _NodeSetInputError("properties must be an object")
+    if action is not None:
+        if not isinstance(action, str) or action.lower() not in {
+            "start",
+            "stop",
+            "suspend",
+            "reload",
+            "restart",
+        }:
+            raise _NodeSetInputError("state_action must be start, stop, suspend, reload, or restart")
+        action = action.lower()
+
+    request = {
+        "action": action,
+        "x": x,
+        "y": y,
+        "z": z,
+        "locked": locked,
+        "ports": ports,
+        "name": name,
+        "ram": ram,
+        "cpus": cpus,
+        "hdd_disk_image": hdd_disk_image,
+        "adapters": adapters,
+        "console_type": console_type,
+        "parallel": bool(parallel),
+        "properties": dict(properties) if properties else None,
+    }
+    if request["name"] is None and request["properties"] and "name" in request["properties"]:
+        request["name"] = request["properties"]["name"]
+    if request["name"] is not None and (
+        not isinstance(request["name"], str) or not request["name"].strip()
+    ):
+        raise _NodeSetInputError("name must be a non-empty string")
+    if request["properties"] and "name" in request["properties"] and request["name"] is None:
+        raise _NodeSetInputError("name must be a non-empty string")
+    if not any(value is not None for key, value in request.items() if key != "parallel"):
+        raise _NodeSetInputError("No configuration change or state_action was requested")
+
+    projects = await gns3.get_projects()
+    if not isinstance(projects, list) or any(
+        not isinstance(project, dict)
+        or not isinstance(project.get("project_id"), str)
+        or not isinstance(project.get("name"), str)
+        or not isinstance(project.get("status"), str)
+        for project in projects
+    ):
+        raise ValueError("GNS3 project inventory is incomplete")
+    try:
+        matches = [project for project in projects if str(UUID(project["project_id"])) == project_uuid]
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("GNS3 project inventory contains an invalid project ID") from exc
+    if not matches:
+        raise _NodeSetProjectNotFound(project_uuid)
+    if len(matches) != 1:
+        raise ValueError("GNS3 project inventory contains duplicate project IDs")
+    project = {
+        key: matches[0].get(key)
+        for key in ("project_id", "name", "path", "status", "locked")
+        if key in matches[0]
+    }
+
+    raw_nodes = await gns3.get_nodes(project_uuid)
+    if not isinstance(raw_nodes, list) or any(
+        not isinstance(node, dict)
+        or not isinstance(node.get("node_id"), str)
+        or not isinstance(node.get("name"), str)
+        or not isinstance(node.get("node_type"), str)
+        or not isinstance(node.get("status"), str)
+        for node in raw_nodes
+    ):
+        raise ValueError("GNS3 node inventory is incomplete")
+    if len({node["node_id"] for node in raw_nodes}) != len(raw_nodes) or len(
+        {node["name"] for node in raw_nodes}
+    ) != len(raw_nodes):
+        raise ValueError("GNS3 node inventory has duplicate IDs or names")
+
+    requested_names = _json_name_list(node_spec)
+    if requested_names is not None:
+        if any(not isinstance(item, str) or not item for item in requested_names):
+            raise _NodeSetInputError("A JSON node-name list may contain only non-empty strings")
+        requested_names = list(dict.fromkeys(requested_names))
+        resolved_names = [
+            item for item in requested_names if any(node["name"] == item for node in raw_nodes)
+        ]
+        missing_names = [item for item in requested_names if item not in resolved_names]
+        selector_kind = "explicit_name_list"
+    else:
+        try:
+            resolved_names = resolve_node_names(node_spec, raw_nodes)
+        except re.error as exc:
+            raise _NodeSetInputError("The node pattern is not valid") from exc
+        missing_names = []
+        selector_kind = "pattern" if _is_node_pattern(node_spec) else "exact_name"
+        if selector_kind == "pattern":
+            resolved_names.sort(key=lambda item: (item.casefold(), item))
+    if not resolved_names:
+        raise _NodeSetNodesNotFound(node_spec, [node["name"] for node in raw_nodes])
+
+    nodes_by_name = {node["name"]: node for node in raw_nodes}
+    selected_ids = {nodes_by_name[item]["node_id"] for item in resolved_names}
+    ports_mapping_requested = ports is not None or bool(
+        request["properties"] and "ports_mapping" in request["properties"]
+    )
+    switch_ids = {
+        nodes_by_name[item]["node_id"]
+        for item in resolved_names
+        if ports_mapping_requested and nodes_by_name[item]["node_type"] == "ethernet_switch"
+    }
+    attached_links: dict[str, list[str]] = {node_id: [] for node_id in switch_ids}
+    if switch_ids:
+        attached_links = _node_set_attached_link_ids(
+            await gns3.get_links(project_uuid), switch_ids
+        )
+    configuration_inputs = any(
+        request[key] is not None
+        for key in (
+            "x",
+            "y",
+            "z",
+            "locked",
+            "ports",
+            "name",
+            "ram",
+            "cpus",
+            "hdd_disk_image",
+            "adapters",
+            "console_type",
+            "properties",
+        )
+    )
+    blockers: list[str] = []
+    if project.get("status") != "opened":
+        blockers.append("The project is not open; GNS3 node updates require an open project.")
+    if project.get("locked") is True:
+        blockers.append("The project is locked/frozen and GNS3 will reject mutations.")
+
+    selected: list[Dict[str, Any]] = []
+    all_fields: set[str] = set()
+    requested_name = request["name"]
+    if requested_name is not None and len(resolved_names) > 1:
+        blockers.append("One new name cannot be applied to multiple selected nodes without collisions.")
+    for selected_name in resolved_names:
+        listed = nodes_by_name[selected_name]
+        current, etag = await gns3.get_node_with_etag(project_uuid, listed["node_id"])
+        if (
+            not isinstance(current, dict)
+            or current.get("node_id") != listed["node_id"]
+            or current.get("name") != selected_name
+            or not isinstance(current.get("node_type"), str)
+            or not isinstance(current.get("status"), str)
+        ):
+            raise ValueError("A selected node changed while its plan was being read")
+
+        update_payload, _, _, _, prep_warnings, generated_ports_mapping = _prepare_node_update_payload(
+            current,
+            x=x,
+            y=y,
+            z=z,
+            locked=locked,
+            ports=ports,
+            name=name,
+            ram=ram,
+            cpus=cpus,
+            hdd_disk_image=hdd_disk_image,
+            adapters=adapters,
+            console_type=console_type,
+            properties=request["properties"],
+        )
+        fields = _node_set_payload_fields(update_payload)
+        all_fields.update(fields)
+        if prep_warnings:
+            blockers.extend(prep_warnings)
+        node_attached_links = attached_links.get(current["node_id"], [])
+        node_ports_change_requested = "ports_mapping" in (update_payload.get("properties") or {})
+        if node_ports_change_requested and current["node_type"] == "ethernet_switch" and node_attached_links:
+            blockers.append(
+                f"Node '{selected_name}' has attached links; switch ports cannot be changed while links are connected."
+            )
+        if configuration_inputs and update_payload and not etag:
+            blockers.append(
+                f"Node '{selected_name}' has no ETag; conditional configuration cannot be guaranteed."
+            )
+        if name is not None:
+            if current.get("node_type") not in _STATELESS_NODE_TYPES and current.get("status") != "stopped":
+                blockers.append(
+                    f"Node '{selected_name}' must be stopped before its name can be changed."
+                )
+            name_owner = next(
+                (
+                    node
+                    for node in raw_nodes
+                    if node["name"] == name and node["node_id"] != current["node_id"]
+                ),
+                None,
+            )
+            if name_owner is not None:
+                blockers.append(f"Requested node name conflicts with existing node '{name}'.")
+
+        compute_update_fields = set(update_payload) - {"properties"} - _NODE_CONTROLLER_ONLY_UPDATE_FIELDS
+        compute_update_fields.update((update_payload.get("properties") or {}).keys())
+        if current.get("node_type") in _STATELESS_NODE_TYPES:
+            compute_update_fields.discard("name")
+        elif "name" in update_payload:
+            compute_update_fields.add("name")
+        if compute_update_fields and current.get("status") != "stopped":
+            blockers.append(
+                f"Node '{selected_name}' must be stopped before compute-backed properties can be changed."
+            )
+
+        node_type = current["node_type"]
+        for key, allowed_types in (
+            ("ram", {"qemu", "iou"}),
+            ("cpus", {"qemu"}),
+            ("hdd_disk_image", {"qemu"}),
+            ("adapters", {"qemu", "iou"}),
+            ("ports", {"ethernet_switch"}),
+        ):
+            if request[key] is not None and node_type not in allowed_types:
+                blockers.append(f"Parameter '{key}' is not supported for node '{selected_name}' of type '{node_type}'.")
+
+        selected.append(
+            {
+                "record": current,
+                "record_fingerprint": _node_plan_fingerprint(current),
+                "etag": etag,
+                "summary": {
+                    key: current.get(key)
+                    for key in ("node_id", "name", "node_type", "status", "compute_id", "template_id", "locked")
+                },
+                "ports_change_requested": (
+                    node_ports_change_requested and current["node_type"] == "ethernet_switch"
+                ),
+                "attached_link_ids": node_attached_links,
+                "update_payload": update_payload,
+                "generated_ports_mapping": generated_ports_mapping is not None,
+            }
+        )
+
+    effective_parallel = bool(
+        parallel and len(selected) > 1 and action in {"start", "stop", "suspend"}
+    )
+    plan = {
+        "operation": "node.set",
+        "server": getattr(gns3, "base_url", None),
+        "project": project,
+        "selector": node_spec,
+        "selector_kind": selector_kind,
+        "missing_requested_names": missing_names,
+        "nodes": selected,
+        "request": request,
+        "configuration_fields": sorted(all_fields),
+        "execution_mode": "parallel per node" if effective_parallel else "sequential per node",
+        "inventory_count": len(raw_nodes),
+    }
+    return plan, list(dict.fromkeys(blockers))
+
+
+def _node_set_preview(
+    plan: Dict[str, Any],
+    plan_sha256: str,
+    *,
+    status: str = "preview",
+    message: str | None = None,
+    blockers: list[str] | None = None,
+) -> str:
+    project = plan["project"]
+    response = {
+        "operation": "node.set",
+        "status": status,
+        "dry_run": True,
+        "target": {
+            "server": plan["server"],
+            "project_id": project["project_id"],
+            "project_name": project.get("name"),
+            "project_path": project.get("path"),
+            "project_status": project.get("status"),
+            "selector": plan["selector"],
+            "selector_kind": plan["selector_kind"],
+        },
+        "nodes": [
+            {
+                **item["summary"],
+                **(
+                    {"attached_link_ids": item["attached_link_ids"]}
+                    if item["ports_change_requested"]
+                    else {}
+                ),
+            }
+            for item in plan["nodes"]
+        ],
+        "changes": _node_set_request_summary(plan),
+        "missing_requested_names": plan["missing_requested_names"],
+        "caveats": [
+            "Node properties and credentials are included in a process-local HMAC fingerprint but their values are redacted from this preview and execution result.",
+            "Configuration changes use GET ETags and conditional If-Match on PUT; a 412 means the node changed and no configuration update was applied.",
+            "Switch port changes require no attached links; link inventory and node updates are separate requests, so concurrent link changes can still race.",
+            "State lifecycle endpoints have no If-Match precondition; another client can change a node between the final read and the state request.",
+            "Configuration is applied before the requested state transition for each node. The sequence is not transactional and has no rollback.",
+            "Project, node-list, and per-node reads are separate requests and do not form an atomic snapshot.",
+            "The HMAC confirmation is process-local and is invalidated by a server restart.",
+        ],
+        "plan_sha256": plan_sha256,
+        "message": message or "No node changes have been applied.",
+        "next_action": "Review the exact targets and requested changes, then repeat with confirm=True and this expected_plan_sha256.",
+    }
+    if blockers:
+        response["blockers"] = blockers
+    if plan["missing_requested_names"]:
+        response["warnings"] = [
+            "Some explicitly requested node names are missing and will be reported as skipped."
+        ]
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+def _node_set_unapplied_fields(
+    payload: Dict[str, Any], actual_node: Dict[str, Any], *, generated_ports_mapping: bool
+) -> list[str]:
+    expected_top = {key: value for key, value in payload.items() if key != "properties"}
+    expected_nested = dict(payload.get("properties") or {})
+    expected_ports = expected_nested.pop("ports_mapping", None) if generated_ports_mapping else None
+    unapplied = _find_unapplied_properties(expected_top, expected_nested, actual_node)
+    fields = set(unapplied)
+    if expected_ports is not None:
+        actual_ports = (actual_node.get("properties") or {}).get("ports_mapping") or []
+        if len(actual_ports) != len(expected_ports):
+            fields.add("ports")
+    return sorted(fields)
+
+
+async def _apply_node_set_target(
+    gns3: "IGns3Client",
+    project_id: str,
+    target: Dict[str, Any],
+    request: Dict[str, Any],
+    *,
+    ctx: Context | None,
+) -> Dict[str, Any]:
+    summary = target["summary"]
+    node_id = summary["node_id"]
+    name = summary["name"]
+    config_requested = bool(target["update_payload"])
+    action = request["action"]
+    try:
+        current, current_etag = await gns3.get_node_with_etag(project_id, node_id)
+    except Exception as exc:
+        return {
+            "node_id": node_id,
+            "name": name,
+            "status": "unknown_before_attempt",
+            "verification_error": type(exc).__name__,
+            "message": "Node state could not be reread; no update or state action was sent.",
+        }
+    if (
+        not isinstance(current, dict)
+        or current.get("node_id") != node_id
+        or current.get("name") != name
+        or _node_plan_fingerprint(current) != target["record_fingerprint"]
+        or current_etag != target["etag"]
+    ):
+        return {
+            "node_id": node_id,
+            "name": name,
+            "status": "plan_changed_before_attempt",
+            "message": "Node representation changed after confirmation; no update or state action was sent.",
+        }
+    if config_requested and not current_etag:
+        return {
+            "node_id": node_id,
+            "name": name,
+            "status": "blocked",
+            "message": "Conditional configuration update is unavailable because the node GET returned no ETag.",
+        }
+
+    if target["ports_change_requested"]:
+        try:
+            current_attached_links = _node_set_attached_link_ids(
+                await gns3.get_links(project_id), {node_id}
+            )[node_id]
+        except Exception as exc:
+            return {
+                "node_id": node_id,
+                "name": name,
+                "status": "unknown_before_attempt",
+                "verification_error": type(exc).__name__,
+                "message": "Attached links could not be verified; no configuration or state action was sent.",
+            }
+        if current_attached_links != target["attached_link_ids"] or current_attached_links:
+            return {
+                "node_id": node_id,
+                "name": name,
+                "status": "plan_changed_before_attempt",
+                "message": "Attached switch links changed or remain present; no configuration or state action was sent.",
+            }
+
+    configuration_error: Exception | None = None
+    state_error: Exception | None = None
+    helper_warnings: list[str] = []
+    current_for_state = current
+    state_attempted = False
+
+    if config_requested:
+        try:
+            config_results = await _set_single_node_impl(
+                gns3,
+                project_id,
+                current,
+                x=request["x"],
+                y=request["y"],
+                z=request["z"],
+                locked=request["locked"],
+                ports=request["ports"],
+                name=request["name"],
+                ram=request["ram"],
+                cpus=request["cpus"],
+                hdd_disk_image=request["hdd_disk_image"],
+                adapters=request["adapters"],
+                console_type=request["console_type"],
+                properties=request["properties"],
+                if_match=current_etag,
+            )
+            helper_warnings.extend(message for message in config_results if message.startswith("Warning:"))
+        except Exception as exc:
+            configuration_error = exc
+
+        try:
+            current_for_state, _ = await gns3.get_node_with_etag(project_id, node_id)
+        except Exception as exc:
+            return {
+                "node_id": node_id,
+                "name": name,
+                "status": "unknown",
+                "configuration": {"status": "unknown"},
+                "state_transition": {
+                    "action": action,
+                    "status": "not_attempted_after_configuration_error" if action else "not_requested",
+                },
+                "configuration_error_type": type(configuration_error).__name__ if configuration_error else None,
+                "verification_error": type(exc).__name__,
+                "message": "The configuration request may have taken effect, but node state could not be reconciled.",
+            }
+        if not isinstance(current_for_state, dict) or current_for_state.get("node_id") != node_id:
+            return {
+                "node_id": node_id,
+                "name": name,
+                "status": "unknown",
+                "configuration": {"status": "unknown"},
+                "state_transition": {"action": action, "status": "not_attempted_after_configuration_error" if action else "not_requested"},
+                "configuration_error_type": type(configuration_error).__name__ if configuration_error else None,
+                "message": "GNS3 returned an incomplete node representation after configuration.",
+            }
+        config_mismatches = _node_set_unapplied_fields(
+            target["update_payload"],
+            current_for_state,
+            generated_ports_mapping=target["generated_ports_mapping"],
+        )
+        if action is not None and configuration_error is None and not config_mismatches:
+            state_attempted = True
+    else:
+        config_mismatches = []
+
+    if action is not None and (not config_requested or state_attempted):
+        try:
+            state_results = await _set_single_node_impl(
+                gns3,
+                project_id,
+                current_for_state,
+                action=action,
+                ctx=ctx,
+            )
+            helper_warnings.extend(message for message in state_results if message.startswith("Warning:"))
+            state_attempted = True
+        except Exception as exc:
+            state_error = exc
+            state_attempted = True
+
+    try:
+        after, _ = await gns3.get_node_with_etag(project_id, node_id)
+    except Exception as exc:
+        return {
+            "node_id": node_id,
+            "name": name,
+            "status": "unknown",
+            "configuration": {"status": "unknown" if config_requested else "not_requested"},
+            "state_transition": {
+                "action": action,
+                "status": "unknown" if state_attempted else (
+                    "not_attempted_after_configuration_error" if action else "not_requested"
+                ),
+            },
+            "configuration_error_type": type(configuration_error).__name__ if configuration_error else None,
+            "state_error_type": type(state_error).__name__ if state_error else None,
+            "verification_error": type(exc).__name__,
+            "message": "The requested operation may have taken effect, but node state could not be reconciled.",
+        }
+
+    if not isinstance(after, dict) or after.get("node_id") != node_id:
+        return {
+            "node_id": node_id,
+            "name": name,
+            "status": "unknown",
+            "configuration_error_type": type(configuration_error).__name__ if configuration_error else None,
+            "state_error_type": type(state_error).__name__ if state_error else None,
+            "message": "GNS3 returned an incomplete node representation after the operation.",
+        }
+
+    unapplied_fields = (
+        _node_set_unapplied_fields(
+            target["update_payload"],
+            after,
+            generated_ports_mapping=target["generated_ports_mapping"],
+        )
+        if config_requested
+        else []
+    )
+    config_ok = not unapplied_fields
+    if not config_requested:
+        config_status = "not_requested"
+    elif config_ok and configuration_error is None:
+        config_status = "applied"
+    elif config_ok:
+        config_status = "observed_after_error"
+    elif configuration_error is not None:
+        config_status = "not_applied_or_partial"
+    else:
+        config_status = "not_applied"
+
+    expected_status = {
+        "start": "started",
+        "stop": "stopped",
+        "suspend": "suspended",
+        "reload": "started",
+        "restart": "started",
+    }.get(action)
+    observed_status = after.get("status")
+    state_ok = action is None or (state_attempted and observed_status == expected_status)
+    if action is None:
+        state_status = "not_requested"
+    elif not state_attempted:
+        state_status = "not_attempted_after_configuration_failure"
+    elif state_ok and state_error is None:
+        state_status = "completed_and_observed"
+    elif state_ok:
+        state_status = "target_state_observed_after_error"
+    elif state_error is not None:
+        state_status = "failed_or_uncertain"
+    else:
+        state_status = "pending_or_not_observed"
+
+    has_error = configuration_error is not None or state_error is not None
+    if config_ok and state_ok:
+        status = "success_with_warning" if has_error or helper_warnings else "success"
+    elif config_requested and config_ok or (action is not None and state_ok):
+        status = "partial_success"
+    elif has_error:
+        status = "failure"
+    elif not config_ok or not state_ok:
+        status = "failure"
+    else:
+        status = "unknown"
+
+    result = {
+        "node_id": node_id,
+        "name": name,
+        "status": status,
+        "configuration": {
+            "status": config_status,
+            "requested_fields": _node_set_payload_fields(target["update_payload"]),
+            "unapplied_fields": unapplied_fields,
+            "values_redacted": True,
+        },
+        "state_transition": {
+            "action": action,
+            "status": state_status,
+            "observed_status": observed_status,
+        },
+    }
+    for label, error in (("configuration_error", configuration_error), ("state_error", state_error)):
+        if error is not None:
+            response = getattr(error, "response", None)
+            error_info = {"type": type(error).__name__}
+            if isinstance(getattr(response, "status_code", None), int):
+                error_info["http_status"] = response.status_code
+            result[label] = error_info
+    if helper_warnings:
+        result["warnings"] = ["GNS3 returned a configuration or lifecycle warning; inspect the observed state."]
+    return result
+
+
+async def set_node_plan_impl(
+    gns3: "IGns3Client",
+    current_project_id: str,
+    node_spec: str,
+    action: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    z: int | None = None,
+    locked: bool | None = None,
+    ports: int | None = None,
+    name: str | None = None,
+    ram: int | None = None,
+    cpus: int | None = None,
+    hdd_disk_image: str | None = None,
+    adapters: int | None = None,
+    console_type: str | None = None,
+    ctx: Context | None = None,
+    parallel: bool = True,
+    properties: Dict[str, Any] | None = None,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview and conditionally apply node configuration/state changes."""
+    try:
+        plan, blockers = await _build_node_set_plan(
+            gns3,
+            current_project_id,
+            node_spec,
+            action=action,
+            x=x,
+            y=y,
+            z=z,
+            locked=locked,
+            ports=ports,
+            name=name,
+            ram=ram,
+            cpus=cpus,
+            hdd_disk_image=hdd_disk_image,
+            adapters=adapters,
+            console_type=console_type,
+            parallel=parallel,
+            properties=properties,
+        )
+    except _NodeSetProjectNotFound:
+        return project_not_found_error(current_project_id)
+    except _NodeSetNodesNotFound as exc:
+        return node_not_found_error(
+            node_name=exc.node_spec,
+            project_id=current_project_id,
+            available_nodes=exc.available_names,
+        )
+    except _NodeSetInputError as exc:
+        return create_error_response(
+            error="Invalid node set request",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details=str(exc),
+            context={"project_id": current_project_id},
+        )
+    except Exception as exc:
+        return create_error_response(
+            error="Failed to prepare node set plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project/node state could not be read ({type(exc).__name__}).",
+            suggested_action="Refresh the project and node inventories, then request a new preview.",
+            context={"project_id": current_project_id},
+        )
+
+    plan_sha256 = _node_plan_fingerprint(plan)
+    if blockers:
+        return _node_set_preview(
+            plan,
+            plan_sha256,
+            status="blocked",
+            message="No node changes have been applied. " + " ".join(blockers),
+            blockers=blockers,
+        )
+    if not confirm:
+        return _node_set_preview(plan, plan_sha256)
+    if expected_plan_sha256 is None:
+        return _node_set_preview(
+            plan,
+            plan_sha256,
+            status="confirmation_required",
+            message="Node configuration/state changes require the exact fingerprint from the latest preview.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return create_error_response(
+            error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": current_project_id},
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan_sha256):
+        return _node_set_preview(
+            plan,
+            plan_sha256,
+            status="plan_changed",
+            message="Project, selected node state, or requested parameters changed; no operation was applied.",
+        )
+
+    parallel_mode = plan["execution_mode"] == "parallel per node"
+    outcomes: list[Dict[str, Any]] = []
+    if parallel_mode:
+        outcomes = list(
+            await asyncio.gather(
+                *(
+                    _apply_node_set_target(
+                        gns3,
+                        current_project_id,
+                        target,
+                        plan["request"],
+                        ctx=None,
+                    )
+                    for target in plan["nodes"]
+                )
+            )
+        )
+    else:
+        for index, target in enumerate(plan["nodes"]):
+            outcome = await _apply_node_set_target(
+                gns3,
+                current_project_id,
+                target,
+                plan["request"],
+                ctx=ctx if len(plan["nodes"]) == 1 else None,
+            )
+            outcomes.append(outcome)
+            if outcome["status"] in {"plan_changed_before_attempt", "unknown_before_attempt"}:
+                for remaining in plan["nodes"][index + 1 :]:
+                    outcomes.append(
+                        {
+                            "node_id": remaining["summary"]["node_id"],
+                            "name": remaining["summary"]["name"],
+                            "status": "not_attempted",
+                            "reason": "A previous target changed or could not be verified.",
+                        }
+                    )
+                break
+
+    for missing_name in plan["missing_requested_names"]:
+        outcomes.append(
+            {"name": missing_name, "status": "skipped", "reason": "not found in the confirmed inventory"}
+        )
+
+    unexpected_matches: list[Dict[str, Any]] = []
+    final_inventory_error: str | None = None
+    try:
+        final_nodes = await gns3.get_nodes(current_project_id)
+        planned_ids = {item["summary"]["node_id"] for item in plan["nodes"]}
+        if requested_names := _json_name_list(plan["selector"]):
+            remaining_matches = [node for node in final_nodes if node.get("name") in requested_names]
+        elif _is_node_pattern(plan["selector"]):
+            remaining_matches = [
+                node
+                for node in final_nodes
+                if match_node_pattern(plan["selector"], node.get("name", ""))
+            ]
+        else:
+            remaining_matches = [node for node in final_nodes if node.get("name") == plan["selector"]]
+        unexpected_matches = [
+            {
+                key: node.get(key)
+                for key in ("node_id", "name", "node_type", "status", "compute_id", "template_id", "locked")
+            }
+            for node in remaining_matches
+            if node.get("node_id") not in planned_ids
+        ]
+        if unexpected_matches:
+            outcomes.append(
+                {
+                    "status": "new_matching_nodes_remain",
+                    "nodes": unexpected_matches,
+                    "message": "Additional nodes now match the selector but were not included in the confirmed plan.",
+                }
+            )
+    except Exception as exc:
+        final_inventory_error = type(exc).__name__
+
+    statuses = {item["status"] for item in outcomes}
+    success_statuses = {"success", "success_with_warning"}
+    failed_statuses = {
+        "failure",
+        "partial_success",
+        "unknown",
+        "unknown_before_attempt",
+        "plan_changed_before_attempt",
+        "blocked",
+        "new_matching_nodes_remain",
+    }
+    if statuses & failed_statuses:
+        if statuses & success_statuses or "partial_success" in statuses:
+            overall_status = "partial_success"
+        elif "unknown" in statuses or "unknown_before_attempt" in statuses:
+            overall_status = "unknown"
+        else:
+            overall_status = "failure"
+    elif "skipped" in statuses or "success_with_warning" in statuses or final_inventory_error:
+        overall_status = "success_with_warning"
+    else:
+        overall_status = "success"
+
+    return json.dumps(
+        {
+            "operation": "node.set",
+            "status": overall_status,
+            "target": {
+                "server": plan["server"],
+                "project_id": plan["project"]["project_id"],
+                "project_name": plan["project"].get("name"),
+            },
+            "selector": plan["selector"],
+            "plan_sha256": plan_sha256,
+            "summary": {
+                "selected": len(plan["nodes"]),
+                "succeeded": sum(item["status"] in success_statuses for item in outcomes),
+                "partial_or_failed": sum(item["status"] in failed_statuses for item in outcomes),
+                "not_attempted": sum(item["status"] == "not_attempted" for item in outcomes),
+                "skipped": sum(item["status"] == "skipped" for item in outcomes),
+            },
+            "results": outcomes,
+            "final_inventory_error": final_inventory_error,
+            "warnings": [
+                "Configuration PUTs are conditional on node ETags, but separate state actions are not conditional.",
+                "Batch operations are sequential or parallel per the confirmed plan; they are not transactional and have no rollback.",
+            ],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 # GM-98: the first time a template is used GNS3 reads (and checksums) its disk images; with

@@ -14,7 +14,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **25 Resources**: Read-only data (projects, nodes, links, templates, sessions, proxies, topology report)
 - **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
-- **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; values GNS3 did not apply are reported back
+- **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
 - **Console Access**: Batch telnet automation with pattern waits, wait-only mode, pagination handling, grep filtering
 - **SSH Automation**: Network device automation via Netmiko (200+ device types) through the SSH proxy
 - **Network Topology**: Batch connect/disconnect links with two-phase validation, drawings, SVG/PNG export
@@ -139,7 +139,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview, then exact fingerprint confirmation); use exact `project_id` when names are ambiguous |
-| `node` | `list`, `create` and `delete` (preview and exact `expected_plan_sha256` confirmation), `set` (properties and start/stop/suspend/reload/restart) |
+| `node` | `list`, `create`, `delete` and `set` (preview and exact `expected_plan_sha256` confirmation; set property values are redacted) |
 | `link` | `list`, `batch` (connect / disconnect) |
 | `drawing` | `list`, `create`, `update`, `delete`, `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
@@ -199,7 +199,10 @@ node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0,
 # Wire it to switch port Ethernet2, start it, wait for the login prompt
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
      "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}])
+# Preview, then copy the exact hash into the confirmed call.
 node(action="set", node_name="ops1", state_action="start")
+node(action="set", node_name="ops1", state_action="start", confirm=True,
+     expected_plan_sha256="<preview plan_sha256>")
 console(operations=[{"type": "read", "node_name": "ops1"}])  # first access: read only
 console(operations=[{"type": "send_and_wait", "node_name": "ops1",
                      "wait_pattern": "login:", "timeout": 180}])  # wait-only, sends nothing

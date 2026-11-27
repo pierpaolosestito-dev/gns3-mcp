@@ -89,6 +89,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_node_with_etag(self, project_id: str, node_id: str) -> tuple[Dict[str, Any], str | None]:
+        """GET /v3/projects/{id}/nodes/{node_id} - get one node and its optional ETag"""
+        pass
+
+    @abstractmethod
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
         pass
@@ -110,7 +115,7 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def update_node(
-        self, project_id: str, node_id: str, properties: Dict[str, Any]
+        self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/nodes/{node_id} - update node properties
 
@@ -118,6 +123,7 @@ class IGns3Client(ABC):
             project_id: Project ID
             node_id: Node ID
             properties: Dict with properties to update (x, y, z, locked, ports, etc.)
+            if_match: Optional ETag precondition from GET /nodes/{node_id}
         """
         pass
 

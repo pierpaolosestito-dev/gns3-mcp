@@ -181,14 +181,17 @@ class GNS3Client(IGns3Client):
                 error_msg = f"GNS3 server unavailable: {self.connection_error} ({self.base_url})"
                 raise RuntimeError(error_msg)
 
-    def _headers(self) -> Dict[str, str]:
-        """Get headers with Bearer token"""
+    def _headers(self, *, if_match: str | None = None) -> Dict[str, str]:
+        """Get authorization headers and an optional conditional-update ETag."""
         if not self.token:
             error_msg = f"GNS3 server unavailable or authentication failed ({self.base_url})"
             if self.connection_error:
                 error_msg = f"GNS3 server unavailable: {self.connection_error} ({self.base_url})"
             raise RuntimeError(error_msg)
-        return {"Authorization": f"Bearer {self.token}"}
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        return headers
 
     def _extract_error(self, exception: Exception) -> str:
         """Extract detailed error message from exception
@@ -298,6 +301,14 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    async def get_node_with_etag(self, project_id: str, node_id: str) -> tuple[Dict[str, Any], str | None]:
+        """GET one node and return its representation with an optional server ETag."""
+        response = await self.client.get(
+            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}", headers=self._headers()
+        )
+        response.raise_for_status()
+        return response.json(), response.headers.get("ETag")
+
     async def get_links(self, project_id: str) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/links - list all links in project"""
         response = await self.client.get(
@@ -359,7 +370,7 @@ class GNS3Client(IGns3Client):
         return response.json()
 
     async def update_node(
-        self, project_id: str, node_id: str, properties: Dict[str, Any]
+        self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/nodes/{node_id} - update node properties
 
@@ -370,7 +381,7 @@ class GNS3Client(IGns3Client):
         """
         response = await self.client.put(
             f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}",
-            headers=self._headers(),
+            headers=self._headers(if_match=if_match),
             json=properties,
         )
         response.raise_for_status()

@@ -107,7 +107,7 @@ from tools.node_tools import (
     delete_node_plan_impl,
     get_node_file_impl,
     node_create_plan_impl,
-    set_node_impl,
+    set_node_plan_impl,
     write_node_file_impl,
 )
 from tools.project_tools import (
@@ -1159,7 +1159,7 @@ async def node(
     z: Annotated[int | None, "Z-order layer for overlapping nodes"] = None,
     locked: Annotated[bool | None, "Lock position to prevent GUI moves"] = None,
     ports: Annotated[int | None, "Number of ports (ethernet_switch nodes only)"] = None,
-    name: Annotated[str | None, "New name (REQUIRES node stopped)"] = None,
+    name: Annotated[str | None, "New name; node must be stopped except for stateless built-in types"] = None,
     ram: Annotated[int | None, "RAM in MB (QEMU nodes only)"] = None,
     cpus: Annotated[int | None, "Number of CPUs (QEMU nodes only)"] = None,
     hda_disk_image: Annotated[
@@ -1189,11 +1189,11 @@ async def node(
     ] = True,
     confirm: Annotated[
         bool,
-        "Required for 'create' and every 'delete'. Copy expected_plan_sha256 from the latest preview.",
+        "Required for 'create', every 'delete', and 'set'. Copy expected_plan_sha256 from the latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "Fingerprint from the latest 'create' or 'delete' preview; required with confirm=True for either action",
+        "Fingerprint from the latest 'create', 'delete', or 'set' preview; required with confirm=True for those actions",
     ] = None,
 ) -> str:
     """Manage GNS3 nodes (CRUD operations)
@@ -1222,19 +1222,26 @@ async def node(
           project block the deletion
         - After each delete, the tool rereads nodes and links; it stops on an uncertain/partial result
 
+    Set safety:
+        - Every set request first previews exact node IDs, safe change fields, and the state action
+        - Applying configuration/state changes requires confirm=True and the exact expected_plan_sha256
+        - Node configuration uses GNS3 ETag/If-Match when available; state actions remain non-conditional
+        - Property values are fingerprinted but redacted from the preview and execution result
+        - Changing Ethernet switch ports is blocked while links are attached; link state is rechecked before PUT
+
     Validation Rules:
-        - name parameter requires node to be stopped
+        - Name changes require a stopped node except for stateless built-in devices
         - Hardware properties (ram, cpus, adapters, hd*_disk_image, cdrom_image, options) apply
           to both 'create' and 'set'; disk/cdrom/options are QEMU-only
         - Disk slots: hda = boot disk, hdb = 2nd, hdc = 3rd (via properties), hdd = 4th
-        - Values GNS3 did not apply are reported ('unapplied_properties' / warning) - never silent
+        - Values GNS3 did not apply are reported by field name; arbitrary property values stay redacted
         - For IOU nodes, 'adapters' maps to 'ethernet_adapters' automatically
         - ports parameter applies to ethernet_switch nodes only
         - state_action values: start, stop, suspend, reload, restart
 
     Returns:
-        Create/delete: Plan preview or JSON with per-node results and reconciliation status.
-        List/set: Existing list or operation result for the selected project.
+        Create/delete/set: Plan preview or JSON with per-node results and reconciliation status.
+        List: Existing node list for the selected project.
 
     Examples:
         # List nodes in project
@@ -1254,15 +1261,19 @@ async def node(
         >>> node(action="delete", node_name='["R1", "R2"]')
         >>> node(action="delete", node_name="*", confirm=True, expected_plan_sha256="<preview hash>")
 
-        # Start all nodes
+        # Preview, then confirm starting all nodes with the returned hash
         >>> node(action="set", node_name="*", state_action="start")
+        >>> node(action="set", node_name="*", state_action="start", confirm=True, expected_plan_sha256="<preview hash>")
 
-        # Stop all routers
+        # Preview, then confirm stopping all routers with the returned hash
         >>> node(action="set", node_name="Router*", state_action="stop")
+        >>> node(action="set", node_name="Router*", state_action="stop", confirm=True, expected_plan_sha256="<preview hash>")
 
-        # Configure node properties
+        # Preview, then confirm node configuration with the returned hash
         >>> node(action="set", node_name="R1", x=100, y=200, ram=2048)
-        >>> node(action="set", node_name="ops1", hda_disk_image="ops1-60G.qcow2", options="-cpu host")
+        >>> node(action="set", node_name="R1", x=100, y=200, ram=2048, confirm=True, expected_plan_sha256="<preview hash>")
+        >>> node(action="set", node_name="ops1", properties={"hda_disk_image": "ops1-60G.qcow2", "options": "-cpu host"})
+        >>> node(action="set", node_name="ops1", properties={"hda_disk_image": "ops1-60G.qcow2", "options": "-cpu host"}, confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1350,25 +1361,31 @@ async def node(
         if not node_name:
             raise ValueError("node_name is required for 'set' action")
 
-        return await set_node_impl(
+        error = await validate_current_project(app)
+        if error:
+            return error
+
+        return await set_node_plan_impl(
             app.gns3,
             app.current_project_id,
             node_name,
-            state_action,  # Renamed from 'action' to 'state_action'
-            x,
-            y,
-            z,
-            locked,
-            ports,
-            name,
-            ram,
-            cpus,
-            hdd_disk_image,
-            adapters,
-            console_type,
+            action=state_action,
+            x=x,
+            y=y,
+            z=z,
+            locked=locked,
+            ports=ports,
+            name=name,
+            ram=ram,
+            cpus=cpus,
+            hdd_disk_image=hdd_disk_image,
+            adapters=adapters,
+            console_type=console_type,
             ctx=ctx,
             parallel=parallel,
             properties=raw_properties,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
 
 
@@ -3605,7 +3622,7 @@ TOOL_REGISTRY = {
         "categories": ["node", "topology"],
         "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan"],
         "resources": ["nodes://{project_id}/"],
-        "description": "Manage GNS3 nodes; create/delete preview and require an exact plan fingerprint before applying",
+        "description": "Manage GNS3 nodes; create/delete/set preview and require an exact plan fingerprint before applying",
         "actions": ["list", "create", "delete", "set"],
     },
     "link": {
