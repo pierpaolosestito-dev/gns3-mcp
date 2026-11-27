@@ -64,6 +64,7 @@ from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.lab_inventory_tools import lab_inventory_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
+from tools.lab_plan_tools import LabPlanV1, lab_plan_diff_impl, lab_plan_validate_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1674,6 +1675,25 @@ async def lab_inventory(
     """Aggregate project, topology, template, image, and compute inventories without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="lab_plan",
+    tags={"lab", "plan", "read-only", "declarative"},
+    annotations={"read_only": True},
+)
+async def lab_plan(
+    ctx: Context,
+    action: Annotated[Literal["validate", "diff"], "Validate a plan or compare it with read-only GNS3 state"],
+    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan"],
+) -> str:
+    """Validate a plan or produce a redacted read-only diff against GNS3 state."""
+    if action == "validate":
+        return lab_plan_validate_impl(plan)
+    if action == "diff":
+        app: IAppContext = ctx.request_context.lifespan_context
+        return await lab_plan_diff_impl(app, plan)
+    raise ValueError("Unsupported lab_plan action")
 
 
 @mcp.tool(
@@ -3709,6 +3729,13 @@ TOOL_REGISTRY = {
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
     },
+    "lab_plan": {
+        "categories": ["lab", "plan", "declarative"],
+        "capabilities": ["read-only", "validate", "diff", "versioned-schema"],
+        "resources": [],
+        "description": "Validate version 1.0 lab intent or compute a redacted read-only state diff; no writes",
+        "actions": ["validate", "diff"],
+    },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
         "capabilities": ["read-only"],
@@ -3867,7 +3894,7 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, plan, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
         str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, unclassified-target, admin"
