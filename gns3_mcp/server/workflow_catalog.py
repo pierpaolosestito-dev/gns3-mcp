@@ -1,0 +1,749 @@
+"""Versioned, server-owned guest workflow definitions.
+
+This module contains semantic metadata only. It deliberately stores no CLI text,
+shell fragments, endpoint URLs, prompts, credentials, or guest command output.
+The catalog is not an executor; every entry remains ``catalog_only`` until a
+separate, guarded runner is implemented.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from enum import Enum
+from types import MappingProxyType
+from typing import Mapping, Type
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+
+
+class _StrictFrozenModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        frozen=True,
+        hide_input_in_errors=True,
+    )
+
+
+class WorkflowPlatform(str, Enum):
+    CISCO_IOS = "cisco_ios"
+    CISCO_NXOS = "cisco_nxos"
+    ARISTA_EOS = "arista_eos"
+    JUNIPER_JUNOS = "juniper_junos"
+    MIKROTIK_ROUTEROS = "mikrotik_routeros"
+    LINUX_ALPINE_OPENRC = "linux_alpine_openrc"
+    LINUX_DEBIAN_UBUNTU_SYSTEMD = "linux_debian_ubuntu_systemd"
+
+
+class WorkflowTransport(str, Enum):
+    CONSOLE = "console"
+
+
+class WorkflowParameterType(str, Enum):
+    IPV4_ADDRESS = "ipv4_address"
+    PREFIX_LENGTH = "prefix_length"
+    HOSTNAME = "hostname"
+    DNS_DOMAIN = "dns_domain"
+
+
+class WorkflowParameterModelId(str, Enum):
+    EMPTY = "empty"
+    MANAGEMENT_IPV4 = "management_ipv4"
+    CISCO_IOS_SSH = "cisco_ios_ssh"
+
+
+_PARAMETER_MODEL_FIELDS: Mapping[
+    WorkflowParameterModelId,
+    tuple[tuple[str, WorkflowParameterType], ...],
+] = MappingProxyType(
+    {
+        WorkflowParameterModelId.EMPTY: (),
+        WorkflowParameterModelId.MANAGEMENT_IPV4: (
+            ("ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
+            ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
+        ),
+        WorkflowParameterModelId.CISCO_IOS_SSH: (
+            ("hostname", WorkflowParameterType.HOSTNAME),
+            ("domain_name", WorkflowParameterType.DNS_DOMAIN),
+        ),
+    }
+)
+
+
+class WorkflowOperation(str, Enum):
+    WAIT_FOR_NORMAL_PROMPT = "wait_for_normal_prompt"
+    CONFIGURE_MANAGEMENT_IPV4 = "configure_management_ipv4"
+    VERIFY_MANAGEMENT_IPV4 = "verify_management_ipv4"
+    PERSIST_NETWORK_CONFIGURATION = "persist_network_configuration"
+    CONFIGURE_DEVICE_IDENTITY = "configure_device_identity"
+    RESTART_NETWORKING = "restart_networking"
+    ENSURE_SSH_SERVER_KEY = "ensure_ssh_server_key"
+    ENSURE_SSH_SERVICE_ENABLED = "ensure_ssh_service_enabled"
+    CONFIGURE_SSH_ACCESS = "configure_ssh_access"
+    INSTALL_SSH_SERVER_PACKAGE = "install_ssh_server_package"
+    START_SSH_SERVICE = "start_ssh_service"
+    ENABLE_SSH_SERVICE_AT_BOOT = "enable_ssh_service_at_boot"
+    PERSIST_GUEST_CONFIGURATION = "persist_guest_configuration"
+    VERIFY_SSH_SERVICE = "verify_ssh_service"
+
+
+class WorkflowEffect(str, Enum):
+    OBSERVE_GUEST_STATE = "observe_guest_state"
+    CONFIGURE_NETWORK = "configure_network"
+    PERSIST_NETWORK = "persist_network"
+    CONFIGURE_DEVICE_IDENTITY = "configure_device_identity"
+    RESTART_SERVICE = "restart_service"
+    CONFIGURE_SSH_SECURITY = "configure_ssh_security"
+    CHANGE_SERVICE_STATE = "change_service_state"
+    CONFIGURE_SSH_ACCESS = "configure_ssh_access"
+    INSTALL_PACKAGE = "install_package"
+    PERSIST_CONFIGURATION = "persist_configuration"
+
+
+class WorkflowPrerequisite(str, Enum):
+    NODE_RUNNING = "node_running"
+    CONSOLE_AVAILABLE = "console_available"
+    NORMAL_GUEST_PROMPT = "normal_guest_prompt_without_login_challenge"
+    PLATFORM_VARIANT_CONFIRMED = "platform_variant_confirmed"
+    GUEST_RELEASE_CONFIRMED = "guest_release_confirmed"
+    MANAGEMENT_INTERFACE_CONFIRMED = "management_interface_confirmed"
+    PRIVILEGED_GUEST_ACCESS = "privileged_guest_access_available_out_of_band"
+    SSH_ACCOUNT_PROVISIONED = "ssh_account_provisioned_out_of_band"
+    PACKAGE_REPOSITORY_REACHABLE = "package_repository_reachable"
+
+
+class WorkflowPromptSource(str, Enum):
+    NODE_SETUP = "node_setup.py"
+    SSH_SETUP = "ssh_setup.py"
+
+
+class WorkflowExecutionState(str, Enum):
+    CATALOG_ONLY = "catalog_only"
+    EXECUTABLE = "executable"
+    NOT_EXECUTABLE = "not_executable"
+
+
+_OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
+    {
+        WorkflowOperation.WAIT_FOR_NORMAL_PROMPT: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
+        WorkflowOperation.VERIFY_MANAGEMENT_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.PERSIST_NETWORK_CONFIGURATION: WorkflowEffect.PERSIST_NETWORK,
+        WorkflowOperation.CONFIGURE_DEVICE_IDENTITY: WorkflowEffect.CONFIGURE_DEVICE_IDENTITY,
+        WorkflowOperation.RESTART_NETWORKING: WorkflowEffect.RESTART_SERVICE,
+        WorkflowOperation.ENSURE_SSH_SERVER_KEY: WorkflowEffect.CONFIGURE_SSH_SECURITY,
+        WorkflowOperation.ENSURE_SSH_SERVICE_ENABLED: WorkflowEffect.CHANGE_SERVICE_STATE,
+        WorkflowOperation.CONFIGURE_SSH_ACCESS: WorkflowEffect.CONFIGURE_SSH_ACCESS,
+        WorkflowOperation.INSTALL_SSH_SERVER_PACKAGE: WorkflowEffect.INSTALL_PACKAGE,
+        WorkflowOperation.START_SSH_SERVICE: WorkflowEffect.CHANGE_SERVICE_STATE,
+        WorkflowOperation.ENABLE_SSH_SERVICE_AT_BOOT: WorkflowEffect.CHANGE_SERVICE_STATE,
+        WorkflowOperation.PERSIST_GUEST_CONFIGURATION: WorkflowEffect.PERSIST_CONFIGURATION,
+        WorkflowOperation.VERIFY_SSH_SERVICE: WorkflowEffect.OBSERVE_GUEST_STATE,
+    }
+)
+
+
+class WorkflowParameterDefinition(_StrictFrozenModel):
+    name: StrictStr = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    value_type: WorkflowParameterType
+    required: bool = True
+    minimum: StrictInt | None = None
+    maximum: StrictInt | None = None
+    format: StrictStr | None = Field(default=None, max_length=32)
+    description: StrictStr = Field(min_length=1, max_length=240)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> WorkflowParameterDefinition:
+        expected_format = (
+            "ipv4" if self.value_type is WorkflowParameterType.IPV4_ADDRESS else None
+        )
+        if self.format != expected_format:
+            raise ValueError("parameter format does not match its registered value type")
+        if self.minimum is not None and self.maximum is not None:
+            if self.minimum > self.maximum:
+                raise ValueError("parameter minimum must not exceed maximum")
+        if self.value_type is WorkflowParameterType.PREFIX_LENGTH:
+            if self.minimum != 0 or self.maximum != 32:
+                raise ValueError("IPv4 prefix length bounds must be 0 through 32")
+        elif self.minimum is not None or self.maximum is not None:
+            raise ValueError("numeric bounds are only valid for numeric parameter types")
+        return self
+
+
+class WorkflowStepDefinition(_StrictFrozenModel):
+    operation_id: WorkflowOperation
+    effect: WorkflowEffect
+
+    @model_validator(mode="after")
+    def validate_semantic_effect(self) -> WorkflowStepDefinition:
+        if _OPERATION_EFFECTS[self.operation_id] is not self.effect:
+            raise ValueError("operation_id and effect do not match the registered semantic operation")
+        return self
+
+    @property
+    def mutating(self) -> bool:
+        return self.effect is not WorkflowEffect.OBSERVE_GUEST_STATE
+
+
+class WorkflowDefinition(_StrictFrozenModel):
+    workflow_id: StrictStr = Field(
+        min_length=1,
+        max_length=160,
+        pattern=r"^gns3\.guest\.[a-z0-9_.-]+$",
+    )
+    version: StrictStr = Field(pattern=r"^[1-9][0-9]*\.[0-9]+\.[0-9]+$")
+    platform: WorkflowPlatform
+    transport: WorkflowTransport
+    title: StrictStr = Field(min_length=1, max_length=120)
+    summary: StrictStr = Field(min_length=1, max_length=400)
+    parameter_model: WorkflowParameterModelId
+    parameters: tuple[WorkflowParameterDefinition, ...] = ()
+    prerequisites: tuple[WorkflowPrerequisite, ...]
+    steps: tuple[WorkflowStepDefinition, ...]
+    source_prompts: tuple[WorkflowPromptSource, ...]
+    limitations: tuple[StrictStr, ...]
+    execution_state: WorkflowExecutionState = WorkflowExecutionState.CATALOG_ONLY
+
+    @model_validator(mode="after")
+    def validate_definition(self) -> WorkflowDefinition:
+        parameter_names = [parameter.name for parameter in self.parameters]
+        if len(parameter_names) != len(set(parameter_names)):
+            raise ValueError("workflow parameter names must be unique")
+        declared_fields = tuple(
+            (parameter.name, parameter.value_type) for parameter in self.parameters
+        )
+        if declared_fields != _PARAMETER_MODEL_FIELDS[self.parameter_model]:
+            raise ValueError("workflow parameter declarations do not match the registered parameter model")
+        if any(not parameter.required for parameter in self.parameters):
+            raise ValueError("optional parameters require a dedicated registered validation model")
+        operations = [step.operation_id for step in self.steps]
+        if not operations:
+            raise ValueError("workflow must declare at least one semantic operation")
+        if not self.prerequisites or not self.source_prompts or not self.limitations:
+            raise ValueError("workflow prerequisites, source prompts, and limitations must be explicit")
+        # A read-only verification operation may intentionally appear before and
+        # after a conditional mutation in the ordered workflow.
+        if self.execution_state is not WorkflowExecutionState.CATALOG_ONLY:
+            raise ValueError("E1a definitions remain catalog_only until the E1b runner exists")
+        return self
+
+    @property
+    def requires_mutation_confirmation(self) -> bool:
+        return any(step.mutating for step in self.steps)
+
+
+class WorkflowPlatformProfile(_StrictFrozenModel):
+    platform: WorkflowPlatform
+    display_name: StrictStr = Field(min_length=1, max_length=100)
+    version_scope: StrictStr = Field(min_length=1, max_length=160)
+    notes: tuple[StrictStr, ...]
+    workflow_ids: tuple[StrictStr, ...]
+
+
+class _StrictWorkflowParameters(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        frozen=True,
+        hide_input_in_errors=True,
+    )
+
+
+class EmptyWorkflowParameters(_StrictWorkflowParameters):
+    """Parameter set for workflows that require no caller-controlled values."""
+
+
+class ManagementIPv4Parameters(_StrictWorkflowParameters):
+    ipv4_address: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+    prefix_length: StrictInt = Field(ge=0, le=32)
+
+    @field_validator("ipv4_address")
+    @classmethod
+    def validate_canonical_ipv4(cls, value: str) -> str:
+        try:
+            parsed = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("ipv4_address must be a valid IPv4 address") from exc
+        if str(parsed) != value:
+            raise ValueError("ipv4_address must use canonical dotted-decimal notation")
+        return value
+
+
+_HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+class CiscoIOSSSHParameters(_StrictWorkflowParameters):
+    hostname: StrictStr = Field(min_length=1, max_length=63)
+    domain_name: StrictStr = Field(min_length=1, max_length=253)
+
+    @field_validator("hostname")
+    @classmethod
+    def validate_hostname(cls, value: str) -> str:
+        if not _HOST_LABEL.fullmatch(value):
+            raise ValueError("hostname must be one ASCII DNS label without punctuation")
+        return value
+
+    @field_validator("domain_name")
+    @classmethod
+    def validate_domain_name(cls, value: str) -> str:
+        labels = value.rstrip(".").split(".")
+        if value != value.rstrip(".") or len(labels) < 2 or any(
+            len(label) > 63 or not _HOST_LABEL.fullmatch(label) for label in labels
+        ):
+            raise ValueError("domain_name must be a fully qualified ASCII DNS name")
+        return value
+
+
+_PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParameters]] = (
+    MappingProxyType(
+        {
+            WorkflowParameterModelId.EMPTY: EmptyWorkflowParameters,
+            WorkflowParameterModelId.MANAGEMENT_IPV4: ManagementIPv4Parameters,
+            WorkflowParameterModelId.CISCO_IOS_SSH: CiscoIOSSSHParameters,
+        }
+    )
+)
+
+
+def _step(operation_id: WorkflowOperation) -> WorkflowStepDefinition:
+    return WorkflowStepDefinition(
+        operation_id=operation_id,
+        effect=_OPERATION_EFFECTS[operation_id],
+    )
+
+
+_IPV4_PARAMETERS = (
+    WorkflowParameterDefinition(
+        name="ipv4_address",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="IPv4 address for the management interface.",
+    ),
+    WorkflowParameterDefinition(
+        name="prefix_length",
+        value_type=WorkflowParameterType.PREFIX_LENGTH,
+        minimum=1,
+        maximum=32,
+        description="IPv4 subnet prefix length.",
+    ),
+)
+
+_EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
+
+WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
+    WorkflowDefinition(
+        workflow_id="gns3.guest.management_ipv4.configure.cisco_ios",
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_IOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure Cisco IOS management IPv4",
+        summary="Configure and inspect one explicitly confirmed management IPv4 address on the IOS management interface.",
+        parameter_model=WorkflowParameterModelId.MANAGEMENT_IPV4,
+        parameters=_IPV4_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.MANAGEMENT_INTERFACE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4),
+            _step(WorkflowOperation.VERIFY_MANAGEMENT_IPV4),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP,),
+        limitations=(
+            "The prompt assumes GigabitEthernet0/0; interface-to-guest mapping must be confirmed.",
+            "No default gateway or route is configured by this workflow.",
+            "The prompt reads interface output but defines no machine-checkable success predicate.",
+            "The prompt does not save the resulting running configuration in this step.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.management_ipv4.configure.linux_alpine_openrc",
+        version="1.0.0",
+        platform=WorkflowPlatform.LINUX_ALPINE_OPENRC,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure Alpine management IPv4",
+        summary="Configure and inspect a static IPv4 address on an Alpine guest using its OpenRC-era network setup.",
+        parameter_model=WorkflowParameterModelId.MANAGEMENT_IPV4,
+        parameters=_IPV4_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.PRIVILEGED_GUEST_ACCESS,
+            WorkflowPrerequisite.MANAGEMENT_INTERFACE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4),
+            _step(WorkflowOperation.PERSIST_NETWORK_CONFIGURATION),
+            _step(WorkflowOperation.RESTART_NETWORKING),
+            _step(WorkflowOperation.VERIFY_MANAGEMENT_IPV4),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP,),
+        limitations=(
+            "The prompt assumes eth0, root access, /etc/network/interfaces, and a compatible networking service.",
+            "Rewriting /etc/network/interfaces is persistent guest-file modification and requires a separate preview in a future runner.",
+            "No default gateway or route is configured by this workflow.",
+            "The prompt reads interface output but defines no machine-checkable success predicate.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.management_ipv4.configure.mikrotik_routeros",
+        version="1.0.0",
+        platform=WorkflowPlatform.MIKROTIK_ROUTEROS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure MikroTik RouterOS management IPv4",
+        summary="Add and inspect one explicitly confirmed IPv4 address on the RouterOS management interface.",
+        parameter_model=WorkflowParameterModelId.MANAGEMENT_IPV4,
+        parameters=_IPV4_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.MANAGEMENT_INTERFACE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4),
+            _step(WorkflowOperation.VERIFY_MANAGEMENT_IPV4),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP,),
+        limitations=(
+            "The prompt assumes ether1 and uses an add operation; a future runner must inspect for an existing address first.",
+            "No default gateway or route is configured by this workflow.",
+            "The prompt reads address output but defines no machine-checkable success predicate.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.cisco_ios",
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_IOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Enable Cisco IOS SSH service",
+        summary="Prepare IOS SSH keys and VTY access, then persist and inspect the service configuration.",
+        parameter_model=WorkflowParameterModelId.CISCO_IOS_SSH,
+        parameters=(
+            WorkflowParameterDefinition(
+                name="hostname",
+                value_type=WorkflowParameterType.HOSTNAME,
+                description="Explicit device hostname required before key generation.",
+            ),
+            WorkflowParameterDefinition(
+                name="domain_name",
+                value_type=WorkflowParameterType.DNS_DOMAIN,
+                description="Explicit DNS domain name required before key generation.",
+            ),
+        ),
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_DEVICE_IDENTITY),
+            _step(WorkflowOperation.ENSURE_SSH_SERVER_KEY),
+            _step(WorkflowOperation.CONFIGURE_SSH_ACCESS),
+            _step(WorkflowOperation.PERSIST_GUEST_CONFIGURATION),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP, WorkflowPromptSource.SSH_SETUP),
+        limitations=(
+            "An authorized local account must be provisioned out of band; account credentials are not workflow parameters.",
+            "SSH Setup alone omits hostname/domain prerequisites; this definition records them explicitly.",
+            "The prompt does not handle an existing-key replacement question or parse the service state.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.cisco_nxos",
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_NXOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Enable Cisco NX-OS SSH service",
+        summary="Generate the server key and ensure SSH is enabled, subject to a confirmed Nexus platform and release.",
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.ENSURE_SSH_SERVER_KEY),
+            _step(WorkflowOperation.ENSURE_SSH_SERVICE_ENABLED),
+            _step(WorkflowOperation.PERSIST_GUEST_CONFIGURATION),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.SSH_SETUP,),
+        limitations=(
+            "Key-generation commands and defaults vary by Nexus series and NX-OS release.",
+            "The prompt batches commands without waiting for intermediate prompts or key-generation results.",
+            "An authorized account must be provisioned out of band.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.juniper_junos",
+        version="1.0.0",
+        platform=WorkflowPlatform.JUNIPER_JUNOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Enable Juniper Junos SSH service",
+        summary="Enable the Junos SSH service and commit the configuration after confirming account access out of band.",
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.ENSURE_SSH_SERVICE_ENABLED),
+            _step(WorkflowOperation.PERSIST_GUEST_CONFIGURATION),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.SSH_SETUP,),
+        limitations=(
+            "The prompt does not provision a login account or authentication method.",
+            "The prompt reads output only as human guidance and defines no machine-checkable success predicate.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.mikrotik_routeros",
+        version="1.0.0",
+        platform=WorkflowPlatform.MIKROTIK_ROUTEROS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Ensure MikroTik RouterOS SSH service",
+        summary="Observe SSH state and enable the built-in service only if required; do not change its port implicitly.",
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+            _step(WorkflowOperation.ENSURE_SSH_SERVICE_ENABLED),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP, WorkflowPromptSource.SSH_SETUP),
+        limitations=(
+            "RouterOS commonly enables SSH on TCP/22 by default; service and port must be inspected before any change.",
+            "The workflow never changes the SSH port and does not provision login credentials.",
+            "The prompt has no parser for the service state or machine-checkable success predicate.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.linux_alpine_openrc",
+        version="1.0.0",
+        platform=WorkflowPlatform.LINUX_ALPINE_OPENRC,
+        transport=WorkflowTransport.CONSOLE,
+        title="Enable Alpine OpenRC SSH service",
+        summary="Install, start, and enable the SSH server on a confirmed Alpine/OpenRC guest.",
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.PRIVILEGED_GUEST_ACCESS,
+            WorkflowPrerequisite.PACKAGE_REPOSITORY_REACHABLE,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.INSTALL_SSH_SERVER_PACKAGE),
+            _step(WorkflowOperation.START_SSH_SERVICE),
+            _step(WorkflowOperation.ENABLE_SSH_SERVICE_AT_BOOT),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.SSH_SETUP,),
+        limitations=(
+            "Package and OpenRC service names depend on the actual Alpine image and release.",
+            "Package installation requires privileged access and package-repository connectivity.",
+            "The prompt does not provision a login account or parse service state.",
+        ),
+    ),
+    WorkflowDefinition(
+        workflow_id="gns3.guest.ssh_service.enable.linux_debian_ubuntu_systemd",
+        version="1.0.0",
+        platform=WorkflowPlatform.LINUX_DEBIAN_UBUNTU_SYSTEMD,
+        transport=WorkflowTransport.CONSOLE,
+        title="Enable Debian/Ubuntu systemd SSH service",
+        summary="Install, start, and enable the SSH server on a confirmed Debian/Ubuntu systemd guest.",
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.PRIVILEGED_GUEST_ACCESS,
+            WorkflowPrerequisite.PACKAGE_REPOSITORY_REACHABLE,
+            WorkflowPrerequisite.SSH_ACCOUNT_PROVISIONED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.INSTALL_SSH_SERVER_PACKAGE),
+            _step(WorkflowOperation.START_SSH_SERVICE),
+            _step(WorkflowOperation.ENABLE_SSH_SERVICE_AT_BOOT),
+            _step(WorkflowOperation.VERIFY_SSH_SERVICE),
+        ),
+        source_prompts=(WorkflowPromptSource.SSH_SETUP,),
+        limitations=(
+            "Package and systemd service names depend on the actual guest image and release.",
+            "Package installation requires privileged access and package-repository connectivity.",
+            "The prompt does not provision a login account or parse service state.",
+        ),
+    ),
+)
+
+
+WORKFLOWS_BY_ID: Mapping[str, WorkflowDefinition] = MappingProxyType(
+    {definition.workflow_id: definition for definition in WORKFLOW_DEFINITIONS}
+)
+
+if len(WORKFLOWS_BY_ID) != len(WORKFLOW_DEFINITIONS):
+    raise RuntimeError("workflow catalog contains duplicate workflow IDs")
+
+
+def _platform_profile(
+    platform: WorkflowPlatform,
+    display_name: str,
+    version_scope: str,
+    notes: tuple[str, ...],
+) -> WorkflowPlatformProfile:
+    return WorkflowPlatformProfile(
+        platform=platform,
+        display_name=display_name,
+        version_scope=version_scope,
+        notes=notes,
+        workflow_ids=tuple(
+            definition.workflow_id
+            for definition in WORKFLOW_DEFINITIONS
+            if definition.platform is platform
+        ),
+    )
+
+
+PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingProxyType(
+    {
+        profile.platform: profile
+        for profile in (
+            _platform_profile(
+                WorkflowPlatform.CISCO_IOS,
+                "Cisco IOS",
+                "Platform family known from prompts; exact IOS/IOS-XE release is not declared.",
+                ("Interface names and SSH capabilities vary by platform/model/release.",),
+            ),
+            _platform_profile(
+                WorkflowPlatform.CISCO_NXOS,
+                "Cisco NX-OS",
+                "NX-OS family known from SSH Setup; Nexus series and release are not declared.",
+                ("Key-generation commands and defaults depend on Nexus series and NX-OS release.",),
+            ),
+            _platform_profile(
+                WorkflowPlatform.ARISTA_EOS,
+                "Arista EOS",
+                "EOS family known from SSH Setup; exact EOS release is not declared.",
+                (
+                    "SSH is normally enabled by default; no enable-service workflow is registered.",
+                    "The prompt's idle-timeout setting changes session policy and is not an enable-SSH operation.",
+                ),
+            ),
+            _platform_profile(
+                WorkflowPlatform.JUNIPER_JUNOS,
+                "Juniper Junos",
+                "Junos family known from SSH Setup; hardware family and release are not declared.",
+                ("Login account and authentication provisioning are out of band.",),
+            ),
+            _platform_profile(
+                WorkflowPlatform.MIKROTIK_ROUTEROS,
+                "MikroTik RouterOS",
+                "RouterOS family known from prompts; exact RouterOS release is not declared.",
+                ("SSH is commonly enabled on TCP/22 by default; inspect state before changing it.",),
+            ),
+            _platform_profile(
+                WorkflowPlatform.LINUX_ALPINE_OPENRC,
+                "Linux / Alpine OpenRC",
+                "Alpine/OpenRC variant only; image and release must be confirmed on the guest.",
+                ("Package and service names depend on the exact image and release.",),
+            ),
+            _platform_profile(
+                WorkflowPlatform.LINUX_DEBIAN_UBUNTU_SYSTEMD,
+                "Linux / Debian or Ubuntu systemd",
+                "Debian/Ubuntu systemd variant only; image and release must be confirmed on the guest.",
+                ("Package manager, package availability, privileges, and service state are guest-specific.",),
+            ),
+        )
+    }
+)
+
+
+def list_workflow_definitions(
+    platform: WorkflowPlatform | None = None,
+) -> tuple[WorkflowDefinition, ...]:
+    """Return immutable server-registered definitions, optionally by exact platform."""
+    if platform is None:
+        return WORKFLOW_DEFINITIONS
+    return tuple(definition for definition in WORKFLOW_DEFINITIONS if definition.platform is platform)
+
+
+def get_workflow_platform_profile(platform: WorkflowPlatform) -> WorkflowPlatformProfile | None:
+    """Return static platform scope notes for a registered platform identifier."""
+    return PLATFORM_PROFILES.get(platform)
+
+
+def get_workflow_definition(workflow_id: str) -> WorkflowDefinition | None:
+    """Resolve only a known server-owned workflow identifier."""
+    if not isinstance(workflow_id, str):
+        return None
+    return WORKFLOWS_BY_ID.get(workflow_id)
+
+
+def validate_workflow_parameters(
+    definition: WorkflowDefinition,
+    parameters: object,
+) -> _StrictWorkflowParameters:
+    """Validate against the definition's fixed model; no caller-provided schema is used."""
+    parameter_model = _PARAMETER_MODELS[definition.parameter_model]
+    return parameter_model.model_validate(parameters)

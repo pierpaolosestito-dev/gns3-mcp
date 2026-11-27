@@ -70,6 +70,7 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
+from tools.workflow_catalog_tools import workflow_catalog_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1720,6 +1721,38 @@ async def lab_preflight(
     """Check candidate node templates, compute support, assets, and evidence limits without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_preflight_impl(app, candidates)
+
+
+@mcp.tool(
+    name="workflow_catalog",
+    tags={"workflow", "setup", "catalog", "read-only"},
+    annotations={"read_only": True},
+)
+def workflow_catalog(
+    action: Annotated[
+        Literal["list", "detail", "validate"],
+        "List registered workflow definitions, inspect one exact workflow ID, or validate its typed parameters",
+    ],
+    workflow_id: Annotated[
+        str | None,
+        "Exact registered workflow ID, required for detail and validate",
+    ] = None,
+    platform: Annotated[
+        str | None,
+        "Optional exact platform ID: cisco_ios, cisco_nxos, arista_eos, juniper_junos, mikrotik_routeros, linux_alpine_openrc, or linux_debian_ubuntu_systemd",
+    ] = None,
+    parameters: Annotated[
+        dict[str, Any] | None,
+        "Parameter object validated against the selected server-owned workflow schema; parameter values are never returned",
+    ] = None,
+) -> str:
+    """Read workflow definitions and validate parameters without contacting GNS3 or a guest."""
+    return workflow_catalog_impl(
+        action,
+        workflow_id=workflow_id,
+        platform=platform,
+        parameters=parameters,
+    )
 
 
 @mcp.tool(
@@ -3747,6 +3780,13 @@ TOOL_REGISTRY = {
         "description": "Validate, diff, or apply version 1.0 lab intent; apply is globally confirmed and reconciled per operation",
         "actions": ["validate", "diff", "apply"],
     },
+    "workflow_catalog": {
+        "categories": ["workflow", "setup", "catalog", "guest"],
+        "capabilities": ["read-only", "list", "detail", "validate", "versioned-catalog"],
+        "resources": [],
+        "description": "List or inspect server-owned guest workflow definitions and validate typed parameters; all entries are catalog-only and make no guest calls",
+        "actions": ["list", "detail", "validate"],
+    },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
         "capabilities": ["read-only"],
@@ -3905,7 +3945,7 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, plan, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
         str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, unclassified-target, admin"
