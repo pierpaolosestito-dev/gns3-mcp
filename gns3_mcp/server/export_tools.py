@@ -113,7 +113,7 @@ def create_text_svg(
 
     # Calculate dimensions matching GNS3's text rendering
     # TypeWriter monospace: ~0.9 pixels per character per font size point
-    width = int(len(text) * font_size * 0.9)
+    width = max(1, int(len(text) * font_size * 0.9))
     height = int(font_size * 2.4)
 
     return f"""<svg width="{width}" height="{height}"><text font-family="{font_family}" font-size="{font_size}" font-weight="{font_weight}" fill="{color}" fill-opacity="1.0">{text}</text></svg>"""

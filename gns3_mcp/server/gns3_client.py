@@ -222,6 +222,19 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
+    async def get_project_locked(self, project_id: str) -> bool:
+        """GET /v3/projects/{project_id}/locked - read project lock state."""
+        await self._ensure_authenticated()
+        response = await self.client.get(
+            f"{self.base_url}/v3/projects/{project_id}/locked",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        locked = response.json()
+        if not isinstance(locked, bool):
+            raise ValueError("GNS3 project lock response must be a boolean")
+        return locked
+
     async def get_current_user(self) -> Dict[str, Any]:
         """GET /v3/access/users/me - return the authenticated GNS3 user."""
         await self._ensure_authenticated()

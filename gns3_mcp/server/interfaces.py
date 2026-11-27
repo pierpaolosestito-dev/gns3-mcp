@@ -45,6 +45,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_project_locked(self, project_id: str) -> bool:
+        """GET /v3/projects/{project_id}/locked - read project lock state"""
+        pass
+
+    @abstractmethod
     async def get_current_user(self) -> Dict[str, Any]:
         """GET /v3/access/users/me - identity and server-reported privileges."""
         pass

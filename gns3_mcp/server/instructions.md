@@ -61,13 +61,21 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `template_manage` | Preview and confirm template metadata updates, duplication, or deletion |
 | `template_base_config` | List/read per-template base configs; preview and confirm file writes |
 | `project_docs` | `get`, `update` the project README |
-| `drawing` | `list`, `create`, `update`, `delete`, `batch` |
+| `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `export_topology_diagram` | SVG/PNG of the canvas |
 | `notification` | `subscribe`, `read`, `unsubscribe`, `status` |
 | `query_resource` | read any resource URI (list below) |
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `tftp`, `http_client` | TFTP files and HTTP requests through the SSH proxy |
 | `search_tools` | find tools by category or capability |
+
+### Drawing plans
+
+- Mutations target the explicit `project_id` when supplied, otherwise the selected project. The project must be open and observed as unlocked; the lock check uses GNS3's `Project.Audit` endpoint and the plan fails closed if the caller cannot read it.
+- First call `drawing` with `create`, `update`, `delete`, or `batch` to receive a read-only plan. Review the target and each operation, then repeat the same request with `confirm=True` and its exact `expected_plan_sha256`.
+- Create batches are limited to 64 drawings and apply sequentially. The MCP stops after the first failed or uncertain operation, reports earlier outcomes and does not attempt rollback or blind retry.
+- Generated and supplied SVG is size limited, parsed as XML, and restricted to safe SVG elements and attributes. External references, stylesheets, scripts, event attributes, and other unsupported markup are rejected. Drawing text and raw SVG are omitted from mutation previews and results; use the drawings resource when full SVG is needed.
+- GNS3 drawing routes do not provide ETag/If-Match. The MCP rereads and compares the project/drawing snapshot before each request and after each mutation, but another writer can still race after the last read.
 
 ## Computes
 

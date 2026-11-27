@@ -141,7 +141,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview, then exact fingerprint confirmation); use exact `project_id` when names are ambiguous |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact `expected_plan_sha256` confirmation; set property values are redacted) |
 | `link` | `list`, `batch` (connect / disconnect; exact plan preview and confirmation) |
-| `drawing` | `list`, `create`, `update`, `delete`, `batch` |
+| `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` |
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |

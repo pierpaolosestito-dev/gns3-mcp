@@ -78,12 +78,7 @@ from tools.network_template_tools import (
     create_ethernet_switch_template_impl,
     create_vpcs_template_impl,
 )
-from tools.drawing_tools import (
-    create_drawing_impl,
-    create_drawings_batch_impl,
-    delete_drawing_impl,
-    update_drawing_impl,
-)
+from tools.drawing_plan_tools import drawing_plan_impl
 from tools.http_client_tools import (
     http_client_impl,
 )
@@ -3201,17 +3196,17 @@ mcp.tool(
 
 @mcp.tool(
     name="drawing",
-    tags={"drawing", "topology", "visualization", "bulk"},
+    tags={"drawing", "topology", "visualization", "bulk", "plan", "mutating", "requires-confirmation"},
     annotations={"creates_resource": True},
 )
 async def drawing(
     ctx: Context,
     action: Annotated[
         Literal["list", "create", "update", "delete", "batch"],
-        "Action: 'list' (list drawings), 'create' (new drawing), 'update' (modify), 'delete' (remove), or 'batch' (create multiple)",
+        "Action: list drawings, or preview/confirm create, update, delete, or ordered create batch",
     ],
-    project_id: Annotated[str | None, "Project ID (required for 'list')"] = None,
-    drawing_id: Annotated[str | None, "Drawing ID (required for 'update' and 'delete')"] = None,
+    project_id: Annotated[str | None, "Exact target project ID; required for 'list', otherwise defaults to the selected project"] = None,
+    drawing_id: Annotated[str | None, "Drawing UUID (required for 'update' and 'delete')"] = None,
     drawing_type: Annotated[
         str | None,
         "Shape type for 'create': 'rectangle' (box), 'ellipse' (circle/oval), 'line' (connector), 'text' (label)",
@@ -3221,8 +3216,8 @@ async def drawing(
     z: Annotated[int | None, "Z-order/layer (default: 0 for shapes, 1 for text)"] = None,
     width: Annotated[int | None, "Width in pixels (rectangle/ellipse only)"] = None,
     height: Annotated[int | None, "Height in pixels (rectangle/ellipse only)"] = None,
-    rx: Annotated[int | None, "Horizontal corner radius (rectangle only)"] = None,
-    ry: Annotated[int | None, "Vertical corner radius (rectangle only)"] = None,
+    rx: Annotated[int | None, "Horizontal radius (ellipse only)"] = None,
+    ry: Annotated[int | None, "Vertical radius (ellipse only)"] = None,
     fill_color: Annotated[str, "Fill color hex code"] = "#ffffff",
     border_color: Annotated[str, "Border color hex code"] = "#000000",
     border_width: Annotated[int, "Border width in pixels"] = 2,
@@ -3234,23 +3229,26 @@ async def drawing(
     font_family: Annotated[str, "Font family name (text only)"] = "TypeWriter",
     color: Annotated[str, "Text color hex code (text only)"] = "#000000",
     rotation: Annotated[int | None, "Rotation angle in degrees (for 'update')"] = None,
-    svg: Annotated[str | None, "SVG content (for 'update')"] = None,
+    svg: Annotated[str | None, "Safe-subset SVG content (for 'update'); validated and redacted from output"] = None,
     locked: Annotated[bool | None, "Lock/unlock drawing (for 'update')"] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
     drawings: Annotated[
-        list[dict] | None, "List of drawing definitions (required for 'batch')"
+        list[dict] | None, "List of 1-64 drawing definitions (required for 'batch')"
+    ] = None,
+    confirm: Annotated[bool, "Apply the mutation only after reviewing its preview (default: false)"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact plan_sha256 returned by the latest drawing preview"
     ] = None,
 ) -> str:
-    """Manage drawings (CRUD operations)
+    """List drawings or preview and confirm drawing mutations.
 
-    v0.47.0: CRUD-style consolidation of create_drawing, update_drawing, delete_drawing, and create_drawings_batch.
+    Mutations require confirm=True with the exact expected_plan_sha256 from a
+    fresh preview. SVG and text are validated and redacted from mutation output.
 
     Actions:
         - list: List all drawings in a project
-        - create: Create new drawing (rectangle, ellipse, line, text)
-        - update: Update existing drawing properties
-        - delete: Delete drawing (WARNING: destructive, cannot be undone)
-        - batch: Create multiple drawings with two-phase validation
+        - create/update/delete: Return a preview; apply only with confirm=True and its plan hash
+        - batch: Preview and sequentially apply up to 64 creates; no rollback is available
 
     Returns:
         JSON with drawing info or batch operation results
@@ -3286,62 +3284,60 @@ async def drawing(
         # Use query_resource to get drawings
         return await query_resource_impl(app.resource_manager, f"drawings://{project_id}/", format)
 
-    error = await validate_current_project(app)
-    if error:
-        return error
-
+    target_project_id = project_id or app.current_project_id
     if action == "create":
-        # Create single drawing
-        if not drawing_type:
-            raise ValueError("drawing_type is required for 'create' action")
-        if x is None or y is None:
-            raise ValueError("x and y coordinates are required for 'create' action")
-
-        return await create_drawing_impl(
-            app.gns3,
-            app.current_project_id,
-            drawing_type,
-            x,
-            y,
-            z if z is not None else 0,
-            width,
-            height,
-            rx,
-            ry,
-            fill_color,
-            border_color,
-            border_width,
-            x2,
-            y2,
-            text,
-            font_size,
-            font_weight,
-            font_family,
-            color,
+        create_spec: dict[str, Any] = {
+            "drawing_type": drawing_type, "x": x, "y": y,
+            "z": z if z is not None else 0,
+        }
+        kind = drawing_type.lower() if isinstance(drawing_type, str) else ""
+        if kind == "rectangle":
+            create_spec.update(
+                width=width, height=height, fill_color=fill_color,
+                border_color=border_color, border_width=border_width,
+            )
+        elif kind == "ellipse":
+            create_spec.update(
+                rx=rx, ry=ry, fill_color=fill_color,
+                border_color=border_color, border_width=border_width,
+            )
+        elif kind == "line":
+            create_spec.update(x2=x2, y2=y2, color=color, border_width=border_width)
+        elif kind == "text":
+            create_spec.update(
+                text=text, font_size=font_size, font_weight=font_weight,
+                font_family=font_family, color=color,
+            )
+        return await drawing_plan_impl(
+            app.gns3, target_project_id, action, create_spec,
+            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
         )
 
-    elif action == "update":
-        # Update existing drawing
-        if not drawing_id:
-            raise ValueError("drawing_id is required for 'update' action")
-
-        return await update_drawing_impl(
-            app.gns3, app.current_project_id, drawing_id, x, y, z, rotation, svg, locked
+    if action == "update":
+        update_fields = {
+            key: value
+            for key, value in {
+                "x": x, "y": y, "z": z, "rotation": rotation, "svg": svg, "locked": locked,
+            }.items()
+            if value is not None
+        }
+        return await drawing_plan_impl(
+            app.gns3, target_project_id, action,
+            {"drawing_id": drawing_id, "update": update_fields},
+            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
         )
 
-    elif action == "delete":
-        # Delete drawing
-        if not drawing_id:
-            raise ValueError("drawing_id is required for 'delete' action")
+    if action == "delete":
+        return await drawing_plan_impl(
+            app.gns3, target_project_id, action, {"drawing_id": drawing_id},
+            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        )
 
-        return await delete_drawing_impl(app.gns3, app.current_project_id, drawing_id)
-
-    elif action == "batch":
-        # Create multiple drawings
-        if not drawings:
-            raise ValueError("drawings list is required for 'batch' action")
-
-        return await create_drawings_batch_impl(app.gns3, app.current_project_id, drawings)
+    if action == "batch":
+        return await drawing_plan_impl(
+            app.gns3, target_project_id, action, {"drawings": drawings},
+            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        )
 
 
 # ============================================================================
@@ -3649,9 +3645,9 @@ TOOL_REGISTRY = {
     },
     "drawing": {
         "categories": ["drawing", "visualization"],
-        "capabilities": ["CRUD", "batch"],
+        "capabilities": ["CRUD", "batch", "plan", "mutating", "requires-confirmation"],
         "resources": ["drawings://{project_id}/"],
-        "description": "Manage topology drawings (list, create, update, delete, batch)",
+        "description": "List drawings or preview, confirm, apply, and reconcile validated drawing mutations",
         "actions": ["list", "create", "update", "delete", "batch"],
     },
     "node_file": {
