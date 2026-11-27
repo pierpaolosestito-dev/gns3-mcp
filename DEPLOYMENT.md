@@ -264,22 +264,17 @@ docker logs gns3-ssh-proxy
 # On MCP Client (Claude Desktop/Code)
 # ========================================
 
-# 6. Test with MCP tools
-configure_ssh('R1', {
-    'device_type': 'cisco_ios',
-    'host': '10.10.10.1',
-    'username': 'admin',
-    'password': 'cisco123'
-})
-
-ssh_send_command('R1', 'show version')
+# 6. SSH guest credentials
+# Do not put guest credentials in chat, MCP arguments, source files, or shell history.
+# SSH configure currently accepts ordinary credentials and has no protected secret input.
+# Use it only after a protected provider is available and the proxy is secured (H1/H4d).
 ```
 
 ## Success Criteria
 
 - [ ] Container runs without errors
 - [ ] Health check returns `{"status": "healthy"}`
-- [ ] Can configure SSH session via MCP tools
+- [ ] Guest SSH credentials are handled only through a protected provider; this is not yet implemented (H4d)
 - [ ] Can execute commands and retrieve output
 - [ ] Command history tracked correctly
 - [ ] Sessions persist across MCP server restarts (container restart loses sessions)

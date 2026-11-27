@@ -31,7 +31,7 @@ The tools come from the `gns3` MCP server (PyPI package `gns3-mcp`), which runs 
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` on telnet consoles |
 | `ssh` | batch of `configure`, `command`, `read`, `disconnect` through the SSH proxy (Netmiko) |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
-| `project_docs` | `get` / `update` the project README (IPs, credentials, notes) |
+| `project_docs` | `get` / `update` non-secret IP plans and notes in the project README |
 | `drawing` | `list`, `create`, `update`, `delete`, `batch` (rectangles, ellipses, lines, text) |
 | `export_topology_diagram` | SVG/PNG of the canvas |
 | `notification` | live GNS3 events: `subscribe`, `read`, `unsubscribe`, `status` |
@@ -43,11 +43,11 @@ The tools come from the `gns3` MCP server (PyPI package `gns3-mcp`), which runs 
 ## Ground rules
 
 1. **Know the current project.** Node, link, console and drawing tools act on the server's current project. After a server restart it picks the first *opened* project - with several open, call `project(action="open", name=...)` first. The project you opened stays current; `gns3_connection(action="check")` shows it.
-2. **Read before you write.** `project_docs(action="get")` holds IP plans and credentials. `query_resource("projects://<id>/topology_report")` gives nodes, links and status in one call.
+2. **Read before you write.** `project_docs(action="get")` may contain non-secret IP plans; never store credentials there. `query_resource("projects://<id>/topology_report")` gives nodes, links and status in one call.
 3. **Nodes boot slowly.** `node(action="set", state_action="start")` waits up to ~60 s for `started`; consoles and SSH need the OS to finish booting after that.
 4. **Console first-access rule.** The first batch for a node that was never accessed may only contain `read` ops; other ops are skipped. Read once, then send. A console that dropped (node restart, network reset) is reopened by the next op with the read-first state kept; that result carries `warnings`.
 5. **Trust the reports.** A `node` result with `unapplied_properties` or `Warning: not applied by GNS3` means GNS3 ignored those keys - fix the key name for that node type instead of retrying. Error `details` carry GNS3's reason (missing image, connected switch, node must be stopped).
-6. **Record what you build** (IPs, logins, purpose) with `project_docs(action="update")`.
+6. **Record non-secret details** (IPs, device type, purpose) with `project_docs(action="update")`.
 
 ## Find things
 
@@ -140,12 +140,14 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 
 ## Automate over SSH
 
-Enable SSH on the device via the console first, then:
+Provision guest accounts out of band. The MCP SSH `configure` operation accepts
+credentials as ordinary arguments and has no protected guest-secret input. Do not read
+passwords from project docs or pass them through prompts/console commands. The following
+commands apply only to a session already established through an approved credential-safe
+process.
 
 ```python
 ssh(operations=[
-    {"type": "configure", "node_name": "R1", "device_dict": {
-        "device_type": "cisco_ios", "host": "10.1.0.1", "username": "admin", "password": "<from project_docs>"}},
     {"type": "command", "node_name": "R1", "command": "show version"},
     {"type": "command", "node_name": "R1", "command": ["interface Gi0/1", "ip address 10.1.2.1 255.255.255.0", "no shutdown"]},
 ])
@@ -171,7 +173,7 @@ node_file(action="write", node_name="client1", file_path="etc/motd", content="la
 ## Document and visualise
 
 ```python
-project_docs(action="update", content="# Lab1\n\n| Node | Mgmt IP | Login |\n|---|---|---|\n| R1 | 10.1.0.1 | admin |\n")
+project_docs(action="update", content="# Lab1\n\n| Node | Mgmt IP | Device type |\n|---|---|---|\n| R1 | 10.1.0.1 | Cisco IOS |\n")
 drawing(action="create", drawing_type="rectangle", x=-50, y=-50, width=500, height=200,
         fill_color="#e8f4ff", border_color="#3366cc")
 drawing(action="create", drawing_type="text", x=-40, y=-80, text="Site A", font_size=14, font_weight="bold")

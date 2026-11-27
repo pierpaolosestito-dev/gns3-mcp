@@ -12,7 +12,6 @@ Use console batch operations to configure SSH:
 ```
 console(operations=[
     {{"type": "send", "node_name": "{node_name}", "data": "configure terminal\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "username {username} privilege 15 secret {password}\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "crypto key generate rsa modulus 2048\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "ip ssh version 2\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "line vty 0 4\\n"}},
@@ -32,7 +31,6 @@ Use console batch operations:
 console(operations=[
     {{"type": "send", "node_name": "{node_name}", "data": "configure terminal\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "feature ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "username {username} password {password} role network-admin\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "ssh key rsa 2048\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "end\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "copy running-config startup-config\\n"}}
@@ -45,7 +43,6 @@ console(operations=[
 Use console batch operations:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "/user add name={username} password={password} group=full\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "/ip service enable ssh\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "/ip service set ssh port=22\\n"}}
 ])
@@ -58,10 +55,6 @@ Use console batch operations:
 ```
 console(operations=[
     {{"type": "send", "node_name": "{node_name}", "data": "configure\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "set system login user {username} class super-user authentication plain-text-password\\n"}},
-    # Wait for password prompt, then send password twice
-    {{"type": "send", "node_name": "{node_name}", "data": "{password}\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "{password}\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "set system services ssh\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "commit and-quit\\n"}}
 ])
@@ -74,7 +67,6 @@ Use console batch operations:
 ```
 console(operations=[
     {{"type": "send", "node_name": "{node_name}", "data": "configure\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "username {username} privilege 15 secret {password}\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "management ssh\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "idle-timeout 0\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "exit\\n"}},
@@ -91,9 +83,6 @@ Use console batch operations:
 # Alpine
 console(operations=[
     {{"type": "send", "node_name": "{node_name}", "data": "apk add openssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "passwd\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "{password}\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "{password}\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "rc-service sshd start\\n"}},
     {{"type": "send", "node_name": "{node_name}", "data": "rc-update add sshd\\n"}}
 ])
@@ -110,16 +99,13 @@ console(operations=[
 
 
 async def render_ssh_setup_prompt(
-    node_name: str, device_type: str, username: str = "admin", password: str = "admin"
+    node_name: str, device_type: str
 ) -> str:
     """Generate SSH setup workflow prompt with device-specific instructions
 
     Args:
         node_name: Target node name
         device_type: Device type (cisco_ios, mikrotik_routeros, juniper_junos, arista_eos, linux, etc.)
-        username: SSH username to create (default: "admin")
-        password: SSH password to set (default: "admin")
-
     Returns:
         Formatted workflow instructions as string
     """
@@ -132,7 +118,7 @@ async def render_ssh_setup_prompt(
 
 Device-specific instructions not available. General steps:
 1. Use `console(operations=[...])` to access device configuration mode
-2. Create a user account with administrative privileges
+2. Create an authorized user account through an out-of-band process; do not enter account credentials in this prompt
 3. Enable SSH service
 4. Generate SSH keys if required
 5. Configure SSH access permissions
@@ -143,9 +129,7 @@ Refer to device documentation for specific commands.
     )
 
     # Format instructions with parameters
-    device_instructions = device_instructions.format(
-        node_name=node_name, username=username, password=password
-    )
+    device_instructions = device_instructions.format(node_name=node_name)
 
     workflow = f"""# SSH Setup Workflow for {node_name}
 
@@ -156,6 +140,7 @@ This guided workflow helps you enable SSH access on **{node_name}** ({device_typ
 - Node must be running (check with resource `nodes://<project_id>/`)
 - Console access available (check with resource `sessions://console/{node_name}`)
 - Know the device's management IP address
+- This prompt does not accept or display guest passwords. The MCP has no secure guest credential store. If console asks for any account/password, stop and complete it through GNS3 Desktop or another approved out-of-band process; never send credentials through MCP console calls.
 
 ## Step 1: Configure SSH on Device (via Console)
 
@@ -214,14 +199,16 @@ Resource: nodes://{{project_id}}/{node_name}/template
 ```
 
 The **usage** field may contain important information about:
-- Default credentials or special SSH setup requirements
+- Login procedure or special SSH setup requirements
 - Device-specific configuration quirks
 - Console access procedures
 - Management interface naming conventions
 
+Do not copy credential values from usage text into MCP prompts, commands or the project README.
+
 ### Document in Project README
 
-**IMPORTANT**: Document the management IP and credentials in the project README for future reference:
+**IMPORTANT**: Document only non-secret management details in the project README:
 
 ```
 project_docs(action="update", content=f\"\"\"
@@ -230,15 +217,14 @@ project_docs(action="update", content=f\"\"\"
 ## {node_name} - SSH Access
 
 - **Management IP**: 192.168.1.10  # Replace with actual IP
-- **SSH Username**: {username}
-- **SSH Password**: {password}
+- **SSH account**: managed outside this MCP; do not record credentials here
 - **SSH Port**: 22
 - **Device Type**: {device_type}
 - **Console Type**: telnet (port {{console_port}})
 
 ### SSH Access
 ```bash
-ssh {username}@192.168.1.10
+ssh <user>@<management-ip>
 ```
 
 ### Notes
@@ -248,93 +234,11 @@ ssh {username}@192.168.1.10
 \"\"\")
 ```
 
-Keeping credentials documented in the README ensures team members can access devices and helps with troubleshooting connectivity issues.
+Do not store credentials in the project README. Record only the non-secret management IP, device type and a reference to an approved secret store outside this MCP.
 
-## Step 4: Establish SSH Session
+## Step 4: SSH credential limitation
 
-### Option A: Direct Connection (Default)
-
-For devices reachable from GNS3 host, use default proxy:
-```
-ssh(operations=[{{
-    "type": "configure",
-    "node_name": "{node_name}",
-    "device_dict": {{
-        "device_type": "{device_type}",
-        "host": "192.168.1.10",  # Replace with actual IP
-        "username": "{username}",
-        "password": "{password}",
-        "port": 22
-    }}
-}}])
-```
-
-### Option B: Via Lab Proxy (Isolated Networks - v0.26.0)
-
-**Use this when the device is on an isolated network unreachable from GNS3 host.**
-
-1. Discover available lab proxies:
-```
-# Check resource: proxies://
-```
-
-2. Configure SSH through lab proxy:
-```
-ssh(operations=[{{
-    "type": "configure",
-    "node_name": "{node_name}",
-    "device_dict": {{
-        "device_type": "{device_type}",
-        "host": "10.199.0.20",  # Device IP on isolated network
-        "username": "{username}",
-        "password": "{password}",
-        "port": 22
-    }},
-    "proxy": "<proxy_id>"  # Use proxy_id from registry
-}}])
-```
-
-Example for isolated network 10.199.0.0/24:
-```
-# 1. Find A-PROXY's proxy_id from proxies://
-# Returns: proxy_id="3f3a56de-19d3-40c3-9806-76bee4fe96d4"
-
-# 2. Configure SSH through A-PROXY
-ssh(operations=[{{
-    "type": "configure",
-    "node_name": "A-CLIENT",
-    "device_dict": {{
-        "device_type": "linux",
-        "host": "10.199.0.20",
-        "username": "alpine",
-        "password": "alpine"
-    }},
-    "proxy": "3f3a56de-19d3-40c3-9806-76bee4fe96d4"
-}}])
-```
-
-**How Multi-Proxy Routing Works:**
-- First configure operation stores proxy mapping
-- All subsequent ssh command operations automatically route through same proxy
-- No need to specify proxy again for each command
-
-## Step 5: Test SSH Connection
-
-Verify SSH works by running a show command:
-```
-ssh(operations=[{{
-    "type": "command",
-    "node_name": "{node_name}",
-    "command": "show version"  # Or appropriate command for device
-}}])
-```
-
-## Step 6: Verify Session Status
-
-Check SSH session is active:
-```
-# Use resource: sessions://ssh/{node_name}
-```
+This MCP has no secure guest-password input or secret store. The SSH `configure` operation accepts credentials in ordinary MCP tool arguments, which may be retained in conversation history. Do not pass guest passwords through this prompt or the SSH tool. Provision the login out of band through GNS3 Desktop or an approved credential-management process. This prompt can guide enabling the SSH service, but it cannot establish or verify an authenticated SSH session safely.
 
 ## Troubleshooting
 
@@ -344,8 +248,8 @@ Check SSH session is active:
 - Confirm management IP is correct
 
 **Authentication Failed:**
-- Verify username/password are correct
-- Check user has appropriate privileges
+- Confirm the authorized account was provisioned out of band; do not pass credentials through MCP or store them in the README
+- Verify account privileges through GNS3 Desktop or an approved secret-management process
 - For Cisco: Ensure "login local" is configured on VTY lines
 
 **Timeout:**
@@ -359,15 +263,7 @@ Check SSH session is active:
 
 ## Next Steps
 
-Once SSH is working:
-1. Use `ssh()` batch operations for all automation tasks
-2. Review command history with resource `sessions://ssh/{node_name}/history`
-3. Disconnect console session if no longer needed:
-   ```
-   console(operations=[{{"type": "disconnect", "node_name": "{node_name}"}}])
-   ```
-
-SSH provides better reliability and automatic prompt detection compared to console.
+Guest credentials must be established and managed outside the MCP. This workflow cannot call SSH `configure` or inspect an SSH session created by an external client because the MCP has no protected guest-secret input. Use GNS3 Desktop or an approved credential-safe SSH client to establish and verify access. Do not re-enter credentials through MCP; wait for protected guest-secret handling and proxy hardening before enabling MCP SSH automation.
 """
 
     return workflow

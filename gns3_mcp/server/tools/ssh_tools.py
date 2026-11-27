@@ -187,42 +187,16 @@ async def configure_ssh_impl(
     - Sessions auto-expire after timeout period of inactivity
     - Can be customized per session
 
-    IMPORTANT: Use console tools to enable SSH first!
+    IMPORTANT: Enable SSH only through a credential-safe process. This helper accepts guest credentials
+    as ordinary device_dict values and provides no protected secret input. Never
+    pass passwords through MCP prompts, console commands, project documentation, or tool arguments.
 
-    Example workflow:
-    1. Access device via console:
-       send_console('R1', 'configure terminal\\n')
-       send_console('R1', 'username admin privilege 15 secret cisco123\\n')
-       send_console('R1', 'crypto key generate rsa modulus 2048\\n')
-       send_console('R1', 'ip ssh version 2\\n')
-       send_console('R1', 'line vty 0 4\\n')
-       send_console('R1', 'transport input ssh\\n')
-       send_console('R1', 'end\\n')
-
-    2. Then configure SSH session:
-       configure_ssh('R1', {
-           'device_type': 'cisco_ios',
-           'host': '10.10.10.1',
-           'username': 'admin',
-           'password': 'cisco123'
-       })
-
-    3. For isolated networks, use lab proxy:
-       # First, discover lab proxies
-       proxies = query_resource("proxies://")
-
-       # Then configure SSH through lab proxy
-       configure_ssh('A-CLIENT', {
-           'device_type': 'linux',
-           'host': '10.199.0.20',
-           'username': 'alpine',
-           'password': 'alpine'
-       }, proxy='3f3a56de-19d3-40c3-9806-76bee4fe96d4')  # A-PROXY proxy_id
+    For isolated networks, pass a proxy_id obtained from query_resource("proxies://").
 
     Args:
         node_name: Node identifier
         device_dict: Netmiko device configuration dict
-        persist: Store credentials for reconnection
+        persist: Keep session credentials in proxy memory for reconnection; this is not protected input
         force: Force recreation even if session exists (v0.1.6)
         proxy: Proxy to route through - "host" (default) or proxy_id from registry (v0.26.0)
         session_timeout: Session timeout in seconds (default: 4 hours = 14400) (v0.27.0)

@@ -88,7 +88,7 @@
     },
     {
       "name": "project_docs",
-      "description": "CRUD: Project documentation (get/update README). Store IP schemes, credentials, architecture notes. Actions: get, update"
+      "description": "CRUD: Project documentation (get/update README). Store non-secret IP schemes and architecture notes; never store guest credentials. Actions: get, update"
     },
     {
       "name": "drawing",
@@ -150,8 +150,8 @@
     },
     {
       "name": "node_setup",
-      "description": "Node Setup Workflow - Complete workflow for adding a new node to a lab (create, configure IP, document in README, establish SSH)",
-      "text": "Complete workflow covering: create node from template, start and wait for boot, configure IP address via console, document IP/credentials in project README, and establish SSH session for automation. Supports Cisco IOS, Linux, and MikroTik with device-specific configuration commands."
+      "description": "Guided node setup: create a node, configure its management IP, document non-secret details, and explain SSH credential limits",
+      "text": "Guided workflow covering node creation, boot, management IP configuration, non-secret README notes, and network connections. Guest credentials and SSH authentication must be handled out of band because the MCP has no protected guest-secret input. Supports Cisco IOS, Linux, and MikroTik."
     }
   ],
   "compatibility": {

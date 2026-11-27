@@ -8,7 +8,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 - **Current project.** Node, link, console and drawing tools act on the selected project. If exactly one project is open, MCP may select it automatically; when several are open, it leaves the target unset and asks you to choose. Use `project(action="list", format="json")` to inspect IDs, then `project(action="open", project_id=...)` to select an exact project. Names remain supported only when unique. `gns3_connection(action="check")` shows the server and selected project.
 - **Controller and HTTP scope.** One MCP server process connects to one fixed GNS3 controller. Configure another named MCP server entry/process for each controller; do not change endpoints inside a running process. HTTP/SSE is for one logical operator/context per process: all clients share project selection, console/notification managers, and SSH-proxy state. `MCP_API_KEY` authenticates the process but does not isolate MCP clients. Use a separate process, listener, API key, and GNS3 credentials for every independent operator/context. The HTTP listener defaults to `127.0.0.1`; restrict network access if you bind it elsewhere. `gns3_connection(action="check")` shows the active controller URL.
 - **Mutation policy.** `GNS3_MCP_MUTATION_POLICY` is process-wide and accepts `allow` (default) or `read_only`; an unsupported value prevents startup. In `read_only`, previews and reads remain available while GNS3 writes/state changes, console input, arbitrary SSH commands, arbitrary HTTP client requests, TFTP upload/delete, and local topology diagram export are blocked at runtime. A mixed console/SSH batch with a blocked operation is rejected before any item runs. SSH session management and read operations remain available. `gns3_connection(action="check")` reports the active policy. This policy applies to MCP tool calls; direct SSH-proxy endpoints require separate network/proxy controls.
-- **Read before you change.** `project_docs(action="get")` keeps the lab's IP plan and credentials; `query_resource("projects://<id>/topology_report")` shows nodes, links and status in one call.
+- **Read before you change.** `project_docs(action="get")` may contain non-secret IP plans and notes; never store guest credentials there; `query_resource("projects://<id>/topology_report")` shows nodes, links and status in one call.
 - **Set nodes with a reviewed plan.** Every `node(action="set")` request first returns a plan for the selected node IDs, safe change fields, configuration/state order, and `plan_sha256`. Repeat with `confirm=True` and that exact `expected_plan_sha256` to apply. Property values and credentials are fingerprinted but redacted. Configuration PUTs use the node ETag with `If-Match`; a 412 means the node changed. Changing Ethernet switch ports is blocked while links are attached and the links are reread before PUT, though link changes can still race after that check. State actions use separate non-conditional endpoints and can race with another client. The tool reports per-node configuration and state results without claiming rollback.
 - **Nodes boot slowly.** A confirmed `node(action="set", state_action="start")` waits up to ~60 s for `started`; the device OS needs more time before its console or SSH answers.
 - **Console first access.** The first `console` batch for a node never accessed may contain only `read` operations; other operations are skipped. Read once, then send.
@@ -191,12 +191,14 @@ console(operations=[{"type": "send_and_wait", "node_name": "R1",
 
 ## SSH
 
-Enable SSH on the device through the console first, then:
+Guest SSH credentials must be provisioned out of band. The `configure` operation accepts
+credentials as ordinary MCP arguments; this server has no protected guest-secret input.
+Do not pass a guest password from chat or `project_docs`, or store one in the README. Use
+the command examples only after a session has been established through an approved
+credential-safe process.
 
 ```python
 ssh(operations=[
-    {"type": "configure", "node_name": "R1", "device_dict": {
-        "device_type": "cisco_ios", "host": "10.1.0.1", "username": "admin", "password": "..."}},
     {"type": "command", "node_name": "R1", "command": "show version"},
     {"type": "command", "node_name": "R1", "command": ["interface Gi0/1", "no shutdown"]},
 ])

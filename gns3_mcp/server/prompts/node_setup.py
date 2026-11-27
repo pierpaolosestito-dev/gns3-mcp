@@ -1,6 +1,6 @@
 """Node Setup Workflow Prompt
 
-Complete workflow for adding a new node to a lab: create, configure IP, document in README, establish SSH.
+Guided workflow for adding a node and configuring its management IP without handling guest credentials.
 """
 
 import ipaddress
@@ -15,8 +15,6 @@ class _Node:
     ip: str
     netmask: str  # dotted, e.g. 255.255.255.0
     prefix: str  # prefix length, e.g. 24
-    username: str
-    password: str
     device_type: str
 
 
@@ -66,7 +64,6 @@ def _cisco_ios(d: _Node) -> str:
         _sw(n, "configure terminal", ios),
         _sw(n, f"hostname {n}", ios),
         _sw(n, "ip domain-name lab.local", ios),
-        _sw(n, f"username {d.username} privilege 15 secret {d.password}", ios),
         _sw(n, "crypto key generate rsa modulus 2048", ios, 120),
         _sw(n, "ip ssh version 2", ios),
         _sw(n, "line vty 0 4", ios),
@@ -95,7 +92,8 @@ If the output asks `initial configuration dialog? [yes/no]:`, answer `no`:
 {iface}
 ```
 
-**3. Enable SSH and save** (RSA keys need a hostname other than `Router` and a domain name):
+**3. Enable the SSH service and save** (RSA keys need a hostname other than `Router` and a domain name).
+Create the local login account separately through GNS3 Desktop or an approved secret-management workflow; this MCP prompt cannot safely handle a guest password.
 
 ```python
 {ssh}
@@ -106,10 +104,7 @@ If the output asks `initial configuration dialog? [yes/no]:`, answer `no`:
 def _linux(d: _Node) -> str:
     n = d.name
     sh = r"[#$]\s*$"
-    login = _console(
-        _sw(n, "", r"login:|[#$]\s*$", 300),
-        _sw(n, "root", r"[Pp]assword:|[#$]\s*$"),
-    )
+    login = _console(_sw(n, "", r"login:|[#$]\s*$", 300))
     temp_ip = _console(
         _sw(n, f"ip addr add {d.ip}/{d.prefix} dev eth0", sh),
         _sw(n, "ip link set eth0 up", sh),
@@ -125,23 +120,19 @@ def _linux(d: _Node) -> str:
         _sw(n, interfaces, sh),
         _sw(n, "/etc/init.d/networking restart", sh, 60),
     )
-    user = _console(
+    ssh_service = _console(
         _sw(n, "rc-update add sshd default", sh),
         _sw(n, "service sshd start", sh, 60),
-        _sw(n, f"adduser {d.username}", r"[Pp]assword:"),
-        _sw(n, d.password, "Retype"),
-        _sw(n, d.password, sh),
-        _sw(n, f"addgroup {d.username} wheel", sh),
     )
     return f"""**Linux IP Configuration** (Alpine example)
 
-**1. Wait for boot (10-20 s) and log in as root:**
+**1. Wait for boot (10-20 s) and inspect the login prompt:**
 
 ```python
 {login}
 ```
 
-If `Password:` appears, send the image's root password (template usage, Step 2.5).
+If a login or password prompt appears, stop the MCP workflow and complete login through GNS3 Desktop or another approved out-of-band process. Do not send account names or passwords in MCP arguments.
 
 **2. Configure IP address (temporary) and verify:**
 
@@ -155,10 +146,10 @@ If `Password:` appears, send the image's root password (template usage, Step 2.5
 {persist}
 ```
 
-**4. Enable SSH and create user {d.username}** (no `sshd` service? `apk add openssh` first, needs internet):
+**4. Enable SSH service** (no `sshd` service? `apk add openssh` first, needs internet). Create the login account and set its password separately through GNS3 Desktop; do not put credentials in MCP prompts, commands or README:
 
 ```python
-{user}
+{ssh_service}
 ```
 """
 
@@ -166,37 +157,23 @@ If `Password:` appears, send the image's root password (template usage, Step 2.5
 def _mikrotik_routeros(d: _Node) -> str:
     n = d.name
     ros = r"\] >"
-    login = _console(
-        _sw(n, "", r"Login:|\] >", 180),
-        _sw(n, "admin", "Password:"),
-        _sw(n, "", r"\[Y/n\]|password>|\] >"),
-    )
-    first_login = _console(
-        _sw(n, "n", r"password>|\] >"),
-        _sw(n, "<new admin password>", "password>"),
-        _sw(n, "<new admin password>", ros),
-    )
+    login = _console(_sw(n, "", r"Login:|\] >", 180))
     ip = _console(
         _sw(n, f"/ip address add address={d.ip}/{d.prefix} interface=ether1", ros),
         _sw(n, "/ip address print", ros),
     )
     ssh = _console(
-        _sw(n, f"/user add name={d.username} password={d.password} group=full", ros),
         _sw(n, "/ip service enable ssh", ros),
     )
-    return f"""**MikroTik RouterOS IP Configuration** (prompt `[admin@MikroTik] >`)
+    return f"""**MikroTik RouterOS IP Configuration** (prompt `[user@MikroTik] >`)
 
-**1. Wait for boot and log in** (admin / blank password):
+**1. Wait for boot and inspect the initial login prompt:**
 
 ```python
 {login}
 ```
 
-RouterOS 7 then asks to view the license (`[Y/n]`) and to set a new admin password; record it in the README:
-
-```python
-{first_login}
-```
+RouterOS may require a license response or a first-login account change. Complete any account/password prompt through GNS3 Desktop; do not pass account names or passwords through MCP or record them in the README. Resume MCP console actions only after the device reaches its normal prompt.
 
 **2. Configure IP address and verify:**
 
@@ -204,7 +181,7 @@ RouterOS 7 then asks to view the license (`[Y/n]`) and to set a new admin passwo
 {ip}
 ```
 
-**3. Create SSH user and enable SSH service:**
+**3. Enable SSH service.** Create an authorized login account separately through GNS3 Desktop or an approved secret-management workflow; this MCP prompt cannot safely handle its password:
 
 ```python
 {ssh}
@@ -219,10 +196,10 @@ def _generic(d: _Node) -> str:
     )
     return f"""**Generic IP Configuration (device_type: {d.device_type}):**
 
-1. Access device console and log in (credentials: template usage, Step 2.5)
+1. Read the console. If login is required, stop and hand off to an approved out-of-band process; resume only at the normal prompt without sending credentials through MCP.
 2. Configure IP address {d.ip}/{d.prefix} on the management interface
 3. Enable SSH service
-4. Create user {d.username} with password
+4. Create an authorized user and set its password outside this MCP prompt
 5. Verify configuration
 
 Send each CLI line as a `send_and_wait` with the device prompt regex as `wait_pattern`
@@ -246,17 +223,12 @@ _MGMT_INTERFACE = {
     "linux": "eth0",
     "mikrotik_routeros": "ether1",
 }
-_VERIFY_COMMAND = {"linux": "uname -a", "mikrotik_routeros": "/system resource print"}
-
-
 def render_node_setup_prompt(
     node_name: str,
     template_name: str,
     ip_address: str,
     subnet_mask: str = "255.255.255.0",
     device_type: str = "cisco_ios",
-    username: str = "admin",
-    password: str = "admin",
 ) -> str:
     """Generate complete node setup workflow prompt
 
@@ -264,8 +236,8 @@ def render_node_setup_prompt(
     1. Creating a new node from template
     2. Starting the node and waiting for boot
     3. Configuring IP address via console
-    4. Documenting IP/credentials in project README
-    5. Establishing SSH session for automation
+    4. Documenting non-secret IP/template details in project README
+    5. Explaining the guest credential limitation for SSH automation
 
     Args:
         node_name: Name for the new node (e.g., "Router1")
@@ -273,9 +245,6 @@ def render_node_setup_prompt(
         ip_address: Management IP to assign (e.g., "192.168.1.10")
         subnet_mask: Subnet mask (default: "255.255.255.0"; a prefix length like "24" also works)
         device_type: Device type for SSH (cisco_ios, linux, etc.)
-        username: SSH username to create (default: "admin")
-        password: SSH password to set (default: "admin")
-
     Returns:
         Formatted workflow instructions as string
     """
@@ -285,34 +254,13 @@ def render_node_setup_prompt(
     except ValueError:
         netmask = prefix = subnet_mask
 
-    d = _Node(node_name, ip_address, netmask, prefix, username, password, device_type)
+    d = _Node(node_name, ip_address, netmask, prefix, device_type)
     ip_config = _IP_CONFIGS.get(device_type, _generic)(d)
     mgmt_if = _MGMT_INTERFACE.get(device_type, "<mgmt interface>")
 
     nq, tq = json.dumps(node_name), json.dumps(template_name)
     first_read = _console({"type": "read", "node_name": node_name, "mode": "last_page"})
     wait_only = _console(_sw(node_name, None, r"[Ll]ogin:|[>#$]\s*$", 300))
-    device_dict = {
-        "device_type": device_type,
-        "host": ip_address,
-        "username": username,
-        "password": password,
-        "port": 22,
-    }
-    configure_op = {"type": "configure", "node_name": node_name, "device_dict": device_dict}
-    command_op = {
-        "type": "command",
-        "node_name": node_name,
-        "command": _VERIFY_COMMAND.get(device_type, "show version"),
-    }
-    ssh_configure = _call("ssh(operations=", [configure_op])
-    ssh_proxy = _call("ssh(operations=", [{**configure_op, "proxy": "<proxy_id>"}])
-    ssh_verify = _call("ssh(operations=", [command_op])
-    ssh_full = _call("ssh(operations=", [configure_op, command_op])
-    ssh_ping = _call(
-        "ssh(operations=",
-        [{"type": "command", "node_name": "@", "command": f"ping -c 2 {ip_address}"}],
-    )
     link_batch = _call(
         'link(action="batch", connections=',
         [
@@ -332,12 +280,16 @@ def render_node_setup_prompt(
 
 This workflow guides you through setting up **{node_name}** from scratch.
 
+## Guest Credential Boundary
+
+Never include guest usernames or passwords in prompt inputs, MCP tool arguments, console commands, or the project README. If the console asks for a login, enable password, or other secret, stop and have the user complete that step through GNS3 Desktop or another approved out-of-band process. Resume only after the device reaches its normal prompt without MCP transmitting credentials.
+
 **What This Does:**
 1. Create node from template
 2. Start node and wait for boot
 3. Configure IP address via console
-4. Document IP/credentials in project README
-5. Establish SSH session for automation
+4. Document non-secret IP/template details in project README
+5. Explain that guest credentials and SSH authentication require an out-of-band process
 
 Console ops in one `console(operations=[...])` batch run in order. Each `send_and_wait`
 result carries `output` and `pattern_found` - check `pattern_found` before the next step.
@@ -381,17 +333,17 @@ query_resource("nodes://<project_id>/<node_id>/template")
 ```
 
 **The usage field may contain:**
-- Default credentials for initial login
+- Initial login procedure or secret-management guidance
 - Special boot procedures or timing requirements
 - Device-specific configuration quirks and interface naming
 - Management interface defaults
 
-Review it before Step 3 to avoid common pitfalls.
+Review only the non-secret setup guidance before Step 3. Do not copy credential values into MCP prompts, commands or README.
 
 ## Step 3: Configure IP Address
 
 {ip_config}
-## Step 4: Document in Project README
+## Step 4: Document non-secret details in Project README
 
 `update` replaces the whole README, so read it first:
 
@@ -405,7 +357,8 @@ Append this section to the returned markdown:
 ## Node: {node_name}
 - IP Address: {ip_address}/{prefix} ({mgmt_if})
 - Template: {template_name}, device_type: {device_type}
-- Credentials: {username} / {password} (SSH port 22)
+- SSH port: 22
+- Credentials: managed outside this README and this MCP prompt
 - Purpose / connected to: <fill in>
 ```
 
@@ -413,27 +366,9 @@ Append this section to the returned markdown:
 project_docs(action="update", content=readme)  # readme = existing README + section above
 ```
 
-## Step 5: Establish SSH Session
+## Step 5: SSH credential limitation
 
-Device reachable from the GNS3 host:
-
-```python
-{ssh_configure}
-```
-
-Isolated lab network: take a `proxy_id` from `query_resource("proxies://")` and add it:
-
-```python
-{ssh_proxy}
-```
-
-## Step 6: Verify SSH Connection
-
-```python
-{ssh_verify}
-```
-
-Session status: `query_resource("sessions://ssh/{node_name}")`
+This MCP has no secure guest-password input or secret store. Do not pass a password through an MCP prompt/tool argument or write it to the project README. Create/configure the guest login out of band through GNS3 Desktop or an approved secret-management process. The MCP cannot safely establish an SSH session until a protected credential mechanism is available.
 
 ## Step 7: Connect to Network (Optional)
 
@@ -450,15 +385,15 @@ Then add the connection to the README (Step 4).
 
 - [ ] Node created and started
 - [ ] IP address configured and verified
-- [ ] Credentials documented in README
-- [ ] SSH session established and tested
+- [ ] Guest SSH account configured out of band; no credential stored in README or MCP prompt
+- [ ] SSH session established only through a credential-safe process
 - [ ] Network connections made (if needed)
 - [ ] Configuration saved on device
 
 ## Next Steps
 
-1. **Configure routing protocols** (OSPF, BGP, etc.) over SSH
-2. **Back up before major changes**: save the device config and keep key settings in the README (there is no snapshot tool)
+1. **Configure routing protocols** (OSPF, BGP, etc.) only after SSH credentials are available through a safe process
+2. **Back up before major changes**: save the device config and keep non-secret architecture/addressing notes in the README (there is no snapshot tool)
 3. **Update architecture notes** in the README with role and relationships
 4. **Review the lab**: `query_resource("projects://<project_id>/topology_report")`
 
@@ -476,9 +411,8 @@ Then add the connection to the README (Step 4).
 - Stale consoles after a GNS3 restart: `gns3_connection(action="reconnect")`
 
 **SSH connection fails:**
-- Ping from the SSH proxy: `{ssh_ping}`
-- Confirm SSH service is running and the user exists (Step 3)
-- Stale session (`SSH_DISCONNECTED`): re-run `configure` with `"force": True`
+- Confirm the SSH service is running and the login account was provisioned out of band
+- This MCP prompt cannot safely pass credentials to the SSH proxy
 
 **IP not working:**
 - Verify interface is up (`no shutdown` for Cisco)
@@ -495,10 +429,11 @@ node(action="set", node_name={nq}, state_action="start")
 # Step 3 console batches - check pattern_found in each result
 project_docs(action="get")
 project_docs(action="update", content=readme)  # existing README + node section
-{ssh_full}
 ```
 
-**Success!** {node_name} is now ready for network automation.
+Configure guest credentials outside the MCP prompt before enabling SSH automation.
+
+**Base setup complete.** {node_name} has its management configuration; guest credentials and SSH automation remain outside this prompt.
 """
 
     return workflow

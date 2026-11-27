@@ -50,7 +50,7 @@ and drawings.
 - Use the `gns3` tools for all lab work. Never call the GNS3 REST API directly; the server \
 handles authentication.
 - Start with `project(action="list")` and `project(action="open", name=...)`, then read \
-`project_docs(action="get")` for the lab's IP plan and credentials.
+`project_docs(action="get")` for the lab's non-secret IP plan and notes; never store credentials there.
 - `node(action="delete")` with a pattern and `project(action="delete")` only preview until \
 called again with `confirm=True`.
 - GNS3 settings are in `~/.gns3-mcp/.env`; `uvx gns3-mcp@latest configure <agent>` changes them.

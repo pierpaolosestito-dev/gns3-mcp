@@ -52,13 +52,10 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
             error="SSH authentication failed",
             details=error_str,
             suggestion=(
-                "Wrong username or password. "
-                "Use console tools to configure SSH access first:\n"
-                "1. send_console('NodeName', 'configure terminal\\n')\n"
-                "2. send_console('NodeName', 'username admin privilege 15 secret YourPassword\\n')\n"
-                "3. send_console('NodeName', 'crypto key generate rsa modulus 2048\\n')\n"
-                "4. send_console('NodeName', 'ip ssh version 2\\n')\n"
-                "Then retry SSH connection."
+                "SSH authentication failed. Verify that the authorized guest account was "
+                "provisioned out of band. This MCP/proxy has no protected guest-secret input; "
+                "do not pass passwords through prompts, console commands, or project docs. "
+                "Use an approved secret-management process before establishing an SSH session."
             )
         )
 
@@ -419,7 +416,7 @@ class SSHSessionManager:
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
                             "Session was stale and has been removed. "
-                            "Reconnect with ssh_configure() and try again."
+                            "Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
                         )
                     elif "timed out" in error_msg.lower() or "timeout" in error_msg.lower():
                         error_code = "TIMEOUT"
@@ -515,7 +512,7 @@ class SSHSessionManager:
                 # Raise informative error
                 raise RuntimeError(
                     f"SSH session closed for {node_name}. "
-                    "Session removed. Please reconnect with ssh_configure()."
+                    "Session removed. Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
                 )
 
             # Other errors - just mark job as failed
@@ -604,7 +601,7 @@ class SSHSessionManager:
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
                             "Session was stale and has been removed. "
-                            "Reconnect with ssh_configure() and try again."
+                            "Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
                         )
                     elif "timed out" in error_msg.lower() or "timeout" in error_msg.lower():
                         error_code = "TIMEOUT"
@@ -687,7 +684,7 @@ class SSHSessionManager:
                 # Raise informative error
                 raise RuntimeError(
                     f"SSH session closed for {node_name}. "
-                    "Session removed. Please reconnect with ssh_configure()."
+                    "Session removed. Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
                 )
 
             # Other errors - just mark job as failed

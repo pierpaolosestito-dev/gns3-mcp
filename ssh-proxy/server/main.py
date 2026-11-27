@@ -234,13 +234,10 @@ async def configure_ssh(request: ConfigureSSHRequest):
     If session exists for node_name, it will be dropped and recreated.
     This handles IP address changes when project changes.
 
-    Workflow:
-    1. Use console tools to configure SSH access first:
-       - send_console('NodeName', 'configure terminal\\n')
-       - send_console('NodeName', 'username admin privilege 15 secret password\\n')
-       - send_console('NodeName', 'crypto key generate rsa modulus 2048\\n')
-       - send_console('NodeName', 'ip ssh version 2\\n')
-    2. Then call this endpoint to establish SSH session
+    This endpoint accepts guest credentials in an ordinary request body. It does not
+    provide protected secret input; do not put passwords in chat, console commands,
+    project docs, or examples. Configure guest accounts out of band and use this endpoint
+    only after an approved secret-handling process is available.
 
     Returns:
         Session info if successful

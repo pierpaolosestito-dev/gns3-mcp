@@ -633,8 +633,8 @@ Example:
 - Node IPs: 192.168.1.10 - 192.168.1.{10 + device_count}
 
 ### Node List
-| Node Name | IP Address | Credentials | Notes |
-|-----------|------------|-------------|-------|
+| Node Name | IP Address | Management Details | Notes |
+|-----------|------------|--------------------|-------|
 | [Fill in from your nodes] | | | |
 
 ### Links and Connectivity
@@ -671,7 +671,7 @@ Example:
 ```
 
 **Benefits of README Documentation:**
-- Quick reference for node IPs and credentials
+- Quick reference for node IPs and non-secret management details
 - Helps troubleshooting by documenting expected behavior
 - Facilitates team collaboration and handoffs
 - Records configuration decisions and rationale

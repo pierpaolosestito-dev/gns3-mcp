@@ -299,7 +299,7 @@ Once you've discovered the topology:
 - `node(action="set", node_name=..., ...)` - Modify node properties or control state
 - `link(connections=[...])` - Manage links between nodes (batch)
 - `console(operations=[{"type": "send", ...}])` - Access device console (batch)
-- `ssh(operations=[{"type": "configure", ...}])` - Establish SSH session (batch)
+- SSH `configure` accepts ordinary guest credentials and has no protected secret input; do not pass passwords from chat or project docs. Provision accounts out of band.
 - `export_topology_diagram(...)` - Create visual diagram
 
 **Typical Workflow After Discovery:**

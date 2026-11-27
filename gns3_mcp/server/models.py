@@ -544,7 +544,7 @@ class TemplateInfo(BaseModel):
                 "category": "switch",
                 "node_type": "ethernet_switch",
                 "builtin": True,
-                "usage": "Default credentials: admin/admin",
+                "usage": "Template-specific operational notes",
             }
         }
     )

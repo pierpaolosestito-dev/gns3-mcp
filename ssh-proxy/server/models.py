@@ -25,19 +25,6 @@ class SSHDeviceConfig(BaseModel):
     port: int = Field(default=22, description="SSH port")
     secret: str = Field(default="", description="Enable secret (optional)")
 
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "device_type": "cisco_ios",
-                "host": "10.10.10.10",
-                "username": "admin",
-                "password": "cisco123",
-                "port": 22,
-                "secret": ""
-            }
-        }
-    }
-
 
 # ============================================================================
 # Job Models (Command History)
@@ -87,7 +74,7 @@ class ConfigureSSHRequest(BaseModel):
     device: SSHDeviceConfig = Field(..., description="SSH device configuration")
     persist: bool = Field(
         default=True,
-        description="Store credentials for reconnection"
+        description="Keep session credentials in proxy memory for reconnection; no protected secret input"
     )
     force_recreate: bool = Field(
         default=False,
@@ -303,7 +290,7 @@ class SSHConnectionError(BaseModel):
                     "error_type": "authentication_failed",
                     "error": "Authentication failed",
                     "details": "Permission denied (publickey,password)",
-                    "suggestion": "Verify username/password. You can use console tools to configure SSH access first: send_console('R1', 'configure terminal'), send_console('R1', 'username admin privilege 15 secret cisco'), send_console('R1', 'crypto key generate rsa modulus 2048')"
+                    "suggestion": "Verify that the authorized guest account was provisioned out of band. Do not pass or store guest credentials in MCP prompts, console commands, or project documentation; this service has no protected guest-secret input."
                 },
                 {
                     "error_type": "connection_refused",

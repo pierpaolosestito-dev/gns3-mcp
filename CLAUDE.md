@@ -133,7 +133,7 @@ MCP server providing programmatic access to GNS3 network simulation labs. Includ
 - **5 Prompts**: Guided workflows for SSH setup, topology discovery, troubleshooting, lab setup, node setup
   - All prompts updated with CRUD-style examples (v0.47.0)
 - **Code Quality**: Ruff, Mypy, Black linting with pre-commit hooks
-- **Project Memory**: Per-project README for IP schemes, credentials, architecture notes
+- **Project Memory**: Per-project README for non-secret IP schemes and architecture notes
 - **Table Output**: All list resources use tabulate library with "simple" style (no borders)
 - **Exception Handling**: Structured exception hierarchy with error codes (v0.40.0)
 

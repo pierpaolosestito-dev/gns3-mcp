@@ -53,7 +53,7 @@ for devices without SSH, or when the network path itself is broken.
 ## Step 1: Verify Lab State
 
 ```python
-project_docs(action="get")                                 # IP plan, credentials, known issues
+project_docs(action="get")                                 # IP plan, non-secret notes, known issues
 project(action="list")                                     # find <project_id>; open it if needed
 query_resource("projects://<project_id>/topology_report")  # nodes + links + status
 node(action="list", project_id="<project_id>")             # status, console type and port
@@ -242,23 +242,15 @@ ssh(operations=[{{"type": "command", "node_name": "@", "command": "ping -c 2 192
 
 **Common SSH issues:**
 - **Connection refused**: SSH not enabled - enable it over the console ("SSH Setup Workflow" prompt).
-- **Authentication failed**: check credentials in `project_docs`, then on the device:
+- **Authentication failed**: do not read, repeat, or pass guest passwords through project docs or MCP. Verify that the authorized account was provisioned out of band. Inspect only non-secret SSH/VTY status from the console; reset or rotate the credential through GNS3 Desktop or an approved secret manager.
 ```python
 console(operations=[{{"type": "send_and_wait", "node_name": "R1",
-                      "command": "show running-config | include username\\n", "wait_pattern": "R1#"}}])
+                      "command": "show ip ssh\\n", "wait_pattern": "R1#"}}])
 ```
 - **Host unreachable**: Layer 1-3 problem between proxy and device - Steps 3-5. Devices on isolated
   networks need a lab proxy: set `"proxy"` in the `configure` op (ids from `proxies://`).
 - **Timeout on slow commands**: raise `read_timeout` on the command op (see Step 7).
-- **SSH_DISCONNECTED / stale session after a lab restart**: re-configure with `force`:
-```python
-ssh(operations=[
-    {{"type": "configure", "node_name": "R1", "force": True, "device_dict": {{
-        "device_type": "cisco_ios", "host": "192.168.1.1",
-        "username": "admin", "password": "<from project_docs>"}}}},
-    {{"type": "command", "node_name": "R1", "command": "show version"}},
-])
-```
+- **SSH_DISCONNECTED / stale session after a lab restart**: inspect the session and proxy health. This MCP has no protected guest-secret input; do not call SSH `configure` with a password from chat or project docs. Re-establish the guest account out of band and use a credential-safe connection process when one is available.
 
 ## Step 9: Log Collection
 
@@ -304,7 +296,7 @@ Issue detected
   `sessions://console/`, `sessions://ssh/<node_name>`, `sessions://ssh/<node_name>/history`,
   `proxies:///status`, `proxies://`
 - Related prompts: "SSH Setup Workflow", "Topology Discovery Workflow"
-- Prevention: save configs after changes, keep IP plan/VLANs/credentials in the project docs,
+- Prevention: save configs after changes, keep only non-secret IP plan/VLAN details in the project docs and manage guest credentials outside this MCP; it has no protected secret input;
   export diagrams as a baseline, stop unused nodes and close unused projects
 """
 

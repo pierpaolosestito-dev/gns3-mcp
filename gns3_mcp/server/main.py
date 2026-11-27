@@ -268,7 +268,7 @@ async def resource_drawings(ctx: Context, project_id: str) -> str:
     "projects://{project_id}/readme",
     name="Project README",
     title="GNS3 project README/notes",
-    description="Project documentation in markdown - IP schemes, credentials, architecture notes, troubleshooting guides",
+    description="Project documentation in markdown - non-secret IP schemes, architecture notes, troubleshooting guides; never store guest credentials",
     mime_type="text/markdown",
 )
 async def resource_project_readme(ctx: Context, project_id: str) -> str:
@@ -557,7 +557,7 @@ async def resource_topology_diagram(ctx: Context, project_id: str) -> str:
 @mcp.prompt(
     name="SSH Setup Workflow",
     title="Enable SSH on network devices",
-    description="Device-specific SSH configuration for 6 device types with multi-proxy support",
+    description="Device-specific SSH service guidance; guest credentials stay out of MCP prompts",
     tags={"workflow", "ssh", "setup", "device-access", "guided"},
 )
 async def ssh_setup(
@@ -566,8 +566,6 @@ async def ssh_setup(
         str,
         "Device type (cisco_ios, cisco_nxos, mikrotik_routeros, juniper_junos, arista_eos, linux)",
     ],
-    username: Annotated[str, "SSH username to create"] = "admin",
-    password: Annotated[str, "SSH password to set"] = "admin",
 ) -> str:
     """SSH Setup Workflow - Enable SSH access on network devices
 
@@ -576,10 +574,9 @@ async def ssh_setup(
     RouterOS, Juniper Junos, Arista EOS, and Linux.
 
     Returns:
-        Complete workflow with device-specific commands, verification steps,
-        multi-proxy routing instructions, and troubleshooting guidance
+        Non-secret device-specific SSH service guidance and credential-safety limits
     """
-    return await render_ssh_setup_prompt(node_name, device_type, username, password)
+    return await render_ssh_setup_prompt(node_name, device_type)
 
 
 @mcp.prompt(
@@ -666,7 +663,7 @@ async def lab_setup(
 @mcp.prompt(
     name="Node Setup Workflow",
     title="Complete node addition workflow",
-    description="End-to-end node setup: create, configure IP, document in README, establish SSH, connect to network",
+    description="Guided node setup: create, configure IP, document non-secret details, and explain SSH credential limits",
     tags={"workflow", "setup", "node", "automation", "guided"},
 )
 async def node_setup(
@@ -675,18 +672,17 @@ async def node_setup(
     ip_address: Annotated[str, "Management IP to assign (e.g., '192.168.1.10')"],
     subnet_mask: Annotated[str, "Subnet mask"] = "255.255.255.0",
     device_type: Annotated[str, "Device type for SSH"] = "cisco_ios",
-    username: Annotated[str, "SSH username to create"] = "admin",
-    password: Annotated[str, "SSH password to set"] = "admin",
 ) -> str:
     """Node Setup Workflow - Complete node addition workflow
 
-    Guides you through adding a new node: creation, IP configuration via console,
-    README documentation, SSH setup, and network connections. Includes template
-    usage field guidance for device-specific instructions.
+    Guides you through adding a node, configuring its management IP, documenting
+    non-secret details, and enabling SSH service where applicable. This MCP has no
+    secure guest-password input, so credential setup/SSH authentication must happen
+    out of band; credentials are not included in the prompt output or README.
 
     Returns:
-        Complete workflow covering node creation, boot, IP config, README documentation,
-        template usage checks, SSH setup, and network connection guidance
+        Workflow covering node creation, boot, IP config, non-secret README notes,
+        template usage checks, SSH credential limits, and network connection guidance
     """
     return render_node_setup_prompt(
         node_name=node_name,
@@ -694,8 +690,6 @@ async def node_setup(
         ip_address=ip_address,
         subnet_mask=subnet_mask,
         device_type=device_type,
-        username=username,
-        password=password,
     )
 
 
@@ -3395,7 +3389,8 @@ async def ssh(
     prove that the intended device configuration is in effect.
 
     Supported operation types:
-    - "configure": Configure SSH session (equivalent to old ssh_configure)
+    - "configure": Configure SSH session (equivalent to old ssh_configure). This operation requires
+      guest credentials as ordinary tool arguments; this MCP has no secure guest-secret input path.
     - "command": Execute command (equivalent to old ssh_command, supports local with "@")
     - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
     - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
@@ -3415,12 +3410,8 @@ async def ssh(
         JSON with execution results including completed/failed indices
 
     Examples:
-        # Configure session + run commands:
+        # Run commands on an already configured session (no credentials shown):
         >>> ssh(operations=[
-        ...     {"type": "configure", "node_name": "R1", "device_dict": {
-        ...         "device_type": "cisco_ios", "host": "10.1.0.1",
-        ...         "username": "admin", "password": "cisco123"
-        ...     }},
         ...     {"type": "command", "node_name": "R1", "command": "show version"},
         ...     {"type": "command", "node_name": "R1", "command": "show ip route"}
         ... ])

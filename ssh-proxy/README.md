@@ -190,47 +190,16 @@ curl http://localhost:8023/http-proxy/10.1.1.1:80/
 
 ### Via MCP Tools (Recommended)
 
-```python
-# 1. Use console to enable SSH
-send_console('R1', 'configure terminal\n')
-send_console('R1', 'username admin privilege 15 secret cisco123\n')
-send_console('R1', 'crypto key generate rsa modulus 2048\n')
-send_console('R1', 'ip ssh version 2\n')
-send_console('R1', 'end\n')
-
-# 2. Configure SSH session
-configure_ssh('R1', {
-    'device_type': 'cisco_ios',
-    'host': '10.10.10.1',
-    'username': 'admin',
-    'password': 'cisco123'
-})
-
-# 3. Execute commands
-ssh_send_command('R1', 'show version')
-
-# 4. View history
-ssh_get_history('R1', limit=10)
-```
+The `ssh` MCP tool can execute commands on an already configured session. Its `configure`
+operation accepts guest credentials as ordinary MCP arguments, and the proxy currently has
+no protected secret input. Do not put credentials in prompts, project docs, source files,
+or command examples. Wait for the protected secret provider and proxy hardening (H1/H4d)
+before configuring a session through MCP.
 
 ### Via Direct API
 
 ```bash
-# Configure session
-curl -X POST http://localhost:8022/ssh/configure \
-  -H "Content-Type: application/json" \
-  -d '{
-    "node_name": "R1",
-    "device": {
-      "device_type": "cisco_ios",
-      "host": "10.10.10.1",
-      "username": "admin",
-      "password": "cisco123"
-    },
-    "persist": true
-  }'
-
-# Send command
+# Send a command on a session configured through an approved secret-handling process
 curl -X POST http://localhost:8022/ssh/send_command \
   -H "Content-Type: application/json" \
   -d '{
@@ -390,17 +359,17 @@ If commands fail with "Socket is closed" errors:
      "completed": false,
      "error": "SSH session closed...",
      "error_code": "SSH_DISCONNECTED",
-     "suggested_action": "Session was stale. Reconnect with ssh_configure()..."
+     "suggested_action": "Session was stale. Reconnect only through an approved credential-safe process; this proxy has no protected guest-secret input."
    }
    ```
-3. **Reconnect**: Simply call `configure_ssh()` again to create fresh session
+3. **Reconnect**: Use an approved credential-safe process. This proxy has no protected guest-secret input; do not re-enter guest passwords through MCP.
 
 ## Error Handling
 
 SSH connection failures provide detailed error classification:
 
-- **authentication_failed**: Wrong password → Suggests using console to configure SSH
-- **connection_refused**: SSH not enabled → Provides SSH enabling commands
+- **authentication_failed**: Guest authentication failed. Re-provision credentials out of band; do not pass passwords through MCP console or SSH tools.
+- **connection_refused**: SSH is not enabled; enable it through a credential-safe process.
 - **timeout**: Connection timeout → Suggests checking IP/connectivity
 - **host_unreachable**: Network issue → Recommends verifying GNS3 project/node status
 

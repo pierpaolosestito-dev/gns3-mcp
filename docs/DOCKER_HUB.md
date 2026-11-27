@@ -13,7 +13,7 @@ MCP (Model Context Protocol) server providing programmatic access to GNS3 networ
 - **Console access** - Telnet to device consoles for configuration
 - **SSH access** - Execute commands on network devices (via companion ssh-proxy)
 - **Topology management** - Create, modify, and visualize network diagrams
-- **Project documentation** - Integrated README notes for IP schemes and credentials
+- **Project documentation** - Integrated README notes for non-secret IP schemes and architecture
 - **Multi-proxy support** - Isolated network access for complex topologies
 
 ## Quick Start
