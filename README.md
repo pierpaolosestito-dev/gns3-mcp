@@ -150,6 +150,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
 | `lab_preflight` | Read-only template/compute/asset preflight for candidate nodes; reports blocked and unknown prerequisites without creating nodes |
+| `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied ports and conflicts across proposed links without creating links |
 | `docker_image_inventory` | Read-only Docker image list on an explicit compute |
 | `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
 | `docker_image_pull_status` | Read correlated pull events and verify the image inventory after completion |

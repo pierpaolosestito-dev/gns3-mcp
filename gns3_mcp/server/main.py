@@ -62,6 +62,7 @@ from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.lab_inventory_tools import lab_inventory_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
+from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1621,6 +1622,27 @@ async def lab_preflight(
     """Check candidate node templates, compute support, assets, and evidence limits without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_preflight_impl(app, candidates)
+
+
+@mcp.tool(
+    name="lab_link_preflight",
+    tags={"lab", "project", "link", "network", "preflight", "read-only"},
+    annotations={"read_only": True},
+)
+async def lab_link_preflight(
+    ctx: Context,
+    project_id: Annotated[
+        str,
+        "Exact GNS3 project UUID. This tool does not use or change the selected project.",
+    ],
+    links: Annotated[
+        list[LabLinkCandidate],
+        "One to 64 proposed links between exact existing node IDs; each endpoint needs port_name or adapter_number and port_number.",
+    ],
+) -> str:
+    """Preflight explicit link endpoints and batch port conflicts without mutations."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await lab_link_preflight_impl(app, project_id=project_id, links=links)
 
 
 @mcp.tool(
@@ -3628,6 +3650,13 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only"],
         "resources": [],
         "description": "Check exact template, compute, capability, and asset prerequisites for candidate nodes without creating them",
+        "actions": ["check"],
+    },
+    "lab_link_preflight": {
+        "categories": ["lab", "project", "link", "network", "preflight"],
+        "capabilities": ["read-only"],
+        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "description": "Resolve explicit link endpoint ports and simulate existing/requested occupancy without modifying the project",
         "actions": ["check"],
     },
     "vpcs_template_create": {
