@@ -24,7 +24,7 @@ sys.path.insert(0, server_path)
 # Import and run the MCP server
 if __name__ == '__main__':
     import argparse
-    from main import mcp
+    from main import build_http_app, mcp
 
     # Parse command line arguments (supports both .env defaults and CLI overrides)
     parser = argparse.ArgumentParser(description="GNS3 MCP Server")
@@ -39,7 +39,7 @@ if __name__ == '__main__':
         "--transport",
         choices=["stdio", "http", "sse"],
         default="stdio",
-        help="MCP transport mode: stdio (process-based, default), http (Streamable HTTP, recommended for network), sse (legacy SSE, deprecated)"
+        help="MCP transport mode: stdio (process-based, default), http (Streamable HTTP, one logical operator per process), sse (legacy SSE, deprecated)"
     )
     parser.add_argument(
         "--http-host",
@@ -68,8 +68,8 @@ if __name__ == '__main__':
         import uvicorn
         print(f"Starting MCP server with HTTP transport at http://{args.http_host}:{args.http_port}/mcp/")
 
-        # Create ASGI app for Streamable HTTP transport
-        app = mcp.streamable_http_app()
+        # Reuse the authenticated HTTP app factory used by the current entrypoints.
+        app = build_http_app("http")
 
         # Run with uvicorn
         uvicorn.run(
@@ -84,8 +84,8 @@ if __name__ == '__main__':
         print(f"WARNING: SSE transport is deprecated. Consider using --transport http instead.")
         print(f"Starting MCP server with SSE transport at http://{args.http_host}:{args.http_port}/sse")
 
-        # Create ASGI app for SSE transport
-        app = mcp.sse_app()
+        # Reuse the authenticated HTTP app factory used by the current entrypoints.
+        app = build_http_app("sse")
 
         # Run with uvicorn
         uvicorn.run(

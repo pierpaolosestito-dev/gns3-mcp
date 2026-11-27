@@ -4012,6 +4012,10 @@ def build_http_app(transport: str = "http") -> Any:
     `python -m gns3_mcp.server.main` (`server.cmd dev-install`), so every network
     deployment enforces the same key. Before v0.55.0 only the latter checked it.
 
+    HTTP/SSE uses one server-wide GNS3 context. Every client admitted by the
+    process-level MCP_API_KEY shares project selection and session state; this
+    transport is for one logical operator/context, not independent tenants.
+
     Raises:
         SystemExit: MCP_API_KEY is not set. A generated key could not reach clients
             without logging a secret, so the server refuses to start instead.
@@ -4026,6 +4030,12 @@ def build_http_app(transport: str = "http") -> Any:
 
     # sse_app() is gone in FastMCP 3.x; http_app(transport=...) works on 2.13+ and 3.x
     app = mcp.http_app(transport="sse" if transport == "sse" else "http")
+    logger.warning(
+        "HTTP/SSE clients share this process's GNS3 project, console, notification, "
+        "and SSH-proxy state. MCP_API_KEY authenticates access to the process; it "
+        "does not isolate clients. Run a separate MCP process, listener, and key "
+        "for each independent operator/context."
+    )
 
     async def verify_api_key(request: Request, call_next):
         """Reject requests without the right MCP_API_KEY header (CWE-306)"""
@@ -4074,7 +4084,7 @@ if __name__ == "__main__":
         "--transport",
         choices=["stdio", "http", "sse"],
         default="stdio",
-        help="MCP transport mode: stdio (process-based, default), http (Streamable HTTP, recommended for network), sse (legacy SSE, deprecated)",
+        help="MCP transport mode: stdio (process-based, default), http (Streamable HTTP, one logical operator per process), sse (legacy SSE, deprecated)",
     )
     parser.add_argument(
         "--http-host",

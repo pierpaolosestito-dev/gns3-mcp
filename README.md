@@ -728,7 +728,7 @@ See [.env.example](.env.example) for complete list.
 
 Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, `GNS3_USER`, and `GNS3_PASSWORD` environment. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL for the active entry.
 
-Do not switch controller profiles inside one running process. The HTTP transport also shares one application context among clients connected to that process; use separate server processes, listener ports, and API keys when those clients must not share project or session state. Keep passwords in environment or a credential store, never in tool arguments.
+Do not switch controller profiles inside one running process. HTTP/SSE is a single-operator boundary: every client using that process shares its selected project, console and notification managers, and SSH-proxy state. `MCP_API_KEY` authenticates access to the process but does not give each MCP client a separate identity or state. Use a separate server process, listener port, key, and GNS3 credentials for each independent operator/context. The default listener is local (`127.0.0.1`); apply network access controls before exposing it remotely. Keep passwords in environment or a credential store, never in tool arguments.
 
 ### Architecture
 

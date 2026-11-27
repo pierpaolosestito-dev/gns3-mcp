@@ -26,9 +26,9 @@
 
 - **Goal:** rendere GNS3 MCP capace di preparare e gestire laboratori end-to-end, mantenendo questo backlog aggiornato.
 - **Baseline:** versione 0.61.0, commit db822e468277c5b374455be0530bf5cdbc274bd8; analisi completa in [GNS3-MCP-ACTUAL-VERSION.md](GNS3-MCP-ACTUAL-VERSION.md).
-- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1a1, A1b, A1c, H4a e H4b implementati/documentati e verificati staticamente. Compilazione Python e controllo whitespace eseguiti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
-- **Attivita corrente:** [~] A1a2 - isolare o limitare lo stato per i client HTTP dello stesso processo MCP.
-- **Prossima attivita:** mappare tutte le letture/scritture di AppContext, current_project_id, manager e globali da tool/resources; scegliere isolamento per MCP session oppure dichiarare un server HTTP per singolo contesto/operatore.
+- **Stato:** B1, B2, B3a, B4a, B4b, B5a1, B5a1b, B5a2, B5b, B5a3a-d2, B5a3e1/e2/e3, F1, F3, F3b, B6a, B6b0-b3 e B7a-d implementati e verificati staticamente; B5a3f e B6a1 scartati per limiti tecnici documentati del servizio GNS3 3.1. A1/A1a1-a2/A1b/A1c, H1a e H4a/H4b implementati/documentati e verificati staticamente. A1a3 resta un'estensione futura per sessioni HTTP indipendenti. Compilazione Python e controllo whitespace eseguiti. Nessun test automatico o controller GNS3 live; Ruff non e installato nell'ambiente.
+- **Attivita corrente:** [~] A2 - inventario unificato e preflight dei prerequisiti.
+- **Prossima attivita:** mappare le informazioni già esposte da compute, immagini, appliance, template, progetto, nodi e porte; definire un inventario/preflight che segnali dati osservati, stimati e non verificabili prima di creare o avviare un laboratorio.
 - **Ultimo aggiornamento:** 2026-11-27.
 
 ## Registro attività
@@ -68,20 +68,20 @@
 - [x] B6b1 - Creazione disco locale: `qemu_node_disk_create`, client/interface e GET node files; basename safe, collision check, piano SHA-256, conferma e verifica post-creazione. `py_compile`, `git diff --check` e whitespace passano; nessun controller live.
 - [x] B6b2 - Resize disco locale: richiede identita superadmin verificata e scansiona i nodi QEMU di tutti i progetti controller, inclusi i progetti chiusi; confronta slot, backing-file e opzioni, richiede nodo fermo, blocca riferimenti e possibili overlay linked-clone, usa preview SHA-256 e riconcilia inventario file. La capacita virtuale finale non e esposta dall'API. `py_compile` e `git diff --check` passano; nessun controller live.
 - [x] B6b3 - Delete disco locale: superadmin richiesto, scansione globale fail-closed, target QEMU fermo, riferimenti/overlay bloccanti, conferma SHA-256, DELETE e verifica assenza disco + sidecar. Resta documentata la gara senza ETag e l'impossibilita di provare alias filesystem; `py_compile` e `git diff --check` passano, nessun controller live.
-- [~] A1 — Profili controller e target server/progetto/compute espliciti.
-- [~] A1a - Profili controller nominati; supportare piu endpoint senza condividere stato o credenziali tra contesti MCP.
+- [x] A1 — Profili controller e target server/progetto/compute espliciti; singolo contesto operatore per processo HTTP.
+- [x] A1a - Profili controller nominati; un processo per controller e un contesto operatore per processo HTTP.
 - [x] A1a1 - Un processo MCP per profilo controller fisso; configurazione e manager restano confinati al processo. Docs: profili separati per processo/server entry; ogni processo resta legato a un controller.
-- [~] A1a2 - Isolare project selection e session state per client HTTP; oggi i client di un server condividono AppContext e current_project_id.
+- [x] A1a2 - Modello single-operator per HTTP/SSE documentato e segnalato all'avvio: i client dello stesso processo condividono project selection, manager e stato proxy. Processi, listener, chiavi MCP e credenziali distinti per contesti indipendenti.
+- [ ] A1a3 - Isolamento per MCP session nel medesimo processo HTTP: stato di progetto, console, notifiche, risorse e SSH proxy separati e teardown/eviction affidabile. Opzionale; non necessario finché si mantiene il modello single-operator.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
-- [ ] A2 — Inventario unificato e preflight dei prerequisiti.
+- [~] A2 — Inventario unificato e preflight dei prerequisiti.
 - [ ] A3 — Piano, anteprima, policy e conferme uniformi.
 - [ ] C1 — Specifica dichiarativa, diff e applicazione idempotente del laboratorio.
 - [ ] E1/E2 — Workflow verificabili e attese strutturate su eventi/stato.
 - [ ] H1/H2/H3/H4/H5 — Hardening del proxy, validazione, retry, segreti e compatibilità.
+- [x] H1a — Tutti gli entrypoint MCP HTTP/SSE passano dalla factory con controllo `MCP_API_KEY`; `/health` resta l'unico percorso pubblico. Verificato staticamente anche il wrapper legacy `mcp-server/start_mcp.py`.
 - [x] H4a - Nessuna password GNS3 in argv o messaggi help; configurazione via environment/.env/secret store, senza segreti nei tool. Tre entrypoint server: password solo via environment/.env; compileall e ricerca statica passano.
-- [x] H4b - Helper di test e guide devono leggere il segreto da GNS3_PASSWORD; nessuna password di test in argv o command line subprocess. Secret letto da env e inoltrato ai processi figli via env; ricerca residui, compileall e diff check passano.
-- [x] H4a - Rimuovere password GNS3 da argv: eliminare --password dai tre entrypoint server, mantenere environment/.env/secret store e aggiornare help/docs. Tre entrypoint server: password solo via environment/.env; compileall e ricerca statica passano.
 - [x] H4b - Helper di test e guide devono leggere il segreto da GNS3_PASSWORD; nessuna password di test in argv o command line subprocess. Secret letto da env e inoltrato ai processi figli via env; ricerca residui, compileall e diff check passano.
 - [ ] C2/C3/C4/C5 — Duplica/export/import/backup, metadati progetto e snapshot.
 - [ ] D1/D3/D4 — Operazioni aggiuntive nodi/link e catture PCAP.
@@ -110,13 +110,14 @@
 
 Questa checklist ha una voce per ogni estensione descritta nel catalogo sottostante. Il catalogo spiega il comportamento e i criteri; il registro è la vista compatta da aggiornare quando una funzione viene implementata o scartata.
 
-- [~] A1 — Profili di connessione e destinazione esplicita.
-- [~] A1a - Profili controller nominati; supportare piu endpoint senza condividere stato o credenziali tra contesti MCP.
+- [x] A1 — Profili di connessione e destinazione esplicita; singolo contesto operatore per processo HTTP.
+- [x] A1a - Profili controller nominati con modello single-operator per server HTTP.
 - [x] A1a1 - Un processo MCP per profilo controller fisso; configurazione e manager restano confinati al processo. Docs: profili separati per processo/server entry; ogni processo resta legato a un controller.
-- [~] A1a2 - Isolare project selection e session state per client HTTP; oggi i client di un server condividono AppContext e current_project_id.
+- [x] A1a2 - Modello HTTP single-operator per processo: i client condividono progetto selezionato, manager e stato SSH proxy; documentazione, help e warning runtime indicano processi/listener/API key/credenziali distinti per contesti indipendenti.
+- [ ] A1a3 - Isolamento effettivo per sessione MCP nello stesso processo HTTP, inclusi stato progetto, sessioni console/notifiche/SSH e cleanup. La API `Context.session_id` esiste nella dipendenza minima, ma serve riprogettare ownership e lifecycle di tutti i manager.
 - [x] A1b - Selezione esplicita progetto: open via UUID o nome univoco, close via UUID o progetto corrente, delete via UUID o nome univoco; nomi duplicati rifiutati. Se piu progetti sono aperti all'avvio non ne viene scelto uno arbitrariamente. Cleanup staticamente verificato di console e notifiche del solo progetto invalidato.
 - [x] A1c - Identita non sensibile del profilo/server nei risultati e nella diagnosi; riusare gns3_connection status dove sufficiente. Gia presente: gns3_connection(check/retry/reconnect) espone il server URL senza credenziali; nessun campo duplicato.
-- [ ] A2 — Inventario e controllo prerequisiti.
+- [~] A2 — Inventario e controllo prerequisiti.
 - [ ] A3 — Anteprima, applicazione e policy.
 - [x] B1 — Inventario immagini controller-level.
 - [-] B1b — Localizzazione immagini non-Docker per compute: non attestata dall'API pubblica esaminata; si mantiene il catalogo controller-level. Docker resta in F3.
@@ -187,6 +188,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 - [ ] G2 — Utenti, ruoli, ACL e API key.
 - [ ] G3 — Endpoint specializzati aggiunti dalla API/versione.
 - [ ] H1 — Autenticazione, autorizzazione e hardening SSH proxy.
+- [x] H1a — Controllo `MCP_API_KEY` uniforme su tutti gli entrypoint HTTP/SSE del server MCP; chiave a livello processo, senza identità/isolamento per singolo client.
 - [ ] H2 — Schemi MCP e validazione runtime/risultati coerenti.
 - [ ] H3 — Errori parziali, retry sicuri e riconciliazione.
 - [ ] H4 — Protezione credenziali e dati sensibili.
@@ -200,7 +202,7 @@ Questa checklist ha una voce per ogni estensione descritta nel catalogo sottosta
 
 1. **Immagini read-only:** B1 controller-level, B1b limitazione per-compute registrata, poi B2. Prima si scopre cosa esiste e a quale livello è visibile, poi si verifica la compatibilità.
 2. **Upload e creazione dispositivi:** B3a, B4a/B4b, B5a1/B5a2/B5a1b/B5b, B5a3a-f e le estensioni per-compute F1/F3/F3b/B7a-d sono completate o scartate come registrato sopra. B5a3e3 Cloud e B6a sono completati; B6a1 VMDK resta scartato. B6b0-b3 (create/resize/delete disco QEMU locale con guard superadmin) sono completati; resta la sincronizzazione immagini B3b, dipendente dalle API per-compute.
-3. **Profili e flusso da zero:** A1a1 (processo fisso per profilo), H4a (password server mai in argv), H4b (test helper mai in argv), A1a2 (isolare o limitare il contesto HTTP), poi A1/A2/A3/C1/E1/E2 e i prerequisiti H2/H3/H5.
+3. **Profili e flusso da zero:** A1a1 (processo fisso per controller), H4a (password server mai in argv), H4b (test helper mai in argv), H1a (API key su ogni entrypoint HTTP/SSE) e A1a2 (modello single-operator HTTP) sono completati. A1a3 resta opzionale e differita per isolamento MCP-session. Proseguire con A2/A3/C1/E1/E2 e i prerequisiti H2/H3/H5.
 4. **Recupero e portabilità:** C5, C2, C3, C4.
 5. **Operazioni avanzate di laboratorio:** D1–D6, E3–E5, F2 e inventari VM F3; F1 è anticipato come prerequisito.
 6. **Amministrazione e funzioni opzionali:** F4, G1–G3, I1–I4.
@@ -267,6 +269,10 @@ Se un item dipende da un altro, annotare la dipendenza nel diario e aggiornarne 
 - 2026-11-27 - Completata H4a: rimossi i flag `--password` da `gns3_mcp/cli.py`, `gns3_mcp/server/main.py` e `mcp-server/start_mcp.py`; app_lifespan legge solo l environment, il modulo diretto carica la configurazione prima dei tool, e README/help aggiornati. `python -m compileall -q gns3_mcp/server gns3_mcp/cli.py mcp-server/start_mcp.py`, `git diff --check` e ricerca statica dei flag negli entrypoint passano; nessun test/controller live.
 - 2026-11-27 - Scoperta dinamica H4b: gli helper `tests/test_mcp_server.py` e `tests/list_nodes_helper.py` accettano password con `--password`; alcune guide di test ripetono questa forma e un subprocess concatena il valore in argv. Aggiunto task per passare il segreto in environment e correggere guide/workflow; non verranno eseguiti test.
 - 2026-11-27 - Completata H4b: `tests/test_mcp_server.py` legge `GNS3_PASSWORD` e la passa al subprocess tramite environment, `tests/list_nodes_helper.py` usa environment/.env, e README/ALPINE guide/CI snippet non espongono piu `--password`. `python -m compileall -q` sui due helper, `git diff --check`, whitespace e ricerca `--password` nei helper/docs passano. Nessun test e stato aggiunto o eseguito. Prossima attivita: A1a2.
+- 2026-11-27 - Analisi A1a2: FastMCP 2.13.0.2 espone `Context.session_id`, ma il suo lifespan costruisce il contesto una volta per server; il repo ha un solo `AppContext.current_project_id`, `ConsoleManager` indicizzato per nome nodo, `NotificationManager` con un solo stream/buffer/read cursor, resource callbacks globali via `_app`, e sessioni SSH mantenute dal proxy esterno. Un isolamento effettivo sarebbe tecnicamente possibile solo riprogettando ownership, accesso di tool/risorse e cleanup/eviction per tutti questi componenti; non viene scartato come impossibile. Si fissa ora il modello HTTP single-operator per processo e si conserva A1a3 come estensione opzionale per futuro multi-client indipendente. Fonti primarie FastMCP: codice tag v2.13.0.2 `Context.session_id` e `FastMCP._lifespan_manager`; link in riferimenti.
+- 2026-11-27 - Scoperta dinamica H1a durante A1a2: `mcp-server/start_mcp.py` avviava HTTP/SSE tramite `mcp.streamable_http_app()`/`mcp.sse_app()` evitando `build_http_app()` e quindi il controllo `MCP_API_KEY` già presente negli entrypoint correnti. La factory condivisa ora è usata anche dal wrapper legacy; `/health` resta l'unico percorso aperto. Il warning runtime e help chiariscono che la chiave è process-level, non un'identità per client. Aggiornati README, instructions e nota baseline.
+- 2026-11-27 - Completata A1a2/H1a: documentato e segnalato all'avvio il singolo contesto operatore per processo HTTP/SSE; il wrapper legacy richiede ora la stessa API key. Verifiche statiche: `compileall` sui tre entrypoint Python coinvolti, `git diff --check`, ricerca dei costruttori ASGI diretti nel wrapper legacy e confronto delle descrizioni. Nessun test o controller live. A1a3 resta opzionale e differita; prossima attività A2.
+- 2026-11-27 - Avviata A2: inventariare le primitive già presenti per compute, immagini/appliance, template, progetto/nodi, interfacce e porte; separare dato osservato, stima e requisito non verificabile. Definire sotto-task e criteri prima di estendere tool o introdurre duplicati.
 ---
 
 ## Catalogo tecnico delle estensioni
@@ -336,11 +342,12 @@ La lettura degli snapshot esiste in parte nel client/codice risorse, ma non è u
 
 ### A. Fondamenta per operare sul laboratorio corretto
 
-#### A1. Profili di connessione e destinazione esplicita — In corso
+#### A1. Profili di connessione e destinazione esplicita — Completato con modello single-operator HTTP
 
-Scomposizione dinamica: **A1a** profili controller e isolamento dello stato per sessione; **A1b** project_id esplicito nella selezione/apertura, chiusura e cancellazione (completato); **A1c** etichetta diagnostica del server senza credenziali. Il compute_id rimane un target esplicito nelle API specializzate B7/F3; il posizionamento dei nodi resta F2 per evitare doppioni.
+Scomposizione dinamica: **A1a** profili controller e contesto operatore per processo; **A1b** project_id esplicito nella selezione/apertura, chiusura e cancellazione (completato); **A1c** etichetta diagnostica del server senza credenziali. Il compute_id rimane un target esplicito nelle API specializzate B7/F3; il posizionamento dei nodi resta F2 per evitare doppioni.
 - **A1a1 (completata, documentata):** ogni controller/profile viene avviato come una voce MCP e un processo dedicato, con il proprio environment e AppContext; non esiste selezione dinamica del controller dentro un processo.
-- **A1a2 (attiva):** valutare isolamento per sessione MCP su HTTP, perche FastMCP lifespan e condiviso tra i client e i tool/resources usano stato server-level. In alternativa, dichiarare e applicare il modello single-tenant per processo.
+- **A1a2 (completata, verifica statica):** HTTP/SSE è single-operator per processo. Gli handler ricevono il medesimo AppContext di lifespan; project selection, console, buffer/cursore notifiche, risorse e stato SSH proxy non sono segregati per MCP session. La `MCP_API_KEY` è condivisa dal processo e autentica l'accesso, non fornisce identità per client. README/instructions/help lo dichiarano e `build_http_app()` emette warning runtime. Contesti indipendenti richiedono processi, listener, chiavi e credenziali GNS3 distinti. Questo è il confine supportato ora.
+- **A1a3 (opzionale, futura):** implementare isolamento effettivo per MCP session nello stesso processo HTTP. FastMCP 2.13.0.2 fornisce `Context.session_id`, ma la separazione deve includere project selection, console, buffer/cursor ed eventi di notifica, risorse, sessioni lato SSH proxy, e cleanup affidabile alla chiusura o inattività. Accettazione: due sessioni HTTP concorrenti possono selezionare progetti diversi senza condividere sessioni/output/notifiche/azioni SSH; nessuna risorsa/tool globale aggira il confine; sessioni inattive vengono ripulite senza interrompere quelle attive. Non iniziare finché il deployment multi-tenant non è requisito.
 - **A1c (gia coperta):** `gns3_connection` restituisce `server` (schema/host/porta) in check, retry e reconnect; evitare di duplicare questa identita con un secondo campo.
 Permettere di nominare e selezionare controller diversi (locale, GNS3 VM, remoti), mantenendo credenziali fuori dai parametri dei tool. Rendere espliciti gli identificatori di server, progetto e, quando serve, compute nelle operazioni sensibili.
 
@@ -608,6 +615,8 @@ L'analisi corrente segnala che il proxy espone operazioni potenti e percorsi da 
 - gestire segreti e credenziali senza registrare contenuto sensibile;
 - aggiungere audit con target, operazione, esito e identificativo richiesta.
 
+- **H1a (completata, verifica statica):** ogni entrypoint MCP HTTP/SSE deve usare la factory `build_http_app()` e richiedere `MCP_API_KEY`, lasciando pubblico solo `/health`. Anche `mcp-server/start_mcp.py` ora usa la factory; non invoca direttamente i costruttori ASGI FastMCP che aggirano l'autenticazione. La chiave è process-level e non separa utenti/client. H1a riguarda l'accesso al server MCP; l'autenticazione del servizio SSH proxy resta aperta in H1.
+
 #### H2. Validazione, risultati e idempotenza — Parziale
 
 Uniformare gli schemi MCP e la validazione runtime; non affidarsi solo a descrizioni o modelli non applicati. Preferire risultati strutturati con target, status, errori per elemento, warnings e prove osservate. Identificare le azioni ripetibili e quelle che possono duplicare o distruggere dati.
@@ -744,3 +753,5 @@ Se manca un'immagine, un template, un compute o un'informazione di configurazion
 - [GNS3 Controller API v3.1 - QEMU node disk routes and node file listing](https://github.com/GNS3/gns3-server/blob/3.1/gns3server/api/routes/controller/nodes.py): POST/PUT/DELETE node-local QEMU disk and GET node files.
 - [GNS3 Compute API v3.1 - QEMU disk operations](https://github.com/GNS3/gns3-server/blob/3.1/gns3server/api/routes/compute/qemu_nodes.py): PUT passes positive `extend` to QEMU resize; compute rejects running nodes.
 - [GNS3 Compute v3.1 - QEMU VM implementation](https://github.com/GNS3/gns3-server/blob/3.1/gns3server/compute/qemu/qemu_vm.py): `qemu-img resize +extendM`, node working-directory paths and QEMU image properties.
+- [FastMCP v2.13.0.2 — Context](https://github.com/PrefectHQ/fastmcp/blob/v2.13.0.2/src/fastmcp/server/context.py): `Context.session_id` implementation for MCP session-scoped storage.
+- [FastMCP v2.13.0.2 — Server](https://github.com/PrefectHQ/fastmcp/blob/v2.13.0.2/src/fastmcp/server/server.py): lifespan result is initialized at server lifecycle and reused by request handlers.

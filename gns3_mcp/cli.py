@@ -134,7 +134,7 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
         "--transport",
         choices=["stdio", "http", "sse"],
         default="stdio",
-        help="MCP transport mode (default: stdio). stdio=process-based, http=Streamable HTTP, sse=legacy SSE",
+        help="MCP transport mode (default: stdio). stdio=process-based, http=Streamable HTTP for one logical operator per process, sse=legacy SSE",
     )
     parser.add_argument(
         "--http-host",
