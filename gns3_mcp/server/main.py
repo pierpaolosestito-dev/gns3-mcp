@@ -64,7 +64,12 @@ from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.lab_inventory_tools import lab_inventory_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
-from tools.lab_plan_tools import LabPlanV1, lab_plan_diff_impl, lab_plan_validate_impl
+from tools.lab_plan_tools import (
+    LabPlanV1,
+    lab_plan_apply_impl,
+    lab_plan_diff_impl,
+    lab_plan_validate_impl,
+)
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1679,20 +1684,30 @@ async def lab_inventory(
 
 @mcp.tool(
     name="lab_plan",
-    tags={"lab", "plan", "read-only", "declarative"},
-    annotations={"read_only": True},
+    tags={"lab", "plan", "declarative", "mutating", "requires-confirmation", "versioned-schema"},
 )
 async def lab_plan(
     ctx: Context,
-    action: Annotated[Literal["validate", "diff"], "Validate a plan or compare it with read-only GNS3 state"],
+    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare it with GNS3 state, or apply its confirmed structural changes"],
     plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan"],
+    confirm: Annotated[bool, "Required as true to apply changes after reviewing the latest global diff"] = False,
+    expected_diff_sha256: Annotated[str | None, "Exact process-local fingerprint returned by the latest lab_plan diff"] = None,
 ) -> str:
-    """Validate a plan or produce a redacted read-only diff against GNS3 state."""
+    """Validate, diff, or apply a versioned lab plan; apply requires global confirmation and per-operation reconciliation."""
     if action == "validate":
         return lab_plan_validate_impl(plan)
     if action == "diff":
         app: IAppContext = ctx.request_context.lifespan_context
         return await lab_plan_diff_impl(app, plan)
+    if action == "apply":
+        app: IAppContext = ctx.request_context.lifespan_context
+        return await lab_plan_apply_impl(
+            app,
+            plan,
+            confirm=confirm,
+            expected_diff_sha256=expected_diff_sha256,
+            select_current_project=_select_current_project,
+        )
     raise ValueError("Unsupported lab_plan action")
 
 
@@ -3731,10 +3746,10 @@ TOOL_REGISTRY = {
     },
     "lab_plan": {
         "categories": ["lab", "plan", "declarative"],
-        "capabilities": ["read-only", "validate", "diff", "versioned-schema"],
+        "capabilities": ["validate", "diff", "apply", "mutating", "requires-confirmation", "versioned-schema"],
         "resources": [],
-        "description": "Validate version 1.0 lab intent or compute a redacted read-only state diff; no writes",
-        "actions": ["validate", "diff"],
+        "description": "Validate, diff, or apply version 1.0 lab intent; apply is globally confirmed and reconciled per operation",
+        "actions": ["validate", "diff", "apply"],
     },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
@@ -3973,7 +3988,10 @@ async def search_tools(
             continue
 
         # Filter by capability
-        if capability and capability.upper() not in metadata["capabilities"]:
+        if capability and not any(
+            isinstance(item, str) and item.casefold() == capability.casefold()
+            for item in metadata["capabilities"]
+        ):
             continue
 
         # Filter by resource URI

@@ -8,7 +8,7 @@ import hmac
 import json
 import os
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Awaitable, Callable, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -24,8 +24,13 @@ from error_utils import create_error_response
 from export_tools import create_text_svg
 from link_validator import LinkValidator
 from models import ErrorCode
+from tools.drawing_plan_tools import drawing_plan_impl
 from tools.lab_link_preflight_tools import lab_link_preflight_impl
 from tools.lab_preflight_tools import lab_preflight_impl
+from tools.link_plan_tools import link_batch_plan_impl
+from tools.node_tools import node_create_plan_impl, set_node_plan_impl
+from tools.project_docs_plan_tools import project_docs_plan_impl
+from tools.project_tools import create_project_impl, open_project_impl
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -1022,10 +1027,862 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
                 "Configuration and verification intents require the E1/E2 runners and are not executable yet.",
                 "No project, node, link, note, or README was created or changed.",
             ],
-            "apply_available": False,
+            "apply_available": not any(
+                status in {"blocked", "conflict", "unknown"} for status in statuses
+            ),
         },
         indent=2,
         ensure_ascii=False,
+    )
+
+
+def _json_record(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, str):
+        return value if isinstance(value, dict) else None
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _diff_hash(value: dict[str, Any] | None) -> str | None:
+    fingerprint = value.get("diff_sha256") if isinstance(value, dict) else None
+    if not isinstance(fingerprint, str) or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None:
+        return None
+    return fingerprint.casefold()
+
+
+def _diff_record(value: dict[str, Any] | None, section: str, key: str | None = None) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    diff = value.get("diff")
+    if not isinstance(diff, dict):
+        return None
+    if section == "project":
+        target = value.get("target")
+        project = target.get("project") if isinstance(target, dict) else None
+        return project if isinstance(project, dict) else None
+    if section == "project_readme":
+        item = diff.get("project_readme")
+        return item if isinstance(item, dict) else None
+    records = diff.get(section)
+    if not isinstance(records, list):
+        return None
+    matches = [item for item in records if isinstance(item, dict) and item.get("key") == key]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _diff_has_blockers(value: dict[str, Any]) -> bool:
+    project = _diff_record(value, "project")
+    if project is None or project.get("status") in {"blocked", "conflict", "unknown"}:
+        return True
+    diff = value.get("diff")
+    if not isinstance(diff, dict):
+        return True
+    for section in ("nodes", "links", "notes", "configurations", "verifications"):
+        items = diff.get(section)
+        if not isinstance(items, list):
+            return True
+        if any(
+            not isinstance(item, dict)
+            or item.get("status") in {"blocked", "conflict", "unknown"}
+            for item in items
+        ):
+            return True
+    readme = diff.get("project_readme")
+    return isinstance(readme, dict) and readme.get("status") in {"blocked", "conflict", "unknown"}
+
+
+def _diff_item_map(value: dict[str, Any], section: str) -> dict[str, dict[str, Any]] | None:
+    diff = value.get("diff")
+    records = diff.get(section) if isinstance(diff, dict) else None
+    if not isinstance(records, list):
+        return None
+    result: dict[str, dict[str, Any]] = {}
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str) or item["key"] in result:
+            return None
+        result[item["key"]] = item
+    return result
+
+
+def _unexpected_diff_delta(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    kind: str,
+    key: str | None = None,
+    dependent_link_keys: set[str] | None = None,
+) -> bool:
+    """Return True when read-back changed declarative items outside this step's scope."""
+    if kind == "project_create":
+        # Creation makes the target project inventory observable; all previously
+        # observable candidate nodes and links should otherwise remain unchanged.
+        for section in ("nodes", "links", "configurations", "verifications"):
+            before_map = _diff_item_map(before, section)
+            after_map = _diff_item_map(after, section)
+            if before_map is None or after_map is None or set(before_map) != set(after_map):
+                return True
+            for item_key in before_map:
+                before_item = dict(before_map[item_key])
+                after_item = dict(after_map[item_key])
+                if section == "nodes":
+                    before_item.pop("depends_on_project_creation", None)
+                if before_item != after_item:
+                    return True
+        before_notes = _diff_item_map(before, "notes")
+        after_notes = _diff_item_map(after, "notes")
+        if before_notes is None or after_notes is None or set(before_notes) != set(after_notes):
+            return True
+        for note_key, before_note in before_notes.items():
+            after_note = after_notes[note_key]
+            if before_note.get("status") == "dependency_pending" and after_note.get("status") == "create":
+                continue
+            elif before_note != after_note:
+                return True
+        before_readme = _diff_record(before, "project_readme")
+        after_readme = _diff_record(after, "project_readme")
+        if before_readme and before_readme.get("status") == "dependency_pending":
+            return not isinstance(after_readme, dict) or after_readme.get("status") != "create"
+        return before_readme != after_readme
+
+    if kind not in {"project_create", "project_open"}:
+        before_project = _diff_record(before, "project")
+        after_project = _diff_record(after, "project")
+        if before_project != after_project:
+            return True
+
+    allowed: dict[str, set[str]] = {
+        "nodes": {key} if kind == "node" and key else set(),
+        "links": set(dependent_link_keys or ()) if kind == "node" else ({key} if kind == "link" and key else set()),
+        "notes": {key} if kind == "note" and key else set(),
+        "configurations": set(),
+        "verifications": set(),
+    }
+    for section, allowed_keys in allowed.items():
+        before_map = _diff_item_map(before, section)
+        after_map = _diff_item_map(after, section)
+        if before_map is None or after_map is None:
+            return True
+        all_keys = set(before_map) | set(after_map)
+        if any(
+            before_map.get(item_key) != after_map.get(item_key)
+            for item_key in all_keys - allowed_keys
+        ):
+            return True
+
+    before_readme = _diff_record(before, "project_readme")
+    after_readme = _diff_record(after, "project_readme")
+    if kind == "readme":
+        return False
+    return before_readme != after_readme
+
+
+def _planner_status(value: dict[str, Any] | None) -> str:
+    if not isinstance(value, dict):
+        return "unrecognized_response"
+    status = value.get("status")
+    known_statuses = {
+        "preview",
+        "confirmation_required",
+        "plan_changed",
+        "blocked",
+        "success",
+        "success_with_warning",
+        "partial_success",
+        "partial_or_uncertain",
+        "completed",
+        "uncertain",
+        "failed_no_change",
+        "effect_observed_after_write_error",
+        "read_failed",
+        "read_failed_before_write",
+        "invalid_request",
+    }
+    if isinstance(status, str) and status in known_statuses:
+        return status
+    if value.get("error"):
+        return "error_response"
+    if isinstance(value.get("node_id"), str):
+        return "resource_response"
+    return "unrecognized_response"
+
+
+async def _read_plan_diff(app: "IAppContext", plan: LabPlanV1) -> dict[str, Any] | None:
+    try:
+        return _json_record(await lab_plan_diff_impl(app, plan))
+    except Exception:
+        return None
+
+
+async def _apply_planned_step(
+    app: "IAppContext",
+    plan: LabPlanV1,
+    baseline: dict[str, Any],
+    *,
+    kind: str,
+    key: str,
+    section: str,
+    preview_call: Callable[[], Awaitable[Any]],
+    confirm_call: Callable[[str], Awaitable[Any]],
+    accepted_statuses: set[str],
+    dependent_link_keys: set[str] | None = None,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    """Run one existing preview/confirm planner under the current whole-lab diff."""
+    try:
+        preview_raw = await preview_call()
+        if isinstance(preview_raw, tuple) and preview_raw:
+            preview_raw = preview_raw[0]
+        preview = _json_record(preview_raw)
+    except Exception as exc:
+        return "failed", None, {"planner_status": type(exc).__name__}
+
+    local_hash = preview.get("plan_sha256") if isinstance(preview, dict) else None
+    if (
+        not isinstance(local_hash, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", local_hash) is None
+        or _planner_status(preview) != "preview"
+    ):
+        return "failed", None, {"planner_status": _planner_status(preview)}
+
+    fresh = await _read_plan_diff(app, plan)
+    fresh_hash = _diff_hash(fresh)
+    baseline_hash = _diff_hash(baseline)
+    if fresh is None or fresh_hash is None:
+        return "uncertain", fresh, {"planner_status": "global_diff_unavailable_before_confirm"}
+    if baseline_hash is None or not hmac.compare_digest(fresh_hash, baseline_hash):
+        return "not_attempted", fresh, {"planner_status": "global_diff_changed_before_confirm"}
+
+    try:
+        applied_raw = await confirm_call(local_hash.casefold())
+        if isinstance(applied_raw, tuple) and applied_raw:
+            applied_raw = applied_raw[0]
+        applied = _json_record(applied_raw)
+    except Exception as exc:
+        applied = {"status": type(exc).__name__}
+
+    after = await _read_plan_diff(app, plan)
+    after_hash = _diff_hash(after)
+    if after is None or after_hash is None:
+        return "uncertain", after, {"planner_status": _planner_status(applied), "readback": "unavailable"}
+    if _unexpected_diff_delta(
+        baseline,
+        after,
+        kind=kind,
+        key=key,
+        dependent_link_keys=dependent_link_keys,
+    ):
+        return "uncertain", after, {"planner_status": _planner_status(applied), "readback": "unexpected_unrelated_change"}
+
+    target = _diff_record(after, section, key)
+    if target is None:
+        return "uncertain", after, {"planner_status": _planner_status(applied), "readback": "target_missing_from_diff"}
+    if target.get("status") in accepted_statuses:
+        baseline.clear()
+        baseline.update(after)
+        return "completed", after, {
+            "planner_status": _planner_status(applied),
+            "target_status": target.get("status"),
+            "target": target,
+        }
+    if target.get("status") in {"blocked", "conflict", "unknown"}:
+        return "uncertain", after, {
+            "planner_status": _planner_status(applied),
+            "target_status": target.get("status"),
+        }
+    return "failed", after, {
+        "planner_status": _planner_status(applied),
+        "target_status": target.get("status"),
+    }
+
+
+def _operation_result(kind: str, key: str, status: str, **details: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {"kind": kind, "key": key, "status": status}
+    for name in ("node_id", "link_id", "drawing_id"):
+        canonical_id = _canonical_uuid(details.get(name))
+        if canonical_id is not None:
+            result[name] = canonical_id
+    for name in ("planner_status", "reason", "stages"):
+        if name in details and details[name] is not None:
+            result[name] = details[name]
+    return result
+
+
+async def lab_plan_apply_impl(
+    app: "IAppContext",
+    value: LabPlanV1 | dict[str, Any],
+    *,
+    confirm: bool,
+    expected_diff_sha256: str | None,
+    select_current_project: Callable[..., Awaitable[Any]],
+) -> str:
+    """Apply the structural portion of a lab plan through existing guarded planners."""
+    try:
+        plan = value if isinstance(value, LabPlanV1) else LabPlanV1.model_validate(value)
+        _canonical_plan(plan)
+    except ValidationError as exc:
+        issues = [
+            {key: issue[key] for key in ("loc", "msg", "type") if key in issue}
+            for issue in exc.errors(include_input=False)
+        ]
+        return json.dumps(
+            {"status": "invalid_plan", "issues": issues, "read_only": True},
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return json.dumps(
+            {"status": "invalid_plan", "message": "The plan is not canonical JSON or exceeds the supported size limit.", "read_only": True},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    current = await _read_plan_diff(app, plan)
+    current_hash = _diff_hash(current)
+    if current is None or current_hash is None:
+        return json.dumps(
+            {
+                "status": "uncertain",
+                "read_only": True,
+                "message": "A complete current lab diff could not be read; no mutation was attempted.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    response_base = {
+        "read_only": not confirm,
+        "target": current.get("target"),
+        "diff_sha256": current_hash,
+        "diff": current.get("diff"),
+        "deferred_intents": {
+            "configurations": len(plan.configurations),
+            "verifications": len(plan.verifications),
+            "status": "not_executable_until_E1_E2",
+        },
+        "warnings": [
+            "GNS3 changes are sequential and do not form a transaction; completed changes are not rolled back.",
+            "Controller reads are separate requests and the final read can still race with another controller client.",
+            "A process restart invalidates the process-local global and planner fingerprints.",
+            "Configuration and verification intents are reported as deferred until E1/E2 are implemented.",
+        ],
+    }
+    if _diff_has_blockers(current):
+        return json.dumps(
+            response_base
+            | {
+                "status": "blocked",
+                "read_only": True,
+                "message": "A blocker, conflict, or unknown state exists in the initial diff; no writes were attempted.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if not confirm:
+        return json.dumps(
+            response_base
+            | {
+                "status": "confirmation_required",
+                "message": "Review the full diff, then repeat action='apply' with confirm=True and this exact diff_sha256.",
+                "confirmation": {"required": True, "scope": "entire current lab diff"},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if not isinstance(expected_diff_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_diff_sha256
+    ) is None:
+        return json.dumps(
+            response_base
+            | {
+                "status": "confirmation_required",
+                "message": "A 64-character expected_diff_sha256 from the latest diff is required.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if not hmac.compare_digest(expected_diff_sha256.casefold(), current_hash):
+        return json.dumps(
+            response_base
+            | {
+                "status": "plan_changed",
+                "message": "The supplied global fingerprint is stale; review the latest diff and confirm it again.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    baseline = dict(current)
+    outcomes: list[dict[str, Any]] = []
+    steps: list[tuple[str, str]] = []
+    if isinstance(plan.project, CreateProjectTarget):
+        steps.append(("project.create", "project"))
+    steps.append(("project.open_select", "project"))
+    steps.extend(("node", item.key) for item in plan.nodes)
+    steps.extend(("link", item.key) for item in plan.links)
+    steps.extend(("note", item.key) for item in plan.notes)
+    if plan.project_readme is not None:
+        steps.append(("project_readme", "project_readme"))
+
+    async def stop(
+        index: int,
+        kind: str,
+        key: str,
+        status: str,
+        reason: str,
+        planner_status: str | None = None,
+        latest: dict[str, Any] | None = None,
+    ) -> str:
+        outcomes.append(_operation_result(kind, key, status, reason=reason, planner_status=planner_status))
+        outcomes.extend(
+            _operation_result(
+                remaining_kind,
+                remaining_key,
+                "not_attempted",
+                reason="A preceding operation failed, became uncertain, or observed a changed global diff.",
+            )
+            for remaining_kind, remaining_key in steps[index + 1 :]
+        )
+        response = response_base | {
+            "status": "partial" if any(item["status"] == "completed" for item in outcomes) else status,
+            "read_only": False,
+            "message": reason,
+            "operations": outcomes,
+            "last_verified_diff_sha256": _diff_hash(latest) or _diff_hash(baseline),
+            "resume": "Run action='diff' again and confirm the newly returned diff_sha256 before resuming.",
+        }
+        if latest is not None:
+            response["target"] = latest.get("target")
+            response["diff_sha256"] = _diff_hash(latest)
+            response["diff"] = latest.get("diff")
+        return json.dumps(response, ensure_ascii=False, indent=2)
+
+    project_step_index = 0
+    if isinstance(plan.project, CreateProjectTarget):
+        project = _diff_record(baseline, "project") or {}
+        if project.get("status") == "create":
+            target = plan.project
+            step_index = project_step_index
+            status, latest, detail = await _apply_planned_step(
+                app,
+                plan,
+                baseline,
+                kind="project_create",
+                key="project",
+                section="project",
+                preview_call=lambda: create_project_impl(
+                    app.gns3,
+                    target.name,
+                    target.path,
+                    confirm=False,
+                    current_project_id=app.current_project_id,
+                ),
+                confirm_call=lambda local_hash: create_project_impl(
+                    app.gns3,
+                    target.name,
+                    target.path,
+                    confirm=True,
+                    expected_plan_sha256=local_hash,
+                    current_project_id=app.current_project_id,
+                ),
+                accepted_statuses={"open_candidate", "already_satisfied"},
+            )
+            created_project = _diff_record(latest, "project") if latest else None
+            if status != "completed" or not created_project or not _canonical_uuid(created_project.get("project_id")):
+                return await stop(
+                    step_index,
+                    "project.create",
+                    "project",
+                    status,
+                    "Project creation was not verified; inspect the project inventory before retrying.",
+                    detail.get("planner_status"),
+                    latest,
+                )
+            outcomes.append(
+                _operation_result(
+                    "project.create",
+                    "project",
+                    "completed",
+                    planner_status=detail.get("planner_status"),
+                )
+            )
+        else:
+            outcomes.append(_operation_result("project.create", "project", "already_satisfied"))
+        project_step_index += 1
+
+    project = _diff_record(baseline, "project") or {}
+    project_id = _canonical_uuid(project.get("project_id"))
+    if not project_id:
+        return await stop(
+            project_step_index,
+            "project.open_select",
+            "project",
+            "uncertain",
+            "The current diff has no usable project ID; no topology operation was attempted.",
+            latest=baseline,
+        )
+    if project.get("status") == "already_satisfied":
+        outcomes.append(_operation_result("project.open_select", "project", "already_satisfied"))
+    elif project.get("status") == "open_candidate":
+        controller_status = project.get("controller_status")
+        if controller_status == "opened":
+            fresh = await _read_plan_diff(app, plan)
+            if _diff_hash(fresh) != _diff_hash(baseline):
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "not_attempted",
+                    "The global diff changed before the project context could be selected.",
+                    "global_diff_changed_before_select",
+                    fresh,
+                )
+            try:
+                await select_current_project(app, project_id)
+            except Exception as exc:
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "failed",
+                    "The project is open, but this MCP process could not select it.",
+                    type(exc).__name__,
+                    baseline,
+                )
+            latest = await _read_plan_diff(app, plan)
+            latest_project = _diff_record(latest, "project")
+            if (
+                latest_project
+                and latest_project.get("status") == "already_satisfied"
+                and not _unexpected_diff_delta(fresh, latest, kind="project_open")
+            ):
+                baseline.clear()
+                baseline.update(latest)
+                outcomes.append(_operation_result("project.open_select", "project", "completed"))
+            else:
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "uncertain",
+                    "Project selection could not be verified by a fresh global diff.",
+                    "selection_readback_failed",
+                    latest,
+                )
+        elif controller_status == "closed":
+            fresh = await _read_plan_diff(app, plan)
+            if _diff_hash(fresh) != _diff_hash(baseline):
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "not_attempted",
+                    "The global diff changed before opening the project.",
+                    "global_diff_changed_before_open",
+                    fresh,
+                )
+            try:
+                _, opened_id = await open_project_impl(app.gns3, project_id=project_id)
+            except Exception as exc:
+                opened_id = ""
+                open_error = type(exc).__name__
+            else:
+                open_error = None
+            latest = await _read_plan_diff(app, plan)
+            opened_project = _diff_record(latest, "project") if latest else None
+            if (
+                not opened_project
+                or opened_project.get("controller_status") != "opened"
+                or _canonical_uuid(opened_project.get("project_id")) != project_id
+                or (opened_id and _canonical_uuid(opened_id) != project_id)
+                or _unexpected_diff_delta(baseline, latest, kind="project_open")
+            ):
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "uncertain" if opened_project and opened_project.get("controller_status") == "opened" else "failed",
+                    "The project open request could not be reconciled with the intended project.",
+                    open_error or ("open_project_id_mismatch" if opened_id and _canonical_uuid(opened_id) != project_id else "open_readback_failed"),
+                    latest,
+                )
+            try:
+                await select_current_project(app, project_id)
+            except Exception as exc:
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "failed",
+                    "GNS3 opened the project, but this MCP process could not select it.",
+                    type(exc).__name__,
+                    latest,
+                )
+            selected = await _read_plan_diff(app, plan)
+            selected_project = _diff_record(selected, "project") if selected else None
+            if (
+                not selected_project
+                or selected_project.get("status") != "already_satisfied"
+                or _unexpected_diff_delta(latest, selected, kind="project_open")
+            ):
+                return await stop(
+                    project_step_index,
+                    "project.open_select",
+                    "project",
+                    "uncertain",
+                    "Project selection could not be verified by a fresh global diff.",
+                    "selection_readback_failed",
+                    selected,
+                )
+            baseline.clear()
+            baseline.update(selected)
+            outcomes.append(_operation_result("project.open_select", "project", "completed"))
+        else:
+            return await stop(
+                project_step_index,
+                "project.open_select",
+                "project",
+                "uncertain",
+                "Project controller state is not known to be open or closed.",
+                "unknown_project_lifecycle_state",
+                baseline,
+            )
+    else:
+        return await stop(
+            project_step_index,
+            "project.open_select",
+            "project",
+            "uncertain",
+            "Project state is not ready for topology changes.",
+            "unexpected_project_diff_state",
+            baseline,
+        )
+    project_step_index += 1
+
+    node_specs = {item.key: item for item in plan.nodes}
+    link_specs = {item.key: item for item in plan.links}
+    for index, node in enumerate(plan.nodes, start=project_step_index):
+        item = _diff_record(baseline, "nodes", node.key)
+        state = item.get("status") if item else "unknown"
+        stages: list[dict[str, Any]] = []
+        if state == "already_satisfied":
+            outcomes.append(_operation_result("node", node.key, "already_satisfied", node_id=item.get("node_id")))
+            continue
+        if state == "create":
+            async def preview_create(node: LabNodeSpec = node) -> Any:
+                return await node_create_plan_impl(
+                    app.gns3, project_id, None, node.x, node.y, node.name, node.compute_id,
+                    node.properties or None, template_id=str(node.template_id), confirm=False,
+                )
+
+            async def apply_create(local_hash: str, node: LabNodeSpec = node) -> Any:
+                return await node_create_plan_impl(
+                    app.gns3, project_id, None, node.x, node.y, node.name, node.compute_id,
+                    node.properties or None, template_id=str(node.template_id), confirm=True,
+                    expected_plan_sha256=local_hash,
+                )
+
+            dependent_links = {
+                link.key for link in plan.links
+                if node.key in {link.endpoint_a.node_key, link.endpoint_b.node_key}
+            }
+            stage_status, latest, detail = await _apply_planned_step(
+                app, plan, baseline, kind="node", key=node.key, section="nodes",
+                preview_call=preview_create, confirm_call=apply_create,
+                accepted_statuses={"already_satisfied", "update_candidate"},
+                dependent_link_keys=dependent_links,
+            )
+            stages.append({"action": "create", "status": stage_status, "planner_status": detail.get("planner_status")})
+            if stage_status != "completed":
+                return await stop(index, "node", node.key, stage_status, "Node creation did not reconcile to the declared node.", detail.get("planner_status"), latest)
+            latest_node = _diff_record(latest or baseline, "nodes", node.key) or {}
+            if latest_node.get("status") == "update_candidate":
+                changed_keys = set(latest_node.get("changed_property_keys", []))
+                properties = {key: node.properties[key] for key in changed_keys if key in node.properties}
+                coordinates_changed = latest_node.get("coordinates_changed") is True
+
+                async def preview_update_created() -> Any:
+                    return await set_node_plan_impl(
+                        app.gns3, project_id, node.name,
+                        x=node.x if coordinates_changed else None,
+                        y=node.y if coordinates_changed else None,
+                        properties=properties or None,
+                        confirm=False,
+                    )
+
+                async def apply_update_created(local_hash: str) -> Any:
+                    return await set_node_plan_impl(
+                        app.gns3, project_id, node.name,
+                        x=node.x if coordinates_changed else None,
+                        y=node.y if coordinates_changed else None,
+                        properties=properties or None,
+                        confirm=True,
+                        expected_plan_sha256=local_hash,
+                    )
+
+                update_status, latest, update_detail = await _apply_planned_step(
+                    app, plan, baseline, kind="node", key=node.key, section="nodes",
+                    preview_call=preview_update_created, confirm_call=apply_update_created,
+                    accepted_statuses={"already_satisfied"},
+                )
+                stages.append({"action": "apply_declared_settings", "status": update_status, "planner_status": update_detail.get("planner_status")})
+                if update_status != "completed":
+                    return await stop(index, "node", node.key, update_status, "The node exists, but its declared settings could not be verified; inspect it before resuming.", update_detail.get("planner_status"), latest)
+            latest_node = _diff_record(baseline, "nodes", node.key) or {}
+            outcomes.append(_operation_result("node", node.key, "completed", node_id=latest_node.get("node_id"), stages=stages))
+        elif state == "update_candidate":
+            changed_keys = set(item.get("changed_property_keys", [])) if item else set()
+            properties = {key: node.properties[key] for key in changed_keys if key in node.properties}
+            coordinates_changed = item.get("coordinates_changed") is True if item else False
+
+            async def preview_update() -> Any:
+                return await set_node_plan_impl(
+                    app.gns3, project_id, node.name,
+                    x=node.x if coordinates_changed else None,
+                    y=node.y if coordinates_changed else None,
+                    properties=properties or None,
+                    confirm=False,
+                )
+
+            async def apply_update(local_hash: str) -> Any:
+                return await set_node_plan_impl(
+                    app.gns3, project_id, node.name,
+                    x=node.x if coordinates_changed else None,
+                    y=node.y if coordinates_changed else None,
+                    properties=properties or None,
+                    confirm=True,
+                    expected_plan_sha256=local_hash,
+                )
+
+            stage_status, latest, detail = await _apply_planned_step(
+                app, plan, baseline, kind="node", key=node.key, section="nodes",
+                preview_call=preview_update, confirm_call=apply_update,
+                accepted_statuses={"already_satisfied"},
+            )
+            if stage_status != "completed":
+                return await stop(index, "node", node.key, stage_status, "Node settings did not reconcile to the declared values.", detail.get("planner_status"), latest)
+            latest_node = _diff_record(baseline, "nodes", node.key) or {}
+            outcomes.append(_operation_result("node", node.key, "completed", node_id=latest_node.get("node_id"), stages=[{"action": "apply_declared_settings", "status": "completed", "planner_status": detail.get("planner_status")}]))
+        else:
+            return await stop(index, "node", node.key, "failed", "Node state is not eligible for apply after dependency processing.", "unexpected_node_diff_state", baseline)
+
+    index = project_step_index + len(plan.nodes)
+    for link in plan.links:
+        item = _diff_record(baseline, "links", link.key)
+        state = item.get("status") if item else "unknown"
+        if state == "already_satisfied":
+            link_ids = item.get("link_ids") if item else None
+            outcomes.append(_operation_result("link", link.key, "already_satisfied", link_id=link_ids[0] if isinstance(link_ids, list) and link_ids else None))
+            index += 1
+            continue
+        if state != "create":
+            return await stop(index, "link", link.key, "failed" if state == "dependency_pending" else "uncertain", "Link prerequisites did not resolve to a safe create operation.", f"link_diff_{state}", baseline)
+        left = node_specs[link.endpoint_a.node_key]
+        right = node_specs[link.endpoint_b.node_key]
+
+        def _selector(port: LabPortSelector) -> tuple[str | int, int]:
+            if port.port_name is not None:
+                return port.port_name, 0
+            return int(port.adapter_number), int(port.port_number)
+
+        adapter_a, port_a = _selector(link.endpoint_a.port)
+        adapter_b, port_b = _selector(link.endpoint_b.port)
+        connection = {
+            "action": "connect",
+            "node_a": left.name,
+            "node_b": right.name,
+            "adapter_a": adapter_a,
+            "port_a": port_a,
+            "adapter_b": adapter_b,
+            "port_b": port_b,
+        }
+        stage_status, latest, detail = await _apply_planned_step(
+            app, plan, baseline, kind="link", key=link.key, section="links",
+            preview_call=lambda connection=connection: link_batch_plan_impl(app.gns3, project_id, [connection]),
+            confirm_call=lambda local_hash, connection=connection: link_batch_plan_impl(
+                app.gns3, project_id, [connection], confirm=True, expected_plan_sha256=local_hash,
+            ),
+            accepted_statuses={"already_satisfied"},
+        )
+        if stage_status != "completed":
+            return await stop(index, "link", link.key, stage_status, "Link creation did not reconcile to the declared endpoints.", detail.get("planner_status"), latest)
+        link_record = _diff_record(baseline, "links", link.key) or {}
+        link_ids = link_record.get("link_ids")
+        outcomes.append(_operation_result("link", link.key, "completed", link_id=link_ids[0] if isinstance(link_ids, list) and link_ids else None, planner_status=detail.get("planner_status")))
+        index += 1
+
+    for note in plan.notes:
+        item = _diff_record(baseline, "notes", note.key)
+        state = item.get("status") if item else "unknown"
+        if state == "already_satisfied":
+            outcomes.append(_operation_result("note", note.key, "already_satisfied", drawing_id=item.get("drawing_id") if item else None))
+            index += 1
+            continue
+        if state != "create":
+            return await stop(index, "note", note.key, "failed" if state == "dependency_pending" else "uncertain", "Note prerequisites did not resolve to a safe create operation.", f"note_diff_{state}", baseline)
+        request = {
+            "drawing_type": "text",
+            "x": note.x,
+            "y": note.y,
+            "z": note.z,
+            "text": note.text,
+            "font_size": note.font_size,
+            "font_weight": "normal",
+            "font_family": "Arial",
+            "color": note.color,
+        }
+        stage_status, latest, detail = await _apply_planned_step(
+            app, plan, baseline, kind="note", key=note.key, section="notes",
+            preview_call=lambda request=request: drawing_plan_impl(app.gns3, project_id, "create", request),
+            confirm_call=lambda local_hash, request=request: drawing_plan_impl(
+                app.gns3, project_id, "create", request, confirm=True, expected_plan_sha256=local_hash,
+            ),
+            accepted_statuses={"already_satisfied"},
+        )
+        if stage_status != "completed":
+            return await stop(index, "note", note.key, stage_status, "Note creation did not reconcile to the exact declared drawing.", detail.get("planner_status"), latest)
+        note_record = _diff_record(baseline, "notes", note.key) or {}
+        outcomes.append(_operation_result("note", note.key, "completed", drawing_id=note_record.get("drawing_id"), planner_status=detail.get("planner_status")))
+        index += 1
+
+    if plan.project_readme is not None:
+        item = _diff_record(baseline, "project_readme")
+        state = item.get("status") if item else "unknown"
+        if state == "already_satisfied":
+            outcomes.append(_operation_result("project_readme", "project_readme", "already_satisfied"))
+        elif state in {"create", "update_candidate"}:
+            stage_status, latest, detail = await _apply_planned_step(
+                app, plan, baseline, kind="readme", key="project_readme", section="project_readme",
+                preview_call=lambda: project_docs_plan_impl(app.gns3, project_id, plan.project_readme),
+                confirm_call=lambda local_hash: project_docs_plan_impl(
+                    app.gns3, project_id, plan.project_readme,
+                    confirm=True, expected_plan_sha256=local_hash,
+                ),
+                accepted_statuses={"already_satisfied"},
+            )
+            if stage_status != "completed":
+                return await stop(index, "project_readme", "project_readme", stage_status, "README update did not reconcile to the declared content fingerprint.", detail.get("planner_status"), latest)
+            outcomes.append(_operation_result("project_readme", "project_readme", "completed", planner_status=detail.get("planner_status")))
+        else:
+            return await stop(index, "project_readme", "project_readme", "failed" if state == "dependency_pending" else "uncertain", "README state is not eligible for apply.", f"readme_diff_{state}", baseline)
+
+    final_hash = _diff_hash(baseline)
+    deferred = bool(plan.configurations or plan.verifications)
+    return json.dumps(
+        response_base
+        | {
+            "status": "partial" if deferred else "success",
+            "read_only": False,
+            "target": baseline.get("target"),
+            "diff_sha256": final_hash,
+            "last_verified_diff_sha256": final_hash,
+            "diff": baseline.get("diff"),
+            "operations": outcomes,
+            "message": "Structural lab plan is satisfied." if not deferred else "Structural lab plan is satisfied; guest configuration and verification intents remain deferred until E1/E2.",
+            "resume": None,
+        },
+        ensure_ascii=False,
+        indent=2,
     )
 
 
