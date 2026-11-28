@@ -72,6 +72,7 @@ from tools.lab_plan_tools import (
     lab_plan_validate_impl,
 )
 from tools.workflow_catalog_tools import workflow_catalog_impl
+from tools.workflow_runner_tools import workflow_run_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -1791,6 +1792,46 @@ def workflow_catalog(
         workflow_id=workflow_id,
         platform=platform,
         parameters=parameters,
+    )
+
+
+@mcp.tool(
+    name="workflow_run",
+    tags={"workflow", "setup", "guest", "plan", "mutating", "requires-confirmation"},
+)
+async def workflow_run(
+    ctx: Context,
+    workflow_id: Annotated[
+        str,
+        "Exact server-owned workflow ID; only catalog entries marked executable have a runner mapping",
+    ],
+    project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
+    node_id: Annotated[str, "Exact canonical UUID of the started GNS3 node"],
+    parameters: Annotated[
+        dict[str, Any],
+        "Strict parameters for the selected workflow; never accepts CLI commands or scripts",
+    ],
+    prerequisite_attestations: Annotated[
+        dict[str, str],
+        "For Cisco IOS IPv4: platform_variant=cisco_ios, guest_release=<exact release>, management_interface=GigabitEthernet0/0",
+    ],
+    confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
+    ] = None,
+) -> str:
+    """Preview or run a mapped guest workflow with exact-target checks and redacted evidence."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await workflow_run_impl(
+        app,
+        workflow_id=workflow_id,
+        project_id=project_id,
+        node_id=node_id,
+        parameters=parameters,
+        prerequisite_attestations=prerequisite_attestations,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
     )
 
 
@@ -3861,8 +3902,15 @@ TOOL_REGISTRY = {
         "categories": ["workflow", "setup", "catalog", "guest"],
         "capabilities": ["read-only", "list", "detail", "validate", "versioned-catalog"],
         "resources": [],
-        "description": "List or inspect server-owned guest workflow definitions and validate typed parameters; all entries are catalog-only and make no guest calls",
+        "description": "List or inspect versioned server-owned workflows and validate strict parameters; execution eligibility is reported per workflow",
         "actions": ["list", "detail", "validate"],
+    },
+    "workflow_run": {
+        "categories": ["workflow", "setup", "guest", "configuration"],
+        "capabilities": ["plan", "execute", "mutating", "requires-confirmation", "evidence", "versioned-workflow"],
+        "resources": [],
+        "description": "Preview and apply mapped server-owned guest workflows with exact target checks, per-node console serialization, bounded commands, stop-on-uncertainty, and redacted evidence",
+        "actions": ["preview", "confirm"],
     },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],

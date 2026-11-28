@@ -24,6 +24,14 @@ from workflow_catalog import (
 _ACTIONS = frozenset({"list", "detail", "validate"})
 
 
+def _execution_reason(definition: WorkflowDefinition) -> str:
+    if definition.execution_state is WorkflowExecutionState.EXECUTABLE:
+        return "server_owned_runner_available_with_explicit_prerequisites"
+    if definition.execution_state is WorkflowExecutionState.NOT_EXECUTABLE:
+        return "workflow_not_supported_by_current_runner"
+    return "runner_mapping_pending"
+
+
 def _json_response(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
@@ -63,7 +71,7 @@ def _workflow_summary(definition: WorkflowDefinition) -> dict[str, Any]:
         "limitations": list(definition.limitations),
         "execution_state": definition.execution_state.value,
         "executable": definition.execution_state is WorkflowExecutionState.EXECUTABLE,
-        "execution_reason": "runner_not_implemented",
+        "execution_reason": _execution_reason(definition),
         "requires_mutation_confirmation": definition.requires_mutation_confirmation,
     }
 
@@ -184,6 +192,7 @@ def workflow_catalog_impl(
             }
         )
 
+    executable = definition.execution_state is WorkflowExecutionState.EXECUTABLE
     if parameters is None:
         parameters = {}
     if not isinstance(parameters, dict):
@@ -193,7 +202,8 @@ def workflow_catalog_impl(
                 "valid": False,
                 "message": "Parameters must be an object matching the registered schema.",
                 "execution_state": definition.execution_state.value,
-                "executable": False,
+                "executable": executable,
+                "execution_reason": _execution_reason(definition),
             }
         )
     try:
@@ -205,20 +215,25 @@ def workflow_catalog_impl(
                 "valid": False,
                 "message": "Parameters do not match the registered schema.",
                 "execution_state": definition.execution_state.value,
-                "executable": False,
+                "executable": executable,
+                "execution_reason": _execution_reason(definition),
             }
         )
 
     return _json_response(
         {
-            "status": "valid_not_executable",
+            "status": "valid_executable" if executable else "valid_not_executable",
             "valid": True,
             "workflow_id": definition.workflow_id,
             "version": definition.version,
             "execution_state": definition.execution_state.value,
-            "executable": False,
-            "execution_reason": "runner_not_implemented",
+            "executable": executable,
+            "execution_reason": _execution_reason(definition),
             "validated_parameter_names": [item.name for item in definition.parameters],
-            "message": "Parameters are valid; this catalog entry cannot execute until the guarded E1b runner exists.",
+            "message": (
+                "Parameters are valid; execution still requires an exact target, prerequisite attestations, and plan confirmation."
+                if executable
+                else "Parameters are valid; this workflow remains catalog-only until a guarded server-owned runner is implemented."
+            ),
         }
     )

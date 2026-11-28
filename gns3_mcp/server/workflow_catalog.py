@@ -2,8 +2,8 @@
 
 This module contains semantic metadata only. It deliberately stores no CLI text,
 shell fragments, endpoint URLs, prompts, credentials, or guest command output.
-The catalog is not an executor; every entry remains ``catalog_only`` until a
-separate, guarded runner is implemented.
+Execution eligibility is granted only to exact workflow IDs with a guarded,
+server-owned runner; all other entries remain ``catalog_only``.
 """
 
 from __future__ import annotations
@@ -132,6 +132,9 @@ class WorkflowExecutionState(str, Enum):
     NOT_EXECUTABLE = "not_executable"
 
 
+IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
+
+
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
     {
         WorkflowOperation.WAIT_FOR_NORMAL_PROMPT: WorkflowEffect.OBSERVE_GUEST_STATE,
@@ -172,8 +175,8 @@ class WorkflowParameterDefinition(_StrictFrozenModel):
             if self.minimum > self.maximum:
                 raise ValueError("parameter minimum must not exceed maximum")
         if self.value_type is WorkflowParameterType.PREFIX_LENGTH:
-            if self.minimum != 0 or self.maximum != 32:
-                raise ValueError("IPv4 prefix length bounds must be 0 through 32")
+            if self.minimum != 1 or self.maximum != 32:
+                raise ValueError("IPv4 prefix length bounds must be 1 through 32")
         elif self.minimum is not None or self.maximum is not None:
             raise ValueError("numeric bounds are only valid for numeric parameter types")
         return self
@@ -232,8 +235,11 @@ class WorkflowDefinition(_StrictFrozenModel):
             raise ValueError("workflow prerequisites, source prompts, and limitations must be explicit")
         # A read-only verification operation may intentionally appear before and
         # after a conditional mutation in the ordered workflow.
-        if self.execution_state is not WorkflowExecutionState.CATALOG_ONLY:
-            raise ValueError("E1a definitions remain catalog_only until the E1b runner exists")
+        if (
+            self.execution_state is WorkflowExecutionState.EXECUTABLE
+            and self.workflow_id != IOS_MANAGEMENT_IPV4_WORKFLOW_ID
+        ):
+            raise ValueError("only a workflow with an implemented server-owned runner can be executable")
         return self
 
     @property
@@ -268,7 +274,7 @@ class ManagementIPv4Parameters(_StrictWorkflowParameters):
         max_length=15,
         json_schema_extra={"format": "ipv4"},
     )
-    prefix_length: StrictInt = Field(ge=0, le=32)
+    prefix_length: StrictInt = Field(ge=1, le=32)
 
     @field_validator("ipv4_address")
     @classmethod
@@ -345,7 +351,7 @@ _EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
 
 WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
     WorkflowDefinition(
-        workflow_id="gns3.guest.management_ipv4.configure.cisco_ios",
+        workflow_id=IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
         version="1.0.0",
         platform=WorkflowPlatform.CISCO_IOS,
         transport=WorkflowTransport.CONSOLE,
@@ -370,9 +376,11 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         limitations=(
             "The prompt assumes GigabitEthernet0/0; interface-to-guest mapping must be confirmed.",
             "No default gateway or route is configured by this workflow.",
-            "The prompt reads interface output but defines no machine-checkable success predicate.",
-            "The prompt does not save the resulting running configuration in this step.",
+            "The runner requires a normal privileged prompt and verifies the exact interface/address row after configuration.",
+            "Platform release compatibility and interface mapping are caller attestations, not independently observed facts.",
+            "The workflow changes running configuration only and does not save it to startup configuration.",
         ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
         workflow_id="gns3.guest.management_ipv4.configure.linux_alpine_openrc",

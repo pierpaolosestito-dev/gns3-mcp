@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from error_utils import (
     console_connection_failed_error,
@@ -20,6 +21,7 @@ from error_utils import (
 )
 from models import ConsoleStatus, ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
+from console_operation_locks import serialized_console_operation
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -70,8 +72,19 @@ async def _auto_connect_console(
     if not node["console"]:
         return node_stopped_error(node_name=node_name, operation="console access")
 
-    # Extract host from GNS3 client config
-    host = app.gns3.base_url.split("//")[1].split(":")[0]
+    # Parse the controller URL so IPv6 literals and optional URL components are
+    # handled correctly. Never reflect userinfo from the URL in an error/result.
+    try:
+        host = urlsplit(app.gns3.base_url).hostname
+    except (TypeError, ValueError):
+        host = None
+    if not host:
+        return validation_error(
+            message="Controller URL does not contain a valid host",
+            parameter="controller_url",
+            value=None,
+            valid_values=["an HTTP or HTTPS URL with a hostname"],
+        )
     port = node["console"]
 
     try:
@@ -105,6 +118,7 @@ def _console_disconnected_error(
     )
 
 
+@serialized_console_operation
 async def send_console_impl(
     app: "IAppContext", node_name: str, data: str, raw: bool = False
 ) -> str:
@@ -183,6 +197,7 @@ async def send_console_impl(
     )
 
 
+@serialized_console_operation
 async def read_console_impl(
     app: "IAppContext",
     node_name: str,
@@ -388,6 +403,7 @@ def _grep_filter(
     return "\n".join(result)
 
 
+@serialized_console_operation
 async def disconnect_console_impl(app: "IAppContext", node_name: str) -> str:
     """Disconnect console session
 
@@ -468,6 +484,7 @@ async def get_console_status_impl(app: "IAppContext", node_name: str) -> str:
     return json.dumps(status.model_dump(), indent=2)
 
 
+@serialized_console_operation
 async def send_and_wait_console_impl(
     app: "IAppContext",
     node_name: str,
@@ -749,6 +766,7 @@ async def send_and_wait_console_impl(
     return json.dumps(result, indent=2)
 
 
+@serialized_console_operation
 async def send_keystroke_impl(
     app: "IAppContext",
     node_name: str,
