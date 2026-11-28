@@ -19,6 +19,7 @@ from console_operation_locks import console_operation
 from tools.console_tools import read_console_impl, send_and_wait_console_impl
 from workflow_catalog import (
     ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
+    ALPINE_SSH_SERVICE_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
@@ -33,9 +34,11 @@ _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
 _ROUTEROS_IPV4_WORKFLOW_ID = ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID
 _ROUTEROS_INTERFACE = "ether1"
 _ALPINE_IPV4_WORKFLOW_ID = ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID
+_ALPINE_SSH_WORKFLOW_ID = ALPINE_SSH_SERVICE_WORKFLOW_ID
 _ALPINE_INTERFACE = "eth0"
 _WORKFLOW_PLAN_KEY = secrets.token_bytes(32)
 _WORKFLOW_DEADLINE_SECONDS = 240.0
+_SSH_WORKFLOW_DEADLINE_SECONDS = 360.0
 _READ_TIMEOUT_SECONDS = 10.0
 _MAX_CONSOLE_OUTPUT_BYTES = 256 * 1024
 _COMMAND_TIMEOUT_SECONDS = 8
@@ -103,24 +106,42 @@ def _server_origin(base_url: object) -> tuple[str, str] | None:
     return f"{scheme}://{host_for_origin}:{port}", hostname
 
 
-def _safe_attestations(value: object, workflow_id: str) -> dict[str, str] | None:
-    if not isinstance(value, dict) or set(value) != {
-        "platform_variant",
-        "guest_release",
-        "management_interface",
-    }:
+def _safe_attestations(value: object, workflow_id: str) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
         return None
+    if workflow_id == _ALPINE_SSH_WORKFLOW_ID:
+        if set(value) != {
+            "platform_variant",
+            "guest_release",
+            "package_repository_reachable",
+            "ssh_account_provisioned",
+        }:
+            return None
+        if (
+            type(value.get("package_repository_reachable")) is not bool
+            or value["package_repository_reachable"] is not True
+            or type(value.get("ssh_account_provisioned")) is not bool
+            or value["ssh_account_provisioned"] is not True
+        ):
+            return None
+        expected_platform, expected_interface = "linux_alpine_openrc", None
+    else:
+        if set(value) != {
+            "platform_variant",
+            "guest_release",
+            "management_interface",
+        }:
+            return None
+        expected_platform_interface = {
+            _IOS_IPV4_WORKFLOW_ID: ("cisco_ios", _IOS_INTERFACE),
+            _ROUTEROS_IPV4_WORKFLOW_ID: ("mikrotik_routeros", _ROUTEROS_INTERFACE),
+            _ALPINE_IPV4_WORKFLOW_ID: ("linux_alpine_openrc", _ALPINE_INTERFACE),
+        }.get(workflow_id)
+        if expected_platform_interface is None:
+            return None
+        expected_platform, expected_interface = expected_platform_interface
     platform = value.get("platform_variant")
     release = value.get("guest_release")
-    interface = value.get("management_interface")
-    expected_platform_interface = {
-        _IOS_IPV4_WORKFLOW_ID: ("cisco_ios", _IOS_INTERFACE),
-        _ROUTEROS_IPV4_WORKFLOW_ID: ("mikrotik_routeros", _ROUTEROS_INTERFACE),
-        _ALPINE_IPV4_WORKFLOW_ID: ("linux_alpine_openrc", _ALPINE_INTERFACE),
-    }.get(workflow_id)
-    if expected_platform_interface is None:
-        return None
-    expected_platform, expected_interface = expected_platform_interface
     if platform != expected_platform or not isinstance(platform, str):
         return None
     if (
@@ -130,13 +151,19 @@ def _safe_attestations(value: object, workflow_id: str) -> dict[str, str] | None
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
     ):
         return None
-    if interface != expected_interface or not isinstance(interface, str):
-        return None
-    return {
+    result: dict[str, Any] = {
         "platform_variant": platform,
         "guest_release": release,
-        "management_interface": interface,
     }
+    if workflow_id == _ALPINE_SSH_WORKFLOW_ID:
+        result["package_repository_reachable"] = True
+        result["ssh_account_provisioned"] = True
+    if expected_interface is not None:
+        interface = value.get("management_interface")
+        if interface != expected_interface or not isinstance(interface, str):
+            return None
+        result["management_interface"] = interface
+    return result
 
 
 def _parse_console_json(raw: object) -> dict[str, Any] | None:
@@ -737,7 +764,7 @@ async def workflow_run_impl(
     _console_operation_token: object | None = None,
     _deadline: float | None = None,
 ) -> str:
-    """Preview or apply the one IOS IPv4 workflow with bounded, redacted evidence."""
+    """Preview or apply mapped guest workflows with bounded, redacted evidence."""
     if not isinstance(workflow_id, str) or not workflow_id:
         return _json({"status": "invalid_arguments", "message": "workflow_id is required."})
     definition = get_workflow_definition(workflow_id)
@@ -749,6 +776,7 @@ async def workflow_run_impl(
             _IOS_IPV4_WORKFLOW_ID,
             _ROUTEROS_IPV4_WORKFLOW_ID,
             _ALPINE_IPV4_WORKFLOW_ID,
+            _ALPINE_SSH_WORKFLOW_ID,
         }
         or definition.execution_state is not WorkflowExecutionState.EXECUTABLE
     ):
@@ -777,16 +805,23 @@ async def workflow_run_impl(
         validated = validate_workflow_parameters(definition, parameters)
     except Exception:
         return _json({"status": "invalid_parameters", "message": "Parameters do not match the registered workflow schema."})
-    address = validated.ipv4_address
-    prefix = validated.prefix_length
-    if prefix < 1 or prefix > 32:
-        return _json({"status": "invalid_parameters", "message": "prefix_length must be between 1 and 32."})
+    address: str | None = None
+    prefix: int | None = None
+    if workflow_id != _ALPINE_SSH_WORKFLOW_ID:
+        address = validated.ipv4_address
+        prefix = validated.prefix_length
+        if prefix < 1 or prefix > 32:
+            return _json({"status": "invalid_parameters", "message": "prefix_length must be between 1 and 32."})
     attestations = _safe_attestations(prerequisite_attestations, workflow_id)
     if attestations is None:
         return _json(
             {
                 "status": "invalid_attestations",
-                "message": "Confirm the exact platform, guest release, and supported management interface for this workflow.",
+                "message": (
+                    "For Alpine SSH, attest the exact platform and guest release, plus package_repository_reachable=true and ssh_account_provisioned=true."
+                    if workflow_id == _ALPINE_SSH_WORKFLOW_ID
+                    else "Confirm the exact platform, guest release, and supported management interface for this workflow."
+                ),
             }
         )
 
@@ -802,7 +837,12 @@ async def workflow_run_impl(
     except Exception:
         return _json({"status": "policy_unavailable", "message": "Mutation policy could not be verified."})
 
-    deadline = _deadline if _deadline is not None else time.monotonic() + _WORKFLOW_DEADLINE_SECONDS
+    default_deadline = (
+        _SSH_WORKFLOW_DEADLINE_SECONDS
+        if workflow_id == _ALPINE_SSH_WORKFLOW_ID
+        else _WORKFLOW_DEADLINE_SECONDS
+    )
+    deadline = _deadline if _deadline is not None else time.monotonic() + default_deadline
     if _console_operation_token is None:
         try:
             lock_target, lock_error = await _target_snapshot(app, project_id, node_id, deadline)
@@ -861,6 +901,21 @@ async def workflow_run_impl(
         finally:
             if entered:
                 await lock_context.__aexit__(None, None, None)
+    if workflow_id == _ALPINE_SSH_WORKFLOW_ID:
+        from tools.workflow_runner_alpine_ssh import workflow_run_alpine_ssh_locked_impl
+
+        return await workflow_run_alpine_ssh_locked_impl(
+            app=app,
+            workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
     if workflow_id == _ROUTEROS_IPV4_WORKFLOW_ID:
         from tools.workflow_runner_routeros import workflow_run_routeros_locked_impl
 

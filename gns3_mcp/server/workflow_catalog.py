@@ -135,6 +135,7 @@ class WorkflowExecutionState(str, Enum):
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
+ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_openrc"
 
 
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
@@ -241,6 +242,7 @@ class WorkflowDefinition(_StrictFrozenModel):
             IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
+            ALPINE_SSH_SERVICE_WORKFLOW_ID,
         }
         if (
             self.execution_state is WorkflowExecutionState.EXECUTABLE
@@ -590,12 +592,12 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         ),
     ),
     WorkflowDefinition(
-        workflow_id="gns3.guest.ssh_service.enable.linux_alpine_openrc",
+        workflow_id=ALPINE_SSH_SERVICE_WORKFLOW_ID,
         version="1.0.0",
         platform=WorkflowPlatform.LINUX_ALPINE_OPENRC,
         transport=WorkflowTransport.CONSOLE,
         title="Enable Alpine OpenRC SSH service",
-        summary="Install, start, and enable the SSH server on a confirmed Alpine/OpenRC guest.",
+        summary="Install, start, and enable OpenSSH on supported Alpine/OpenRC releases without provisioning guest access.",
         parameter_model=WorkflowParameterModelId.EMPTY,
         parameters=_EMPTY_PARAMETERS,
         prerequisites=(
@@ -617,10 +619,12 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         ),
         source_prompts=(WorkflowPromptSource.SSH_SETUP,),
         limitations=(
-            "Package and OpenRC service names depend on the actual Alpine image and release.",
-            "Package installation requires privileged access and package-repository connectivity.",
-            "The prompt does not provision a login account or parse service state.",
+            "Execution is limited to observed and attested Alpine releases 3.22.x through 3.24.x.",
+            "Package installation requires root and package-repository connectivity; startup may generate SSH host keys.",
+            "Repository reachability and prior login-account provisioning are required caller attestations, not guest-observed facts.",
+            "The workflow does not provision accounts or authorized keys, change sshd configuration or port, or verify remote login/reachability.",
         ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
         workflow_id="gns3.guest.ssh_service.enable.linux_debian_ubuntu_systemd",

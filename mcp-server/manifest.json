@@ -150,8 +150,8 @@
     },
     {
       "name": "node_setup",
-      "description": "Guided node setup: create a node, configure its management IP, document non-secret details, and use server-mounted SSH secret references",
-      "text": "Guided workflow covering node creation, boot, management IP configuration, non-secret README notes, and network connections. Guest accounts are provisioned out of band; SSH can use server-mounted non-secret credential references. Supports Cisco IOS, Linux, and MikroTik."
+      "description": "Guided node setup with confirmed Cisco IOS, RouterOS, and restricted Alpine IPv4 runners; Alpine SSH service enablement; catalog-only guidance for other variants",
+      "text": "Guided workflow covering node creation, boot, management IP, non-secret README notes, and network connections. Executable management IPv4 mappings are limited to Cisco IOS GigabitEthernet0/0, RouterOS stable/long-term 7.13+ ether1, and restricted Alpine/OpenRC eth0. Alpine SSH service enablement is limited to supported Alpine 3.22-3.24 releases and requires operator attestations for repository reachability and a pre-provisioned account; the runner does not verify remote login. Other SSH variants remain catalog-only/out-of-band. Guest credentials are not passed through the prompt."
     }
   ],
   "compatibility": {

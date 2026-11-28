@@ -667,7 +667,7 @@ async def lab_setup(
 @mcp.prompt(
     name="Node Setup Workflow",
     title="Complete node addition workflow",
-    description="Guided node setup: create, configure IP, document non-secret details, and explain SSH credential limits",
+    description="Guided node setup with confirmed IOS/RouterOS/Alpine IPv4 runners, restricted Alpine SSH enablement, and out-of-band guidance for catalog-only variants",
     tags={"workflow", "setup", "node", "automation", "guided"},
 )
 async def node_setup(
@@ -679,14 +679,15 @@ async def node_setup(
 ) -> str:
     """Node Setup Workflow - Complete node addition workflow
 
-    Guides you through adding a node, configuring its management IP, documenting
-    non-secret details, and enabling SSH service where applicable. This MCP has no
-    secure guest-password input, so credential setup/SSH authentication must happen
-    out of band; credentials are not included in the prompt output or README.
+    Guides you through adding a node, using mapped management IPv4 runners where
+    available, documenting non-secret details, and handling SSH service/account
+    setup only within each runner's supported scope. Other variants remain
+    catalog-only and require an approved out-of-band path. Credentials are not
+    included in the prompt output or README.
 
     Returns:
-        Workflow covering node creation, boot, IP config, non-secret README notes,
-        template usage checks, SSH credential limits, and network connection guidance
+        Workflow covering node creation, boot, mapped IP runners, non-secret README
+        notes, template usage checks, SSH limits, and network connection guidance
     """
     return render_node_setup_prompt(
         node_name=node_name,
@@ -1812,8 +1813,8 @@ async def workflow_run(
         "Strict parameters for the selected workflow; never accepts CLI commands or scripts",
     ],
     prerequisite_attestations: Annotated[
-        dict[str, str],
-        "Attest exact platform, guest release, and management interface; IOS uses GigabitEthernet0/0, RouterOS uses ether1, and Alpine/OpenRC uses eth0",
+        dict[str, Any],
+        "Attest exact platform, guest release, and interface for IPv4 workflows; Alpine SSH also requires package_repository_reachable=true and ssh_account_provisioned=true",
     ],
     confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
     expected_plan_sha256: Annotated[
@@ -1821,7 +1822,7 @@ async def workflow_run(
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview or run a mapped IOS, RouterOS, or restricted Alpine guest workflow with redacted evidence."""
+    """Preview or run mapped IOS, RouterOS, and restricted Alpine IPv4/SSH workflows with redacted evidence."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await workflow_run_impl(
         app,

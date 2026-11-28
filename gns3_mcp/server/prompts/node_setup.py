@@ -13,7 +13,6 @@ from typing import Any
 class _Node:
     name: str
     ip: str
-    netmask: str  # dotted, e.g. 255.255.255.0
     prefix: str  # prefix length, e.g. 24
     device_type: str
 
@@ -34,6 +33,34 @@ def _console(*ops: dict[str, Any]) -> str:
     return _call("console(operations=", list(ops))
 
 
+def _workflow_instructions(
+    workflow_id: str,
+    parameters: dict[str, Any],
+    attestations: dict[str, Any],
+    title: str,
+) -> str:
+    """Render a confirmed-runner example without inventing target IDs or attestations."""
+    args = [
+        f"    workflow_id={json.dumps(workflow_id)}",
+        '    project_id="<exact project UUID>"',
+        '    node_id="<exact node UUID>"',
+        f"    parameters={json.dumps(parameters, separators=(',', ': '))}",
+        f"    prerequisite_attestations={json.dumps(attestations, separators=(',', ': '))}",
+    ]
+    call = "workflow_run(\n" + ",\n".join(args) + "\n)"
+    return f"""{title}
+
+First inspect the exact definition with `workflow_catalog(action="detail", workflow_id="{workflow_id}")`. Resolve the project and node UUIDs from current inventory; do not substitute names or guess the guest release/interface. Platform, release, and interface values supplied as prerequisite attestations are operator claims, not facts inferred by the prompt; verify them against the guest and stop if any prerequisite is uncertain.
+
+Preview (no guest change):
+```text
+{call}
+```
+
+Review the complete preview. Only then repeat the same call with `confirm=True` and `expected_plan_sha256` set to the exact hash from that preview. A changed plan needs a new preview and confirmation. A command response alone is not proof; use the structured runner status/evidence and stop on `unknown`, `uncertain`, or `plan_changed`.
+"""
+
+
 def _sw(node: str, command: str | None, pattern: str, timeout: int = 30) -> dict[str, Any]:
     """send_and_wait op. command=None is wait-only (nothing sent); "" sends just Enter."""
     op: dict[str, Any] = {"type": "send_and_wait", "node_name": node}
@@ -47,31 +74,19 @@ def _sw(node: str, command: str | None, pattern: str, timeout: int = 30) -> dict
 def _cisco_ios(d: _Node) -> str:
     n = d.name
     # Unanchored: IOS log lines (%LINK-3-UPDOWN, %SSH-5-ENABLED) can arrive after the prompt
-    ios = "#"
     boot = _console(_sw(n, "", r"\[yes/no\]:|RETURN to get started|[>#]\s*$", 180))
     dialog = _console(_sw(n, "no", r"RETURN to get started|[>#]\s*$", 120))
-    iface = _console(
-        _sw(n, "", r"[>#]\s*$"),
-        _sw(n, "enable", ios),
-        _sw(n, "configure terminal", ios),
-        _sw(n, "interface GigabitEthernet0/0", ios),
-        _sw(n, f"ip address {d.ip} {d.netmask}", ios),
-        _sw(n, "no shutdown", ios),
-        _sw(n, "end", ios),
-        _sw(n, "show ip interface brief", ios),
+    ipv4 = _workflow_instructions(
+        "gns3.guest.management_ipv4.configure.cisco_ios",
+        {"ipv4_address": d.ip, "prefix_length": int(d.prefix)},
+        {
+            "platform_variant": "cisco_ios",
+            "guest_release": "<exact release observed on the guest>",
+            "management_interface": "GigabitEthernet0/0",
+        },
+        "Use the server-owned Cisco IOS management IPv4 runner.",
     )
-    ssh = _console(
-        _sw(n, "configure terminal", ios),
-        _sw(n, f"hostname {n}", ios),
-        _sw(n, "ip domain-name lab.local", ios),
-        _sw(n, "crypto key generate rsa modulus 2048", ios, 120),
-        _sw(n, "ip ssh version 2", ios),
-        _sw(n, "line vty 0 4", ios),
-        _sw(n, "login local", ios),
-        _sw(n, "transport input ssh", ios),
-        _sw(n, "end", ios),
-        _sw(n, "write memory", ios, 60),
-    )
+    ssh = """No verified IOS SSH-enablement runner is registered. Inspect `workflow_catalog` for the exact SSH definition; if it remains `catalog_only`, explain that an approved out-of-band setup is required. Do not send an unverified SSH configuration sequence through MCP console calls. Provision the account out of band and never put its credentials in the prompt or README."""
     return f"""**Cisco IOS IP Configuration** (fresh IOSv prompts: `Router>`, `Router#`)
 
 **1. Wait for boot** (30-60 s after `started`); Enter wakes the console:
@@ -86,43 +101,39 @@ If the output asks `initial configuration dialog? [yes/no]:`, answer `no`:
 {dialog}
 ```
 
-**2. Configure the management interface and verify** (last result = `show ip interface brief`):
+**2. Configure and verify the management interface** (runner is limited to `GigabitEthernet0/0`):
 
-```python
-{iface}
-```
+{ipv4}
 
-**3. Enable the SSH service and save** (RSA keys need a hostname other than `Router` and a domain name).
-Create the local login account separately through GNS3 Desktop or an approved secret-management workflow; this MCP prompt cannot safely handle a guest password.
+**3. SSH service**
 
-```python
 {ssh}
-```
 """
 
 
 def _linux(d: _Node) -> str:
     n = d.name
-    sh = r"[#$]\s*$"
     login = _console(_sw(n, "", r"login:|[#$]\s*$", 300))
-    temp_ip = _console(
-        _sw(n, f"ip addr add {d.ip}/{d.prefix} dev eth0", sh),
-        _sw(n, "ip link set eth0 up", sh),
-        _sw(n, "ip addr show eth0", sh),
+    ipv4 = _workflow_instructions(
+        "gns3.guest.management_ipv4.configure.linux_alpine_openrc",
+        {"ipv4_address": d.ip, "prefix_length": int(d.prefix)},
+        {
+            "platform_variant": "linux_alpine_openrc",
+            "guest_release": "<exact release observed on the guest>",
+            "management_interface": "eth0",
+        },
+        "For the supported Alpine/OpenRC IPv4 mapping, use the registered runner. It accepts only the canonical loopback plus eth0 baseline and may replace `/etc/network/interfaces` after confirmation.",
     )
-    interfaces = (
-        "cat > /etc/network/interfaces << 'EOF'\n"
-        "auto lo\niface lo inet loopback\n\n"
-        "auto eth0\niface eth0 inet static\n"
-        f"    address {d.ip}\n    netmask {d.netmask}\nEOF"
-    )
-    persist = _console(
-        _sw(n, interfaces, sh),
-        _sw(n, "/etc/init.d/networking restart", sh, 60),
-    )
-    ssh_service = _console(
-        _sw(n, "rc-update add sshd default", sh),
-        _sw(n, "service sshd start", sh, 60),
+    ssh_service = _workflow_instructions(
+        "gns3.guest.ssh_service.enable.linux_alpine_openrc",
+        {},
+        {
+            "platform_variant": "linux_alpine_openrc",
+            "guest_release": "<exact release observed on the guest>",
+            "package_repository_reachable": True,
+            "ssh_account_provisioned": True,
+        },
+        "Use the Alpine/OpenRC SSH runner only for observed release 3.22.x-3.24.x. Set both boolean attestations to true only after the operator confirms repository reachability and a pre-provisioned login account; otherwise stop. The runner does not create accounts or authorized keys and does not verify remote login.",
     )
     return f"""**Linux IP Configuration** (Alpine example)
 
@@ -134,37 +145,32 @@ def _linux(d: _Node) -> str:
 
 If a login or password prompt appears, stop the MCP workflow and complete login through GNS3 Desktop or another approved out-of-band process. Do not send account names or passwords in MCP arguments.
 
-**2. Configure IP address (temporary) and verify:**
+**2. Configure and verify management IPv4**
 
-```python
-{temp_ip}
-```
+{ipv4}
 
-**3. Make it persistent** (Alpine `/etc/network/interfaces`):
+**3. Enable the SSH service when supported**
 
-```python
-{persist}
-```
-
-**4. Enable SSH service** (no `sshd` service? `apk add openssh` first, needs internet). Create the login account and set its password separately through GNS3 Desktop; do not put credentials in MCP prompts, commands or README:
-
-```python
 {ssh_service}
-```
+
+Debian/Ubuntu systemd and other Alpine releases remain `catalog_only`; use an approved out-of-band setup path rather than sending package/service commands through MCP.
 """
 
 
 def _mikrotik_routeros(d: _Node) -> str:
     n = d.name
-    ros = r"\] >"
     login = _console(_sw(n, "", r"Login:|\] >", 180))
-    ip = _console(
-        _sw(n, f"/ip address add address={d.ip}/{d.prefix} interface=ether1", ros),
-        _sw(n, "/ip address print", ros),
+    ip = _workflow_instructions(
+        "gns3.guest.management_ipv4.configure.mikrotik_routeros",
+        {"ipv4_address": d.ip, "prefix_length": int(d.prefix)},
+        {
+            "platform_variant": "mikrotik_routeros",
+            "guest_release": "<exact stable or long-term release observed on the guest>",
+            "management_interface": "ether1",
+        },
+        "Use the registered RouterOS management IPv4 runner, limited to stable/long-term RouterOS 7.13+ and ether1.",
     )
-    ssh = _console(
-        _sw(n, "/ip service enable ssh", ros),
-    )
+    ssh = """No verified RouterOS SSH-enablement runner is registered. Inspect `workflow_catalog` with the SSH workflow ID; while it remains `catalog_only`, do not enable SSH or change its port through MCP console commands. Use an approved out-of-band path and provision the account separately."""
     return f"""**MikroTik RouterOS IP Configuration** (prompt `[user@MikroTik] >`)
 
 **1. Wait for boot and inspect the initial login prompt:**
@@ -175,41 +181,20 @@ def _mikrotik_routeros(d: _Node) -> str:
 
 RouterOS may require a license response or a first-login account change. Complete any account/password prompt through GNS3 Desktop; do not pass account names or passwords through MCP or record them in the README. Resume MCP console actions only after the device reaches its normal prompt.
 
-**2. Configure IP address and verify:**
+**2. Configure and verify management IPv4:**
 
-```python
 {ip}
-```
 
-**3. Enable SSH service.** Create an authorized login account separately through GNS3 Desktop or an approved secret-management workflow; this MCP prompt cannot safely handle its password:
+**3. SSH service**
 
-```python
 {ssh}
-```
 """
 
 
 def _generic(d: _Node) -> str:
-    example = _console(
-        _sw(d.name, "", r"[Ll]ogin:|[>#$]\s*$", 180),
-        _sw(d.name, "<CLI command>", "<prompt regex>"),
-    )
     return f"""**Generic IP Configuration (device_type: {d.device_type}):**
 
-1. Read the console. If login is required, stop and hand off to an approved out-of-band process; resume only at the normal prompt without sending credentials through MCP.
-2. Configure IP address {d.ip}/{d.prefix} on the management interface
-3. Enable SSH service
-4. Create an authorized user and set its password outside this MCP prompt
-5. Verify configuration
-
-Send each CLI line as a `send_and_wait` with the device prompt regex as `wait_pattern`
-(check the real prompt with a `read` in `last_page` mode first):
-
-```python
-{example}
-```
-
-Refer to device documentation for specific commands.
+No verified server-owned IP/SSH runner is registered for this device type. Inspect `workflow_catalog` for an exact definition and availability. If no executable runner matches, explain that configuration and account provisioning must use an approved out-of-band path; do not invent commands, use a generic CLI placeholder, or claim verification from a console response.
 """
 
 
@@ -232,10 +217,10 @@ def render_node_setup_prompt(
 ) -> str:
     """Generate complete node setup workflow prompt
 
-    This workflow covers the entire process of:
+    This workflow guides the process of:
     1. Creating a new node from template
     2. Starting the node and waiting for boot
-    3. Configuring IP address via console
+    3. Configuring IP through a verified server-owned workflow where available
     4. Documenting non-secret IP/template details in project README
     5. Explaining the guest credential limitation for SSH automation
 
@@ -249,12 +234,15 @@ def render_node_setup_prompt(
         Formatted workflow instructions as string
     """
     try:
-        net = ipaddress.IPv4Network(f"0.0.0.0/{subnet_mask}")
-        netmask, prefix = str(net.netmask), str(net.prefixlen)
+        address = str(ipaddress.IPv4Address(ip_address))
+        network = ipaddress.IPv4Network(f"0.0.0.0/{subnet_mask}", strict=False)
+        if network.prefixlen < 1:
+            raise ValueError
+        prefix = str(network.prefixlen)
     except ValueError:
-        netmask = prefix = subnet_mask
+        raise ValueError("A valid IPv4 address and prefix length from 1 to 32 are required.") from None
 
-    d = _Node(node_name, ip_address, netmask, prefix, device_type)
+    d = _Node(node_name, address, prefix, device_type)
     ip_config = _IP_CONFIGS.get(device_type, _generic)(d)
     mgmt_if = _MGMT_INTERFACE.get(device_type, "<mgmt interface>")
 
@@ -278,7 +266,7 @@ def render_node_setup_prompt(
 
     workflow = f"""# Complete Node Setup: {node_name}
 
-This workflow guides you through setting up **{node_name}** from scratch.
+This workflow guides you through setting up **{node_name}** from scratch. For supported management IPv4 or Alpine SSH operations, use the registered `workflow_run` preview/confirmation flow below; do not replay those server-owned commands through `console`.
 
 ## Guest Credential Boundary
 
@@ -287,13 +275,11 @@ Never include guest usernames or passwords in prompt inputs, MCP tool arguments,
 **What This Does:**
 1. Create node from template
 2. Start node and wait for boot
-3. Configure IP address via console
+3. Configure and verify the management IP through a registered runner when supported
 4. Document non-secret IP/template details in project README
 5. Explain that guest credentials and SSH authentication require an out-of-band process
 
-Console ops in one `console(operations=[...])` batch run in order. Each `send_and_wait`
-result carries `output` and `pattern_found` - check `pattern_found` before the next step.
-`wait_pattern` is a regex.
+Where this prompt still uses console for boot/dialog handling, operations in a batch run in order and each `send_and_wait` result carries `output` and `pattern_found`. Do not use console batches as substitutes for registered workflows or treat a command response as verified configuration. `wait_pattern` is a regex.
 
 ## Prerequisites
 
@@ -341,9 +327,10 @@ query_resource("nodes://<project_id>/<node_id>/template")
 ```
 
 The usage field may contain device-specific setup guidance. Review it without copying any
-credential values into MCP prompts, commands or README.
+credential values into MCP prompts, commands or README. A usage field does not override the
+registered runner's platform/release scope or authorize an unverified command sequence.
 
-## Step 3: Configure IP Address
+## Step 3: Configure and verify the management IP
 
 {ip_config}
 ## Step 4: Document non-secret details in Project README
@@ -354,9 +341,9 @@ server; do not call project_docs(get) just to preserve existing content.
 ```python
 section = f\"\"\"
 ## Node: {node_name}
-- IP Address: {ip_address}/{prefix} ({mgmt_if})
+- IP Address: {d.ip}/{d.prefix} ({mgmt_if})
 - Template: {template_name}, device_type: {device_type}
-- SSH port: 22
+- SSH service/port: <observed state and port, or not verified>
 - Purpose / connected to: <fill in>
 \"\"\"
 project_docs(action="append", content=section)  # read-only preview
@@ -390,11 +377,11 @@ Then add the non-secret connection note with the README append flow from Step 4.
 ## Completion Checklist
 
 - [ ] Node created and started
-- [ ] IP address configured and verified
-- [ ] Guest SSH account configured out of band; no credential stored in README or MCP prompt
-- [ ] SSH session established only through a credential-safe process
+- [ ] Management IPv4 runner reports `completed` or `already_satisfied`; if no runner applies, configuration was handled out of band
+- [ ] Guest SSH account was provisioned out of band; no credential is stored in README or MCP prompt
+- [ ] SSH service state is reported only from a supported runner or an approved out-of-band check; enabling the service does not prove remote login
 - [ ] Network connections made (if needed)
-- [ ] Configuration saved on device
+- [ ] Persistence status is confirmed for the specific platform; IOS/RouterOS IPv4 runners change running state and do not save startup configuration
 
 ## Next Steps
 
@@ -418,10 +405,12 @@ Then add the non-secret connection note with the README append flow from Step 4.
 
 **SSH connection fails:**
 - Confirm the SSH service is running and the login account was provisioned out of band
+- Use the Alpine SSH runner only for its supported release range and only after both prerequisite attestations are confirmed
+- Other SSH enablement variants remain catalog-only unless a verified runner is listed
 - This MCP prompt cannot safely pass credentials to the SSH proxy
 
 **IP not working:**
-- Verify interface is up (`no shutdown` for Cisco)
+- Review the `workflow_run` result and evidence for supported IOS, RouterOS, or Alpine IPv4 workflows
 - Check correct interface name used
 - Confirm subnet doesn't conflict with existing network
 - Verify physical connections if connecting to other nodes
@@ -455,7 +444,7 @@ project_docs(action="append", content=section)  # preview
 
 Configure guest credentials outside the MCP prompt before enabling SSH automation.
 
-**Base setup complete.** {node_name} has its management configuration; guest credentials and SSH automation remain outside this prompt.
+**Prompt complete.** Apply the steps above and mark the checklist only when each result is supported by runner evidence or an approved out-of-band check. Guest credentials remain outside this prompt.
 """
 
     return workflow

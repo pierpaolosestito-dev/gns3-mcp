@@ -154,6 +154,7 @@ async def _run_command(
     command: str,
     deadline: float,
     operation_token: object,
+    timeout_seconds: int = _COMMAND_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, Any] | None, str | None]:
     wrapped, begin, rc_marker = _command_envelope(command)
     try:
@@ -163,13 +164,13 @@ async def _run_command(
                 target["node_name"],
                 command=wrapped + "\n",
                 wait_pattern=rf"(?m)^{re.escape(prompt)}\s*$",
-                timeout=_COMMAND_TIMEOUT_SECONDS,
+                timeout=timeout_seconds,
                 raw=True,
                 handle_pagination=False,
                 _console_operation_token=operation_token,
             ),
             deadline,
-            _COMMAND_TIMEOUT_SECONDS + 2.0,
+            timeout_seconds + 2.0,
         )
     except asyncio.TimeoutError:
         return None, "console_command_timeout"

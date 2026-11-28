@@ -257,7 +257,7 @@ proxy_ping(target="192.168.1.1", count=2, timeout_seconds=1, proxy="host")
 ```
 
 **Common SSH issues:**
-- **Connection refused**: SSH not enabled - enable it over the console ("SSH Setup Workflow" prompt).
+- **Connection refused**: inspect the service and network path. For Alpine/OpenRC 3.22.x-3.24.x, use `workflow_catalog` and the confirmed `workflow_run` SSH service workflow when its repository/account attestations are true. Other platforms remain catalog-only until a runner is available; use an approved out-of-band setup path and do not treat a console command response as proof of reachability.
 - **Authentication failed**: do not read, repeat, or pass guest passwords through project docs or MCP. Verify that the authorized account was provisioned out of band. Inspect only non-secret SSH/VTY status from the console; reset or rotate the credential through GNS3 Desktop or an approved secret manager.
 ```python
 console(operations=[{{"type": "send_and_wait", "node_name": "R1",

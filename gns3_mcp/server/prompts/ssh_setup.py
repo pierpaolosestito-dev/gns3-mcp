@@ -76,24 +76,15 @@ console(operations=[
 ```
 """,
     "linux": """
-**Linux/Alpine SSH Setup:**
+**Linux SSH service:**
 
-Use console batch operations:
+For Alpine/OpenRC, use the verified runner only when the observed guest release is exactly in the supported 3.22.x-3.24.x range. First inspect the exact definition:
 ```
-# Alpine
-console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "apk add openssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "rc-service sshd start\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "rc-update add sshd\\n"}}
-])
+workflow_catalog(action="detail", workflow_id="gns3.guest.ssh_service.enable.linux_alpine_openrc")
+```
+Then call `workflow_run` with the exact project/node UUIDs, `parameters={{}}`, `platform_variant="linux_alpine_openrc"`, the exact guest release, and explicit `package_repository_reachable=true` and `ssh_account_provisioned=true` attestations. These last two are operator assertions; confirm them before proceeding. Review the read-only preview and repeat with `confirm=True` plus its exact `plan_sha256` before any package/service change. The workflow checks root, package/service/config/host-key/runlevel state and stops on unknown results. It does not create accounts or authorized keys, edit sshd configuration, change firewall/port, or verify remote login.
 
-# OR Debian/Ubuntu
-console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "apt-get install -y openssh-server\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "systemctl start ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "systemctl enable ssh\\n"}}
-])
-```
+Debian/Ubuntu systemd and other Linux releases remain `catalog_only`; do not send an unverified install/start/enable command sequence through MCP. Explain the missing runner and ask the operator to configure those systems through an approved out-of-band path.
 """,
 }
 
@@ -133,7 +124,7 @@ Refer to device documentation for specific commands.
 
     workflow = f"""# SSH Setup Workflow for {node_name}
 
-This guided workflow helps you enable SSH access on **{node_name}** ({device_type}).
+This guided workflow helps you prepare or verify SSH service setup on **{node_name}** ({device_type}). A command being sent is not proof that the service or remote login works; use a registered runner when one is available.
 
 ## Prerequisites
 
@@ -142,22 +133,22 @@ This guided workflow helps you enable SSH access on **{node_name}** ({device_typ
 - Know the device's management IP address
 - This prompt does not accept or display guest passwords. Provision the account out of band; if console asks for a password, complete that step through GNS3 Desktop and never send credentials through MCP console calls. For an already provisioned account, SSH configure can use a server-mounted `password_secret_ref` (and optional `enable_secret_ref`) without receiving the values in the prompt.
 
-## Step 1: Configure SSH on Device (via Console)
+## Step 1: Prepare or verify SSH service
 
-Use console tools to configure SSH access on the device:
+Follow the platform-specific procedure above. If it names `workflow_catalog` and `workflow_run`, use that registered runner and its preview/confirmation flow; do not replay its server-owned commands through `console`. A command list without a registered runner is guidance for an approved out-of-band procedure, not an executable or verified MCP workflow.
 
 {device_instructions}
 
-## Step 2: Verify Device Configuration
+## Step 2: Review the observed result
 
-Read console output to verify commands executed successfully:
+For a registered runner, use its structured status and evidence. For an out-of-band procedure, inspect the device through an approved path; a command response alone does not prove SSH is usable. When console reads are allowed by the configured mutation policy, the buffer can provide additional context:
 ```
 console(operations=[
     {{"type": "read", "node_name": "{node_name}", "mode": "diff"}}
 ])
 ```
 
-Look for success messages and note any errors.
+Treat console text as supporting context only; do not report service readiness or remote login as verified unless the corresponding condition was actually observed.
 
 ## Step 3: Find Management IP Address
 
