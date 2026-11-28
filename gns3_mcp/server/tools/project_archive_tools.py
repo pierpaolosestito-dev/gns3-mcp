@@ -67,6 +67,7 @@ class _ArchiveFailure(Exception):
 @dataclass(frozen=True)
 class _Limits:
     allowed_roots: tuple[Path, ...]
+    allowed_dirs_env: str
     max_archive_bytes: int
     max_member_bytes: int
     max_total_bytes: int
@@ -101,10 +102,10 @@ def _positive_int_env(name: str, default: int, minimum: int, maximum: int) -> in
     return value
 
 
-def _load_limits() -> _Limits:
-    roots_value = os.getenv("GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS", "")
+def _load_limits(allowed_dirs_env: str = "GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS") -> _Limits:
+    roots_value = os.getenv(allowed_dirs_env, "")
     if not roots_value.strip():
-        raise PermissionError("Project archive inspection is disabled")
+        raise PermissionError(f"{allowed_dirs_env} is not configured")
     roots: list[Path] = []
     for raw_root in roots_value.split(os.pathsep):
         if not raw_root.strip():
@@ -114,7 +115,7 @@ def _load_limits() -> _Limits:
             raise ValueError("A configured project archive directory is invalid")
         roots.append(root)
     if not roots:
-        raise PermissionError("Project archive inspection is disabled")
+        raise PermissionError(f"{allowed_dirs_env} is not configured")
     try:
         timeout = float(os.getenv("GNS3_PROJECT_ARCHIVE_TIMEOUT", str(_DEFAULT_TIMEOUT_SECONDS)))
     except ValueError as exc:
@@ -123,6 +124,7 @@ def _load_limits() -> _Limits:
         raise ValueError("Archive timeout configuration is out of range")
     return _Limits(
         allowed_roots=tuple(roots),
+        allowed_dirs_env=allowed_dirs_env,
         max_archive_bytes=_positive_int_env(
             "GNS3_PROJECT_ARCHIVE_MAX_BYTES", _DEFAULT_MAX_ARCHIVE_BYTES, 1_048_576, 100 * 1024**3
         ),
@@ -159,14 +161,14 @@ def _open_allowed_file(file_path: str, limits: _Limits) -> tuple[Path, BinaryIO,
         raise ValueError("file_path must name one local archive")
     candidate = Path(file_path).expanduser().resolve(strict=True)
     if not any(candidate.is_relative_to(root) for root in limits.allowed_roots):
-        raise PermissionError("The archive is outside GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS")
+        raise PermissionError(f"The archive is outside {limits.allowed_dirs_env}")
     if candidate.suffix.lower() != ".gns3project":
         raise ValueError("The selected file must have a .gns3project extension")
     handle = candidate.open("rb")
     try:
         opened_target = Path(handle.name).resolve(strict=True)
         if not any(opened_target.is_relative_to(root) for root in limits.allowed_roots):
-            raise PermissionError("The opened archive is outside the configured allowlist")
+            raise PermissionError(f"The opened archive is outside {limits.allowed_dirs_env}")
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("The selected archive is not a regular file")
@@ -1158,3 +1160,8 @@ async def project_archive_inspect_impl(file_path: str) -> str:
             error_code=ErrorCode.OPERATION_FAILED.value,
             details="The archive or local reader failed without exposing local paths or member contents.",
         )
+
+
+def load_project_export_limits() -> _Limits:
+    """Use the archive scanner's resource caps with a separate export allowlist."""
+    return _load_limits("GNS3_PROJECT_EXPORT_ALLOWED_DIRS")

@@ -105,6 +105,7 @@ from tools.node_tools import (
     set_node_plan_impl,
     write_node_file_impl,
 )
+from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
@@ -1783,20 +1784,48 @@ async def project_manifest(
 
 @mcp.tool(
     name="project_archive",
-    tags={"project", "archive", "backup", "inventory", "read-only"},
-    annotations={"read_only": True},
+    tags={"project", "archive", "backup", "inventory", "mutating", "requires-confirmation"},
 )
 async def project_archive(
-    action: Annotated[Literal["inspect"], "Inspect a local GNS3 project archive without extracting it"],
+    ctx: Context,
+    action: Annotated[Literal["inspect", "export"], "Inspect a local archive or preview/confirm one project export"],
     file_path: Annotated[
-        str,
-        "Local .gns3project file under GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS; the full path is never returned",
-    ],
+        str | None,
+        "For inspect, local .gns3project under GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS",
+    ] = None,
+    project_id: Annotated[
+        str | None,
+        "For export, exact canonical project UUID; never inferred from current selection",
+    ] = None,
+    output_path: Annotated[
+        str | None,
+        "For export, new .gns3project path under GNS3_PROJECT_EXPORT_ALLOWED_DIRS; existing files are never overwritten",
+    ] = None,
+    include_images: Annotated[bool, "For export, include base images; false by default"] = False,
+    include_snapshots: Annotated[bool, "For export, include snapshots; false by default"] = False,
+    confirm: Annotated[bool, "Repeat a reviewed export preview with true to write the archive"] = False,
+    expected_plan_hmac_sha256: Annotated[
+        str | None,
+        "Exact process-local confirmation HMAC returned by the latest export preview",
+    ] = None,
 ) -> str:
-    """Validate and inspect an allowlisted GNS3 project archive without extraction or upload."""
-    if action != "inspect":
-        return json.dumps({"error": "Unsupported project archive action"})
-    return await project_archive_inspect_impl(file_path)
+    """Inspect a local archive or export one stopped GNS3 project to an allowlisted directory."""
+    if action == "inspect":
+        if file_path is None:
+            return json.dumps({"error": "file_path is required for action='inspect'"})
+        return await project_archive_inspect_impl(file_path)
+    if project_id is None or output_path is None:
+        return json.dumps({"error": "project_id and output_path are required for action='export'"})
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await project_archive_export_impl(
+        app.gns3,
+        project_id=project_id,
+        output_path=output_path,
+        include_images=include_images,
+        include_snapshots=include_snapshots,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
 
 
 @mcp.tool(
@@ -4012,10 +4041,10 @@ TOOL_REGISTRY = {
     },
     "project_archive": {
         "categories": ["project", "archive", "backup", "inventory"],
-        "capabilities": ["read-only", "archive-validation", "dependency-manifest"],
+        "capabilities": ["read-only", "archive-validation", "dependency-manifest", "mutating", "requires-confirmation", "bounded-streaming-export"],
         "resources": [],
-        "description": "Inspect one allowlisted local GNS3 project archive with bounded decompression and a redacted member/dependency manifest",
-        "actions": ["inspect"],
+        "description": "Inspect a local archive or preview and confirm a bounded, integrity-checked GNS3 project export",
+        "actions": ["inspect", "export"],
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],

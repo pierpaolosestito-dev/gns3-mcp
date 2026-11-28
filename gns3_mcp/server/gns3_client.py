@@ -26,6 +26,10 @@ class GNS3ResponseTooLargeError(ValueError):
     """Raised when an opt-in bounded JSON read exceeds its byte budget."""
 
 
+class GNS3ProjectArchiveTooLargeError(ValueError):
+    """Raised when a streamed project archive exceeds its configured byte budget."""
+
+
 def _canonical_snapshot_uuid(value: str, field: str) -> str:
     try:
         normalized = str(UUID(value))
@@ -295,6 +299,88 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
+
+    async def export_project_archive(
+        self,
+        project_id: str,
+        destination: BinaryIO,
+        *,
+        include_images: bool = False,
+        include_snapshots: bool = False,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[int, str]:
+        """Stream a portable GNS3 project export to a caller-owned binary file.
+
+        GNS3 emits an unbounded streaming response, so this method enforces the
+        caller's byte limit before writing each chunk and hashes exactly the
+        bytes persisted to the destination.
+        """
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if type(include_images) is not bool or type(include_snapshots) is not bool:
+            raise ValueError("Project archive inclusion flags must be booleans")
+        if type(max_bytes) is not int or not 1_048_576 <= max_bytes <= 100 * 1024**3:
+            raise ValueError("Project archive max_bytes is outside its supported range")
+        if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 5 <= timeout <= 7_200:
+            raise ValueError("Project archive timeout is outside its supported range")
+
+        await self._ensure_authenticated()
+        url = f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/export"
+        params = {
+            "include_images": str(include_images).lower(),
+            "include_snapshots": str(include_snapshots).lower(),
+            # ZIP_DEFLATED is interoperable with CPython 3.10 and the C3b validator.
+            "compression": "zip",
+        }
+        headers = {**self._headers(), "Accept-Encoding": "identity"}
+        digest = hashlib.sha256()
+        total = 0
+
+        async with self.client.stream(
+            "GET", url, headers=headers, params=params, timeout=float(timeout)
+        ) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+            if content_type != "application/gns3project":
+                raise ValueError("GNS3 returned an unexpected project archive content type")
+            content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 compressed an archive response despite identity encoding")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError as exc:
+                    raise ValueError("GNS3 returned an invalid archive Content-Length") from exc
+                if declared_length < 0:
+                    raise ValueError("GNS3 returned an invalid archive Content-Length")
+                if declared_length > max_bytes:
+                    raise GNS3ProjectArchiveTooLargeError(
+                        "GNS3 project archive exceeds the configured byte limit"
+                    )
+
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if total + len(chunk) > max_bytes:
+                    raise GNS3ProjectArchiveTooLargeError(
+                        "GNS3 project archive exceeds the configured byte limit"
+                    )
+                write_task = asyncio.create_task(asyncio.to_thread(destination.write, chunk))
+                try:
+                    written = await asyncio.shield(write_task)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(write_task)
+                    except Exception:
+                        pass
+                    raise
+                if written != len(chunk):
+                    raise OSError("The local project archive staging file accepted a short write")
+                digest.update(chunk)
+                total += len(chunk)
+
+        if total == 0:
+            raise ValueError("GNS3 returned an empty project archive")
+        return total, digest.hexdigest()
 
     async def get_project_locked(
         self, project_id: str, *, max_response_bytes: int | None = None

@@ -45,6 +45,20 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def export_project_archive(
+        self,
+        project_id: str,
+        destination: BinaryIO,
+        *,
+        include_images: bool = False,
+        include_snapshots: bool = False,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[int, str]:
+        """Stream one stopped project's portable archive to a caller-owned file."""
+        pass
+
+    @abstractmethod
     async def get_project_locked(
         self, project_id: str, *, max_response_bytes: int | None = None
     ) -> bool:
