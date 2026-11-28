@@ -412,6 +412,10 @@ class CleanupResponse(BaseModel):
     """Response from session cleanup"""
     cleaned: List[str] = Field(description="Nodes whose sessions were cleaned")
     kept: List[str] = Field(description="Nodes whose sessions were preserved")
+    busy: List[str] = Field(
+        default_factory=list,
+        description="Nodes preserved because a command/configuration job was still running",
+    )
 
 
 # ============================================================================

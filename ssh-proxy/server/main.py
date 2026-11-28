@@ -70,7 +70,7 @@ from .ssh_limits import (
     MAX_NODE_NAME_CHARS,
     MAX_SSH_REQUEST_BODY_BYTES,
 )
-from .session_manager import SSHRegexFilterError, SSHSessionManager
+from .session_manager import SSHRegexFilterError, SSHSessionBusyError, SSHSessionManager
 from .docker_discovery import DockerProxyDiscovery
 from .widget_manager import WidgetManager
 from .tftp_storage import (
@@ -406,6 +406,15 @@ async def configure_ssh(request: ConfigureSSHRequest):
             version=app.version
         )
 
+    except SSHSessionBusyError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "SSH session busy",
+                "error_code": e.error_code,
+                "details": "The session cannot be reconfigured while a command/configuration job is running.",
+            },
+        ) from None
     except HTTPException:
         raise
     except Exception as e:
@@ -460,6 +469,15 @@ async def send_command(request: SendCommandRequest):
 
         return CommandResponse(**result)
 
+    except SSHSessionBusyError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "SSH session busy",
+                "error_code": e.error_code,
+                "details": "A command/configuration job is already running for this SSH session.",
+            },
+        ) from None
     except Exception as e:
         logger.error("SSH command request failed (%s)", type(e).__name__)
         raise HTTPException(
@@ -500,6 +518,15 @@ async def send_config_set(request: SendConfigSetRequest):
 
         return CommandResponse(**result)
 
+    except SSHSessionBusyError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "SSH session busy",
+                "error_code": e.error_code,
+                "details": "A command/configuration job is already running for this SSH session.",
+            },
+        ) from None
     except Exception as e:
         logger.error("SSH configuration command request failed (%s)", type(e).__name__)
         raise HTTPException(
@@ -762,17 +789,18 @@ async def cleanup_sessions(request: CleanupRequest):
     Useful when project changes (different IP addresses on same node names).
 
     Returns:
-        CleanupResponse with cleaned and kept nodes
+        CleanupResponse with cleaned, kept, and busy nodes
     """
     try:
-        cleaned, kept = await session_manager.cleanup_sessions(
+        cleaned, kept, busy = await session_manager.cleanup_sessions(
             keep_nodes=request.keep_nodes,
             clean_all=request.clean_all
         )
 
         return CleanupResponse(
             cleaned=cleaned,
-            kept=kept
+            kept=kept,
+            busy=busy,
         )
 
     except Exception as e:

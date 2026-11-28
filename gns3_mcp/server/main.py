@@ -3416,6 +3416,7 @@ async def ssh(
         "Ordered SSH operations: configure, command, read, job_status, or disconnect. "
         "Maximum 32 operations and 256 KiB text; 300-second wall-clock deadline and 512 KiB aggregate output cap. "
         "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and truncated diff reads expose whether the cursor advanced. "
+        "The proxy serializes Netmiko work and allows one active command/config job per session; overlaps return SSH_SESSION_BUSY. "
         "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
     ],
 ) -> str:
@@ -3922,7 +3923,7 @@ TOOL_REGISTRY = {
         "categories": ["ssh", "device-access"],
         "capabilities": ["batch", "mutating"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute ordered SSH operations (configure, command, read, job_status, disconnect); stops on failure or pending job without rollback",
+        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); overlapping session jobs return SSH_SESSION_BUSY; stops on failure or pending job without rollback",
         "actions": ["batch"],
     },
     "proxy_ping": {

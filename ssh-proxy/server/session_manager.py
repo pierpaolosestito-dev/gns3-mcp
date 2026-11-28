@@ -14,8 +14,9 @@ import re
 import regex
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from netmiko import ConnectHandler
 from netmiko.exceptions import (
@@ -43,6 +44,12 @@ from .ssh_limits import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class SSHSessionBusyError(RuntimeError):
+    """Raised when a session already has a Netmiko operation in flight."""
+
+    error_code = "SSH_SESSION_BUSY"
 
 
 class SSHRegexFilterError(ValueError):
@@ -189,6 +196,138 @@ class SSHSessionManager:
         # References to the active connection's known secrets, used only to redact
         # output. SessionInfo intentionally contains no guest credentials.
         self._redaction_secrets: Dict[str, Tuple[str, ...]] = {}
+        self._target_operation_locks: Dict[str, asyncio.Lock] = {}
+        self._target_lock_users: Dict[str, int] = {}
+        self._target_lock_guard = asyncio.Lock()
+        self._active_jobs: Dict[str, asyncio.Task] = {}
+
+    async def _run_netmiko_blocking(
+        self,
+        operation: Callable[..., Any],
+        *args,
+        cancel_cleanup: Optional[Callable[[Any], Any]] = None,
+        **kwargs,
+    ) -> Any:
+        """Keep the asyncio caller alive until a blocking Netmiko call has stopped.
+
+        Cancelling ``asyncio.to_thread`` does not stop its worker thread. Shielding
+        the worker prevents a cancelled task from releasing the per-target lock
+        while Netmiko is still using the connection. A newly-created connection
+        can provide ``cancel_cleanup`` so it is closed if its caller is cancelled.
+        """
+        worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            result = None
+            result_available = False
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Repeated cancellation must not let the caller release its
+                    # per-target lock while the Netmiko thread is still running.
+                    continue
+                except Exception:
+                    # The worker is done; observe the exception below.
+                    break
+            if worker.done() and not worker.cancelled():
+                try:
+                    result = worker.result()
+                    result_available = True
+                except Exception:
+                    # Observe the worker exception before propagating cancellation.
+                    pass
+
+            if cancel_cleanup is not None and result_available:
+                cleanup = asyncio.create_task(asyncio.to_thread(cancel_cleanup, result))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # A second cancellation must not release the target lock
+                        # while cleanup still uses the new connection.
+                        continue
+                    except Exception:
+                        # Cleanup completed with an error; observe it below.
+                        break
+                try:
+                    cleanup.result()
+                except Exception as exc:
+                    logger.warning("Cancelled Netmiko connection cleanup failed (%s)", type(exc).__name__)
+            raise
+
+    @asynccontextmanager
+    async def _target_operation_lock(self, node_name: str):
+        """Serialize one target while allowing independent nodes to operate concurrently."""
+        async with self._target_lock_guard:
+            lock = self._target_operation_locks.get(node_name)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._target_operation_locks[node_name] = lock
+            self._target_lock_users[node_name] = self._target_lock_users.get(node_name, 0) + 1
+
+        acquired = False
+        try:
+            await lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            async with self._target_lock_guard:
+                users = self._target_lock_users.get(node_name, 0) - 1
+                if users <= 0:
+                    self._target_lock_users.pop(node_name, None)
+                    if node_name not in self.sessions and node_name not in self._active_jobs:
+                        self._target_operation_locks.pop(node_name, None)
+                else:
+                    self._target_lock_users[node_name] = users
+
+    def _active_job_for(self, node_name: str) -> Optional[asyncio.Task]:
+        # Completed tasks are removed by their done callback after the Job has
+        # been reconciled. Treat the brief done-but-callback-pending window as
+        # busy instead of admitting another operation against stale job state.
+        return self._active_jobs.get(node_name)
+
+    def _track_active_job(self, node_name: str, job_id: str, task: asyncio.Task) -> None:
+        self._active_jobs[node_name] = task
+
+        def _finished(completed_task: asyncio.Task) -> None:
+            cancelled = False
+            failed = False
+            try:
+                failed = completed_task.exception() is not None
+            except asyncio.CancelledError:
+                cancelled = True
+
+            session = self.sessions.get(node_name)
+            job = next(
+                (item for item in session.jobs if item.job_id == job_id),
+                None,
+            ) if session is not None else None
+            if job is not None and job.status == "running":
+                job.status = "failed"
+                if cancelled:
+                    job.error = "SSH job was interrupted; device-side outcome is uncertain."
+                elif failed:
+                    job.error = "SSH job failed unexpectedly; device-side outcome is uncertain."
+                else:
+                    job.error = "SSH job ended without a terminal result; device-side outcome is uncertain."
+                job.completed_at = datetime.now(timezone.utc)
+                job.execution_time = (job.completed_at - job.started_at).total_seconds()
+
+            if self._active_jobs.get(node_name) is completed_task:
+                self._active_jobs.pop(node_name, None)
+            if (
+                self._target_lock_users.get(node_name, 0) == 0
+                and node_name not in self.sessions
+                and node_name not in self._active_jobs
+            ):
+                self._target_operation_locks.pop(node_name, None)
+                self._target_lock_users.pop(node_name, None)
+
+        task.add_done_callback(_finished)
 
     def redact_sensitive_text(self, node_name: str, value: str) -> str:
         """Remove configured secret literals and common credential assignments."""
@@ -211,6 +350,25 @@ class SSHSessionManager:
         force_recreate: bool,
         session_timeout: int = 14400
     ) -> Tuple[str, Optional[SSHConnectionError]]:
+        async with self._target_operation_lock(node_name):
+            if self._active_job_for(node_name) is not None:
+                raise SSHSessionBusyError(
+                    "A command/configuration job is still running for this SSH session."
+                )
+            return await self._create_session_locked(
+                node_name,
+                device_config,
+                force_recreate,
+                session_timeout,
+            )
+
+    async def _create_session_locked(
+        self,
+        node_name: str,
+        device_config: SSHDeviceConfig,
+        force_recreate: bool,
+        session_timeout: int = 14400
+    ) -> Tuple[str, Optional[SSHConnectionError]]:
         """
         Create or recreate SSH session
 
@@ -224,16 +382,16 @@ class SSHSessionManager:
         if node_name in self.sessions:
             if force_recreate:
                 logger.info(f"Force recreate requested for {node_name}")
-                await self.disconnect_session(node_name)
+                await self._disconnect_session_locked(node_name)
             else:
                 # Check if session is expired (per-session TTL)
                 if self._is_session_expired(node_name):
                     logger.info(f"Session expired for {node_name}, recreating")
-                    await self.disconnect_session(node_name)
+                    await self._disconnect_session_locked(node_name)
                 # Check if connection is still alive (health check)
                 elif not await self._is_session_healthy(node_name):
                     logger.warning(f"Session unhealthy for {node_name}, recreating")
-                    await self.disconnect_session(node_name)
+                    await self._disconnect_session_locked(node_name)
                 else:
                     # Session healthy and not expired - reuse it
                     session = self.sessions[node_name]
@@ -250,9 +408,10 @@ class SSHSessionManager:
             netmiko_params = device_config.model_dump()
 
             # Use asyncio to run blocking Netmiko connection in thread
-            connection = await asyncio.to_thread(
+            connection = await self._run_netmiko_blocking(
                 ConnectHandler,
-                **netmiko_params
+                cancel_cleanup=lambda created_connection: created_connection.disconnect(),
+                **netmiko_params,
             )
 
             logger.info(f"SSH connection established: {node_name}")
@@ -297,6 +456,15 @@ class SSHSessionManager:
 
     async def disconnect_session(self, node_name: str) -> bool:
         """Disconnect and cleanup session"""
+        async with self._target_operation_lock(node_name):
+            if self._active_job_for(node_name) is not None:
+                raise SSHSessionBusyError(
+                    "A command/configuration job is still running for this SSH session."
+                )
+            return await self._disconnect_session_locked(node_name)
+
+    async def _disconnect_session_locked(self, node_name: str) -> bool:
+        """Disconnect a session while the caller holds its per-target operation lock."""
         if node_name not in self.sessions:
             self._redaction_secrets.pop(node_name, None)
             return False
@@ -304,7 +472,15 @@ class SSHSessionManager:
         # Close Netmiko connection
         if node_name in self.connections:
             connection = self.connections[node_name]
-            await asyncio.to_thread(connection.disconnect)
+            try:
+                await self._run_netmiko_blocking(connection.disconnect)
+            except asyncio.CancelledError:
+                # The worker has finished (the helper waits for it), so do not
+                # leave a disconnected or indeterminate connection reusable.
+                self.connections.pop(node_name, None)
+                self.sessions.pop(node_name, None)
+                self._redaction_secrets.pop(node_name, None)
+                raise
             del self.connections[node_name]
             logger.info(f"SSH connection closed: {node_name}")
 
@@ -362,14 +538,14 @@ class SSHSessionManager:
         try:
             # Method 1: Try Netmiko is_alive() if available (Netmiko 4.0+)
             if hasattr(connection, 'is_alive'):
-                is_alive = await asyncio.to_thread(connection.is_alive)
+                is_alive = await self._run_netmiko_blocking(connection.is_alive)
                 if not is_alive:
                     logger.warning(f"Health check failed for {node_name}: is_alive() returned False")
                 return is_alive
 
             # Method 2: Fallback - send empty command (very lightweight)
             # This will fail quickly if socket is closed
-            await asyncio.to_thread(
+            await self._run_netmiko_blocking(
                 connection.send_command,
                 "",
                 expect_string=r".*",
@@ -399,42 +575,42 @@ class SSHSessionManager:
         Creates Job immediately, polls for wait_timeout seconds.
         Returns output if completes, else returns job_id for polling.
         """
-        if node_name not in self.sessions:
-            raise ValueError(f"No session for {node_name}")
+        async with self._target_operation_lock(node_name):
+            if self._active_job_for(node_name) is not None:
+                raise SSHSessionBusyError(
+                    "A command/configuration job is already running for this SSH session."
+                )
+            if node_name not in self.sessions or node_name not in self.connections:
+                raise ValueError(f"No session for {node_name}")
 
-        session = self.sessions[node_name]
-        connection = self.connections[node_name]
+            session = self.sessions[node_name]
+            self._update_activity(node_name)
 
-        # Update activity timestamp (v0.1.6)
-        self._update_activity(node_name)
+            # Reserve the job before releasing the target lock. Any concurrent
+            # command, configure, disconnect, or cleanup request now sees it.
+            job = Job(
+                job_id=str(uuid.uuid4()),
+                node_name=node_name,
+                command=self.redact_sensitive_text(node_name, command),
+                output="",
+                status="running",
+                error=None,
+                started_at=datetime.now(timezone.utc),
+                completed_at=None,
+                execution_time=None,
+                sequence_number=session.sequence_counter
+            )
+            session.jobs.append(job)
+            session.sequence_counter += 1
 
-        # Create Job immediately (status=running)
-        job = Job(
-            job_id=str(uuid.uuid4()),
-            node_name=node_name,
-            command=self.redact_sensitive_text(node_name, command),
-            output="",
-            status="running",
-            error=None,
-            started_at=datetime.now(timezone.utc),
-            completed_at=None,
-            execution_time=None,
-            sequence_number=session.sequence_counter
-        )
+            if len(session.jobs) > self.MAX_HISTORY_JOBS:
+                session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
+                logger.info("Trimmed job history for %s", node_name)
 
-        # Add to history
-        session.jobs.append(job)
-        session.sequence_counter += 1
-
-        # Trim history if needed
-        if len(session.jobs) > self.MAX_HISTORY_JOBS:
-            session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
-            logger.info(f"Trimmed job history for {node_name}")
-
-        # Start command in background
-        task = asyncio.create_task(
-            self._execute_netmiko_command(node_name, job.job_id, command, netmiko_kwargs)
-        )
+            task = asyncio.create_task(
+                self._run_netmiko_command(node_name, job.job_id, command, netmiko_kwargs)
+            )
+            self._track_active_job(node_name, job.job_id, task)
 
         # Poll for wait_timeout seconds
         for i in range(wait_timeout):
@@ -500,6 +676,21 @@ class SSHSessionManager:
             "started_at": job.started_at
         }
 
+    async def _run_netmiko_command(
+        self,
+        node_name: str,
+        job_id: str,
+        command: str,
+        netmiko_kwargs: Dict,
+    ) -> str:
+        async with self._target_operation_lock(node_name):
+            return await self._execute_netmiko_command(
+                node_name,
+                job_id,
+                command,
+                netmiko_kwargs,
+            )
+
     async def _execute_netmiko_command(
         self,
         node_name: str,
@@ -523,7 +714,7 @@ class SSHSessionManager:
                 netmiko_kwargs['delay_factor'] = 4  # Increased for Alpine/doas commands
 
             # Execute command (blocking, run in thread)
-            output = await asyncio.to_thread(
+            output = await self._run_netmiko_blocking(
                 connection.send_command,
                 command,
                 **netmiko_kwargs
@@ -547,6 +738,12 @@ class SSHSessionManager:
             logger.info("SSH command completed for %s in %.2fs", node_name, job.execution_time)
             return output
 
+        except asyncio.CancelledError:
+            job.status = "failed"
+            job.error = "SSH command interrupted after dispatch; device-side outcome is uncertain."
+            job.completed_at = datetime.now(timezone.utc)
+            job.execution_time = (job.completed_at - job.started_at).total_seconds()
+            raise
         except Exception as e:
             error_str = str(e)
 
@@ -561,7 +758,7 @@ class SSHSessionManager:
                 job.execution_time = (job.completed_at - job.started_at).total_seconds()
 
                 # Cleanup stale session (removes from self.sessions and self.connections)
-                await self.disconnect_session(node_name)
+                await self._disconnect_session_locked(node_name)
 
                 # Raise informative error
                 raise RuntimeError(
@@ -589,41 +786,39 @@ class SSHSessionManager:
         exit_config_mode: bool
     ) -> Dict:
         """Execute config commands with adaptive async"""
-        if node_name not in self.sessions:
-            raise ValueError(f"No session for {node_name}")
+        async with self._target_operation_lock(node_name):
+            if self._active_job_for(node_name) is not None:
+                raise SSHSessionBusyError(
+                    "A command/configuration job is already running for this SSH session."
+                )
+            if node_name not in self.sessions or node_name not in self.connections:
+                raise ValueError(f"No session for {node_name}")
 
-        session = self.sessions[node_name]
-        connection = self.connections[node_name]
+            session = self.sessions[node_name]
+            self._update_activity(node_name)
+            command_str = "\n".join(config_commands)
+            job = Job(
+                job_id=str(uuid.uuid4()),
+                node_name=node_name,
+                command=f"config_set: {self.redact_sensitive_text(node_name, command_str[:100])}...",
+                output="",
+                status="running",
+                error=None,
+                started_at=datetime.now(timezone.utc),
+                completed_at=None,
+                execution_time=None,
+                sequence_number=session.sequence_counter
+            )
 
-        # Update activity timestamp (v0.1.6)
-        self._update_activity(node_name)
+            session.jobs.append(job)
+            session.sequence_counter += 1
+            if len(session.jobs) > self.MAX_HISTORY_JOBS:
+                session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
 
-        # Create Job
-        command_str = "\n".join(config_commands)
-        job = Job(
-            job_id=str(uuid.uuid4()),
-            node_name=node_name,
-            command=f"config_set: {self.redact_sensitive_text(node_name, command_str[:100])}...",
-            output="",
-            status="running",
-            error=None,
-            started_at=datetime.now(timezone.utc),
-            completed_at=None,
-            execution_time=None,
-            sequence_number=session.sequence_counter
-        )
-
-        session.jobs.append(job)
-        session.sequence_counter += 1
-
-        # Trim history if needed
-        if len(session.jobs) > self.MAX_HISTORY_JOBS:
-            session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
-
-        # Start command in background
-        task = asyncio.create_task(
-            self._execute_config_set(node_name, job.job_id, config_commands, exit_config_mode)
-        )
+            task = asyncio.create_task(
+                self._run_config_set(node_name, job.job_id, config_commands, exit_config_mode)
+            )
+            self._track_active_job(node_name, job.job_id, task)
 
         # Poll for wait_timeout seconds
         for i in range(wait_timeout):
@@ -688,6 +883,21 @@ class SSHSessionManager:
             "started_at": job.started_at
         }
 
+    async def _run_config_set(
+        self,
+        node_name: str,
+        job_id: str,
+        config_commands: list,
+        exit_config_mode: bool,
+    ) -> str:
+        async with self._target_operation_lock(node_name):
+            return await self._execute_config_set(
+                node_name,
+                job_id,
+                config_commands,
+                exit_config_mode,
+            )
+
     async def _execute_config_set(
         self,
         node_name: str,
@@ -704,7 +914,7 @@ class SSHSessionManager:
             raise ValueError(f"Job {job_id} not found")
 
         try:
-            output = await asyncio.to_thread(
+            output = await self._run_netmiko_blocking(
                 connection.send_config_set,
                 config_commands,
                 exit_config_mode=exit_config_mode
@@ -723,6 +933,12 @@ class SSHSessionManager:
             logger.info(f"Config commands completed: {node_name} ({job.execution_time:.2f}s)")
             return output
 
+        except asyncio.CancelledError:
+            job.status = "failed"
+            job.error = "SSH configuration interrupted after dispatch; device-side outcome is uncertain."
+            job.completed_at = datetime.now(timezone.utc)
+            job.execution_time = (job.completed_at - job.started_at).total_seconds()
+            raise
         except Exception as e:
             error_str = str(e)
 
@@ -737,7 +953,7 @@ class SSHSessionManager:
                 job.execution_time = (job.completed_at - job.started_at).total_seconds()
 
                 # Cleanup stale session
-                await self.disconnect_session(node_name)
+                await self._disconnect_session_locked(node_name)
 
                 # Raise informative error
                 raise RuntimeError(
@@ -1004,29 +1220,38 @@ class SSHSessionManager:
         self,
         keep_nodes: list[str],
         clean_all: bool
-    ) -> Tuple[list[str], list[str]]:
+    ) -> Tuple[list[str], list[str], list[str]]:
         """
         Clean orphaned/all sessions
 
         Returns:
-            (cleaned_nodes, kept_nodes)
+            (cleaned_nodes, kept_nodes, busy_nodes)
         """
         cleaned = []
         kept = []
+        busy = []
 
         if clean_all:
             # Clean all sessions
             for node_name in list(self.sessions.keys()):
-                await self.disconnect_session(node_name)
-                cleaned.append(node_name)
+                try:
+                    if await self.disconnect_session(node_name):
+                        cleaned.append(node_name)
+                except SSHSessionBusyError:
+                    kept.append(node_name)
+                    busy.append(node_name)
         else:
             # Clean sessions not in keep_nodes
             for node_name in list(self.sessions.keys()):
                 if node_name not in keep_nodes:
-                    await self.disconnect_session(node_name)
-                    cleaned.append(node_name)
+                    try:
+                        if await self.disconnect_session(node_name):
+                            cleaned.append(node_name)
+                    except SSHSessionBusyError:
+                        kept.append(node_name)
+                        busy.append(node_name)
                 else:
                     kept.append(node_name)
 
-        logger.info(f"Cleanup: cleaned={cleaned}, kept={kept}")
-        return cleaned, kept
+        logger.info("Cleanup: cleaned=%s, kept=%s, busy=%s", cleaned, kept, busy)
+        return cleaned, kept, busy

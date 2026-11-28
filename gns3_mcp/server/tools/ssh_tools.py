@@ -49,6 +49,25 @@ MAX_SSH_BATCH_DURATION_SECONDS = 300
 SSH_BATCH_OUTPUT_TRUNCATION_MARKER = "\n[SSH batch output truncated at 524288 UTF-8 bytes]\n"
 
 
+def _known_session_conflict(response: httpx.Response) -> dict | None:
+    """Translate an allowlisted proxy conflict without echoing raw diagnostics."""
+    if response.status_code != 409:
+        return None
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    error_code = detail.get("error_code") if isinstance(detail, dict) else None
+    if error_code == "SSH_SESSION_BUSY":
+        return {
+            "error": "SSH session busy",
+            "error_code": error_code,
+            "details": "A command/configuration job is active for this node. Poll its job status before retrying.",
+        }
+    return None
+
+
 def _is_safe_netmiko_expect_pattern(pattern: str) -> bool:
     """Mirror the proxy's conservative grammar for Netmiko's non-timeout matcher."""
     if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_SSH_PATTERN_CHARS:
@@ -406,6 +425,10 @@ async def configure_ssh_impl(
                     indent=2,
                 )
 
+            session_conflict = _known_session_conflict(response)
+            if session_conflict is not None:
+                return json.dumps(session_conflict, indent=2)
+
             # SSH connection error (400) or server error (500)
             try:
                 error_data = response.json()
@@ -551,6 +574,9 @@ async def ssh_send_command_impl(
                     )
                 return json.dumps(result, indent=2)
             else:
+                session_conflict = _known_session_conflict(response)
+                if session_conflict is not None:
+                    return json.dumps(session_conflict, indent=2)
                 error_data = response.json()
                 # Progress notification for error (v0.39.0)
                 if ctx and wait_timeout > 10:
@@ -655,6 +681,9 @@ async def ssh_send_config_set_impl(
                     )
                 return json.dumps(result, indent=2)
             else:
+                session_conflict = _known_session_conflict(response)
+                if session_conflict is not None:
+                    return json.dumps(session_conflict, indent=2)
                 error_data = response.json()
                 # Progress notification for error (v0.39.0)
                 if ctx and wait_timeout > 10:

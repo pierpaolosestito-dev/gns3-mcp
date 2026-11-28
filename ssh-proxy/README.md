@@ -181,6 +181,10 @@ All `/ssh/*` request bodies are limited to 1 MiB, including chunked requests. No
 
 For `/ssh/read_buffer` with `mode="diff"`, an unfiltered truncated response advances the cursor only through the delivered prefix; the next diff continues with the unread suffix. A truncated filtered diff preserves the cursor and returns `diff_cursor_advanced=false`, since added line numbers/context cannot be mapped safely to source offsets. Retry with a narrower filter or use a paged mode. Other read modes return `diff_cursor_advanced=null`.
 
+### SSH session serialization
+
+Netmiko health checks, connection lifecycle operations, command execution, and configuration execution are serialized per node. A session accepts at most one active command/configuration job: overlapping command/configuration requests and reconfiguration during a job return HTTP 409 with `error_code="SSH_SESSION_BUSY"`; they are rejected rather than queued. Cleanup preserves a busy session and lists it in the `busy` response field. If an active job task is interrupted, its status is marked failed with an explicit uncertain device-side outcome; inspect it before retrying. Independent nodes remain concurrent.
+
 ### TFTP Management (v0.3.0+)
 - **POST /tftp** - List, delete, or inspect UDP service status. Request bodies are capped at 8 KiB.
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
@@ -321,19 +325,19 @@ Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations
 
 ## Session Management (v0.1.6)
 
-### 30-Minute Session TTL
+### Configurable Session TTL
 
-Sessions automatically expire after 30 minutes of inactivity to prevent stale connections:
+Sessions use a 4-hour idle timeout by default (`session_timeout` accepts 60-86400 seconds). Expiry is checked on the next `configure_ssh()` request; there is no periodic session eviction yet:
 
 - **Activity Tracking**: `last_activity` timestamp updated on every operation
   - SSH command execution (`send_command`, `send_config_set`)
   - Buffer reads (`read_buffer`)
   - Session configuration (`configure_ssh` with reuse)
 
-- **Automatic Expiry**: Sessions exceeding 30-minute TTL are detected and removed
+- **Expiry Check**: Sessions exceeding their configured TTL are detected and removed
   - Happens during next `configure_ssh()` call
   - New connection automatically created
-  - No manual intervention required
+  - Idle sessions are not evicted in the background yet
 
 - **Manual Override**: Use `force_recreate: true` to force new session creation
   ```json
@@ -348,7 +352,7 @@ Sessions automatically expire after 30 minutes of inactivity to prevent stale co
 
 Before reusing existing sessions, health checks detect stale/closed connections:
 
-1. **TTL Check**: Verify session not expired (30min)
+1. **TTL Check**: Verify session not expired (4 hours by default; configurable per session)
 2. **Connection Check**: Test if SSH socket still alive
    - Uses Netmiko `is_alive()` if available (Netmiko 4.0+)
    - Falls back to lightweight empty command test

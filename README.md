@@ -775,6 +775,8 @@ SSH requests to the proxy are capped at 1 MiB. Commands are limited to 16 KiB UT
 
 SSH `job_status` includes `output_truncated` even when output content is omitted; `output_size_bytes` describes the stored bounded job output. Request `include_output: true` only when the text is needed.
 
+The proxy serializes connection checks and Netmiko I/O per node. It allows at most one active command/configuration job per SSH session; an overlapping command, configuration, or session reconfiguration returns `SSH_SESSION_BUSY` instead of being queued. Cleanup keeps busy sessions and reports them separately. If a dispatched job is interrupted, its recorded status is failed with an explicit uncertain device-side outcome; inspect the job before retrying.
+
 SSH fields are also bounded: node name 128 characters, host 253, device type 64, username 128, password/enable secret 4096 UTF-8 bytes, port 1-65535, and session timeout 60-86400 seconds. Per-command `read_timeout` is 0.1-900 seconds and `wait_timeout` 0-120 seconds. Buffer reads allow 1-100 pages and 0-100 context lines; history allows 1-100 entries with a 256-character search; cleanup accepts up to 128 node names.
 
 For `read(mode="diff")`, an unfiltered response cut at the 256 KiB cap advances only through the delivered prefix, so the next read can continue with the remaining output. If a filtered diff is truncated, its cursor stays unchanged because filtered lines cannot be mapped safely to the source buffer; the result reports `diff_cursor_advanced: false` so the caller can retry or narrow the filter.

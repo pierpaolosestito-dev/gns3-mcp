@@ -158,7 +158,8 @@ proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # proxy
 - Session options: `force` (fresh session), `session_timeout`, `persist`; command options: `expect_string`, `read_timeout` (0.1-900 seconds), `wait_timeout` (0-120 seconds). `expect_string` is limited to 256 characters and one quantifier; groups, alternation, braces, backreferences, and lookarounds are rejected. Netmiko has no timeout for each internal prompt match.
 - SSH buffer responses cap at 256 KiB UTF-8. A truncated unfiltered `read(mode="diff")` advances only past the delivered prefix; a truncated filtered diff preserves its cursor and reports `diff_cursor_advanced: false`, so retry with a narrower filter or use a paged mode.
 - `job_status` reports `output_truncated` even when it omits output text; use `include_output: true` only when the bounded output is needed.
-- Sessions expire after 30 min idle and are recreated automatically; after a lab restart use `force: True`.
+- The proxy allows one active command/configuration job per SSH session and serializes Netmiko work per node. An overlap or reconfiguration during a running job returns `SSH_SESSION_BUSY`; requests are rejected, not queued. Cleanup preserves busy sessions. After an interrupted dispatched job, inspect its status before retrying because the device-side outcome may be uncertain.
+- Sessions use a 4-hour idle timeout by default (configurable from 60 to 86400 seconds); expiry is checked on the next `configure`, with no periodic eviction yet. After a lab restart use `force: True`.
 - Netmiko `device_type` values for common images: `references/devices.md`.
 
 ## Docker nodes
