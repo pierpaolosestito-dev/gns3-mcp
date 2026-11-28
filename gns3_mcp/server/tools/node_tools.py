@@ -32,6 +32,7 @@ from ssh_proxy_state import (
     serialize_ssh_proxy_node,
     ssh_mapping_key,
 )
+from wait_utils import StateObservation, StateWaitResult, wait_for_state
 
 if TYPE_CHECKING:
     from interfaces import IAppContext, IGns3Client
@@ -42,6 +43,166 @@ logger = logging.getLogger(__name__)
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
 _NODE_CREATE_PLAN_KEY = secrets.token_bytes(32)
+_NODE_STATE_WAIT_TIMEOUT_SECONDS = 60
+
+
+async def _read_node_state(
+    gns3: "IGns3Client", project_id: str, node_id: str
+) -> StateObservation:
+    nodes = await gns3.get_nodes(project_id)
+    if not isinstance(nodes, list):
+        raise ValueError("Invalid node inventory response")
+    matches = [
+        node
+        for node in nodes
+        if isinstance(node, dict) and node.get("node_id") == node_id
+    ]
+    if not matches:
+        return StateObservation(found=False, state=None)
+    if len(matches) != 1:
+        raise ValueError("Node ID is ambiguous in the project inventory")
+    status = matches[0].get("status")
+    return StateObservation(
+        found=True,
+        state=status if isinstance(status, str) and status else None,
+    )
+
+
+async def _wait_for_node_state(
+    gns3: "IGns3Client",
+    project_id: str,
+    node_id: str,
+    target_state: str,
+    timeout_seconds: int | float = _NODE_STATE_WAIT_TIMEOUT_SECONDS,
+    *,
+    ctx: Context | None = None,
+    progress_label: str | None = None,
+) -> StateWaitResult:
+    on_poll = None
+    last_progress_at = -5.0
+    if ctx is not None and timeout_seconds > 0:
+        async def _report_wait_progress(elapsed: float) -> None:
+            nonlocal last_progress_at
+            if elapsed - last_progress_at < 5 and elapsed < timeout_seconds:
+                return
+            last_progress_at = elapsed
+            await ctx.report_progress(
+                progress=min(elapsed, float(timeout_seconds)),
+                total=float(timeout_seconds),
+                message=(
+                    f"Waiting for {progress_label or node_id} to reach "
+                    f"'{target_state}' ({elapsed:.0f}s)"
+                ),
+            )
+
+        on_poll = _report_wait_progress
+
+    result = await wait_for_state(
+        lambda: _read_node_state(gns3, project_id, node_id),
+        target_state,
+        timeout_seconds,
+        on_poll=on_poll,
+    )
+    if ctx is not None and timeout_seconds > 0:
+        final_message = (
+            f"{progress_label or node_id} reached '{target_state}'"
+            if result.status == "reached"
+            else f"Wait for {progress_label or node_id} ended with '{result.status}'"
+        )
+        try:
+            await ctx.report_progress(
+                progress=float(timeout_seconds),
+                total=float(timeout_seconds),
+                message=final_message,
+            )
+        except Exception:
+            pass
+    return result
+
+
+def _node_wait_warning(label: str, result: StateWaitResult) -> str:
+    observed = result.observed_state or "unknown"
+    if result.status == "timed_out":
+        return (
+            f"Warning: {label} was accepted, but node state '{result.target_state}' was not "
+            f"observed within the wait window (last state: {observed})."
+        )
+    if result.status == "not_found":
+        return f"Warning: node disappeared while waiting for state '{result.target_state}'."
+    if result.status == "read_error":
+        return (
+            f"Warning: node state could not be verified while waiting for "
+            f"'{result.target_state}' ({result.read_error_type or 'read error'})."
+        )
+    return f"Warning: node state is unknown while waiting for '{result.target_state}'."
+
+
+async def node_wait_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    node_id: str,
+    target_status: str,
+    timeout_seconds: int | float = _NODE_STATE_WAIT_TIMEOUT_SECONDS,
+) -> str:
+    """Wait read-only for one node's exact controller-reported state."""
+    for value in (project_id, node_id):
+        if not isinstance(value, str):
+            return create_error_response(
+                error="Invalid node wait target",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                details="project_id and node_id must be canonical UUIDs.",
+            )
+        try:
+            if str(UUID(value)) != value:
+                raise ValueError
+        except (ValueError, AttributeError):
+            return create_error_response(
+                error="Invalid node wait target",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                details="project_id and node_id must be canonical lowercase UUIDs.",
+            )
+    if not isinstance(target_status, str) or target_status not in {
+        "started",
+        "stopped",
+        "suspended",
+    }:
+        return create_error_response(
+            error="Invalid target node status",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="target_status must be started, stopped, or suspended.",
+        )
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int | float)
+        or not 0 <= timeout_seconds <= 300
+    ):
+        return create_error_response(
+            error="Invalid node wait duration",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="timeout_seconds must be between 0 and 300.",
+        )
+    result = await _wait_for_node_state(
+        gns3, project_id, node_id, target_status, timeout_seconds
+    )
+    response = {
+        "status": result.status,
+        "project_id": project_id,
+        "node_id": node_id,
+        "target_status": target_status,
+        "observed_status": result.observed_state,
+        "state_observed": result.state_observed,
+        "read_count": result.read_count,
+        "elapsed_seconds": result.elapsed_seconds,
+        "read_error_type": result.read_error_type,
+        "read_only": True,
+        "message": (
+            "The controller-reported node state matched the target."
+            if result.status == "reached"
+            else "The requested controller-reported node state was not confirmed."
+        ),
+        "caveat": "A GNS3 node status does not prove guest OS or application readiness.",
+    }
+    return json.dumps(response, indent=2, ensure_ascii=False)
 
 
 def _node_plan_fingerprint(value: Any) -> str:
@@ -700,66 +861,76 @@ async def _set_single_node_impl(
 
         if action_lower == "start":
             await gns3.start_node(current_project_id, node_id)
-
-            # Poll for startup completion with progress notifications (v0.39.0)
-            max_steps = 12
-            for step in range(max_steps):
-                if ctx:
-                    await ctx.report_progress(
-                        progress=step,
-                        total=max_steps,
-                        message=f"Starting {node_name}... (step {step + 1}/{max_steps})",
-                    )
-
-                nodes = await gns3.get_nodes(current_project_id)
-                current_node = next((n for n in nodes if n["node_id"] == node_id), None)
-
-                if current_node and current_node.get("status") == "started":
-                    if ctx:
-                        await ctx.report_progress(
-                            progress=max_steps,
-                            total=max_steps,
-                            message=f"{node_name} started successfully",
-                        )
-                    results.append(f"Started (ready after {(step + 1) * 5}s)")
-                    break
-
-                if step < max_steps - 1:
-                    await asyncio.sleep(5)
+            wait = await _wait_for_node_state(
+                gns3,
+                current_project_id,
+                node_id,
+                "started",
+                ctx=ctx,
+                progress_label=node_name,
+            )
+            if wait.status == "reached":
+                results.append(
+                    f"Started (state observed after {wait.elapsed_seconds:g}s)"
+                )
             else:
-                results.append("Started (startup in progress)")
+                results.append(_node_wait_warning("Start request", wait))
 
         elif action_lower == "stop":
             await gns3.stop_node(current_project_id, node_id)
-            results.append("Stopped")
+            wait = await _wait_for_node_state(
+                gns3, current_project_id, node_id, "stopped"
+            )
+            if wait.status == "reached":
+                results.append(
+                    f"Stopped (state observed after {wait.elapsed_seconds:g}s)"
+                )
+            else:
+                results.append(_node_wait_warning("Stop request", wait))
 
         elif action_lower == "suspend":
             await gns3.suspend_node(current_project_id, node_id)
-            results.append("Suspended")
+            wait = await _wait_for_node_state(
+                gns3, current_project_id, node_id, "suspended"
+            )
+            if wait.status == "reached":
+                results.append(
+                    f"Suspended (state observed after {wait.elapsed_seconds:g}s)"
+                )
+            else:
+                results.append(_node_wait_warning("Suspend request", wait))
 
         elif action_lower == "reload":
             await gns3.reload_node(current_project_id, node_id)
-            results.append("Reloaded")
+            wait = await _wait_for_node_state(
+                gns3, current_project_id, node_id, "started"
+            )
+            if wait.status == "reached":
+                results.append(
+                    f"Reloaded (started state observed after {wait.elapsed_seconds:g}s)"
+                )
+            else:
+                results.append(_node_wait_warning("Reload request", wait))
 
         elif action_lower == "restart":
             await gns3.stop_node(current_project_id, node_id)
-            results.append("Stopped")
-
-            # Wait for stop confirmation
-            stopped = False
-            for attempt in range(3):
-                await asyncio.sleep(5)
-                nodes = await gns3.get_nodes(current_project_id)
-                current_node = next((n for n in nodes if n["node_id"] == node_id), None)
-                if current_node and current_node["status"] == "stopped":
-                    stopped = True
-                    break
-
-            if not stopped:
-                results.append("Warning: Node may not have stopped completely")
-
+            stop_wait = await _wait_for_node_state(
+                gns3, current_project_id, node_id, "stopped"
+            )
+            if stop_wait.status != "reached":
+                raise RuntimeError(
+                    "Restart stopped before start because the exact node was not observed stopped"
+                )
             await gns3.start_node(current_project_id, node_id)
-            results.append("Started")
+            start_wait = await _wait_for_node_state(
+                gns3, current_project_id, node_id, "started"
+            )
+            if start_wait.status == "reached":
+                results.append(
+                    f"Restarted (started state observed after {start_wait.elapsed_seconds:g}s)"
+                )
+            else:
+                results.append(_node_wait_warning("Restart start request", start_wait))
 
         else:
             raise ValueError(
@@ -2057,20 +2228,43 @@ async def _apply_name_and_position(
     )
     if needs_stop:
         await gns3.stop_node(project_id, node_id)
-        for _ in range(5):
-            await asyncio.sleep(1)
-            nodes = await gns3.get_nodes(project_id)
-            current = next((n for n in nodes if n["node_id"] == node_id), None)
-            if current and current["status"] == "stopped":
-                break
+        stop_wait = await _wait_for_node_state(
+            gns3, project_id, node_id, "stopped"
+        )
+        if stop_wait.status != "reached":
+            raise RuntimeError(
+                "Rename stopped before update because the exact node was not observed stopped"
+            )
 
     await gns3.update_node(project_id, node_id, fix)
 
+    lifecycle_warning = None
     if needs_stop:
-        await gns3.start_node(project_id, node_id)
-        status = "started"
+        try:
+            await gns3.start_node(project_id, node_id)
+        except Exception as exc:
+            start_wait = await _wait_for_node_state(
+                gns3, project_id, node_id, "started", timeout_seconds=0
+            )
+            status = start_wait.observed_state or "unknown"
+            lifecycle_warning = (
+                "Node name/position was updated, but the restart request outcome is "
+                f"uncertain ({type(exc).__name__}); final observed state is "
+                f"'{status}'."
+            )
+        else:
+            start_wait = await _wait_for_node_state(
+                gns3, project_id, node_id, "started"
+            )
+            status = start_wait.observed_state or "unknown"
+            if start_wait.status != "reached":
+                lifecycle_warning = _node_wait_warning(
+                    "Rename restart request", start_wait
+                )
 
     node = {**node, **fix, "status": status}
+    if lifecycle_warning:
+        node["_lifecycle_warning"] = lifecycle_warning
     if "name" in fix and isinstance(node.get("label"), dict):
         node["label"] = {**node["label"], "text": fix["name"]}
     return node
@@ -2548,6 +2742,9 @@ async def create_node_impl(
                         "warnings": warnings,
                     },
                 )
+            lifecycle_warning = result.pop("_lifecycle_warning", None)
+            if lifecycle_warning:
+                warnings.append(lifecycle_warning)
 
         unapplied: Dict[str, Dict[str, Any]] = {}
         if properties:
@@ -3665,27 +3862,60 @@ async def configure_node_network_impl(
         )
 
         # Restart node to apply configuration
-        # Note: Using restart action which stops with retry logic then starts
-        await gns3.stop_node(current_project_id, node["node_id"])
+        stop_request_error_type = None
+        try:
+            await gns3.stop_node(current_project_id, node["node_id"])
+        except Exception as exc:
+            stop_request_error_type = type(exc).__name__
+        stop_wait = await _wait_for_node_state(
+            gns3, current_project_id, node["node_id"], "stopped"
+        )
+        if stop_wait.status != "reached":
+            return json.dumps(
+                {
+                    "message": "Network configuration was written, but restart was not attempted because the node was not observed stopped.",
+                    "node_name": node_name,
+                    "interfaces": [iface.model_dump() for iface in config.interfaces],
+                    "status": "configuration_written_restart_not_attempted",
+                    "stop_wait": stop_wait.as_dict(),
+                    "stop_request_error_type": stop_request_error_type,
+                    "next_action": "Inspect the node state and retry the lifecycle operation only after its state is known.",
+                },
+                indent=2,
+            )
 
-        # Wait for confirmed stop
-        for _ in range(10):  # Try up to 10 times
-            await asyncio.sleep(1)
-            nodes = await gns3.get_nodes(current_project_id)
-            node = next((n for n in nodes if n["node_id"] == node["node_id"]), None)
-            if node and node["status"] == "stopped":
-                break
-
-        # Start node
-        await gns3.start_node(current_project_id, node["node_id"])
+        start_request_error_type = None
+        try:
+            await gns3.start_node(current_project_id, node["node_id"])
+        except Exception as exc:
+            start_request_error_type = type(exc).__name__
+            start_wait = await _wait_for_node_state(
+                gns3,
+                current_project_id,
+                node["node_id"],
+                "started",
+                timeout_seconds=0,
+            )
+        else:
+            start_wait = await _wait_for_node_state(
+                gns3, current_project_id, node["node_id"], "started"
+            )
 
         return json.dumps(
             {
-                "message": f"Network configuration applied to node '{node_name}'",
+                "message": f"Network configuration file written for node '{node_name}'",
                 "node_name": node_name,
                 "interfaces": [iface.model_dump() for iface in config.interfaces],
-                "status": "Node restarted to apply configuration",
-                "note": "Allow 10-15 seconds for node to complete startup and network configuration",
+                "configuration_file_written": True,
+                "status": (
+                    "restarted_and_observed"
+                    if start_wait.status == "reached"
+                    else "restart_pending_or_unobserved"
+                ),
+                "stop_wait": stop_wait.as_dict(),
+                "start_wait": start_wait.as_dict(),
+                "start_request_error_type": start_request_error_type,
+                "note": "The GNS3 node state was read back; this does not verify guest network configuration.",
             },
             indent=2,
         )

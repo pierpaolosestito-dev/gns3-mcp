@@ -40,6 +40,7 @@ from ssh_proxy_state import (
     serialize_ssh_proxy_node,
     ssh_mapping_key,
 )
+from wait_utils import StateObservation, WaitAbort, wait_for_state
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -1456,7 +1457,11 @@ async def ssh_cleanup_sessions_impl(
 
 
 async def ssh_get_job_status_impl(
-    app: "IAppContext", node_name: str, job_id: str, include_output: bool = False
+    app: "IAppContext",
+    node_name: str,
+    job_id: str,
+    include_output: bool = False,
+    expected_project_id: str | None = None,
 ) -> str:
     """
     Check a node-scoped job through that node's configured proxy.
@@ -1492,6 +1497,24 @@ async def ssh_get_job_status_impl(
         return json.dumps({"error": "include_output must be a boolean"}, indent=2)
 
     project_id = _current_ssh_project_id(app)
+    if expected_project_id is not None:
+        try:
+            if str(UUID(expected_project_id)) != expected_project_id:
+                raise ValueError("project_id must use canonical lowercase UUID format")
+        except (ValueError, TypeError, AttributeError):
+            return json.dumps({"error": "Invalid project scope", "status": "unknown"}, indent=2)
+        if project_id != expected_project_id:
+            return json.dumps(
+                {
+                    "error": "Project scope changed while waiting",
+                    "error_code": "project_scope_changed",
+                    "status": "unknown",
+                    "project_id": expected_project_id,
+                    "job_id": job_id,
+                    "node_name": node_name,
+                },
+                indent=2,
+            )
     if project_id is None:
         return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
     proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
@@ -1521,6 +1544,7 @@ async def ssh_get_job_status_impl(
                             "error": "Job not found for the requested node",
                             "error_code": "job_not_found",
                             "status": "not_found",
+                            "project_id": project_id,
                             "job_id": job_id,
                             "node_name": node_name,
                         },
@@ -1549,6 +1573,7 @@ async def ssh_get_job_status_impl(
                 result = {
                     "job_id": job_id,
                     "node_name": node_name,
+                    "project_id": project_id,
                     "status": job.get("status"),
                     "started_at": job.get("started_at"),
                     "completed_at": job.get("completed_at"),
@@ -1580,6 +1605,7 @@ async def ssh_get_job_status_impl(
                     "error": error,
                     "error_code": "job_not_found" if response.status_code == 404 else "proxy_error",
                     "status": "not_found" if response.status_code == 404 else "unknown",
+                    "project_id": project_id,
                     "job_id": job_id,
                     "node_name": node_name,
                     "details": details,
@@ -1593,12 +1619,133 @@ async def ssh_get_job_status_impl(
                     "error": "Job status check failed",
                     "error_code": "proxy_error",
                     "status": "unknown",
+                    "project_id": project_id,
                     "job_id": job_id,
                     "node_name": node_name,
                     "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
                 },
                 indent=2,
             )
+
+
+async def ssh_wait_for_job_impl(
+    app: "IAppContext", node_name: str, job_id: str, timeout_seconds: int = 30
+) -> str:
+    """Wait boundedly for a project/node-scoped SSH job to become terminal.
+
+    The caller's project is pinned for the full wait. The proxy status route is
+    read-only and output is always omitted, including when the job fails.
+    """
+    if (
+        not isinstance(node_name, str)
+        or not node_name
+        or len(node_name) > MAX_SSH_NODE_NAME_CHARS
+        or any(ord(char) < 32 or ord(char) == 127 for char in node_name)
+    ):
+        return json.dumps({"status": "read_error", "error": "Invalid node name"}, indent=2)
+    if not isinstance(job_id, str) or len(job_id) != 36:
+        return json.dumps({"status": "read_error", "error": "Invalid job ID"}, indent=2)
+    try:
+        if str(UUID(job_id)) != job_id:
+            raise ValueError("job_id must use canonical lowercase UUID format")
+    except (ValueError, TypeError, AttributeError):
+        return json.dumps({"status": "read_error", "error": "Invalid job ID"}, indent=2)
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or not 0 <= timeout_seconds <= 120
+    ):
+        return json.dumps({"status": "read_error", "error": "Invalid wait timeout"}, indent=2)
+
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps(
+            {
+                "status": "read_error",
+                "wait_status": "read_error",
+                "error_code": "project_scope_required",
+                "error": "A selected project is required to wait for an SSH job.",
+                "job_id": job_id,
+                "node_name": node_name,
+            },
+            indent=2,
+        )
+
+    latest: dict[str, Any] | None = None
+
+    async def _read_job_state() -> StateObservation:
+        nonlocal latest
+        if _current_ssh_project_id(app) != project_id:
+            latest = {
+                "status": "unknown",
+                "error_code": "project_scope_changed",
+                "project_id": project_id,
+                "node_name": node_name,
+                "job_id": job_id,
+            }
+            raise WaitAbort("Project scope changed")
+        raw_result = await ssh_get_job_status_impl(
+            app,
+            node_name,
+            job_id,
+            include_output=False,
+            expected_project_id=project_id,
+        )
+        try:
+            result = json.loads(raw_result)
+        except (json.JSONDecodeError, TypeError):
+            raise RuntimeError("Invalid job status response") from None
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid job status response")
+        latest = result
+        if result.get("error_code") == "project_scope_changed":
+            raise WaitAbort("Project scope changed")
+        if result.get("status") == "not_found" or result.get("error_code") == "job_not_found":
+            return StateObservation(found=False, state=None)
+        if result.get("error"):
+            raise RuntimeError("Job status read failed")
+        status = result.get("status")
+        if status == "running":
+            return StateObservation(found=True, state="running")
+        if status in {"completed", "failed"}:
+            return StateObservation(found=True, state="terminal")
+        return StateObservation(found=True, state=None)
+
+    wait_result = await wait_for_state(
+        _read_job_state,
+        "terminal",
+        timeout_seconds,
+        read_timeout_seconds=10.0,
+    )
+    latest = latest if isinstance(latest, dict) else {}
+    job_status = latest.get("status")
+    result: dict[str, Any] = {
+        "status": job_status if wait_result.status == "reached" else wait_result.status,
+        "wait_status": wait_result.status,
+        "job_status": job_status,
+        "project_id": project_id,
+        "node_name": node_name,
+        "job_id": job_id,
+        "wait": wait_result.as_dict(),
+    }
+    for key in (
+        "started_at",
+        "completed_at",
+        "execution_time",
+        "output_size_bytes",
+        "output_truncated",
+        "output_evicted",
+        "error_code",
+    ):
+        if key in latest:
+            result[key] = latest[key]
+    if wait_result.status == "not_found":
+        result["error_code"] = "job_not_found"
+    elif wait_result.status == "read_error" and result.get("error_code") is None:
+        result["error_code"] = "job_status_read_error"
+    if wait_result.status == "read_error":
+        result["read_error_type"] = wait_result.read_error_type
+    return json.dumps(result, indent=2)
 
 
 # ============================================================================
@@ -1619,7 +1766,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
         app: Application context
         operations: List of operation dicts, each containing:
             {
-                "type": "configure" | "command" | "read" | "job_status" | "disconnect",
+                "type": "configure" | "command" | "read" | "job_status" | "job_wait" | "disconnect",
                 "node_name": "NodeName",
                 ...other parameters specific to operation type
             }
@@ -1640,6 +1787,9 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
               `output_truncated` and `output_evicted` remain available without output content;
               an evicted job keeps status/metadata but no longer has retained output text.
               Running jobs are reported as pending and stop the batch.
+            - "job_wait": node_name, job_id, and optional wait_timeout (0-120 seconds).
+              Polls the project/node-scoped status route until completed/failed or timeout;
+              output is always omitted and the wait duration counts toward the batch budget.
             - "disconnect": node_name.
 
     Returns:
@@ -1678,7 +1828,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
 
     start_time = time.time()
     operations_is_list = isinstance(operations, list)
-    valid_types = {"configure", "command", "read", "job_status", "disconnect"}
+    valid_types = {"configure", "command", "read", "job_status", "job_wait", "disconnect"}
     operations = operations if operations_is_list else []
     batch_wait_budget_seconds = 0
 
@@ -1827,6 +1977,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             "command": {"type", "node_name", "command", "expect_string", "read_timeout", "wait_timeout"},
             "read": {"type", "node_name", "mode", "pages", "pattern", "case_insensitive", "invert", "before", "after", "context", "proxy"},
             "job_status": {"type", "node_name", "job_id", "include_output"},
+            "job_wait": {"type", "node_name", "job_id", "wait_timeout"},
             "disconnect": {"type", "node_name"},
         }[op_type]
         if len(op) > len(allowed_fields) or set(op) - allowed_fields:
@@ -1924,7 +2075,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             if batch_wait_budget_seconds > MAX_SSH_BATCH_DURATION_SECONDS:
                 return _invalid_batch(
                     idx,
-                    "The aggregate command wait_timeout values exceed the 300-second batch budget.",
+                    "The aggregate command/job wait_timeout values exceed the 300-second batch budget.",
                 )
         if op_type == "read":
             mode = op.get("mode", "diff")
@@ -1958,7 +2109,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 return _invalid_batch(idx, f"Read operation {idx} context line counts must not exceed 100.")
             if op.get("proxy") is not None and (not isinstance(op["proxy"], str) or not op["proxy"]):
                 return _invalid_batch(idx, f"Read operation {idx} proxy must be a non-empty string when supplied.")
-        if op_type == "job_status":
+        if op_type in {"job_status", "job_wait"}:
             if (
                 not isinstance(op.get("job_id"), str)
                 or len(op["job_id"]) != 36
@@ -1970,8 +2121,18 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                     raise ValueError("job_id must use canonical lowercase UUID format")
             except (ValueError, AttributeError):
                 return _invalid_batch(idx, f"Job status operation {idx} job_id must be a canonical UUID.")
-            if not isinstance(op.get("include_output", False), bool):
+            if op_type == "job_status" and not isinstance(op.get("include_output", False), bool):
                 return _invalid_batch(idx, f"Job status operation {idx} include_output must be a boolean.")
+            if op_type == "job_wait":
+                wait_timeout = op.get("wait_timeout", 30)
+                if not _is_int(wait_timeout) or wait_timeout > 120:
+                    return _invalid_batch(idx, f"Job wait operation {idx} wait_timeout must be an integer from 0 to 120 seconds.")
+                batch_wait_budget_seconds += wait_timeout
+                if batch_wait_budget_seconds > MAX_SSH_BATCH_DURATION_SECONDS:
+                    return _invalid_batch(
+                        idx,
+                        "The aggregate command/job wait_timeout values exceed the 300-second batch budget.",
+                    )
 
     if get_mutation_policy() == "read_only":
         blocked_operations = [
@@ -2096,6 +2257,21 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             if result_data.get("status") == "running":
                 return "pending"
             return "uncertain"
+        if op_type == "job_wait":
+            if result_data.get("wait_status") == "not_found":
+                return "failed"
+            if result_data.get("wait_status") == "read_error":
+                return "uncertain"
+            if result_data.get("wait_status") == "unknown":
+                return "uncertain"
+            if result_data.get("wait_status") == "timed_out":
+                return "pending"
+            if result_data.get("wait_status") == "reached":
+                if result_data.get("job_status") == "completed":
+                    return "completed"
+                if result_data.get("job_status") == "failed":
+                    return "failed"
+            return "uncertain"
         if result_data.get("error"):
             return "failed"
         if op_type == "configure":
@@ -2170,6 +2346,13 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 op["job_id"],
                 include_output=op.get("include_output", False),
             )
+        if op_type == "job_wait":
+            return await ssh_wait_for_job_impl(
+                app,
+                node_name,
+                op["job_id"],
+                timeout_seconds=op.get("wait_timeout", 30),
+            )
         return await ssh_disconnect_impl(app, node_name)
 
     for idx, op in enumerate(operations):
@@ -2210,16 +2393,22 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             }
             if isinstance(result_data, dict) and result_data.get("job_id"):
                 outcome["job_id"] = result_data["job_id"]
-            if op_type == "job_status" and isinstance(result_data, dict):
-                outcome["job_status"] = result_data.get("status")
+            if op_type in {"job_status", "job_wait"} and isinstance(result_data, dict):
+                outcome["job_status"] = result_data.get("job_status", result_data.get("status"))
+                if op_type == "job_wait":
+                    outcome["wait_status"] = result_data.get("wait_status")
                 if result_data.get("error_code"):
                     outcome["error_code"] = result_data["error_code"]
             if status == "failed":
-                outcome["error"] = result_data.get("error") or (
-                    "SSH job reached terminal failed status."
-                    if op_type == "job_status" and result_data.get("status") == "failed"
-                    else None
-                )
+                failure_message = result_data.get("error")
+                if not failure_message and op_type == "job_status" and result_data.get("status") == "failed":
+                    failure_message = "SSH job reached terminal failed status."
+                elif not failure_message and op_type == "job_wait" and result_data.get("job_status") == "failed":
+                    failure_message = "SSH job reached terminal failed status."
+                elif not failure_message and op_type == "job_wait" and result_data.get("wait_status") == "not_found":
+                    failure_message = "SSH job was not found in the requested project/node scope."
+                if failure_message:
+                    outcome["error"] = failure_message
                 if result_data.get("details") is not None:
                     outcome["details"] = result_data["details"]
                 outcome["result"] = result_data

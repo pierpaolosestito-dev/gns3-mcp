@@ -327,7 +327,7 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def pull_compute_docker_image(self, compute_id: str, image: str, progress_id: str) -> None:
+    async def pull_compute_docker_image(self, compute_id: str, image: str) -> None:
         """POST /v3/computes/{compute_id}/docker/images/pull - start an asynchronous image pull"""
         pass
 
@@ -847,6 +847,7 @@ class IAppContext(ABC):
     # - console: IConsoleManager - Console session manager
     # - dependencies: Dependencies - DI container
     # - ssh_proxy_mapping: Dict[tuple[str, str], str] - (project ID, node name) to proxy URL mapping
+    # - docker_pull_tracker: bounded process-local Docker pull operation metadata
 
     @property
     @abstractmethod

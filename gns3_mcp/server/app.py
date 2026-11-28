@@ -15,6 +15,7 @@ from typing import Dict
 
 from console_manager import ConsoleManager
 from di_container import Dependencies
+from docker_pull_tracker import DockerPullTracker
 from fastmcp import FastMCP
 from gns3_client import GNS3Client
 from interfaces import IAppContext, IConsoleManager, IGns3Client, IResourceManager
@@ -55,6 +56,8 @@ class AppContext(IAppContext):
     ssh_proxy_mapping: Dict[tuple[str, str], str] = field(default_factory=dict)
     # v0.54.0: Notification stream manager
     notification_manager: NotificationManager = field(default_factory=NotificationManager)
+    # E2e: bounded, process-local Docker pull observations (not controller correlation IDs).
+    docker_pull_tracker: DockerPullTracker = field(default_factory=DockerPullTracker)
 
     @property
     def resource_manager(self) -> ResourceManager | None:

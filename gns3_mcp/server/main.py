@@ -112,6 +112,7 @@ from tools.node_tools import (
     delete_node_plan_impl,
     get_node_file_impl,
     node_create_plan_impl,
+    node_wait_impl,
     set_node_plan_impl,
     write_node_file_impl,
 )
@@ -1407,6 +1408,25 @@ async def node(
         )
 
 
+@mcp.tool(
+    name="node_wait",
+    tags={"node", "monitoring", "read-only"},
+    annotations={"read_only": True},
+)
+async def node_wait(
+    ctx: Context,
+    project_id: Annotated[str, "Exact GNS3 project UUID; this call does not change project selection"],
+    node_id: Annotated[str, "Exact GNS3 node UUID inside project_id"],
+    target_status: Annotated[Literal["started", "stopped", "suspended"], "Controller-reported node state to observe"],
+    timeout_seconds: Annotated[float, "Maximum polling wait in seconds (0-300); a bounded final read follows"] = 60,
+) -> str:
+    """Wait read-only for an exact node state without sending a lifecycle request."""
+    app: AppContext = ctx.request_context.lifespan_context
+    return await node_wait_impl(
+        app.gns3, project_id, node_id, target_status, timeout_seconds
+    )
+
+
 @mcp.tool(name="console", tags={"console", "device-access", "bulk", "automation", "mutating"})
 async def console(
     ctx: Context,
@@ -1828,11 +1848,11 @@ async def docker_image_pull(
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
 ) -> str:
-    """Preview and submit a correlated Docker image pull; completion is reported separately."""
+    """Preview and submit a Docker image pull; later inventory observations are not causal proof."""
     app: AppContext = ctx.request_context.lifespan_context
     return await docker_image_pull_impl(
         app.gns3,
-        app.notification_manager,
+        app.docker_pull_tracker,
         compute_id=compute_id,
         image=image,
         confirm=confirm,
@@ -1850,17 +1870,18 @@ async def docker_image_pull_status(
     ctx: Context,
     compute_id: Annotated[str, "Same explicit compute ID used by docker_image_pull"],
     image: Annotated[str, "Exact Docker image reference supplied to docker_image_pull"],
-    progress_id: Annotated[str, "Correlation ID returned by docker_image_pull"],
-    wait_seconds: Annotated[float, "Optional bounded wait for the correlated event, from 0 to 30 seconds"] = 0,
+    operation_id: Annotated[str, "Local operation ID returned by docker_image_pull"],
+    wait_seconds: Annotated[float, "Optional bounded wait while polling inventory, from 0 to 30 seconds"] = 0,
 ) -> str:
-    """Read correlated Docker pull progress and verify inventory after completion."""
+    """Compare compute inventory with the pre-pull snapshot; no causal completion claim is made."""
     app: AppContext = ctx.request_context.lifespan_context
     return await docker_image_pull_status_impl(
         app.gns3,
+        app.docker_pull_tracker,
         app.notification_manager,
         compute_id=compute_id,
         image=image,
-        progress_id=progress_id,
+        operation_id=operation_id,
         wait_seconds=wait_seconds,
     )
 
@@ -3432,9 +3453,9 @@ async def ssh(
     ctx: Context,
     operations: Annotated[
         list[dict],
-        "Ordered SSH operations: configure, command, read, job_status, or disconnect. "
+        "Ordered SSH operations: configure, command, read, job_status, job_wait, or disconnect. "
         "Maximum 32 operations and 256 KiB text; 300-second wall-clock deadline and 512 KiB aggregate output cap. "
-        "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and truncated diff reads expose whether the cursor advanced. "
+        "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and job_wait polls terminal state for up to 120 seconds plus one bounded final read (max 10 seconds), without output. Truncated diff reads expose whether the cursor advanced. "
         "The proxy serializes Netmiko work, allows one active command/config job per session, and requires force to replace a different SSH target/config; conflicts are returned explicitly. "
         "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
     ],
@@ -3474,6 +3495,7 @@ async def ssh(
     - "command": Execute command (equivalent to old ssh_command) on a configured guest session
     - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
     - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
+    - "job_wait": Wait for a scoped job to complete/fail using optional wait_timeout (0-120 seconds) plus one final read (max 10 seconds); output is always omitted
     - "disconnect": Disconnect SSH session
 
     Read operation fields: mode, pages, pattern, case_insensitive, invert, before,
@@ -3744,6 +3766,13 @@ TOOL_REGISTRY = {
         "description": "Manage GNS3 nodes; create/delete/set preview and require an exact plan fingerprint before applying",
         "actions": ["list", "create", "delete", "set"],
     },
+    "node_wait": {
+        "categories": ["node", "monitoring"],
+        "capabilities": ["read-only", "wait"],
+        "resources": ["nodes://{project_id}/{node_id}"],
+        "description": "Wait for an exact controller-reported node state without sending lifecycle requests",
+        "actions": ["wait"],
+    },
     "link": {
         "categories": ["connection", "topology"],
         "capabilities": ["CRUD", "batch", "plan", "mutating", "requires-confirmation"],
@@ -3902,7 +3931,7 @@ TOOL_REGISTRY = {
         "categories": ["docker", "image", "compute", "monitoring"],
         "capabilities": ["read-only"],
         "resources": [],
-        "description": "Read progress events and verify a correlated Docker image pull",
+        "description": "Compare Docker inventory with a local pre-pull snapshot; events are advisory and completion is not causally verified",
         "actions": ["status"],
     },
     "docker_image_load": {
@@ -3944,7 +3973,7 @@ TOOL_REGISTRY = {
         "categories": ["ssh", "device-access"],
         "capabilities": ["batch", "mutating"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); configure resolves server-mounted password_secret_ref values, rejects raw credentials, and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; stops on failure or pending jobs without rollback",
+        "description": "Execute serialized SSH operations (configure, command, read, job_status, job_wait, disconnect); job_wait polls an exact project/node/job scope for up to 120 seconds plus one bounded final read, with output omitted; configure resolves server-mounted password_secret_ref values, rejects raw credentials, and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; stops on failure, pending, or uncertain jobs without rollback",
         "actions": ["batch"],
     },
     "proxy_ping": {

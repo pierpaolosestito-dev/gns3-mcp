@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import tarfile
@@ -16,6 +17,7 @@ from image_upload_tools import resolve_allowed_upload_file
 from models import ComputeDockerImageInfo, ErrorCode
 
 if TYPE_CHECKING:
+    from docker_pull_tracker import DockerPullTracker
     from interfaces import IGns3Client
     from notification_manager import NotificationManager
 
@@ -60,6 +62,97 @@ def _docker_pull_plan_sha256(
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _docker_pull_inventory_fingerprint(
+    images: list[ComputeDockerImageInfo], image: str
+) -> tuple[str, int]:
+    """Fingerprint only exact-reference records; retain neither inventory nor event payloads."""
+    matches = sorted(
+        (item for item in images if item.image == image),
+        key=lambda item: (item.image, item.id or ""),
+    )
+    canonical = json.dumps(
+        [item.model_dump(mode="json", exclude_none=False) for item in matches],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), len(matches)
+
+
+def _docker_pull_event_advisory(
+    notifications: "NotificationManager", compute_id: str, image: str
+) -> dict[str, Any]:
+    """Return only sanitized exact-target event hints; these are not operation correlation."""
+    try:
+        status = notifications.status()
+        if (
+            not status.get("subscribed")
+            or status.get("scope") != "controller"
+            or not status.get("connected")
+        ):
+            return {
+                "available": False,
+                "advisory_only": True,
+                "matching_event_count": 0,
+                "state": "not_connected",
+            }
+
+        buffered = notifications.read(
+            mode="all", filter_action="docker.image.pull", limit=100
+        )
+        events = buffered.get("events") if isinstance(buffered, dict) else None
+        if not isinstance(events, list):
+            return {
+                "available": False,
+                "advisory_only": True,
+                "matching_event_count": 0,
+                "state": "unavailable",
+            }
+
+        matches: list[tuple[str | None, str | None]] = []
+        allowed_states = {
+            "started",
+            "pulling",
+            "downloading",
+            "extracting",
+            "in_progress",
+            "completed",
+            "failed",
+            "error",
+            "success",
+        }
+        for event in events:
+            if not isinstance(event, dict) or event.get("action") != "docker.image.pull":
+                continue
+            payload = event.get("event")
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("compute_id") != compute_id or payload.get("image") != image:
+                continue
+            raw_state = payload.get("status") or payload.get("state") or payload.get("progress")
+            safe_state = raw_state if isinstance(raw_state, str) and raw_state in allowed_states else "unknown"
+            received_at = event.get("_received_at")
+            safe_received_at = received_at[:64] if isinstance(received_at, str) else None
+            matches.append((safe_state, safe_received_at))
+
+        latest_state, latest_received_at = matches[-1] if matches else (None, None)
+        return {
+            "available": True,
+            "advisory_only": True,
+            "matching_event_count": len(matches),
+            "latest_state": latest_state,
+            "latest_received_at": latest_received_at,
+            "causal_to_operation_verified": False,
+        }
+    except Exception:
+        return {
+            "available": False,
+            "advisory_only": True,
+            "matching_event_count": 0,
+            "state": "unavailable",
+        }
 
 
 def _hash_archive_file(image_file: BinaryIO, expected_size: int, max_bytes: int) -> str:
@@ -256,7 +349,7 @@ async def docker_image_inventory_impl(gns3: "IGns3Client", compute_id: str) -> s
 
 async def docker_image_pull_impl(
     gns3: "IGns3Client",
-    notifications: "NotificationManager",
+    tracker: "DockerPullTracker",
     compute_id: str,
     image: str,
     confirm: bool = False,
@@ -333,18 +426,6 @@ async def docker_image_pull_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
-    notification_status = notifications.status()
-    if (
-        not notification_status.get("subscribed")
-        or notification_status.get("scope") != "controller"
-        or not notification_status.get("connected")
-    ):
-        return _error(
-            "Controller notifications are required before Docker pull",
-            "Subscribe with notification(action='subscribe') and ensure notification(action='status') reports a connected controller scope. No pull was submitted.",
-            ErrorCode.INVALID_PARAMETER,
-        )
-
     # Prevent a stale preview from silently updating/replacing a changed reference.
     try:
         current_raw: Any = await gns3.get_compute_docker_images(compute_id)
@@ -356,10 +437,10 @@ async def docker_image_pull_impl(
             "Unable to recheck Docker inventory before pull",
             f"No pull was submitted. Re-run the preview after the inventory is available: {exc}",
         )
-        current_existing = sorted(
-            (item for item in current_inventory if item.image == image),
-            key=lambda item: (item.image, item.id or ""),
-        )
+    current_existing = sorted(
+        (item for item in current_inventory if item.image == image),
+        key=lambda item: (item.image, item.id or ""),
+    )
     current_sha256 = _docker_pull_plan_sha256(compute_id, image, current_existing, update_existing)
     if current_sha256 != plan_sha256:
         return _error(
@@ -368,123 +449,216 @@ async def docker_image_pull_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
-    progress_id = uuid.uuid4().hex
+    operation_id = uuid.uuid4().hex
+    initial_fingerprint, initial_match_count = _docker_pull_inventory_fingerprint(
+        current_inventory, image
+    )
     try:
-        await gns3.pull_compute_docker_image(compute_id, image, progress_id)
+        await tracker.create(
+            operation_id,
+            compute_id,
+            image,
+            initial_fingerprint,
+            initial_match_count,
+        )
+    except Exception:
+        return _error(
+            "Unable to track Docker pull operation",
+            "No pull was submitted because the local operation tracker could not record a bounded initial inventory snapshot.",
+        )
+
+    try:
+        await gns3.pull_compute_docker_image(compute_id, image)
+        operation_tracked = await tracker.update_submission(operation_id, "submitted")
         return json.dumps(
             {
-                "status": "submitted",
+                "status": "submitted" if operation_tracked else "submitted_tracking_unavailable",
                 "compute_id": compute_id,
                 "image": image,
-                "progress_id": progress_id,
+                "operation_id": operation_id,
                 "pull_completed": False,
-                "message": "GNS3 accepted the request. The asynchronous pull is not yet verified as complete.",
-                "next_action": "Call docker_image_pull_status with this compute_id, image, and progress_id; or inspect notification(action='read', filter_action='docker.image.pull').",
+                "message": "GNS3 accepted the request. The local operation ID tracks inventory observations only and does not correlate a controller event or prove pull completion.",
+                "next_action": (
+                    "Call docker_image_pull_status with this compute_id, image, and operation_id to inspect bounded inventory observations."
+                    if operation_tracked
+                    else "The local tracker record expired or was evicted; inspect docker_image_inventory before deciding whether another pull is needed."
+                ),
             },
             indent=2,
             ensure_ascii=False,
         )
-    except Exception as exc:
-        return _error(
-            "Docker pull submission failed or timed out",
-            f"The controller may have accepted the request before the error: {exc}. Check correlated notifications and docker_image_inventory before retrying.",
+    except Exception:
+        await tracker.update_submission(operation_id, "submission_uncertain")
+        return json.dumps(
+            {
+                "status": "submission_uncertain",
+                "compute_id": compute_id,
+                "image": image,
+                "operation_id": operation_id,
+                "pull_completed": False,
+                "message": "The request may have reached GNS3 before the client error. Inspect docker_image_pull_status and the compute inventory before retrying.",
+                "next_action": "Call docker_image_pull_status with this compute_id, image, and operation_id; do not retry blindly.",
+            },
+            indent=2,
+            ensure_ascii=False,
         )
 
 
 async def docker_image_pull_status_impl(
     gns3: "IGns3Client",
+    tracker: "DockerPullTracker",
     notifications: "NotificationManager",
     compute_id: str,
     image: str,
-    progress_id: str,
+    operation_id: str,
     wait_seconds: float = 0,
 ) -> str:
-    """Read one correlated pull event and verify the resulting image inventory."""
-    if not isinstance(compute_id, str) or not compute_id.strip():
+    """Compare exact-reference inventory to a bounded pre-pull snapshot."""
+    if not isinstance(compute_id, str) or not compute_id.strip() or len(compute_id.strip()) > 255:
         return _error("Invalid compute ID", "compute_id is required.", ErrorCode.INVALID_PARAMETER)
-    if not isinstance(image, str) or not image.strip():
-        return _error("Invalid Docker image reference", "image is required.", ErrorCode.INVALID_PARAMETER)
-    if not isinstance(progress_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", progress_id):
-        return _error("Invalid progress ID", "Use the progress_id returned by docker_image_pull.", ErrorCode.INVALID_PARAMETER)
-    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int | float) or not 0 <= wait_seconds <= 30:
+    compute_id = compute_id.strip()
+    if (
+        not isinstance(image, str)
+        or not image.strip()
+        or len(image.strip()) > 512
+        or any(char.isspace() or ord(char) < 32 for char in image)
+    ):
+        return _error("Invalid Docker image reference", "image must be a valid exact reference of at most 512 characters.", ErrorCode.INVALID_PARAMETER)
+    image = image.strip()
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        return _error("Invalid operation ID", "Use the local operation_id returned by docker_image_pull.", ErrorCode.INVALID_PARAMETER)
+    if (
+        isinstance(wait_seconds, bool)
+        or not isinstance(wait_seconds, int | float)
+        or not 0 <= wait_seconds <= 30
+        or not math.isfinite(float(wait_seconds))
+    ):
         return _error("Invalid wait duration", "wait_seconds must be between 0 and 30.", ErrorCode.INVALID_PARAMETER)
 
-    event = notifications.find_event("docker.image.pull", "progress_id", progress_id)
-    deadline = asyncio.get_running_loop().time() + wait_seconds
-    while event is None and asyncio.get_running_loop().time() < deadline:
-        status = notifications.status()
-        if not status.get("subscribed") or status.get("scope") != "controller" or not status.get("connected"):
+    record = await tracker.get(operation_id, compute_id, image)
+    if record is None:
+        return json.dumps(
+            {
+                "status": "operation_not_found",
+                "compute_id": compute_id,
+                "image": image,
+                "operation_id": operation_id,
+                "message": "No unexpired local pull operation matches this exact operation ID, compute, and image. The tracker is process-local and bounded.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + float(wait_seconds)
+    delay = 0.25
+    inventory_state = "unknown"
+    observation_status = "read_error"
+    match_count: int | None = None
+    current_fingerprint: str | None = None
+    read_error = False
+    read_count = 0
+
+    while True:
+        remaining_before_read = deadline - loop.time()
+        if read_count > 0 and wait_seconds > 0 and remaining_before_read <= 0:
             break
-        await asyncio.sleep(min(0.25, max(0, deadline - asyncio.get_running_loop().time())))
-        event = notifications.find_event("docker.image.pull", "progress_id", progress_id)
-
-    if event is None:
-        return json.dumps(
-            {
-                "status": "pending_or_unobserved",
-                "compute_id": compute_id.strip(),
-                "image": image.strip(),
-                "progress_id": progress_id,
-                "wait_seconds": wait_seconds,
-                "message": "No matching pull event is buffered. The operation may still be running, the subscription may have started too late, or its events may have been trimmed.",
-                "next_action": "Keep the controller notification subscription active and retry this status query; check docker_image_inventory before submitting another pull.",
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-
-    payload = event.get("event") if isinstance(event.get("event"), dict) else event
-    observed_compute_id = payload.get("compute_id")
-    observed_image = payload.get("image")
-    if observed_compute_id not in (None, compute_id.strip()) or observed_image not in (None, image.strip()):
-        return json.dumps(
-            {
-                "status": "correlation_mismatch",
-                "compute_id": compute_id.strip(),
-                "image": image.strip(),
-                "progress_id": progress_id,
-                "event": event,
-                "message": "The buffered event carries a different compute or image reference; no inventory verification was attempted.",
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-    pull_state = payload.get("status") or payload.get("state") or payload.get("progress")
-    terminal_state = (
-        pull_state if isinstance(pull_state, str) and pull_state in {"completed", "failed"} else None
-    )
-    result: dict[str, Any] = {
-        "status": terminal_state or "in_progress",
-        "compute_id": compute_id.strip(),
-        "image": image.strip(),
-        "progress_id": progress_id,
-        "event": event,
-        "pull_completed": terminal_state == "completed",
-        "inventory_verified": False,
-    }
-
-    if terminal_state == "completed":
         try:
-            raw_images: Any = await gns3.get_compute_docker_images(compute_id.strip())
+            read_timeout = (
+                10.0
+                if wait_seconds == 0
+                else min(10.0, max(0.001, remaining_before_read))
+            )
+            raw_images: Any = await asyncio.wait_for(
+                gns3.get_compute_docker_images(compute_id), timeout=read_timeout
+            )
+            read_count += 1
             if not isinstance(raw_images, list):
                 raise ValueError("GNS3 Docker image inventory response must be a JSON array")
-            images = [ComputeDockerImageInfo.model_validate(item) for item in raw_images]
-            matches = [item for item in images if item.image == image.strip()]
-            result.update(
-                {
-                    "inventory_verified": bool(matches),
-                    "matching_images": [item.model_dump(mode="json") for item in matches],
-                    "verification_note": (
-                        "The exact image reference is present in the selected compute inventory."
-                        if matches
-                        else "GNS3 reported pull completion, but the exact requested reference was not found in the inventory."
-                    ),
-                }
-            )
-        except Exception as exc:
-            result["verification_error"] = str(exc)
-            result["verification_note"] = "The event reports completion, but the post-pull inventory could not be verified."
-    return json.dumps(result, indent=2, ensure_ascii=False)
+            current_inventory = [ComputeDockerImageInfo.model_validate(item) for item in raw_images]
+            current_fingerprint, match_count = _docker_pull_inventory_fingerprint(current_inventory, image)
+            read_error = False
+            if match_count > 1 or record.initial_match_count > 1:
+                observation_status = "unknown"
+                inventory_state = "ambiguous"
+            elif record.initial_match_count == 0 and match_count == 1:
+                observation_status = "observed_present"
+                inventory_state = "present"
+            elif record.initial_match_count == 1 and match_count == 0:
+                observation_status = "unknown"
+                inventory_state = "absent_after_initial_presence"
+            elif record.initial_match_count == 1 and match_count == 1 and current_fingerprint != record.initial_fingerprint:
+                observation_status = "observed_changed"
+                inventory_state = "present_changed"
+            elif record.initial_match_count == 0 and match_count == 0:
+                observation_status = "pending_or_unobserved"
+                inventory_state = "absent"
+            else:
+                observation_status = "pending_or_unobserved"
+                inventory_state = "unchanged"
+        except Exception:
+            read_count += 1
+            observation_status = "read_error"
+            inventory_state = "unknown"
+            match_count = None
+            current_fingerprint = None
+            read_error = True
+
+        if observation_status not in {"pending_or_unobserved", "read_error"}:
+            break
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(2.0, delay * 2)
+
+    await tracker.update_observation(
+        operation_id,
+        observed_status=observation_status,
+        observed_fingerprint=current_fingerprint,
+        observed_match_count=match_count,
+    )
+    advisory = _docker_pull_event_advisory(notifications, compute_id, image)
+    previous_observation = (
+        {
+            "status": record.observed_status,
+            "inventory_match_count": record.observed_match_count,
+            "observed_at": record.observed_at,
+        }
+        if record.observed_status is not None
+        else None
+    )
+    return json.dumps(
+        {
+            "status": observation_status,
+            "compute_id": compute_id,
+            "image": image,
+            "operation_id": operation_id,
+            "submission_status": record.submission_status,
+            "inventory_state": inventory_state,
+            "inventory_match_count": match_count,
+            "wait_seconds": float(wait_seconds),
+            "inventory_read_error": read_error,
+            "previous_observation": previous_observation,
+            "completion_verified": False,
+            "causal_completion_verified": False,
+            "message": (
+                "The exact reference appeared after the initial inventory, but this observation cannot prove that this request caused it or that the pull completed."
+                if observation_status == "observed_present"
+                else "The exact reference changed after the initial inventory, but this observation cannot prove that this request caused the change or that the pull completed."
+                if observation_status == "observed_changed"
+                else "Inventory state is ambiguous; no completion claim can be made."
+                if observation_status == "unknown"
+                else "No distinguishable inventory transition is visible yet; the pull may still be running or its outcome may be unobservable."
+                if observation_status == "pending_or_unobserved"
+                else "The compute inventory could not be read; no completion claim can be made."
+            ),
+            "notification_advisory": advisory,
+            "next_action": "Inspect docker_image_inventory and, if useful, notification(action='read', filter_action='docker.image.pull') before deciding whether another pull is needed.",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 async def docker_image_load_impl(

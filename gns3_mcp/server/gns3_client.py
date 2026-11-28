@@ -730,13 +730,12 @@ class GNS3Client(IGns3Client):
         return response.json()
 
     @guard_controller_mutation
-    async def pull_compute_docker_image(self, compute_id: str, image: str, progress_id: str) -> None:
-        """POST /v3/computes/{compute_id}/docker/images/pull - start a correlated pull."""
+    async def pull_compute_docker_image(self, compute_id: str, image: str) -> None:
+        """POST /v3/computes/{compute_id}/docker/images/pull - start an image pull."""
         encoded_compute_id = quote(compute_id, safe="")
         response = await self.client.post(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images/pull",
             headers=self._headers(),
-            params={"progress_id": progress_id},
             json={"image": image},
         )
         response.raise_for_status()
