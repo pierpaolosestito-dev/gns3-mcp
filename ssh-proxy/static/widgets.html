@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GNS3 Traffic Widgets</title>
+    <link rel="stylesheet" href="/widgets.css">
+</head>
+<body>
+    <div class="container">
+        <h1>Traffic Widget Manager</h1>
+
+        <!-- Project Selector -->
+        <div class="project-selector">
+            <select id="projectSelect">
+                <option value="">Select a project...</option>
+            </select>
+        </div>
+
+        <!-- Links Table -->
+        <h2>Available Links</h2>
+        <div id="linksContainer">
+            <div class="empty">Select a project to view links</div>
+        </div>
+
+        <!-- Existing Widgets -->
+        <h2>Active Widgets</h2>
+        <div id="widgetsContainer" class="widgets-list">
+            <div class="empty">No active widgets</div>
+        </div>
+    </div>
+
+    <!-- Footer -->
+    <div class="footer">GNS3 SSH Proxy <span id="version" class="footer-version">...</span></div>
+
+    <!-- Status Message -->
+    <div id="status" class="status"></div>
+
+    <script src="/widgets.js" defer></script>
+</body>
+</html>

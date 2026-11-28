@@ -23,13 +23,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
@@ -254,7 +254,11 @@ app = FastAPI(
     title="GNS3 SSH Proxy",
     description="SSH automation proxy for GNS3 network labs with Netmiko, TFTP, and HTTP reverse proxy",
     version=__version__,
-    lifespan=lifespan
+    lifespan=lifespan,
+    # The generated Swagger UI uses inline scripts that the proxy CSP blocks.
+    # Keep the authenticated OpenAPI JSON endpoint, but do not serve a broken UI.
+    docs_url=None,
+    redoc_url=None,
 )
 
 
@@ -320,16 +324,6 @@ async def handle_request_validation_error(request: Request, exc: RequestValidati
         )
     return await request_validation_exception_handler(request, exc)
 
-# Add CORS middleware to allow internal proxies to check main proxy availability
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Allow all origins (internal proxies on various ports)
-    allow_credentials=True,
-    allow_methods=["GET"],  # Only need GET for /version check
-    allow_headers=["*"],
-)
-
-
 def _has_valid_proxy_credentials(request: Request) -> bool:
     """Validate HTTP Basic credentials without logging the supplied secret."""
     expected_key = os.getenv("PROXY_API_KEY", "")
@@ -350,17 +344,82 @@ def _has_valid_proxy_credentials(request: Request) -> bool:
     )
 
 
+def _is_cross_origin_browser_write(request: Request) -> bool:
+    """Reject browser-originated mutations from another origin/site."""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+
+    fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if fetch_site and fetch_site not in {"same-origin", "none"}:
+        return True
+
+    origin = request.headers.get("origin")
+    if not origin:
+        # MCP and other server-to-server clients do not send browser metadata.
+        return False
+
+    try:
+        origin_parts = urlsplit(origin)
+        expected_scheme = (
+            request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+            or request.url.scheme.lower()
+        )
+        expected_authority = request.headers.get("host", "").strip().lower()
+        if (
+            origin_parts.scheme.lower() not in {"http", "https"}
+            or origin_parts.scheme.lower() != expected_scheme
+            or origin_parts.netloc.lower() != expected_authority
+            or origin_parts.username is not None
+            or origin_parts.password is not None
+            or origin_parts.path not in {"", "/"}
+            or origin_parts.query
+            or origin_parts.fragment
+        ):
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
 @app.middleware("http")
 async def require_proxy_authentication(request: Request, call_next):
     """Protect every FastAPI route except the minimal public health check."""
     public_health_probe = request.url.path == "/health" and request.method in {"GET", "HEAD"}
     if not public_health_probe and not _has_valid_proxy_credentials(request):
-        return JSONResponse(
+        response = JSONResponse(
             status_code=401,
             content={"detail": "Proxy authentication required"},
             headers={"WWW-Authenticate": 'Basic realm="GNS3 SSH Proxy"'},
         )
-    return await call_next(request)
+    elif _is_cross_origin_browser_write(request):
+        response = JSONResponse(
+            status_code=403,
+            content={"detail": "Cross-origin browser mutation is not allowed"},
+        )
+    else:
+        response = await call_next(request)
+
+    # Main mode is behind Nginx, which applies the same policy to both FastAPI
+    # and static responses. Lab mode has no Nginx sidecar, so FastAPI supplies
+    # headers itself. Device UI relay responses keep their own CSP.
+    if PROXY_RUN_MODE == "lab":
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        if not request.url.path.startswith("/http-proxy/"):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; base-uri 'self'; object-src 'none'; "
+                "frame-ancestors 'none'; form-action 'self'; "
+                "script-src 'self' https://d3js.org; script-src-attr 'none'; "
+                "style-src 'self' 'unsafe-inline'; style-src-elem 'self'; "
+                "style-src-attr 'unsafe-inline'; img-src 'self' data:; "
+                "font-src 'self' data:; connect-src 'self'",
+            )
+    return response
 
 
 # ============================================================================
@@ -2001,388 +2060,16 @@ async def get_projects():
 # Web UI
 # ============================================================================
 
-# Embedded widgets UI HTML (avoids file path issues in container)
-WIDGETS_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>GNS3 Traffic Widgets</title>
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #1a1a2e;
-            color: #e0e0e0;
-            padding: 20px;
-            min-height: 100vh;
-        }
-        h1 { color: #00aaff; margin-bottom: 20px; font-size: 1.5rem; }
-        h2 { color: #888; margin: 20px 0 10px; font-size: 1.1rem; }
-        .container { max-width: 900px; margin: 0 auto; padding-bottom: 50px; }
-        .project-selector {
-            background: #252542;
-            padding: 15px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-        }
-        .project-selector select {
-            width: 100%;
-            padding: 10px;
-            background: #1a1a2e;
-            border: 1px solid #4a4a6a;
-            color: #e0e0e0;
-            border-radius: 4px;
-            font-size: 14px;
-        }
-        .links-table {
-            width: 100%;
-            border-collapse: collapse;
-            background: #252542;
-            border-radius: 8px;
-            overflow: hidden;
-        }
-        .links-table th {
-            background: #1a1a2e;
-            padding: 12px;
-            text-align: left;
-            color: #888;
-            font-weight: 500;
-        }
-        .links-table td {
-            padding: 10px 12px;
-            border-top: 1px solid #3a3a5a;
-        }
-        .links-table tr:hover { background: #2a2a4a; }
-        .link-nodes { font-size: 13px; }
-        .node-name { color: #00ff88; font-weight: 500; }
-        .port-info { color: #666; font-size: 11px; }
-        .controls { display: flex; gap: 8px; align-items: center; }
-        .inverse-toggle {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            cursor: pointer;
-            font-size: 12px;
-            color: #888;
-        }
-        .inverse-toggle input { width: 14px; height: 14px; cursor: pointer; }
-        .inverse-toggle:hover { color: #ff8800; }
-        .chart-select {
-            padding: 4px 8px;
-            background: #1a1a2e;
-            border: 1px solid #4a4a6a;
-            color: #e0e0e0;
-            border-radius: 4px;
-            font-size: 12px;
-            cursor: pointer;
-        }
-        .chart-select:hover { border-color: #00aaff; }
-        .btn {
-            padding: 6px 12px;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 12px;
-            font-weight: 500;
-            transition: all 0.2s;
-        }
-        .btn-create { background: #00aaff; color: #fff; }
-        .btn-create:hover { background: #0088cc; }
-        .btn-create:disabled { background: #4a4a6a; cursor: not-allowed; }
-        .btn-delete { background: #ff4444; color: #fff; padding: 4px 8px; }
-        .btn-delete:hover { background: #cc3333; }
-        .btn-update { background: #ff8800; color: #fff; padding: 4px 8px; }
-        .btn-update:hover { background: #cc6600; }
-        .has-widget {
-            display: inline-block;
-            width: 8px;
-            height: 8px;
-            background: #00ff88;
-            border-radius: 50%;
-            margin-right: 6px;
-        }
-        .widgets-list {
-            background: #252542;
-            border-radius: 8px;
-            padding: 15px;
-            margin-top: 20px;
-        }
-        .widget-item {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 10px;
-            border-bottom: 1px solid #3a3a5a;
-        }
-        .widget-item:last-child { border-bottom: none; }
-        .widget-info { display: flex; gap: 15px; align-items: center; }
-        .widget-link { color: #00ff88; font-weight: 500; }
-        .widget-type { color: #00aaff; font-size: 12px; }
-        .widget-inverse { color: #ff8800; font-size: 12px; }
-        .status {
-            position: fixed;
-            bottom: 20px;
-            right: 20px;
-            padding: 12px 20px;
-            border-radius: 6px;
-            font-size: 13px;
-            opacity: 0;
-            transition: opacity 0.3s;
-            z-index: 100;
-        }
-        .status.show { opacity: 1; }
-        .status.success { background: #00aa44; color: #fff; }
-        .status.error { background: #ff4444; color: #fff; }
-        .loading { text-align: center; padding: 40px; color: #666; }
-        .empty { text-align: center; padding: 30px; color: #666; font-style: italic; }
-        .footer {
-            position: fixed;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            background: #151528;
-            padding: 8px 20px;
-            font-size: 11px;
-            color: #555;
-            border-top: 1px solid #2a2a4a;
-        }
-        .footer-version { color: #00aaff; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1>Traffic Widget Manager</h1>
-        <div class="project-selector">
-            <select id="projectSelect" onchange="loadTopology()">
-                <option value="">Select a project...</option>
-            </select>
-        </div>
-        <h2>Available Links</h2>
-        <div id="linksContainer"><div class="empty">Select a project to view links</div></div>
-        <h2>Active Widgets</h2>
-        <div id="widgetsContainer" class="widgets-list"><div class="empty">No active widgets</div></div>
-    </div>
-    <div id="status" class="status"></div>
-    <div class="footer">GNS3 SSH Proxy <span id="version" class="footer-version">...</span></div>
-    <script>
-        const API_BASE = '';
-        let currentProject = null;
-        let topology = null;
-        let widgets = [];
+# Serve the static widgets page from the same asset directory as the main UI.
 
-        async function loadProjects() {
-            try {
-                const resp = await fetch(`${API_BASE}/api/projects`);
-                const data = await resp.json();
-                const select = document.getElementById('projectSelect');
-                select.innerHTML = '<option value="">Select a project...</option>';
-                data.projects.sort((a, b) => {
-                    if (a.status === 'opened' && b.status !== 'opened') return -1;
-                    if (b.status === 'opened' && a.status !== 'opened') return 1;
-                    return a.name.localeCompare(b.name);
-                });
-                data.projects.forEach(p => {
-                    const opt = document.createElement('option');
-                    opt.value = p.project_id;
-                    opt.textContent = p.name + (p.status === 'opened' ? ' (open)' : '');
-                    select.appendChild(opt);
-                });
-                const opened = data.projects.find(p => p.status === 'opened');
-                if (opened) {
-                    select.value = opened.project_id;
-                    loadTopology();
-                }
-            } catch (err) {
-                showStatus('Failed to load projects: ' + err.message, 'error');
-            }
-        }
-
-        async function loadTopology() {
-            const projectId = document.getElementById('projectSelect').value;
-            if (!projectId) {
-                document.getElementById('linksContainer').innerHTML = '<div class="empty">Select a project to view links</div>';
-                return;
-            }
-            currentProject = projectId;
-            document.getElementById('linksContainer').innerHTML = '<div class="loading">Loading...</div>';
-            try {
-                const [topoResp, widgetsResp] = await Promise.all([
-                    fetch(`${API_BASE}/api/topology/${projectId}`),
-                    fetch(`${API_BASE}/api/widgets`)
-                ]);
-                topology = await topoResp.json();
-                const widgetsData = await widgetsResp.json();
-                widgets = widgetsData.widgets || [];
-                renderLinks();
-                renderWidgets();
-            } catch (err) {
-                showStatus('Failed to load topology: ' + err.message, 'error');
-            }
-        }
-
-        function getNodeName(nodeId) {
-            const node = topology.nodes.find(n => n.node_id === nodeId);
-            return node ? node.name : 'Unknown';
-        }
-
-        function getLinkWidget(linkId) {
-            return widgets.find(w => w.link_id === linkId);
-        }
-
-        function renderLinks() {
-            const container = document.getElementById('linksContainer');
-            if (!topology.links || topology.links.length === 0) {
-                container.innerHTML = '<div class="empty">No links in this project</div>';
-                return;
-            }
-            let html = '<table class="links-table"><thead><tr><th>Link</th><th>Inverse</th><th>Type</th><th>Action</th></tr></thead><tbody>';
-            topology.links.forEach(link => {
-                const widget = getLinkWidget(link.link_id);
-                const hasWidget = !!widget;
-                const nodeA = link.nodes[0];
-                const nodeB = link.nodes[1];
-                const nameA = getNodeName(nodeA.node_id);
-                const nameB = getNodeName(nodeB.node_id);
-                html += `<tr data-link-id="${link.link_id}">
-                    <td class="link-nodes">
-                        ${hasWidget ? '<span class="has-widget"></span>' : ''}
-                        <span class="node-name">${nameA}</span>
-                        <span class="port-info">(${nodeA.adapter_number}/${nodeA.port_number})</span>
-                        &rarr;
-                        <span class="node-name">${nameB}</span>
-                        <span class="port-info">(${nodeB.adapter_number}/${nodeB.port_number})</span>
-                    </td>
-                    <td>
-                        <label class="inverse-toggle" title="Show from ${nameB}'s perspective">
-                            <input type="checkbox" id="inv-${link.link_id}" ${widget?.inverse ? 'checked' : ''}>
-                            <span>${nameB}</span>
-                        </label>
-                    </td>
-                    <td>
-                        <select class="chart-select" id="type-${link.link_id}">
-                            <option value="bar" ${widget?.chart_type !== 'timeseries' ? 'selected' : ''}>Bar</option>
-                            <option value="timeseries" ${widget?.chart_type === 'timeseries' ? 'selected' : ''}>Graph</option>
-                        </select>
-                    </td>
-                    <td>
-                        ${hasWidget ? `
-                            <button class="btn btn-update" onclick="updateWidget('${widget.widget_id}', '${link.link_id}')">Update</button>
-                            <button class="btn btn-delete" onclick="deleteWidget('${widget.widget_id}')">Delete</button>
-                        ` : `
-                            <button class="btn btn-create" onclick="createWidget('${link.link_id}')">Create</button>
-                        `}
-                    </td>
-                </tr>`;
-            });
-            html += '</tbody></table>';
-            container.innerHTML = html;
-        }
-
-        function renderWidgets() {
-            const container = document.getElementById('widgetsContainer');
-            const projectWidgets = widgets.filter(w => w.project_id === currentProject);
-            if (projectWidgets.length === 0) {
-                container.innerHTML = '<div class="empty">No active widgets in this project</div>';
-                return;
-            }
-            let html = '';
-            projectWidgets.forEach(w => {
-                const link = topology.links.find(l => l.link_id === w.link_id);
-                let linkDesc = w.link_id.substring(0, 8) + '...';
-                if (link) {
-                    const nameA = getNodeName(link.nodes[0].node_id);
-                    const nameB = getNodeName(link.nodes[1].node_id);
-                    linkDesc = `${nameA} - ${nameB}`;
-                }
-                html += `<div class="widget-item">
-                    <div class="widget-info">
-                        <span class="widget-link">${linkDesc}</span>
-                        <span class="widget-type">${w.chart_type}</span>
-                        ${w.inverse ? '<span class="widget-inverse">inverse</span>' : ''}
-                    </div>
-                    <div><button class="btn btn-delete" onclick="deleteWidget('${w.widget_id}')">Delete</button></div>
-                </div>`;
-            });
-            container.innerHTML = html;
-        }
-
-        async function createWidget(linkId) {
-            const inverse = document.getElementById(`inv-${linkId}`).checked;
-            const chartType = document.getElementById(`type-${linkId}`).value;
-            try {
-                const resp = await fetch(`${API_BASE}/api/widgets`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'create', link_id: linkId, project_id: currentProject, inverse: inverse, chart_type: chartType })
-                });
-                const data = await resp.json();
-                if (data.success) { showStatus('Widget created', 'success'); loadTopology(); }
-                else { showStatus('Failed: ' + (data.error || 'Unknown error'), 'error'); }
-            } catch (err) { showStatus('Error: ' + err.message, 'error'); }
-        }
-
-        async function updateWidget(widgetId, linkId) {
-            const inverse = document.getElementById(`inv-${linkId}`).checked;
-            const chartType = document.getElementById(`type-${linkId}`).value;
-            try {
-                const resp = await fetch(`${API_BASE}/api/widgets`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'update', widget_id: widgetId, inverse: inverse, chart_type: chartType })
-                });
-                const data = await resp.json();
-                if (data.success) { showStatus('Widget updated', 'success'); loadTopology(); }
-                else { showStatus('Failed: ' + (data.error || 'Unknown error'), 'error'); }
-            } catch (err) { showStatus('Error: ' + err.message, 'error'); }
-        }
-
-        async function deleteWidget(widgetId) {
-            if (!confirm('Delete this widget?')) return;
-            try {
-                const resp = await fetch(`${API_BASE}/api/widgets`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'delete', widget_id: widgetId })
-                });
-                const data = await resp.json();
-                if (data.success) { showStatus('Widget deleted', 'success'); loadTopology(); }
-                else { showStatus('Failed: ' + (data.error || 'Unknown error'), 'error'); }
-            } catch (err) { showStatus('Error: ' + err.message, 'error'); }
-        }
-
-        function showStatus(message, type) {
-            const el = document.getElementById('status');
-            el.textContent = message;
-            el.className = `status ${type} show`;
-            setTimeout(() => el.classList.remove('show'), 3000);
-        }
-
-        async function loadVersion() {
-            try {
-                const resp = await fetch(`${API_BASE}/version`);
-                const data = await resp.json();
-                document.getElementById('version').textContent = 'v' + data.version;
-            } catch (err) {
-                document.getElementById('version').textContent = '?';
-            }
-        }
-
-        loadVersion();
-        loadProjects();
-    </script>
-</body>
-</html>"""
-
-
-@app.get("/widgets", response_class=HTMLResponse)
+@app.get("/widgets")
 async def widgets_ui():
     """
     Traffic Widget Manager Web UI
 
     Access at: http://host:8022/widgets
     """
-    return WIDGETS_HTML
+    return FileResponse(STATIC_DIR / "widgets.html", media_type="text/html")
 
 
 # GNS3-managed proxy nodes have no Nginx sidecar. Preserve their static

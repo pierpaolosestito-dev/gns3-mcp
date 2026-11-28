@@ -185,6 +185,10 @@ body {
     border: 1px solid var(--accent-primary);
 }
 
+[hidden] {
+    display: none !important;
+}
+
 .selected-content {
     padding: 1rem;
 }
@@ -334,6 +338,10 @@ select:focus {
     min-width: 400px;
     max-width: 90%;
     box-shadow: var(--shadow);
+}
+
+.modal-message.error {
+    color: var(--accent-danger);
 }
 
 .modal-header {

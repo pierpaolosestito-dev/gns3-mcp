@@ -28,6 +28,16 @@ const state = {
     autoRefreshTimer: null,
 };
 
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, character => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+    })[character]);
+}
+
 // ============================================================================
 // API Functions
 // ============================================================================
@@ -59,7 +69,7 @@ async function getProjects() {
 }
 
 async function getTopology(projectId) {
-    return await apiCall(`/topology/${projectId}`);
+    return await apiCall(`/topology/${encodeURIComponent(projectId)}`);
 }
 
 async function getBridges() {
@@ -102,12 +112,15 @@ function showModal(title, message, isError = false) {
     const modalBody = document.getElementById('modal-body');
 
     modalTitle.textContent = title;
-    modalBody.innerHTML = `<p style="color: ${isError ? 'var(--accent-danger)' : 'var(--text-primary)'}">${message}</p>`;
-    modal.style.display = 'flex';
+    const paragraph = document.createElement('p');
+    paragraph.className = isError ? 'modal-message error' : 'modal-message';
+    paragraph.textContent = String(message ?? '');
+    modalBody.replaceChildren(paragraph);
+    modal.hidden = false;
 }
 
 function hideModal() {
-    document.getElementById('modal').style.display = 'none';
+    document.getElementById('modal').hidden = true;
 }
 
 function updateStatus(connected) {
@@ -427,11 +440,13 @@ function selectLink(link, node1, node2) {
 
     // Update SVG
     d3.selectAll('.link-line').classed('selected', false);
-    d3.select(`[data-link-id="${link.link_id}"]`).classed('selected', true);
+    d3.selectAll('.link-line')
+        .filter(function() { return this.getAttribute('data-link-id') === link.link_id; })
+        .classed('selected', true);
 
     // Update panel
     const panel = document.getElementById('selected-link-panel');
-    panel.style.display = 'block';
+    panel.hidden = false;
 
     // Check if widget exists for this link (widgets are in topology response)
     const widget = (state.topology?.widgets || []).find(w => w.link_id === link.link_id);
@@ -456,8 +471,8 @@ function selectLink(link, node1, node2) {
     updateLinkArrow(link.link_id, inverse);
 
     // Show appropriate button
-    document.getElementById('create-widget-btn').style.display = hasWidget ? 'none' : 'block';
-    document.getElementById('delete-widget-btn').style.display = hasWidget ? 'block' : 'none';
+    document.getElementById('create-widget-btn').hidden = hasWidget;
+    document.getElementById('delete-widget-btn').hidden = !hasWidget;
 
     // Store widget ID if exists
     if (hasWidget) {
@@ -472,11 +487,12 @@ function deselectLink() {
     state.selectedNodes = null;
 
     d3.selectAll('.link-line').classed('selected', false);
-    document.getElementById('selected-link-panel').style.display = 'none';
+    document.getElementById('selected-link-panel').hidden = true;
 }
 
 function updateLinkArrow(linkId, inverse) {
-    const line = d3.select(`[data-link-id="${linkId}"]`);
+    const line = d3.selectAll('.link-line')
+        .filter(function() { return this.getAttribute('data-link-id') === linkId; });
     if (line.empty()) return;
 
     // Get stored center coordinates and radii
@@ -641,10 +657,10 @@ function renderBridgesList(bridges) {
         const linkInfo = getLinkInfo(bridge);
         return `
             <div class="list-item ${bridge.has_widget ? 'active' : ''}">
-                <div class="list-item-title">${linkInfo || bridge.name}</div>
+                <div class="list-item-title">${escapeHtml(linkInfo || bridge.name)}</div>
                 <div class="list-item-stats">
-                    <span class="stat-rx">RX: ${formatRate(bridge.stats.rx_bytes)}</span>
-                    <span class="stat-tx">TX: ${formatRate(bridge.stats.tx_bytes)}</span>
+                    <span class="stat-rx">RX: ${escapeHtml(formatRate(bridge.stats.rx_bytes))}</span>
+                    <span class="stat-tx">TX: ${escapeHtml(formatRate(bridge.stats.tx_bytes))}</span>
                 </div>
             </div>
         `;
@@ -764,82 +780,93 @@ async function loadVersion() {
 // Proxy Mode Detection & Redirect
 // ============================================================================
 
-function showRedirectPage(mainProxyUrl) {
-    const overlay = document.getElementById('proxy-overlay');
-    overlay.innerHTML = `
-        <div class="overlay-content">
-            <h2>Redirecting to Main Proxy</h2>
-            <p>This is an internal proxy running inside GNS3.</p>
-            <p>Traffic monitoring requires the main proxy.</p>
-            <p class="redirect-url">Redirecting to: <a href="${mainProxyUrl}">${mainProxyUrl}</a></p>
-            <div class="loader"></div>
-        </div>
-    `;
-    overlay.style.display = 'flex';
-
-    // Auto-redirect after 1.5 seconds
-    setTimeout(() => {
-        window.location.href = mainProxyUrl;
-    }, 1500);
-}
-
 function showInstructionsPage(mainProxyUrl) {
     const overlay = document.getElementById('proxy-overlay');
-    overlay.innerHTML = `
-        <div class="overlay-content instructions">
-            <h2>Internal Proxy - Limited Functionality</h2>
-            <p>This proxy is running inside a GNS3 container. Traffic widgets are optional and disabled by default.</p>
-            <p>Standard proxy routing uses a static registry or the optional isolated discovery helper.</p>
+    const content = document.createElement('div');
+    content.className = 'overlay-content instructions';
 
-            <h3>Option 1: Access Main Proxy Directly</h3>
-            <p>If the main proxy is running, access it at:</p>
-            <p class="code-block"><a href="${mainProxyUrl}">${mainProxyUrl}</a></p>
+    const title = document.createElement('h2');
+    title.textContent = 'Internal Proxy - Limited Functionality';
+    content.appendChild(title);
 
-            <h3>Option 2: Deploy Main Proxy</h3>
-            <p>Run the standard proxy without host PID or Docker socket access. Configure PROXY_API_KEY and a static PROXY_STATIC_REGISTRY out of band, or enable the optional proxy-discovery Compose profile.</p>
-            <p class="note">Traffic widgets require a separate Compose override that grants host PID visibility. Review the security impact before enabling them.</p>
-        </div>
-    `;
-    overlay.style.display = 'flex';
+    const explanation = document.createElement('p');
+    explanation.textContent = 'This proxy is running inside a GNS3 container. Traffic widgets are optional and disabled by default.';
+    content.appendChild(explanation);
+
+    const routing = document.createElement('p');
+    routing.textContent = 'Standard proxy routing uses a static registry or the optional isolated discovery helper.';
+    content.appendChild(routing);
+
+    if (mainProxyUrl) {
+        const accessHeading = document.createElement('h3');
+        accessHeading.textContent = 'Option 1: Access Main Proxy Directly';
+        content.appendChild(accessHeading);
+
+        const accessText = document.createElement('p');
+        accessText.textContent = 'If the main proxy is running, open it here:';
+        content.appendChild(accessText);
+
+        const linkParagraph = document.createElement('p');
+        linkParagraph.className = 'code-block';
+        const link = document.createElement('a');
+        link.href = mainProxyUrl;
+        link.textContent = mainProxyUrl;
+        link.rel = 'noopener noreferrer';
+        linkParagraph.appendChild(link);
+        content.appendChild(linkParagraph);
+    }
+
+    const deployHeading = document.createElement('h3');
+    deployHeading.textContent = mainProxyUrl ? 'Option 2: Deploy Main Proxy' : 'Deploy Main Proxy';
+    content.appendChild(deployHeading);
+
+    const deployText = document.createElement('p');
+    deployText.textContent = 'Run the standard proxy without host PID or Docker socket access. Configure PROXY_API_KEY and a static PROXY_STATIC_REGISTRY out of band, or enable the optional isolated discovery helper.';
+    content.appendChild(deployText);
+
+    const note = document.createElement('p');
+    note.className = 'note';
+    note.textContent = 'Traffic widgets require a separate Compose override that grants host PID visibility. Review the security impact before enabling them.';
+    content.appendChild(note);
+
+    overlay.replaceChildren(content);
+    overlay.hidden = false;
 }
 
+function getMainProxyUrl(data) {
+    const digits = data?.main_proxy_port_digits;
+    if (!Array.isArray(digits) || digits.length < 1 || digits.length > 5 ||
+        !digits.every(digit => Number.isInteger(digit) && digit >= 0 && digit <= 9)) {
+        return null;
+    }
+
+    const port = Number(digits.join(''));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+
+    try {
+        const target = new URL(window.location.href);
+        if (!['http:', 'https:'].includes(target.protocol)) return null;
+        target.username = '';
+        target.password = '';
+        target.port = String(port);
+        target.pathname = '/';
+        target.search = '';
+        target.hash = '';
+        if (target.origin === window.location.origin) return null;
+        return target.href;
+    } catch {
+        return null;
+    }
+}
 async function checkProxyMode() {
     try {
         const resp = await fetch('/api/proxy-mode');
         const data = await resp.json();
 
         if (data.mode === 'internal') {
-            // Construct main proxy URL
-            // Use browser's hostname (same host user used to access GNS3) because:
-            // - Backend's CONTROLLER_HOST may be Docker internal IP (172.17.0.1)
-            // - User's browser can only reach the external GNS3 host IP
-            // GNS3's HTTP console proxy modifies port numbers in responses,
-            // so backend sends port as array of digits to avoid modification
-            const host = window.location.hostname;
-            const port = data.main_proxy_port_digits ? data.main_proxy_port_digits.join('') : '8022';
-            const mainProxyUrl = `http://${host}:${port}`;
-
-            // Try to reach main proxy from browser
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 3000);
-
-                const mainResp = await fetch(`${mainProxyUrl}/version`, {
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-
-                if (mainResp.ok) {
-                    // Main proxy available - redirect
-                    showRedirectPage(mainProxyUrl);
-                    return false;
-                }
-            } catch (e) {
-                // Main proxy not reachable (timeout, network error, CORS)
-                console.log('Main proxy not reachable:', e.message);
-            }
-
-            // Show instructions
+            // A cross-origin `/version` fetch cannot reliably authenticate with
+            // Basic credentials and unnecessarily expands CORS permissions.
+            const mainProxyUrl = getMainProxyUrl(data);
             showInstructionsPage(mainProxyUrl);
             return false;
         }
