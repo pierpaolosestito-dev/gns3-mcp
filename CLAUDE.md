@@ -658,7 +658,8 @@ Before considering a change complete:
 
 ### Session Timeouts
 
-- SSH proxy session idle timeout defaults to 4 hours and is checked when the node is configured again; periodic idle-session eviction is tracked separately.
+- SSH proxy session idle timeout defaults to 4 hours; an authenticated proxy sweeper evicts expired idle sessions every 60 seconds by default. Reads/status/job polling and completed jobs refresh activity; active jobs protect their sessions from eviction.
+- Graceful SSH proxy shutdown rejects new sessions/jobs, signals the sweeper to stop, and drains jobs/session creation for up to `SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (30 seconds by default, configurable 1-900). Timed-out worker state is preserved during cleanup; the drain does not cancel Netmiko workers.
 
 ### Concurrent Connections
 

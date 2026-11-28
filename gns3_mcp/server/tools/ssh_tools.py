@@ -50,8 +50,8 @@ SSH_BATCH_OUTPUT_TRUNCATION_MARKER = "\n[SSH batch output truncated at 524288 UT
 
 
 def _known_session_conflict(response: httpx.Response) -> dict | None:
-    """Translate an allowlisted proxy conflict without echoing raw diagnostics."""
-    if response.status_code != 409:
+    """Translate allowlisted proxy admission/conflict errors without raw diagnostics."""
+    if response.status_code not in {409, 429, 503}:
         return None
     try:
         payload = response.json()
@@ -70,6 +70,24 @@ def _known_session_conflict(response: httpx.Response) -> dict | None:
             "error": "SSH session configuration mismatch",
             "error_code": error_code,
             "details": "This node name is already bound to different SSH settings. Set force=true to replace it.",
+        }
+    if response.status_code == 429 and error_code == "SSH_SESSION_LIMIT":
+        return {
+            "error": "SSH session quota reached",
+            "error_code": error_code,
+            "details": "The proxy has reached its configured SSH session limit.",
+        }
+    if response.status_code == 429 and error_code == "SSH_ACTIVE_JOB_LIMIT":
+        return {
+            "error": "SSH active-job quota reached",
+            "error_code": error_code,
+            "details": "The proxy has reached its configured active-job limit.",
+        }
+    if response.status_code == 503 and error_code == "SSH_PROXY_SHUTTING_DOWN":
+        return {
+            "error": "SSH proxy is shutting down",
+            "error_code": error_code,
+            "details": "The proxy is not accepting new SSH sessions or jobs.",
         }
     return None
 

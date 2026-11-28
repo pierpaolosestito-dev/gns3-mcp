@@ -17,6 +17,12 @@ class HTTPRequestLimitError(ValueError):
     """A request exceeds a configured input limit."""
 
 
+# Keep relay payloads/queues below the 512 MiB proxy container limit, leaving room
+# for Python, SSH retention, TFTP metadata, and other per-connection state.
+HTTP_PROXY_HTTP_PAYLOAD_BUDGET_BYTES = 160 * 1024 * 1024
+HTTP_PROXY_WEBSOCKET_QUEUE_BUDGET_BYTES = 128 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class ValidatedTarget:
     scheme: str
@@ -77,6 +83,8 @@ class HTTPEgressPolicy:
     max_proxy_response_bytes: int
     max_websocket_message_bytes: int
     max_websocket_seconds: int
+    max_active_http_requests: int
+    max_active_websockets: int
 
     @classmethod
     def from_environment(cls) -> "HTTPEgressPolicy":
@@ -84,6 +92,37 @@ class HTTPEgressPolicy:
         https_ports = _parse_ports("HTTP_EGRESS_HTTPS_PORTS", "443")
         if http_ports & https_ports:
             raise RuntimeError("HTTP_EGRESS_HTTP_PORTS and HTTP_EGRESS_HTTPS_PORTS must not overlap")
+        max_proxy_request_bytes = _read_bounded_int(
+            "HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES", 1048576, 16777216
+        )
+        max_proxy_response_bytes = _read_bounded_int(
+            "HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES", 16777216, 67108864
+        )
+        max_websocket_message_bytes = _read_bounded_int(
+            "HTTP_EGRESS_MAX_WEBSOCKET_MESSAGE_BYTES", 262144, 1048576
+        )
+        max_active_http_requests = _read_bounded_int(
+            "HTTP_PROXY_MAX_ACTIVE_REQUESTS", 4, 128
+        )
+        max_active_websockets = _read_bounded_int(
+            "HTTP_PROXY_MAX_ACTIVE_WEBSOCKETS", 16, 64
+        )
+        http_payload_per_request = max(
+            2 * max_proxy_request_bytes,
+            max_proxy_request_bytes + 2 * max_proxy_response_bytes,
+        )
+        http_payload_budget = max_active_http_requests * http_payload_per_request
+        websocket_queue_budget = max_active_websockets * (
+            5 * 1048576 + 5 * max_websocket_message_bytes
+        )
+        if http_payload_budget > HTTP_PROXY_HTTP_PAYLOAD_BUDGET_BYTES:
+            raise RuntimeError(
+                "HTTP relay concurrency and body limits exceed the aggregate payload budget"
+            )
+        if websocket_queue_budget > HTTP_PROXY_WEBSOCKET_QUEUE_BUDGET_BYTES:
+            raise RuntimeError(
+                "WebSocket concurrency and message limits exceed the aggregate queue budget"
+            )
         return cls(
             networks=_parse_networks(os.getenv("HTTP_EGRESS_ALLOWED_CIDRS", "")),
             http_ports=http_ports,
@@ -99,18 +138,14 @@ class HTTPEgressPolicy:
             max_response_header_bytes=_read_bounded_int(
                 "HTTP_EGRESS_MAX_RESPONSE_HEADER_BYTES", 8192, 32768
             ),
-            max_proxy_request_bytes=_read_bounded_int(
-                "HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES", 1048576, 16777216
-            ),
-            max_proxy_response_bytes=_read_bounded_int(
-                "HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES", 16777216, 67108864
-            ),
-            max_websocket_message_bytes=_read_bounded_int(
-                "HTTP_EGRESS_MAX_WEBSOCKET_MESSAGE_BYTES", 262144, 1048576
-            ),
+            max_proxy_request_bytes=max_proxy_request_bytes,
+            max_proxy_response_bytes=max_proxy_response_bytes,
+            max_websocket_message_bytes=max_websocket_message_bytes,
             max_websocket_seconds=_read_bounded_int(
                 "HTTP_EGRESS_MAX_WEBSOCKET_SECONDS", 3600, 86400
             ),
+            max_active_http_requests=max_active_http_requests,
+            max_active_websockets=max_active_websockets,
         )
 
     def _address_allowed(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

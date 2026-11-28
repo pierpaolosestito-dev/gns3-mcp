@@ -189,6 +189,10 @@ Netmiko health checks, connection lifecycle operations, command execution, and c
 
 An existing node session is reused only when the complete typed `SSHDeviceConfig` and `session_timeout` match. The proxy retains a process-keyed HMAC-SHA-256 digest for this comparison, not a serialized credential/configuration copy. A mismatch returns HTTP 409 with `error_code="SSH_SESSION_CONFIG_MISMATCH"`; pass `force_recreate=true` only when intentionally replacing the existing target/account/settings. The conflict response does not expose which fields differ. A force request is still rejected while a command/configuration job is active.
 
+Each proxy allows 4 live SSH sessions and 4 active command/configuration jobs by default. `MAX_SSH_SESSIONS` and `MAX_ACTIVE_SSH_JOBS` are configurable from 1 to 16; requests beyond a quota are rejected with HTTP 429 and a stable error code. One active job per session remains enforced. Idle sessions use their configured `session_timeout` (4 hours by default); a background sweep runs every 60 seconds by default and can be configured with `SSH_SESSION_SWEEP_INTERVAL_SECONDS` (5-3600). Configure, command/config, buffer/status/history/job reads, and job completion refresh activity; sessions with active jobs are skipped. `persist` is a deprecated compatibility input and does not save sessions or credentials. The product of session count and per-session buffer/job-output caps must not exceed 128 MiB UTF-8.
+
+On graceful shutdown, the proxy closes admission for new sessions/jobs, signals the TTL sweeper to exit, and waits up to `SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (30 seconds by default, configurable from 1 to 900) for active jobs, in-flight session creation, and the sweeper. It then closes idle sessions. If the deadline expires, cleanup skips targets whose lifecycle lock or Netmiko worker is still active; it does not cancel those workers or remove their connection/session state.
+
 ### TFTP Management (v0.3.0+)
 - **POST /tftp** - List, delete, or inspect UDP service status. Request bodies are capped at 8 KiB.
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
@@ -325,23 +329,19 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:4
 
 ```
 
-Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations must be literal IPs in `HTTP_EGRESS_ALLOWED_CIDRS` and use a scheme-specific allowed port. Request and total raw response bodies, response headers, and execution time have hard caps (defaults: 1 MiB request and 16 MiB response; hard caps: 16 MiB and 64 MiB). Same-device redirects are rebased through the proxy path, external redirects are suppressed, and cookies are scoped per device. WebSockets are supported with TLS verification for `wss`, a 1 MiB hard message limit and a configured duration cap; proxy Basic credentials are not forwarded to the device. The exact `/http-proxy` registry-management path is not forwarded by Nginx yet and remains tracked by H2a.
+Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations must be literal IPs in `HTTP_EGRESS_ALLOWED_CIDRS` and use a scheme-specific allowed port. Request and total raw response bodies, response headers, and execution time have hard caps (defaults: 1 MiB request and 16 MiB response; hard caps: 16 MiB and 64 MiB). Each proxy process admits at most 4 active HTTP relays (range 1-128 subject to a 160 MiB aggregate payload budget) and 16 WebSockets (range 1-64 subject to a 128 MiB aggregate queue budget) by default. HTTP overload returns 429 with code `HTTP_RELAY_LIMIT`; WebSocket overload is accepted and closed with 1013. The HTTP reservation spans downstream response delivery and releases on completion, disconnect, or error. Same-device redirects are rebased through the proxy path, external redirects are suppressed, and cookies are scoped per device. WebSockets are supported with TLS verification for `wss`, a 1 MiB hard message limit and a configured duration cap; proxy Basic credentials are not forwarded to the device. The exact `/http-proxy` registry-management path is not forwarded by Nginx yet and remains tracked by H2a.
 
 ## Session Management (v0.1.6)
 
 ### Configurable Session TTL
 
-Sessions use a 4-hour idle timeout by default (`session_timeout` accepts 60-86400 seconds). Expiry is checked on the next `configure_ssh()` request; there is no periodic session eviction yet:
+Sessions use a 4-hour idle timeout by default (`session_timeout` accepts 60-86400 seconds). A background sweep runs every 60 seconds by default and is configurable with `SSH_SESSION_SWEEP_INTERVAL_SECONDS` (5-3600):
 
-- **Activity Tracking**: `last_activity` timestamp updated on every operation
-  - SSH command execution (`send_command`, `send_config_set`)
-  - Buffer reads (`read_buffer`)
-  - Session configuration (`configure_ssh` with reuse)
+- **Activity Tracking**: `last_activity` is refreshed on configure, command/config execution, buffer reads, status/history/job reads, and job completion.
 
-- **Expiry Check**: Sessions exceeding their configured TTL are detected and removed
-  - Happens during next `configure_ssh()` call
-  - New connection automatically created
-  - Idle sessions are not evicted in the background yet
+- **Expiry Check**: Sessions exceeding their configured idle TTL are disconnected by the periodic sweep; an expired session is also recreated if the next `configure_ssh()` arrives first. Sessions with active jobs are skipped until a later sweep.
+
+- **Graceful Shutdown**: New sessions/jobs are rejected while the service shuts down. The configured drain timeout bounds the wait for active work; after it expires, cleanup preserves state for targets still in use and leaves worker cancellation to process teardown.
 
 - **Manual Override**: Use `force_recreate: true` to force new session creation or replace a different target/configuration
   ```json
@@ -416,6 +416,10 @@ Invalid retention values prevent proxy startup with an error naming only the set
 - `HTTP_EGRESS_HTTP_PORTS` / `HTTP_EGRESS_HTTPS_PORTS`: Allowed destination ports by scheme (defaults: 80 / 443)
 - `HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES` / `HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES`: Reverse-proxy body caps (defaults: 1 MiB / 16 MiB; hard caps: 16 MiB / 64 MiB)
 - `HTTP_EGRESS_MAX_WEBSOCKET_MESSAGE_BYTES` / `HTTP_EGRESS_MAX_WEBSOCKET_SECONDS`: WebSocket message/session bounds (defaults: 256 KiB / 1 hour)
+- `HTTP_PROXY_MAX_ACTIVE_REQUESTS`: concurrent HTTP relay limit (default 4; range 1-128 subject to the 160 MiB aggregate payload budget; overload returns 429 `HTTP_RELAY_LIMIT`)
+- `HTTP_PROXY_MAX_ACTIVE_WEBSOCKETS`: concurrent WebSocket relay limit (default 16; range 1-64 subject to the 128 MiB aggregate queue budget; overload closes with code 1013)
+
+Proxy startup fails when configured HTTP concurrency/body caps or WebSocket concurrency/message caps exceed their aggregate payload budgets.
 
 ## Diagnostic Tools (v0.2.1+)
 

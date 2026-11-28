@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import re
 import ssl
+import threading
 from contextlib import suppress
 from http.cookies import SimpleCookie
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -56,6 +57,70 @@ _RESPONSE_HEADERS = {
     "vary",
 }
 _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_|~0-9A-Za-z]+\Z")
+
+
+class _RelayAdmission:
+    """Process-wide non-blocking quotas for active HTTP and WebSocket relays."""
+
+    def __init__(self, max_http_requests: int, max_websockets: int) -> None:
+        self._lock = threading.Lock()
+        self._limits = {"http": max_http_requests, "websocket": max_websockets}
+        self._active = {"http": 0, "websocket": 0}
+
+    def acquire(self, kind: str) -> "_RelayLease | None":
+        with self._lock:
+            if self._active[kind] >= self._limits[kind]:
+                return None
+            self._active[kind] += 1
+        return _RelayLease(self, kind)
+
+    def _release(self, kind: str) -> None:
+        with self._lock:
+            self._active[kind] -= 1
+
+
+class _RelayLease:
+    """Idempotent slot token, released after the full downstream lifecycle."""
+
+    def __init__(self, admission: _RelayAdmission, kind: str) -> None:
+        self._admission = admission
+        self._kind = kind
+        self._released = False
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._admission._release(self._kind)
+
+
+class _AdmissionBoundResponse(Response):
+    """Keep a relay slot until Starlette has sent or abandoned the response."""
+
+    def __init__(self, response: Response, lease: _RelayLease) -> None:
+        self._inner_response = response
+        self._lease = lease
+        self.status_code = response.status_code
+        self.media_type = response.media_type
+        self.raw_headers = response.raw_headers
+        self.body = response.body
+        self.background = response.background
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._inner_response(scope, receive, send)
+            if self.background is not None and self.background is not self._inner_response.background:
+                await self.background()
+        finally:
+            self._lease.release()
+
+
+HTTP_PROXY_ADMISSION = _RelayAdmission(
+    HTTP_EGRESS_POLICY.max_active_http_requests,
+    HTTP_EGRESS_POLICY.max_active_websockets,
+)
 
 
 def _parse_target(host_port: str, policy: HTTPEgressPolicy) -> tuple[ValidatedTarget, str]:
@@ -239,6 +304,38 @@ async def relay_http_request(
         target, authority = _parse_target(host_port, policy)
         upstream_url = _target_url(request, host_port, target, authority)
         headers = _forward_request_headers(request.headers, policy)
+    except HTTPEgressDenied:
+        return JSONResponse(status_code=403, content={"detail": "HTTP target or request is not allowed"})
+    except HTTPRequestLimitError:
+        return JSONResponse(status_code=413, content={"detail": "HTTP request exceeds a configured limit"})
+
+    lease = HTTP_PROXY_ADMISSION.acquire("http")
+    if lease is None:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "HTTP_RELAY_LIMIT", "detail": "HTTP relay capacity is temporarily full"},
+        )
+
+    try:
+        response = await _relay_http_request_admitted(
+            request, host_port, target, authority, upstream_url, headers, policy
+        )
+        return _AdmissionBoundResponse(response, lease)
+    except BaseException:
+        lease.release()
+        raise
+
+
+async def _relay_http_request_admitted(
+    request: Request,
+    host_port: str,
+    target: ValidatedTarget,
+    authority: str,
+    upstream_url: str,
+    headers: dict[str, str],
+    policy: HTTPEgressPolicy,
+) -> Response:
+    try:
         body = await _read_limited_body(request, policy.max_proxy_request_bytes)
     except HTTPEgressDenied:
         return JSONResponse(status_code=403, content={"detail": "HTTP target or request is not allowed"})
@@ -370,6 +467,12 @@ async def relay_websocket(
         await websocket.close(code=1008)
         return
 
+    lease = HTTP_PROXY_ADMISSION.acquire("websocket")
+    if lease is None:
+        await websocket.accept()
+        await websocket.close(code=1013, reason="WebSocket relay capacity is temporarily full")
+        return
+
     accepted = False
     try:
         ssl_context = ssl.create_default_context() if ws_scheme == "wss" else None
@@ -441,3 +544,5 @@ async def relay_websocket(
         logger.warning("[HTTP-PROXY] WebSocket relay failed (%s)", type(exc).__name__)
         with suppress(Exception):
             await websocket.close(code=1011 if accepted else 1008)
+    finally:
+        lease.release()

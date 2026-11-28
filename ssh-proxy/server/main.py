@@ -70,12 +70,16 @@ from .ssh_limits import (
     MAX_HISTORY_SEARCH_CHARS,
     MAX_NODE_NAME_CHARS,
     MAX_SSH_REQUEST_BODY_BYTES,
+    SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
 )
 from .session_manager import (
+    SSHActiveJobLimitError,
     SSHRegexFilterError,
     SSHSessionBusyError,
     SSHSessionConfigMismatchError,
+    SSHSessionLimitError,
     SSHSessionManager,
+    SSHProxyShuttingDownError,
 )
 from .docker_discovery import DockerProxyDiscovery
 from .widget_manager import WidgetManager
@@ -118,10 +122,40 @@ proxy_discovery: Optional[DockerProxyDiscovery] = None
 widget_manager: Optional[WidgetManager] = None
 
 
+def _ssh_admission_http_error(error: Exception) -> HTTPException:
+    if isinstance(error, SSHProxyShuttingDownError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error": "SSH proxy is shutting down",
+                "error_code": error.error_code,
+                "details": "The proxy is not accepting new SSH sessions or jobs.",
+            },
+        )
+    if isinstance(error, SSHSessionLimitError):
+        return HTTPException(
+            status_code=429,
+            detail={
+                "error": "SSH session quota reached",
+                "error_code": error.error_code,
+                "details": "The proxy has reached its configured SSH session limit.",
+            },
+        )
+    return HTTPException(
+        status_code=429,
+        detail={
+            "error": "SSH active-job quota reached",
+            "error_code": error.error_code,
+            "details": "The proxy has reached its configured active-job limit.",
+        },
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and cleanup resources"""
     global session_manager, proxy_discovery, widget_manager
+    session_sweeper_task: Optional[asyncio.Task] = None
 
     proxy_api_key = os.getenv("PROXY_API_KEY", "")
     if len(proxy_api_key) < 32 or "\n" in proxy_api_key or "\r" in proxy_api_key:
@@ -158,12 +192,37 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Widget manager init failed (non-fatal): {e}")
 
+    session_sweeper_task = asyncio.create_task(session_manager.run_session_ttl_sweeper())
+
     logger.info(f"SSH Proxy Service ready on port {os.getenv('API_PORT', 8022)}")
 
     yield
 
     # Cleanup on shutdown
     logger.info("SSH Proxy Service shutting down...")
+
+    if session_manager:
+        # Close admission first. The sweeper exits through its stop event, and
+        # the bounded drain waits without cancelling Netmiko worker tasks.
+        session_manager.begin_shutdown()
+        pending_work = await session_manager.drain_active_work(
+            SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+            additional_tasks=(session_sweeper_task,),
+        )
+        if any(pending_work.values()):
+            logger.warning(
+                "SSH shutdown drain deadline reached; preserving state for %s active jobs, "
+                "%s session creations, and %s background tasks",
+                pending_work["jobs"],
+                pending_work["session_creations"],
+                pending_work["background_tasks"],
+            )
+        else:
+            logger.info("SSH jobs, session creations, and TTL sweeper drained")
+
+        # cleanup_sessions skips targets whose per-node lock/job is still in
+        # use, so a timed-out Netmiko worker keeps its connection and state.
+        await session_manager.cleanup_sessions(keep_nodes=[], clean_all=True)
 
     # Shutdown widget manager first (deletes widgets from GNS3)
     if widget_manager:
@@ -172,9 +231,6 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Widget manager shutdown failed: {e}")
 
-    if session_manager:
-        # Close all sessions
-        await session_manager.cleanup_sessions(keep_nodes=[], clean_all=True)
     if proxy_discovery:
         proxy_discovery.close()
     logger.info("SSH Proxy Service stopped")
@@ -431,6 +487,8 @@ async def configure_ssh(request: ConfigureSSHRequest):
                 "details": "The session cannot be reconfigured while a command/configuration job is running.",
             },
         ) from None
+    except (SSHSessionLimitError, SSHProxyShuttingDownError) as e:
+        raise _ssh_admission_http_error(e) from None
     except HTTPException:
         raise
     except Exception as e:
@@ -494,6 +552,8 @@ async def send_command(request: SendCommandRequest):
                 "details": "A command/configuration job is already running for this SSH session.",
             },
         ) from None
+    except (SSHActiveJobLimitError, SSHProxyShuttingDownError) as e:
+        raise _ssh_admission_http_error(e) from None
     except Exception as e:
         logger.error("SSH command request failed (%s)", type(e).__name__)
         raise HTTPException(
@@ -543,6 +603,8 @@ async def send_config_set(request: SendConfigSetRequest):
                 "details": "A command/configuration job is already running for this SSH session.",
             },
         ) from None
+    except (SSHActiveJobLimitError, SSHProxyShuttingDownError) as e:
+        raise _ssh_admission_http_error(e) from None
     except Exception as e:
         logger.error("SSH configuration command request failed (%s)", type(e).__name__)
         raise HTTPException(

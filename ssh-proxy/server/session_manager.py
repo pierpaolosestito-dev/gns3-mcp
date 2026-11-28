@@ -37,15 +37,19 @@ from .models import (
     SessionInfo
 )
 from .ssh_limits import (
+    MAX_ACTIVE_SSH_JOBS,
     MAX_BUFFER_RESPONSE_BYTES,
     MAX_BUFFER_SIZE as CONFIGURED_MAX_BUFFER_SIZE,
     MAX_EXPECT_PATTERN_CHARS,
     MAX_HISTORY_JOBS as CONFIGURED_MAX_HISTORY_JOBS,
     MAX_JOB_OUTPUT_BYTES,
+    MAX_SSH_SESSIONS,
     MAX_SESSION_JOB_OUTPUT_BYTES,
     MAX_REGEX_INPUT_BYTES,
     OUTPUT_TRUNCATION_MARKER,
     REGEX_TIME_BUDGET_SECONDS,
+    SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+    SSH_SESSION_SWEEP_INTERVAL_SECONDS,
     TRIM_BUFFER_SIZE as CONFIGURED_TRIM_BUFFER_SIZE,
     truncate_utf8,
     utf8_size,
@@ -64,6 +68,24 @@ class SSHSessionConfigMismatchError(RuntimeError):
     """Raised when a node name is already bound to a different SSH target/config."""
 
     error_code = "SSH_SESSION_CONFIG_MISMATCH"
+
+
+class SSHSessionLimitError(RuntimeError):
+    """Raised when the proxy has reached its configured live-session quota."""
+
+    error_code = "SSH_SESSION_LIMIT"
+
+
+class SSHActiveJobLimitError(RuntimeError):
+    """Raised when the proxy has reached its configured active-job quota."""
+
+    error_code = "SSH_ACTIVE_JOB_LIMIT"
+
+
+class SSHProxyShuttingDownError(RuntimeError):
+    """Raised when new session/job work is attempted during application shutdown."""
+
+    error_code = "SSH_PROXY_SHUTTING_DOWN"
 
 
 class SSHRegexFilterError(ValueError):
@@ -215,6 +237,16 @@ class SSHSessionManager:
         self._target_lock_users: Dict[str, int] = {}
         self._target_lock_guard = asyncio.Lock()
         self._active_jobs: Dict[str, asyncio.Task] = {}
+        self.max_sessions = MAX_SSH_SESSIONS
+        self.max_active_jobs = MAX_ACTIVE_SSH_JOBS
+        self.session_sweep_interval_seconds = SSH_SESSION_SWEEP_INTERVAL_SECONDS
+        self._session_slot_reservations = 0
+        self._session_quota_lock = asyncio.Lock()
+        self._active_job_slot_reservations = 0
+        self._active_job_quota_lock = asyncio.Lock()
+        self._accepting_work = True
+        self._shutdown_event = asyncio.Event()
+        self._session_creation_tasks: set[asyncio.Task] = set()
         self._session_config_fingerprints: Dict[str, str] = {}
         self._session_fingerprint_key = secrets.token_bytes(32)
 
@@ -387,6 +419,55 @@ class SSHSessionManager:
         # busy instead of admitting another operation against stale job state.
         return self._active_jobs.get(node_name)
 
+    async def _reserve_session_slot(self) -> None:
+        async with self._session_quota_lock:
+            if not self._accepting_work:
+                raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
+            if len(self.sessions) + self._session_slot_reservations >= self.max_sessions:
+                raise SSHSessionLimitError("The SSH proxy session limit has been reached.")
+            self._session_slot_reservations += 1
+
+    def _release_session_slot(self) -> None:
+        self._session_slot_reservations = max(0, self._session_slot_reservations - 1)
+
+    async def _reserve_active_job_slot(self) -> None:
+        async with self._active_job_quota_lock:
+            if not self._accepting_work:
+                raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
+            if len(self._active_jobs) + self._active_job_slot_reservations >= self.max_active_jobs:
+                raise SSHActiveJobLimitError("The SSH proxy active-job limit has been reached.")
+            self._active_job_slot_reservations += 1
+
+    def _release_active_job_slot(self) -> None:
+        self._active_job_slot_reservations = max(0, self._active_job_slot_reservations - 1)
+
+    async def _start_job_task(
+        self,
+        session: SessionInfo,
+        job: Job,
+        operation_factory: Callable[[], Any],
+    ) -> asyncio.Task:
+        """Reserve one global active-job slot before publishing a job or task."""
+        await self._reserve_active_job_slot()
+        task: Optional[asyncio.Task] = None
+        operation = None
+        try:
+            operation = operation_factory()
+            task = asyncio.create_task(operation)
+            self._register_job(session, job)
+            self._track_active_job(job.node_name, job.job_id, task)
+            return task
+        except BaseException:
+            if task is not None and not task.done():
+                task.cancel()
+            elif operation is not None:
+                close = getattr(operation, "close", None)
+                if close is not None:
+                    close()
+            raise
+        finally:
+            self._release_active_job_slot()
+
     def _track_active_job(self, node_name: str, job_id: str, task: asyncio.Task) -> None:
         self._active_jobs[node_name] = task
 
@@ -413,6 +494,9 @@ class SSHSessionManager:
                     job.error = "SSH job ended without a terminal result; device-side outcome is uncertain."
                 job.completed_at = datetime.now(timezone.utc)
                 job.execution_time = (job.completed_at - job.started_at).total_seconds()
+
+            if session is not None:
+                self._update_activity(node_name)
 
             if self._active_jobs.get(node_name) is completed_task:
                 self._active_jobs.pop(node_name, None)
@@ -447,17 +531,28 @@ class SSHSessionManager:
         force_recreate: bool,
         session_timeout: int = 14400
     ) -> Tuple[str, Optional[SSHConnectionError]]:
-        async with self._target_operation_lock(node_name):
-            if self._active_job_for(node_name) is not None:
-                raise SSHSessionBusyError(
-                    "A command/configuration job is still running for this SSH session."
+        creation_task = asyncio.current_task()
+        if not self._accepting_work:
+            raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
+        if creation_task is not None:
+            self._session_creation_tasks.add(creation_task)
+        try:
+            async with self._target_operation_lock(node_name):
+                if not self._accepting_work:
+                    raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
+                if self._active_job_for(node_name) is not None:
+                    raise SSHSessionBusyError(
+                        "A command/configuration job is still running for this SSH session."
+                    )
+                return await self._create_session_locked(
+                    node_name,
+                    device_config,
+                    force_recreate,
+                    session_timeout,
                 )
-            return await self._create_session_locked(
-                node_name,
-                device_config,
-                force_recreate,
-                session_timeout,
-            )
+        finally:
+            if creation_task is not None:
+                self._session_creation_tasks.discard(creation_task)
 
     async def _create_session_locked(
         self,
@@ -508,31 +603,44 @@ class SSHSessionManager:
                     logger.info(f"Session already exists for {node_name}, returning existing (healthy)")
                     return session.session_id, None
 
-        # Create Netmiko connection
+        # Reserve before connecting so concurrent requests on different nodes cannot
+        # exceed the proxy-wide session quota.
+        await self._reserve_session_slot()
         try:
-            logger.info(f"Connecting to {node_name} ({device_config.host})")
+            # Create Netmiko connection
+            try:
+                logger.info(f"Connecting to {node_name} ({device_config.host})")
 
-            # Convert to Netmiko dict
-            netmiko_params = device_config.model_dump()
+                # Convert to Netmiko dict
+                netmiko_params = device_config.model_dump()
 
-            # Use asyncio to run blocking Netmiko connection in thread
-            connection = await self._run_netmiko_blocking(
-                ConnectHandler,
-                cancel_cleanup=lambda created_connection: created_connection.disconnect(),
-                **netmiko_params,
-            )
+                # Use asyncio to run blocking Netmiko connection in thread
+                connection = await self._run_netmiko_blocking(
+                    ConnectHandler,
+                    cancel_cleanup=lambda created_connection: created_connection.disconnect(),
+                    **netmiko_params,
+                )
 
-            logger.info(f"SSH connection established: {node_name}")
+                logger.info(f"SSH connection established: {node_name}")
 
-        except (NetmikoAuthenticationException, NetmikoTimeoutException, SSHException) as e:
-            logger.warning("SSH connection failed for %s (%s)", node_name, type(e).__name__)
-            error = classify_ssh_error(e)
-            return "", error
+            except (NetmikoAuthenticationException, NetmikoTimeoutException, SSHException) as e:
+                logger.warning("SSH connection failed for %s (%s)", node_name, type(e).__name__)
+                error = classify_ssh_error(e)
+                return "", error
 
-        except Exception as e:
-            logger.error("Unexpected SSH connection failure for %s (%s)", node_name, type(e).__name__)
-            error = classify_ssh_error(e)
-            return "", error
+            except Exception as e:
+                logger.error("Unexpected SSH connection failure for %s (%s)", node_name, type(e).__name__)
+                error = classify_ssh_error(e)
+                return "", error
+        finally:
+            self._release_session_slot()
+
+        if not self._accepting_work:
+            try:
+                await self._run_netmiko_blocking(connection.disconnect)
+            except Exception as exc:
+                logger.warning("Shutdown connection cleanup failed (%s)", type(exc).__name__)
+            raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
 
         # Create session
         session_id = str(uuid.uuid4())
@@ -608,7 +716,10 @@ class SSHSessionManager:
 
     def get_session_info(self, node_name: str) -> Optional[SessionInfo]:
         """Get session info (or None)"""
-        return self.sessions.get(node_name)
+        session = self.sessions.get(node_name)
+        if session is not None:
+            self._update_activity(node_name)
+        return session
 
     # ========================================================================
     # Session Health and Activity Tracking (v0.1.6)
@@ -627,6 +738,97 @@ class SSHSessionManager:
         session = self.sessions[node_name]
         age = (datetime.now(timezone.utc) - session.last_activity).total_seconds()
         return age > session.session_timeout  # Use per-session timeout (v0.27.0)
+
+    async def evict_expired_sessions(self) -> tuple[list[str], list[str]]:
+        """Close idle sessions whose per-session TTL has elapsed; retain busy sessions."""
+        evicted: list[str] = []
+        busy: list[str] = []
+
+        for node_name in list(self.sessions):
+            try:
+                async with self._target_operation_lock(node_name):
+                    if node_name not in self.sessions or not self._is_session_expired(node_name):
+                        continue
+                    if self._active_job_for(node_name) is not None:
+                        busy.append(node_name)
+                        continue
+                    if await self._disconnect_session_locked(node_name):
+                        evicted.append(node_name)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Expired SSH session eviction failed (%s)", type(exc).__name__)
+
+        if evicted or busy:
+            logger.info("SSH TTL sweep: evicted=%s, busy=%s", len(evicted), len(busy))
+        return evicted, busy
+
+    async def run_session_ttl_sweeper(self) -> None:
+        """Periodically evict expired sessions until cooperative shutdown is requested."""
+        while self._accepting_work:
+            try:
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=self.session_sweep_interval_seconds,
+                )
+            except asyncio.TimeoutError:
+                pass
+            if not self._accepting_work:
+                return
+            try:
+                await self.evict_expired_sessions()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("SSH TTL sweep failed (%s)", type(exc).__name__)
+
+    def begin_shutdown(self) -> None:
+        """Stop admitting new connection/job work and wake the TTL sweeper."""
+        self._accepting_work = False
+        self._shutdown_event.set()
+
+    async def drain_active_work(
+        self,
+        timeout_seconds: int = SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+        *,
+        additional_tasks: Tuple[Optional[asyncio.Task], ...] = (),
+    ) -> Dict[str, int]:
+        """Wait up to a deadline without cancelling Netmiko or lifecycle tasks."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+
+        def pending_by_kind() -> tuple[set[asyncio.Task], set[asyncio.Task], set[asyncio.Task]]:
+            jobs = {task for task in self._active_jobs.values() if task is not None and not task.done()}
+            creations = {task for task in self._session_creation_tasks if not task.done()}
+            background = {
+                task for task in additional_tasks
+                if task is not None and not task.done()
+            }
+            return jobs, creations, background
+
+        while True:
+            # Run completion callbacks before taking another snapshot. They mark
+            # jobs terminal and release their entry from _active_jobs.
+            await asyncio.sleep(0)
+            jobs, creations, background = pending_by_kind()
+            pending = jobs | creations | background
+            if not pending:
+                return {"jobs": 0, "session_creations": 0, "background_tasks": 0}
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.ALL_COMPLETED)
+
+        # Give task-finalizers/done callbacks one event-loop turn, then report
+        # only work that is still genuinely running. Never cancel the remainder.
+        await asyncio.sleep(0)
+        jobs, creations, background = pending_by_kind()
+        return {
+            "jobs": len(jobs),
+            "session_creations": len(creations),
+            "background_tasks": len(background),
+        }
 
     async def _is_session_healthy(self, node_name: str) -> bool:
         """
@@ -712,12 +914,11 @@ class SSHSessionManager:
                 execution_time=None,
                 sequence_number=session.sequence_counter
             )
-            self._register_job(session, job)
-
-            task = asyncio.create_task(
-                self._run_netmiko_command(node_name, job.job_id, command, netmiko_kwargs)
+            task = await self._start_job_task(
+                session,
+                job,
+                lambda: self._run_netmiko_command(node_name, job.job_id, command, netmiko_kwargs),
             )
-            self._track_active_job(node_name, job.job_id, task)
 
         # Poll for wait_timeout seconds
         for i in range(wait_timeout):
@@ -916,12 +1117,11 @@ class SSHSessionManager:
                 sequence_number=session.sequence_counter
             )
 
-            self._register_job(session, job)
-
-            task = asyncio.create_task(
-                self._run_config_set(node_name, job.job_id, config_commands, exit_config_mode)
+            task = await self._start_job_task(
+                session,
+                job,
+                lambda: self._run_config_set(node_name, job.job_id, config_commands, exit_config_mode),
             )
-            self._track_active_job(node_name, job.job_id, task)
 
         # Poll for wait_timeout seconds
         for i in range(wait_timeout):
@@ -1287,6 +1487,7 @@ class SSHSessionManager:
             raise ValueError(f"No session for {node_name}")
 
         session = self.sessions[node_name]
+        self._update_activity(node_name)
         jobs = session.jobs
 
         # Filter by search term
@@ -1319,6 +1520,8 @@ class SSHSessionManager:
 
         session = self.sessions[node_name]
         job = next((j for j in session.jobs if j.job_id == job_id), None)
+        if job is not None:
+            self._update_activity(node_name)
         return job
 
     # ========================================================================
@@ -1343,6 +1546,10 @@ class SSHSessionManager:
         if clean_all:
             # Clean all sessions
             for node_name in list(self.sessions.keys()):
+                if self._active_job_for(node_name) is not None or self._target_lock_users.get(node_name, 0):
+                    kept.append(node_name)
+                    busy.append(node_name)
+                    continue
                 try:
                     if await self.disconnect_session(node_name):
                         cleaned.append(node_name)
@@ -1353,6 +1560,10 @@ class SSHSessionManager:
             # Clean sessions not in keep_nodes
             for node_name in list(self.sessions.keys()):
                 if node_name not in keep_nodes:
+                    if self._active_job_for(node_name) is not None or self._target_lock_users.get(node_name, 0):
+                        kept.append(node_name)
+                        busy.append(node_name)
+                        continue
                     try:
                         if await self.disconnect_session(node_name):
                             cleaned.append(node_name)
