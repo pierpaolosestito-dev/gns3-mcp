@@ -6,7 +6,7 @@ Shared data models for API requests/responses and internal state management.
 
 from datetime import datetime
 from typing import Dict, List, Literal, Optional, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ============================================================================
@@ -317,30 +317,29 @@ class ErrorResponse(BaseModel):
 
 
 # ============================================================================
-# Local Execution (v0.2.2)
+# Typed proxy diagnostics
 # ============================================================================
 
-class LocalExecuteRequest(BaseModel):
-    """Request to execute command locally on SSH proxy container"""
-    command: str | List[str] = Field(..., description="Command or list of commands to execute")
-    timeout: int = Field(default=30, description="Execution timeout in seconds")
-    working_dir: str = Field(
-        default="/opt/gns3-ssh-proxy",
-        description="Working directory for command execution"
+class ProxyPingRequest(BaseModel):
+    """Bounded ICMP diagnostic using a literal IP address only."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    target: str = Field(
+        ..., min_length=2, max_length=45, description="Literal IPv4 or IPv6 address"
     )
-    shell: bool = Field(
-        default=True,
-        description="Execute through shell (allows pipes, redirects)"
-    )
+    count: int = Field(default=2, ge=1, le=5, description="Number of ICMP echo requests")
+    timeout_seconds: int = Field(default=1, ge=1, le=5, description="Per-packet timeout in seconds")
 
 
-class LocalExecuteResponse(BaseModel):
-    """Response from local command execution"""
-    success: bool = Field(description="Whether command executed successfully")
-    output: str = Field(default="", description="Combined stdout and stderr")
-    exit_code: int = Field(description="Command exit code")
+class ProxyPingResponse(BaseModel):
+    """Result of a bounded proxy ping."""
+    success: bool = Field(description="Whether at least one ICMP echo reply was received")
+    target: str = Field(description="Validated literal IP address")
+    count: int = Field(description="Number of ICMP echo requests")
+    timeout_seconds: int = Field(description="Per-packet timeout in seconds")
+    output: str = Field(default="", description="Ping output, capped by the API")
     execution_time: float = Field(description="Execution time in seconds")
-    error: Optional[str] = Field(default=None, description="Error message if failed")
+    error: Optional[str] = Field(default=None, description="Bounded diagnostic error, if any")
 
 
 # ============================================================================

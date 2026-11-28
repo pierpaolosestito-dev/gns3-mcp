@@ -3392,8 +3392,20 @@ async def drawing(
 # ============================================================================
 
 from tools.ssh_tools import (
+    proxy_ping_impl,
     ssh_batch_impl,
 )
+
+
+@mcp.tool(name="proxy_ping", tags={"ssh", "diagnostics", "network", "read-only"})
+async def proxy_ping(
+    target: Annotated[str, "Literal IPv4 or IPv6 address; hostnames and URLs are rejected"],
+    count: Annotated[int, "ICMP echo count, from 1 to 5"] = 2,
+    timeout_seconds: Annotated[int, "Per-packet timeout in seconds, from 1 to 5"] = 1,
+    proxy: Annotated[str, "'host' or a proxy_id from query_resource('proxies://')"] = "host",
+) -> str:
+    """Test reachability from an authenticated SSH proxy using bounded ICMP."""
+    return await proxy_ping_impl(target, count, timeout_seconds, proxy)
 
 
 @mcp.tool(name="ssh", tags={"ssh", "device-access", "bulk", "automation", "mutating"})
@@ -3408,12 +3420,8 @@ async def ssh(
     """Execute SSH operations (BATCH-ONLY)
 
     v0.47.0: Batch-only SSH tool. Individual SSH tools removed (aggressive consolidation).
-    v0.28.0: Local execution support with node_name="@"
-
-    Local Execution Support:
-    - Use node_name="@" in any operation for local execution on SSH proxy container
-    - Mix local and remote operations in same batch
-    - Useful for: connectivity tests before device access, ansible playbooks
+    The reserved node target "@" is rejected before any batch operation runs.
+    Use the separate proxy_ping tool for bounded ICMP diagnostics from a proxy.
 
     SSH Proxy Services (v0.3.0):
     - **TFTP Server**: Available on port 69/udp at /opt/gns3-ssh-proxy/tftp (use tftp tool)
@@ -3429,7 +3437,7 @@ async def ssh(
     Supported operation types:
     - "configure": Configure SSH session (equivalent to old ssh_configure). This operation requires
       guest credentials as ordinary tool arguments; this MCP has no secure guest-secret input path.
-    - "command": Execute command (equivalent to old ssh_command, supports local with "@")
+    - "command": Execute command (equivalent to old ssh_command) on a configured guest session
     - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
     - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
     - "disconnect": Disconnect SSH session
@@ -3441,7 +3449,7 @@ async def ssh(
     Args:
         operations: List of operation dicts, each with:
             - type (str): Operation type (required)
-            - node_name (str): Node name (or "@" for local execution) (required)
+            - node_name (str): GNS3 node name (required; "@" is reserved and rejected)
             - Additional params specific to operation type
 
     Returns:
@@ -3471,13 +3479,8 @@ async def ssh(
         ...     ]
         ... }])
 
-        # Local execution - test connectivity before device access:
-        >>> ssh(operations=[
-        ...     {"type": "command", "node_name": "@", "command": "ping -c 2 10.1.1.1"},
-        ...     {"type": "command", "node_name": "@", "command": "ping -c 2 10.1.1.2"},
-        ...     {"type": "command", "node_name": "R1", "command": "show ip int brief"},
-        ...     {"type": "command", "node_name": "R2", "command": "show ip int brief"}
-        ... ])
+        # Bounded reachability check from the main proxy or a lab proxy:
+        >>> proxy_ping(target="10.1.1.1", count=2, timeout_seconds=1, proxy="host")
     """
     app: IAppContext = ctx.request_context.lifespan_context
     return await ssh_batch_impl(app, operations)
@@ -3899,6 +3902,15 @@ TOOL_REGISTRY = {
         "description": "Execute ordered SSH operations (configure, command, read, job_status, disconnect); stops on failure or pending job without rollback",
         "actions": ["batch"],
     },
+    "proxy_ping": {
+        "categories": ["ssh", "network", "diagnostics"],
+        "capabilities": ["read-only"],
+        "resources": ["proxies://"],
+        "description": (
+            "Run a bounded ICMP check from an authenticated proxy to a literal IP address"
+        ),
+        "actions": ["ping"],
+    },
     "tftp": {
         "categories": ["tftp", "file-transfer"],
         "capabilities": ["CRUD", "mutating"],
@@ -3945,7 +3957,7 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, node, console, ssh, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
         str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, unclassified-target, admin"

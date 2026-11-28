@@ -11,6 +11,7 @@ Workflow:
 4. Review history with ssh_get_history() and ssh_get_command_output()
 """
 
+import ipaddress
 import json
 import math
 import os
@@ -107,55 +108,66 @@ async def _resolve_proxy_url(proxy: str) -> str:
 
 
 # ============================================================================
-# Local Execution (v0.28.0)
+# Typed proxy diagnostics
 # ============================================================================
 
 
-async def execute_local_command(
-    proxy_url: str, command: str | List[str], timeout: float = 30.0
+async def proxy_ping_impl(
+    target: str, count: int = 2, timeout_seconds: int = 1, proxy: str = "host"
 ) -> str:
-    """
-    Execute command(s) locally on SSH proxy container
+    """Run a bounded ping from an authenticated SSH proxy to a literal IP."""
+    if not isinstance(target, str):
+        return json.dumps(
+            {"error": "Invalid target", "details": "target must be a literal IP address"}
+        )
+    try:
+        target = str(ipaddress.ip_address(target))
+    except ValueError:
+        return json.dumps(
+            {"error": "Invalid target", "details": "target must be a literal IPv4 or IPv6 address"}
+        )
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 5:
+        return json.dumps(
+            {"error": "Invalid count", "details": "count must be an integer from 1 to 5"}
+        )
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or not 1 <= timeout_seconds <= 5
+    ):
+        return json.dumps(
+            {"error": "Invalid timeout", "details": "timeout_seconds must be an integer from 1 to 5"}
+        )
+    if not isinstance(proxy, str) or not proxy:
+        return json.dumps(
+            {"error": "Invalid proxy", "details": "proxy must be a non-empty proxy ID or 'host'"}
+        )
 
-    Args:
-        proxy_url: SSH proxy URL
-        command: Command string or list of commands
-        timeout: Execution timeout in seconds
+    try:
+        proxy_url = await _resolve_proxy_url(proxy)
+    except ValueError as e:
+        return json.dumps({"error": "Proxy resolution failed", "details": str(e)}, indent=2)
 
-    Returns:
-        JSON with success, output, exit_code, execution_time
-    """
-    async with httpx.AsyncClient(timeout=timeout + 10, auth=SSH_PROXY_AUTH) as client:
+    request_timeout = count * (timeout_seconds + 1) + 10
+    async with httpx.AsyncClient(timeout=request_timeout, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
-                f"{proxy_url}/local/execute",
-                json={
-                    "command": command,
-                    "timeout": int(timeout),
-                    "working_dir": "/opt/gns3-ssh-proxy",
-                    "shell": True,
-                },
+                f"{proxy_url}/local/ping",
+                json={"target": target, "count": count, "timeout_seconds": timeout_seconds},
             )
-
             if response.status_code == 200:
                 return json.dumps(response.json(), indent=2)
-            else:
-                error_data = response.json()
-                return json.dumps(
-                    {
-                        "error": "Local execution failed",
-                        "details": error_data.get("detail", str(error_data)),
-                    },
-                    indent=2,
-                )
-
-        except Exception as e:
+            try:
+                details = response.json().get("detail", "Proxy ping failed")
+            except ValueError:
+                details = "Proxy returned an unexpected response"
             return json.dumps(
-                {
-                    "error": "Local execution failed",
-                    "details": str(e),
-                    "suggestion": "Ensure SSH proxy service supports local execution (v0.2.2+)",
-                },
+                {"error": "Proxy ping failed", "http_status": response.status_code, "details": details},
+                indent=2,
+            )
+        except httpx.RequestError:
+            return json.dumps(
+                {"error": "Proxy ping failed", "details": "Unable to connect to the selected SSH proxy"},
                 indent=2,
             )
 
@@ -317,12 +329,6 @@ async def ssh_send_command_impl(
     """
     Execute show command via SSH with adaptive async
 
-    Local Execution (v0.28.0):
-    - Use node_name="@" to execute command on SSH proxy container
-    - No ssh_configure() needed for local execution
-    - Access to diagnostic tools: ping, traceroute, dig, curl, ansible
-    - Working directory: /opt/gns3-ssh-proxy
-
     Creates Job immediately, polls for wait_timeout seconds.
     Returns output if completes, else returns job_id for polling.
 
@@ -340,7 +346,7 @@ async def ssh_send_command_impl(
     - Example: expect_string=r"Delete filename.*?"
 
     Args:
-        node_name: Node identifier (or "@" for local execution)
+        node_name: GNS3 node identifier
         command: Command to execute
         expect_string: Regex pattern to wait for (overrides prompt detection)
         read_timeout: Max time to wait for output (seconds)
@@ -349,11 +355,15 @@ async def ssh_send_command_impl(
     Returns:
         JSON with completed, job_id, output, execution_time
     """
-    ensure_mutations_allowed("SSH command sent to guest or local proxy")
+    ensure_mutations_allowed("SSH command sent to guest")
 
-    # Local execution mode (v0.28.0)
     if node_name == "@":
-        return await execute_local_command(SSH_PROXY_URL, command, read_timeout)
+        return json.dumps(
+            {
+                "error": "Unsupported node target",
+                "details": "Use proxy_ping for bounded proxy diagnostics.",
+            }
+        )
 
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
@@ -425,11 +435,6 @@ async def ssh_send_config_set_impl(
     """
     Send configuration commands via SSH
 
-    Local Execution (v0.28.0):
-    - Use node_name="@" to execute commands as bash script on SSH proxy container
-    - Commands joined with "&&" for sequential execution
-    - Working directory: /opt/gns3-ssh-proxy
-
     Creates Job immediately, uses adaptive async pattern.
 
     Multi-Proxy Support (v0.26.0):
@@ -437,8 +442,8 @@ async def ssh_send_config_set_impl(
     - Automatically uses correct proxy for isolated networks
 
     Args:
-        node_name: Node identifier (or "@" for local execution)
-        config_commands: List of configuration commands (or bash commands for local)
+        node_name: GNS3 node identifier
+        config_commands: List of configuration commands
         wait_timeout: Time to poll before returning job_id (seconds)
 
     Returns:
@@ -451,18 +456,13 @@ async def ssh_send_config_set_impl(
             'no shutdown'
         ])
 
-        # Local execution example
-        ssh_send_config_set('@', [
-            'cd /opt/gns3-ssh-proxy',
-            'python3 backup_configs.py',
-            'ls -la backups/'
-        ])
     """
-    ensure_mutations_allowed("SSH configuration commands sent to guest or local proxy")
+    ensure_mutations_allowed("SSH configuration commands sent to guest")
 
-    # Local execution mode (v0.28.0)
     if node_name == "@":
-        return await execute_local_command(SSH_PROXY_URL, config_commands, wait_timeout)
+        return json.dumps(
+            {"error": "Unsupported node target", "details": "The proxy does not accept shell commands."}
+        )
 
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
@@ -1122,6 +1122,12 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
         node_name = op.get("node_name")
         if not isinstance(node_name, str) or not node_name:
             return _invalid_batch(idx, f"Operation {idx} must specify a non-empty node_name.")
+        if node_name == "@":
+            return _invalid_batch(
+                idx,
+                "The '@' proxy command target is retired. "
+                "Use proxy_ping for bounded ICMP diagnostics.",
+            )
         if op_type == "configure":
             if not isinstance(op.get("device_dict"), dict):
                 return _invalid_batch(idx, f"Configure operation {idx} requires device_dict as an object.")
@@ -1223,7 +1229,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 return None
         return result
 
-    def _classify(op_type: str, node_name: str, result_data: Any) -> str:
+    def _classify(op_type: str, result_data: Any) -> str:
         if not isinstance(result_data, dict):
             return "uncertain"
         if op_type == "job_status":
@@ -1243,8 +1249,6 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
         if op_type == "configure":
             return "completed" if result_data.get("connected") is True else "uncertain"
         if op_type == "command":
-            if node_name == "@" and isinstance(result_data.get("success"), bool):
-                return "completed" if result_data["success"] else "failed"
             if result_data.get("completed") is True:
                 return "completed"
             if result_data.get("completed") is False and result_data.get("job_id"):
@@ -1318,7 +1322,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 result = await ssh_disconnect_impl(app, node_name)
 
             result_data = _decode_result(result)
-            status = _classify(op_type, node_name, result_data)
+            status = _classify(op_type, result_data)
             outcome: dict[str, Any] = {
                 "operation_index": idx,
                 "operation_type": op_type,

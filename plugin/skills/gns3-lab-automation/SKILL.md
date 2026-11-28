@@ -151,7 +151,7 @@ ssh(operations=[
     {"type": "command", "node_name": "R1", "command": "show version"},
     {"type": "command", "node_name": "R1", "command": ["interface Gi0/1", "ip address 10.1.2.1 255.255.255.0", "no shutdown"]},
 ])
-ssh(operations=[{"type": "command", "node_name": "@", "command": "ping -c 2 10.1.0.1"}])  # "@" = on the proxy
+proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # proxy diagnostics
 ```
 
 - `host` is the device's lab IP, not the proxy. `proxy` (default `host`) picks a lab proxy for isolated networks: see `query_resource("proxies://")`.

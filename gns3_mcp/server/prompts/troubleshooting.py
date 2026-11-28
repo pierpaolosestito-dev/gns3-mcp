@@ -197,12 +197,12 @@ ssh(operations=[{{"type": "command", "node_name": "R1",
                   "command": ["ip route 10.0.0.0 255.0.0.0 192.168.1.254"]}}])
 ```
 
-**Test reachability** from the device and from the SSH proxy (`"@"`):
+**Test reachability** from the device and from the SSH proxy:
 ```python
 ssh(operations=[
     {{"type": "command", "node_name": "R1", "command": "ping 192.168.1.2"}},
-    {{"type": "command", "node_name": "@", "command": "ping -c 2 192.168.1.2"}},
 ])
+proxy_ping(target="192.168.1.2", count=2, timeout_seconds=1, proxy="host")
 console(operations=[{{"type": "send_and_wait", "node_name": "R1",
                       "command": "ping 192.168.1.2 repeat 100\\n",
                       "wait_pattern": "Success rate", "timeout": 120}}])
@@ -253,7 +253,7 @@ query_resource("sessions://ssh/R1")              # session state
 query_resource("sessions://ssh/R1/history")      # recent commands and results
 query_resource("proxies:///status")              # main SSH proxy health
 query_resource("proxies://")                     # lab proxies for isolated networks
-ssh(operations=[{{"type": "command", "node_name": "@", "command": "ping -c 2 192.168.1.1"}}])
+proxy_ping(target="192.168.1.1", count=2, timeout_seconds=1, proxy="host")
 ```
 
 **Common SSH issues:**

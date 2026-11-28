@@ -8,11 +8,13 @@ Provides REST API for SSH automation using Netmiko with dual storage:
 Port: 8022 (SSH-like mnemonic)
 """
 
-__version__ = "0.5.12"
+__version__ = "0.5.13"
 
+import asyncio
 import base64
 import binascii
 import hmac
+import ipaddress
 import logging
 import os
 import subprocess
@@ -43,8 +45,8 @@ from .models import (
     HTTPProxyRequest,
     HTTPProxyResponse,
     Job,
-    LocalExecuteRequest,
-    LocalExecuteResponse,
+    ProxyPingRequest,
+    ProxyPingResponse,
     ReadBufferRequest,
     SendCommandRequest,
     SendConfigSetRequest,
@@ -763,99 +765,74 @@ async def get_proxy_registry():
 
 
 # ============================================================================
-# Local Execution (v0.2.2)
+# Typed proxy diagnostics
 # ============================================================================
 
-@app.post("/local/execute", response_model=LocalExecuteResponse)
-async def local_execute(request: LocalExecuteRequest):
-    """
-    Execute command(s) locally on SSH proxy container
+PROXY_PING_OUTPUT_LIMIT = 4096
 
-    Use for:
-    - Ansible playbooks from /opt/gns3-ssh-proxy mount
-    - Network diagnostics (ping, traceroute, dig)
-    - Custom scripts and automation
 
-    Commands execute in /opt/gns3-ssh-proxy by default.
+@app.post("/local/ping", response_model=ProxyPingResponse)
+async def local_ping(request: ProxyPingRequest):
+    """Run a bounded ICMP check against a literal IP, without a shell."""
+    started_at = time.monotonic()
+    try:
+        target = ipaddress.ip_address(request.target)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="target must be a literal IPv4 or IPv6 address")
 
-    Args:
-        request: LocalExecuteRequest with command, timeout, working_dir
-
-    Returns:
-        LocalExecuteResponse with success, output, exit_code, execution_time
-
-    Examples:
-        # Single command
-        POST /local/execute {"command": "ping -c 3 8.8.8.8"}
-
-        # Multiple commands (list = shell script)
-        POST /local/execute {"command": ["cd /opt/gns3-ssh-proxy", "ls -la"]}
-
-        # Ansible playbook
-        POST /local/execute {"command": "ansible-playbook /opt/gns3-ssh-proxy/backup.yml"}
-    """
-    start_time = time.time()
+    command = ["ping", "-n", "-c", str(request.count), "-W", str(request.timeout_seconds)]
+    if target.version == 6:
+        command.append("-6")
+    command.append(str(target))
+    deadline = request.count * (request.timeout_seconds + 1) + 3
 
     try:
-        # Handle list of commands - join with && for sequential execution
-        if isinstance(request.command, list):
-            command_str = " && ".join(request.command)
-        else:
-            command_str = request.command
-
-        logger.info(f"[LOCAL] Executing: {command_str[:100]}...")
-
-        # Execute command with subprocess
-        result = subprocess.run(
-            command_str,
-            shell=request.shell,
-            cwd=request.working_dir,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
+        try:
+            output_bytes, _ = await asyncio.wait_for(process.communicate(), timeout=deadline)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            output_bytes, _ = await process.communicate()
+            output = output_bytes.decode("utf-8", errors="replace")[:PROXY_PING_OUTPUT_LIMIT]
+            return ProxyPingResponse(
+                success=False,
+                target=str(target),
+                count=request.count,
+                timeout_seconds=request.timeout_seconds,
+                output=output,
+                execution_time=round(time.monotonic() - started_at, 3),
+                error="Ping exceeded its enforced execution deadline",
+            )
+        except asyncio.CancelledError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+            raise
 
-        execution_time = time.time() - start_time
-
-        # Combine stdout and stderr
-        output = result.stdout
-        if result.stderr:
-            output += "\n" + result.stderr
-
-        success = (result.returncode == 0)
-        error_msg = None if success else f"Command exited with code {result.returncode}"
-
-        logger.info(f"[LOCAL] Completed in {execution_time:.2f}s, exit_code={result.returncode}")
-
-        return LocalExecuteResponse(
-            success=success,
-            output=output.strip() if output else "",
-            exit_code=result.returncode,
-            execution_time=round(execution_time, 3),
-            error=error_msg
+        output = output_bytes.decode("utf-8", errors="replace")[:PROXY_PING_OUTPUT_LIMIT]
+        return ProxyPingResponse(
+            success=process.returncode == 0,
+            target=str(target),
+            count=request.count,
+            timeout_seconds=request.timeout_seconds,
+            output=output,
+            execution_time=round(time.monotonic() - started_at, 3),
+            error=None if process.returncode == 0 else "No successful ping result",
         )
-
-    except subprocess.TimeoutExpired:
-        execution_time = time.time() - start_time
-        logger.error(f"[LOCAL] Command timed out after {request.timeout}s")
-        return LocalExecuteResponse(
-            success=False,
-            output="",
-            exit_code=-1,
-            execution_time=round(execution_time, 3),
-            error=f"Command timed out after {request.timeout} seconds"
-        )
-
-    except Exception as e:
-        execution_time = time.time() - start_time
-        logger.error(f"[LOCAL] Command failed: {e}")
-        return LocalExecuteResponse(
-            success=False,
-            output="",
-            exit_code=-1,
-            execution_time=round(execution_time, 3),
-            error=f"Command execution failed: {str(e)}"
-        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=503, detail="The ping utility is unavailable")
+    except Exception:
+        logger.exception("Typed proxy ping failed")
+        raise HTTPException(status_code=500, detail="Typed proxy ping failed")
 
 
 # ============================================================================
