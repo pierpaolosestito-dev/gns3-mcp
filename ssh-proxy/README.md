@@ -13,7 +13,7 @@ Authenticated SSH proxy built with FastAPI and Netmiko. The main Compose deploym
   - Authenticated HTTP file management with raw streaming and safe single-component filenames
   - Per-file, total-storage, and inventory-entry caps; overwrite must be explicitly requested
   - Dedicated root directory: `/opt/gns3-ssh-proxy/tftp`; the HTTP API is its only writer
-  - UDP TFTP is a separate opt-in Compose profile, chrooted as `tftp` and mounted read-only
+  - UDP TFTP is a separate opt-in Compose profile, chrooted as `tftp`, bound to one IPv4 (loopback by default), and mounted read-only
   - TFTP has no client authentication; restrict enabled UDP access with the host firewall
 - **HTTP/HTTPS Reverse Proxy** (v0.3.0+):
   - Access device web UIs through the authenticated HTTP listener (8022)
@@ -32,6 +32,7 @@ Authenticated SSH proxy built with FastAPI and Netmiko. The main Compose deploym
   - Recommended static registry via `PROXY_STATIC_REGISTRY`, usable without Docker Engine access
   - Automatic discovery is optional and runs in a fixed-function helper with no network listener
   - Only the helper mounts Docker's socket; the public API reads its bounded snapshot through a read-only volume
+  - The helper's controller client uses HTTPS and certificate verification by default; HTTP requires an explicit allow flag
 - **Diagnostic Tools** (v0.2.1+):
   - Network diagnostics: ping, traceroute, ip, ss, netstat
   - DNS tools: dig, nslookup
@@ -47,7 +48,7 @@ Authenticated SSH proxy built with FastAPI and Netmiko. The main Compose deploym
 
 ```
 Main Compose deployment:
-  MCP -> Nginx service (8022, www-data, no TFTP mount)
+  MCP -> Nginx service (configured host IPv4:8022, www-data, no TFTP mount)
        -> FastAPI service (127.0.0.1:8080, gns3proxy, authenticated)
        -> Netmiko / bounded HTTP relay -> lab devices
        -> TFTP storage (HTTP API writer; optional UDP reader service)
@@ -63,7 +64,7 @@ Storage:
   - TFTP: dedicated host directory `/opt/gns3-ssh-proxy/tftp` (not world-writable)
 
 Ports:
-  - 8022/tcp: Nginx public listener in main Compose; direct FastAPI listener in GNS3-managed nodes
+  - 8022/tcp: Nginx listener on `SSH_PROXY_BIND_ADDRESS` in main Compose; direct FastAPI listener inside GNS3-managed node networks
   - 8080/tcp: private loopback API upstream in main Compose
   - 69/udp: separate TFTP service only with the `tftp-udp` Compose profile
 ```
@@ -83,9 +84,12 @@ docker build -t chistokhinsv/gns3-ssh-proxy:latest .
 ```bash
 # Create .env file with GNS3 credentials
 cp .env.example .env
-# Edit .env and set CONTROLLER_PASSWORD plus PROXY_API_KEY
+# Edit .env and set CONTROLLER_PASSWORD plus PROXY_API_KEY. Optional controller
+# clients default to verified HTTPS; see the HTTP opt-in settings below if GNS3
+# is reachable only over a trusted local HTTP network.
 
-# Start the main API and Nginx ingress (discovery is disabled by default)
+# Set SSH_PROXY_BIND_ADDRESS to a local host IPv4 reachable by MCP, then start
+# the main API and Nginx ingress (discovery is disabled by default).
 docker compose up -d --build gns3-ssh-proxy-api gns3-ssh-proxy-nginx
 ```
 
@@ -94,6 +98,23 @@ username proxy and the key in PROXY_API_KEY. The MCP sends the matching
 SSH_PROXY_API_KEY automatically. Browser access prompts for the same credentials.
 HTTP Basic does not encrypt traffic; use a trusted network or terminate verified
 TLS before exposing the proxy outside the host.
+
+The Nginx container uses host networking but binds port 8022 only on
+`SSH_PROXY_BIND_ADDRESS`; it rejects wildcards and non-IPv4 values. In the
+standalone `.env.example`, this is `127.0.0.1`, suitable for a local MCP client.
+For remote/container MCP clients, set it to a specific IPv4 assigned to this
+host and reachable by the client. Host firewall rules must still restrict TCP
+8022 to trusted MCP clients; Compose host mode cannot install those rules. The
+FastAPI API binds only `127.0.0.1:8080` in main mode.
+
+The optional discovery helper and traffic widgets call the GNS3 controller over
+verified HTTPS by default. This transport is configured independently from the
+MCP server's `GNS3_USE_HTTPS` setting. If the controller is available only over
+HTTP on a trusted, isolated network, set `CONTROLLER_SCHEME=http`,
+`CONTROLLER_PORT=80`, and `CONTROLLER_ALLOW_HTTP=true`. This produces a startup
+warning because credentials and tokens travel without transport encryption.
+Setting `CONTROLLER_VERIFY_SSL=false` allows an untrusted controller certificate
+and also emits a warning; prefer installing a trusted controller certificate.
 
 For GNS3-managed proxy nodes, set the same `PROXY_API_KEY` in the node's
 server-side container environment before starting it. Existing nodes must be
@@ -167,7 +188,7 @@ On graceful shutdown, the proxy closes admission for new sessions/jobs, signals 
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
 - **GET /tftp/file?filename=...** - Stream a regular file; same per-file cap and basename checks.
 - Directory limits default to 256 MiB total and 512 entries (`TFTP_MAX_TOTAL_BYTES`, `TFTP_MAX_FILES`). Symlinks and non-files are not exposed by the HTTP inventory.
-- UDP TFTP is disabled unless the `tftp-udp` Compose profile is enabled: `docker compose --profile tftp-udp up -d`. The daemon is chrooted, runs as `tftp`, uses `--read-only`, and mounts the storage read-only. TFTP has no client authentication; restrict UDP/69 with a host firewall. Device-to-proxy TFTP writes are disabled.
+- UDP TFTP is disabled unless the `tftp-udp` Compose profile is enabled: `docker compose --profile tftp-udp up -d`. It binds loopback by default; set `TFTP_UDP_BIND_ADDRESS` to a specific GNS3-facing host IPv4 for device access. The daemon is chrooted, runs as `tftp`, uses `--read-only`, and mounts the storage read-only. TFTP has no client authentication; restrict UDP/69 with a host firewall to trusted lab sources. Device-to-proxy TFTP writes are disabled.
 
 ### HTTP Client (v0.3.0+)
 - **POST /http-client** - Make HTTP/HTTPS requests to devices
@@ -386,11 +407,17 @@ Example error response:
 See `.env.example` for configuration options. In main Compose mode FastAPI listens on private loopback port 8080 and Nginx exposes port 8022; the image's default GNS3-managed `lab` mode serves FastAPI directly on port 8022.
 
 - `PROXY_RUN_MODE`: deployment entrypoint mode (`main` in Compose; image default `lab` for GNS3-managed nodes)
+- `SSH_PROXY_BIND_ADDRESS`: local IPv4 used by Nginx host networking for port 8022; standalone default `127.0.0.1`, root Compose requires an explicit value
+- `TFTP_UDP_BIND_ADDRESS`: local IPv4 for optional UDP TFTP; default `127.0.0.1`, change only when the profile is enabled and scope UDP/69 with the host firewall
 - `LOG_LEVEL`: Logging level (default: INFO)
 - `MAX_BUFFER_SIZE`: UTF-8 byte cap for each session buffer (default: 10 MiB; range 256 KiB-64 MiB)
 - `TRIM_BUFFER_SIZE`: UTF-8 byte target after buffer overflow (default: 5 MiB; range 256 KiB-64 MiB and no greater than `MAX_BUFFER_SIZE`)
 - `MAX_SESSION_JOB_OUTPUT_BYTES`: Aggregate retained job-output cap per session (default: 16 MiB; range 256 KiB-64 MiB)
 - `MAX_HISTORY_JOBS`: Maximum history records per session (default: 1000; range 1-1000; running jobs are preserved)
+- `CONTROLLER_HOST` / `CONTROLLER_PORT` / `CONTROLLER_USERNAME` / `CONTROLLER_PASSWORD`: GNS3 controller address and credentials for optional discovery/widgets; defaults are `localhost:443` for HTTPS and `localhost:80` for HTTP, with username `admin` and password supplied out of band
+- `CONTROLLER_SCHEME`: `https` by default; `http` is rejected unless `CONTROLLER_ALLOW_HTTP=true`
+- `CONTROLLER_VERIFY_SSL`: Verify controller TLS certificates (default: `true`)
+- `CONTROLLER_ALLOW_HTTP`: Explicit insecure HTTP opt-in (default: `false`); only use on a trusted isolated network
 
 Invalid retention values prevent proxy startup with an error naming only the setting and its allowed range.
 - `HTTP_EGRESS_ALLOWED_CIDRS`: Allowed lab networks for HTTP client and device proxy (empty denies all)

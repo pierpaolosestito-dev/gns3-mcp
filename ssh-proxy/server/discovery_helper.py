@@ -6,7 +6,6 @@ API reads only its bounded JSON snapshot from a shared volume.
 """
 
 import asyncio
-import ipaddress
 import json
 import logging
 import os
@@ -20,6 +19,8 @@ from urllib.parse import quote
 
 import docker
 import httpx
+
+from .controller_config import ControllerSettings, load_controller_settings
 
 logger = logging.getLogger("gns3_proxy_discovery_helper")
 
@@ -35,7 +36,6 @@ ALLOWED_IMAGE_REPOSITORIES = {
     "chistokhinsv/gns3-ssh-proxy",
     "docker.io/chistokhinsv/gns3-ssh-proxy",
 }
-HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 MOUNT_PATH_RE = re.compile(
     r"^/opt/gns3/projects/([0-9a-fA-F-]{36})/project-files/docker/([0-9a-fA-F-]{36})(?:/|$)"
 )
@@ -52,45 +52,6 @@ def _positive_int_env(name: str, default: int, minimum: int, maximum: int) -> in
     if not minimum <= value <= maximum:
         raise RuntimeError(f"{name} must be an integer in the supported range")
     return value
-
-
-def _controller_host() -> str:
-    host = os.getenv("CONTROLLER_HOST", "localhost").strip()
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    if (
-        not host
-        or "%" in host
-        or any(ch.isspace() or ord(ch) < 0x21 for ch in host)
-        or any(ch in host for ch in "/?#@")
-    ):
-        raise RuntimeError("Controller host configuration is invalid")
-    try:
-        return str(ipaddress.ip_address(host))
-    except ValueError:
-        pass
-    try:
-        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
-    except UnicodeError:
-        raise RuntimeError("Controller host configuration is invalid") from None
-    if not ascii_host or len(ascii_host) > 253:
-        raise RuntimeError("Controller host configuration is invalid")
-    if any(not HOST_LABEL_RE.fullmatch(label) for label in ascii_host.split(".")):
-        raise RuntimeError("Controller host configuration is invalid")
-    return ascii_host
-
-
-def _controller_base_url() -> str:
-    host = _controller_host()
-    if ":" in host:
-        host = f"[{host}]"
-    try:
-        port = int(os.getenv("CONTROLLER_PORT", "80"))
-    except ValueError:
-        raise RuntimeError("Controller port configuration is invalid") from None
-    if not 1 <= port <= 65535:
-        raise RuntimeError("Controller port configuration is invalid")
-    return f"http://{host}:{port}"
 
 
 def _canonical_uuid(value: Any) -> str | None:
@@ -113,18 +74,19 @@ def _is_expected_image(image: Any) -> bool:
 class ControllerClient:
     """Minimal controller client for the one required node-console lookup."""
 
-    def __init__(self, client: httpx.AsyncClient, base_url: str):
+    def __init__(self, client: httpx.AsyncClient, settings: ControllerSettings):
         self.client = client
-        self.base_url = base_url
-        self.username = os.getenv("CONTROLLER_USERNAME", "admin")
-        self.password = os.getenv("CONTROLLER_PASSWORD", "")
+        self.settings = settings
         self.token: str | None = None
         self._auth_lock = asyncio.Lock()
 
     async def authenticate(self) -> None:
         response = await self.client.post(
-            f"{self.base_url}/v3/access/users/authenticate",
-            json={"username": self.username, "password": self.password},
+            f"{self.settings.base_url}/v3/access/users/authenticate",
+            json={
+                "username": self.settings.username,
+                "password": self.settings.password,
+            },
         )
         response.raise_for_status()
         token = response.json().get("access_token")
@@ -146,7 +108,8 @@ class ControllerClient:
         )
         token = await self._get_token()
         response = await self.client.get(
-            f"{self.base_url}{path}", headers={"Authorization": f"Bearer {token}"}
+            f"{self.settings.base_url}{path}",
+            headers={"Authorization": f"Bearer {token}"},
         )
         if response.status_code == 401:
             async with self._auth_lock:
@@ -156,7 +119,7 @@ class ControllerClient:
                     await self.authenticate()
                 token = self.token
             response = await self.client.get(
-                f"{self.base_url}{path}",
+                f"{self.settings.base_url}{path}",
                 headers={"Authorization": f"Bearer {token}"},
             )
         response.raise_for_status()
@@ -166,13 +129,20 @@ class ControllerClient:
         return port
 
 
-async def discover_snapshot(docker_client: docker.DockerClient) -> list[dict[str, Any]]:
-    controller_host = _controller_host()
-    base_url = _controller_base_url()
+async def discover_snapshot(
+    docker_client: docker.DockerClient,
+    settings: ControllerSettings | None = None,
+) -> list[dict[str, Any]]:
+    settings = settings or load_controller_settings()
     proxies: list[dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), trust_env=False) as http:
-        controller = ControllerClient(http, base_url)
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        verify=settings.verify_tls,
+        trust_env=False,
+        follow_redirects=False,
+    ) as http:
+        controller = ControllerClient(http, settings)
         containers = docker_client.containers.list(limit=MAX_CONTAINER_SCAN + 1)
         if len(containers) > MAX_CONTAINER_SCAN:
             raise RuntimeError("Docker container scan exceeds the supported limit")
@@ -226,7 +196,7 @@ async def discover_snapshot(docker_client: docker.DockerClient) -> list[dict[str
                 console_port = await controller.console_port(project_id, node_id)
                 if console_port is None:
                     return None
-                url_host = f"[{controller_host}]" if ":" in controller_host else controller_host
+                url_host = f"[{settings.host}]" if ":" in settings.host else settings.host
                 url = f"http://{url_host}:{console_port}"
 
                 container_id = attrs.get("Id", "")
@@ -292,11 +262,12 @@ async def run() -> None:
         MIN_INTERVAL_SECONDS,
         MAX_INTERVAL_SECONDS,
     )
+    settings = load_controller_settings()
     docker_client = docker.from_env(timeout=5)
     try:
         while True:
             try:
-                proxies = await discover_snapshot(docker_client)
+                proxies = await discover_snapshot(docker_client, settings)
                 write_snapshot(proxies)
                 logger.info("Published %s allowlisted proxy records", len(proxies))
             except Exception as exc:

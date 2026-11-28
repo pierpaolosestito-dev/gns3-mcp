@@ -49,13 +49,14 @@ COPY static/ ./static/
 
 # Copy Nginx configuration. The Compose main deployment starts Nginx in its
 # own service; GNS3-managed proxy nodes use the authenticated FastAPI listener.
-COPY config/nginx.conf /etc/nginx/sites-available/default
+COPY config/nginx.conf /etc/nginx/proxy.conf.template
 COPY config/nginx-main.conf /etc/nginx/nginx.conf
 
 # Copy entrypoint script
 COPY docker-entrypoint.sh /usr/local/bin/
 COPY nginx-entrypoint.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
+COPY tftp-udp-entrypoint.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh /usr/local/bin/tftp-udp-entrypoint.sh
 
 # Expose ports used by the separate API, Nginx and optional UDP TFTP services.
 EXPOSE 8080 8022 69/udp

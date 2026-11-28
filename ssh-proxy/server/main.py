@@ -82,6 +82,7 @@ from .session_manager import (
     SSHProxyShuttingDownError,
 )
 from .docker_discovery import DockerProxyDiscovery
+from .controller_config import load_controller_settings
 from .widget_manager import WidgetManager
 from .tftp_storage import (
     MAX_TFTP_FILE_BYTES,
@@ -182,28 +183,15 @@ async def lifespan(app: FastAPI):
 
     # Static registry is preferred. Optional auto-discovery is read from the
     # isolated helper snapshot; this API process never accesses Docker Engine.
-    # Note: Use CONTROLLER_ prefix (GNS3 filters out GNS3_ variables)
-    gns3_host = os.getenv("CONTROLLER_HOST", "localhost")
-    gns3_port = int(os.getenv("CONTROLLER_PORT", "80"))
-    gns3_user = os.getenv("CONTROLLER_USERNAME", "admin")
-    gns3_pass = os.getenv("CONTROLLER_PASSWORD", "")
-
-    proxy_discovery = DockerProxyDiscovery(
-        gns3_host=gns3_host,
-        gns3_port=gns3_port,
-        gns3_username=gns3_user,
-        gns3_password=gns3_pass
-    )
+    proxy_discovery = DockerProxyDiscovery()
 
     # Traffic widgets scan /proc for host ubridge processes and mutate GNS3
     # drawings during startup/shutdown. Keep this feature disabled by default.
     widget_manager = None
     if _env_flag("WIDGET_MANAGER_ENABLED", False):
+        controller = load_controller_settings()
         widget_manager = WidgetManager(
-            gns3_host=gns3_host,
-            gns3_port=gns3_port,
-            gns3_username=gns3_user,
-            gns3_password=gns3_pass,
+            controller=controller,
             proxy_id=os.getenv("PROXY_ID", "main")
         )
         await widget_manager.initialize()

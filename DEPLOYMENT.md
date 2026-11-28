@@ -5,7 +5,7 @@ The image supports two deployment roles. The main proxy uses separate FastAPI an
 ## Main proxy with the repository Compose file
 
 1. Copy `.env.example` to `.env` in the repository root.
-2. Set `GNS3_HOST`, `GNS3_USER`, `GNS3_PASSWORD`, `MCP_API_KEY`, and `SSH_PROXY_API_KEY`. Use a random proxy key of at least 32 characters; Compose passes the same value to the API as `PROXY_API_KEY`.
+2. Set `GNS3_HOST`, `GNS3_USER`, `GNS3_PASSWORD`, `MCP_API_KEY`, `SSH_PROXY_API_KEY`, and `SSH_PROXY_BIND_ADDRESS`. The bind address must be a local IPv4 reachable from the MCP container. Use a random proxy key of at least 32 characters; Compose passes the same value to the API as `PROXY_API_KEY`.
 3. Start the stack:
 
 ```bash
@@ -15,12 +15,14 @@ docker compose up -d --build
 The main proxy consists of:
 
 - `gns3-ssh-proxy-api`: FastAPI as the non-root `gns3proxy` user on `127.0.0.1:8080`.
-- `gns3-ssh-proxy-nginx`: Nginx as `www-data` on host port 8022. It has no TFTP mount or Linux capabilities.
+- `gns3-ssh-proxy-nginx`: Nginx as `www-data` on the configured host IPv4 `SSH_PROXY_BIND_ADDRESS:8022`. It has no TFTP mount or Linux capabilities.
 - `gns3-mcp`: the MCP server.
 
-The API and Nginx have separate containers and one process each. The API root filesystem is read-only; only the dedicated TFTP, auth, and widget-state volumes are writable, with `/tmp` on a bounded tmpfs. The TFTP host bind mount is `/opt/gns3-ssh-proxy/tftp`.
+The API and Nginx have separate containers and one process each. The API root filesystem is read-only; only the dedicated TFTP, auth, and widget-state volumes are writable, with `/tmp` on a bounded tmpfs. The TFTP host bind mount is `/opt/gns3-ssh-proxy/tftp`. Set `SSH_PROXY_BIND_ADDRESS` to an IPv4 address assigned to this host and reachable from the MCP container; Nginx validates it and does not listen on a wildcard. The API listens only on loopback port 8080.
 
-Every proxy route except `GET`/`HEAD /health` requires HTTP Basic authentication (username `proxy`, password `SSH_PROXY_API_KEY`). Basic authentication does not encrypt traffic. Keep the listener on a trusted network or terminate verified TLS before remote access. Host networking is used to reach isolated GNS3 lab networks; restrict access with host firewall rules.
+Every proxy route except `GET`/`HEAD /health` requires HTTP Basic authentication (username `proxy`, password `SSH_PROXY_API_KEY`). Basic authentication does not encrypt traffic. Keep the listener on a trusted network or terminate verified TLS before remote access. Host networking is used by the API to reach isolated GNS3 lab networks; Docker Compose host mode does not install firewall rules. Restrict TCP/8022 at the host firewall to the MCP client addresses on the selected interface. Do not treat Nginx's interface bind as a client allowlist.
+
+The optional proxy discovery helper and traffic widgets use verified HTTPS for requests to the GNS3 controller by default (`CONTROLLER_SCHEME=https`, `CONTROLLER_VERIFY_SSL=true`). This is separate from the MCP controller connection. Use `CONTROLLER_SCHEME=http`, `CONTROLLER_PORT=80`, and `CONTROLLER_ALLOW_HTTP=true` only when HTTP is necessary on a trusted, isolated network; the proxy logs a warning because controller credentials and tokens are unencrypted in transit.
 
 Check service status and logs:
 
@@ -28,7 +30,7 @@ Check service status and logs:
 docker compose ps
 docker logs gns3-ssh-proxy-api
 docker logs gns3-ssh-proxy-nginx
-curl http://localhost:8022/health
+curl "http://${SSH_PROXY_BIND_ADDRESS}:8022/health"
 ```
 
 The repository root Compose file starts both API and Nginx by default. Do not replace them with one `docker run` container: they share auth/state volumes and have different users and mount permissions.
@@ -46,7 +48,7 @@ This Compose file starts the same API and Nginx services without the MCP server.
 
 ### Optional services
 
-UDP TFTP is unauthenticated and read-only. Enable it only on trusted lab networks and restrict UDP/69 with a host firewall:
+UDP TFTP is unauthenticated and read-only. It binds to loopback by default. Set `TFTP_UDP_BIND_ADDRESS` to a specific host IPv4 on the GNS3 lab path before enabling it, then restrict UDP/69 at the host firewall to trusted lab sources:
 
 ```bash
 docker compose --profile tftp-udp up -d

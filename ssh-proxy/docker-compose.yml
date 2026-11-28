@@ -37,9 +37,12 @@ services:
       - HTTP_PROXY_MAX_ACTIVE_WEBSOCKETS=${HTTP_PROXY_MAX_ACTIVE_WEBSOCKETS:-16}
       # GNS3 controller credentials (CONTROLLER_ prefix, GNS3 filters GNS3_*)
       - CONTROLLER_HOST=${CONTROLLER_HOST:-localhost}
-      - CONTROLLER_PORT=${CONTROLLER_PORT:-80}
+      - CONTROLLER_PORT=${CONTROLLER_PORT:-}
       - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-admin}
       - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-}  # Set in .env file
+      - CONTROLLER_SCHEME=${CONTROLLER_SCHEME:-https}
+      - CONTROLLER_VERIFY_SSL=${CONTROLLER_VERIFY_SSL:-true}
+      - CONTROLLER_ALLOW_HTTP=${CONTROLLER_ALLOW_HTTP:-false}
       - PROXY_STATIC_REGISTRY=${PROXY_STATIC_REGISTRY:-}
       - WIDGET_MANAGER_ENABLED=${WIDGET_MANAGER_ENABLED:-false}
       - PROXY_API_KEY=${PROXY_API_KEY:?Set PROXY_API_KEY to a random secret of at least 32 characters}
@@ -70,6 +73,8 @@ services:
     network_mode: host
     user: www-data
     entrypoint: ["/usr/local/bin/nginx-entrypoint.sh"]
+    environment:
+      - SSH_PROXY_BIND_ADDRESS=${SSH_PROXY_BIND_ADDRESS:-127.0.0.1}
     read_only: true
     cap_drop: ["ALL"]
     security_opt:
@@ -84,7 +89,7 @@ services:
       gns3-ssh-proxy-api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:8022/health"]
+      test: ["CMD-SHELL", "curl -f --max-time 5 \"http://$${SSH_PROXY_BIND_ADDRESS}:8022/health\""]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -99,8 +104,9 @@ services:
     container_name: gns3-ssh-proxy-tftp-udp
     profiles: ["tftp-udp"]
     network_mode: host
-    entrypoint: ["/usr/sbin/in.tftpd"]
-    command: ["--foreground", "--listen", "--user", "tftp", "--address", "0.0.0.0:69", "--secure", "/opt/gns3-ssh-proxy/tftp", "--permissive", "--read-only"]
+    entrypoint: ["/usr/local/bin/tftp-udp-entrypoint.sh"]
+    environment:
+      - TFTP_UDP_BIND_ADDRESS=${TFTP_UDP_BIND_ADDRESS:-127.0.0.1}
     read_only: true
     cap_drop: ["ALL"]
     cap_add: ["NET_BIND_SERVICE", "SYS_CHROOT", "SETUID", "SETGID"]
@@ -135,7 +141,7 @@ services:
     mem_limit: 128m
     cpus: 0.5
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
     restart: unless-stopped
     environment:
       - PYTHONDONTWRITEBYTECODE=1
@@ -143,9 +149,12 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - PROXY_DISCOVERY_INTERVAL_SECONDS=${PROXY_DISCOVERY_INTERVAL_SECONDS:-30}
       - CONTROLLER_HOST=${CONTROLLER_HOST:-localhost}
-      - CONTROLLER_PORT=${CONTROLLER_PORT:-80}
+      - CONTROLLER_PORT=${CONTROLLER_PORT:-}
       - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-admin}
       - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-}
+      - CONTROLLER_SCHEME=${CONTROLLER_SCHEME:-https}
+      - CONTROLLER_VERIFY_SSL=${CONTROLLER_VERIFY_SSL:-true}
+      - CONTROLLER_ALLOW_HTTP=${CONTROLLER_ALLOW_HTTP:-false}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - proxy-discovery-data:/run/gns3-proxy-discovery

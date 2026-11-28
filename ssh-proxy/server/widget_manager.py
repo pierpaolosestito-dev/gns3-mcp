@@ -47,6 +47,7 @@ from typing import Any
 
 import httpx
 
+from .controller_config import ControllerSettings
 from .models import (
     BridgeInfo,
     TopologyInfo,
@@ -82,16 +83,10 @@ class WidgetManager:
 
     def __init__(
         self,
-        gns3_host: str,
-        gns3_port: int,
-        gns3_username: str,
-        gns3_password: str,
+        controller: ControllerSettings,
         proxy_id: str = "main",
     ):
-        self.gns3_host = gns3_host
-        self.gns3_port = gns3_port
-        self.gns3_username = gns3_username
-        self.gns3_password = gns3_password
+        self.controller = controller
         self.proxy_id = proxy_id
 
         # State
@@ -114,7 +109,12 @@ class WidgetManager:
         logger.info("Initializing widget manager...")
 
         # Create HTTP client
-        self._http_client = httpx.AsyncClient(timeout=30.0)
+        self._http_client = httpx.AsyncClient(
+            timeout=30.0,
+            verify=self.controller.verify_tls,
+            trust_env=False,
+            follow_redirects=False,
+        )
 
         # Authenticate with GNS3
         await self._authenticate()
@@ -568,7 +568,7 @@ class WidgetManager:
         link_id: str,
     ) -> dict[str, Any]:
         """Get link details from GNS3 API."""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/links/{link_id}"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/links/{link_id}"
         assert self._http_client is not None
         response = await self._http_client.get(
             url,
@@ -1067,14 +1067,14 @@ class WidgetManager:
 
     async def _authenticate(self) -> None:
         """Authenticate with GNS3 and get JWT token"""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/access/users/authenticate"
+        url = f"{self.controller.base_url}/v3/access/users/authenticate"
         try:
             assert self._http_client is not None
             response = await self._http_client.post(
                 url,
                 json={
-                    "username": self.gns3_username,
-                    "password": self.gns3_password,
+                    "username": self.controller.username,
+                    "password": self.controller.password,
                 },
             )
             response.raise_for_status()
@@ -1097,7 +1097,7 @@ class WidgetManager:
         drawing_data: dict[str, Any],
     ) -> dict[str, Any]:
         """Create a drawing in GNS3"""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/drawings"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings"
         assert self._http_client is not None
         response = await self._http_client.post(
             url,
@@ -1114,7 +1114,7 @@ class WidgetManager:
         drawing_data: dict[str, Any],
     ) -> dict[str, Any]:
         """Update a drawing in GNS3"""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/drawings/{drawing_id}"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.put(
             url,
@@ -1126,7 +1126,7 @@ class WidgetManager:
 
     async def _delete_drawing(self, project_id: str, drawing_id: str) -> None:
         """Delete a drawing from GNS3"""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/drawings/{drawing_id}"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.delete(
             url,
@@ -1140,7 +1140,7 @@ class WidgetManager:
         drawing_id: str,
     ) -> dict[str, Any]:
         """Get a drawing from GNS3"""
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/drawings/{drawing_id}"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.get(
             url,
@@ -1156,7 +1156,7 @@ class WidgetManager:
     ) -> dict[str, int]:
         """Get the midpoint position of a link for widget placement"""
         # Get link details
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/links/{link_id}"
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/links/{link_id}"
         assert self._http_client is not None
         response = await self._http_client.get(
             url,
@@ -1173,7 +1173,7 @@ class WidgetManager:
         centers = []
         for node_ref in nodes[:2]:
             node_id = node_ref.get("node_id")
-            node_url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/nodes/{node_id}"
+            node_url = f"{self.controller.base_url}/v3/projects/{project_id}/nodes/{node_id}"
             node_response = await self._http_client.get(
                 node_url,
                 headers=self._get_headers(),
@@ -1202,7 +1202,7 @@ class WidgetManager:
         assert self._http_client is not None
 
         # Get project info
-        project_url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}"
+        project_url = f"{self.controller.base_url}/v3/projects/{project_id}"
         project_response = await self._http_client.get(
             project_url,
             headers=self._get_headers(),
@@ -1211,7 +1211,7 @@ class WidgetManager:
         project = project_response.json()
 
         # Get nodes
-        nodes_url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/nodes"
+        nodes_url = f"{self.controller.base_url}/v3/projects/{project_id}/nodes"
         nodes_response = await self._http_client.get(
             nodes_url,
             headers=self._get_headers(),
@@ -1224,7 +1224,7 @@ class WidgetManager:
             node["icon_size"] = _get_icon_size(node.get("symbol"))
 
         # Get links
-        links_url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/links"
+        links_url = f"{self.controller.base_url}/v3/projects/{project_id}/links"
         links_response = await self._http_client.get(
             links_url,
             headers=self._get_headers(),
@@ -1246,7 +1246,7 @@ class WidgetManager:
     async def get_projects(self) -> list[dict[str, Any]]:
         """Get list of GNS3 projects"""
         assert self._http_client is not None
-        url = f"http://{self.gns3_host}:{self.gns3_port}/v3/projects"
+        url = f"{self.controller.base_url}/v3/projects"
         response = await self._http_client.get(
             url,
             headers=self._get_headers(),
