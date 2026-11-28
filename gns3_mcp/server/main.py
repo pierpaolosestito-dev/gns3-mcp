@@ -63,6 +63,7 @@ from tools.compute_tools import compute_inventory_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.lab_inventory_tools import lab_inventory_impl
+from tools.project_manifest_tools import project_manifest_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.lab_plan_tools import (
@@ -1763,6 +1764,20 @@ async def lab_inventory(
     """Aggregate project, topology, template, image, and compute inventories without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="project_manifest",
+    tags={"project", "lab", "dependency", "manifest", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def project_manifest(
+    ctx: Context,
+    project_id: Annotated[str, "Exact canonical project UUID; required, never inferred from current selection"],
+) -> str:
+    """Build a redacted read-only manifest of one project's observable dependencies and coverage."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await project_manifest_impl(app, project_id=project_id)
 
 
 @mcp.tool(
@@ -3968,6 +3983,13 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
+    },
+    "project_manifest": {
+        "categories": ["project", "lab", "dependency", "manifest", "inventory"],
+        "capabilities": ["read-only", "evidence", "partial-coverage"],
+        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "description": "Build a redacted read-only dependency manifest with exact project, template, compute and image evidence; generic project files remain unenumerable",
+        "actions": ["manifest"],
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],
