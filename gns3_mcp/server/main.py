@@ -3570,8 +3570,8 @@ async def tftp(
         {
           "success": true,
           "action": "status",
-          "message": "TFTP UDP server: stopped",
-          "udp_enabled": false,
+          "message": "UDP TFTP status is managed by the Compose tftp-udp profile and is not visible from the API service",
+          "udp_enabled": null,
           "max_file_bytes": 16777216,
           "max_total_bytes": 268435456,
           "max_files": 512

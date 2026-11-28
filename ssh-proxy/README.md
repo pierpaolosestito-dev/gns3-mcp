@@ -1,6 +1,6 @@
 # GNS3 SSH Proxy Service
 
-FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse proxy, and multi-proxy architecture.
+Authenticated SSH proxy built with FastAPI and Netmiko. The main Compose deployment runs FastAPI and Nginx as separate services; GNS3-managed proxy nodes use the same image in API-only mode.
 
 ## Features
 
@@ -12,11 +12,11 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
 - **TFTP Server** (v0.3.0+):
   - Authenticated HTTP file management with raw streaming and safe single-component filenames
   - Per-file, total-storage, and inventory-entry caps; overwrite must be explicitly requested
-  - Dedicated root directory: `/opt/gns3-ssh-proxy/tftp`, mode `2750`, files `0640`
-  - UDP TFTP is disabled by default; when enabled, it runs in a chroot as `tftp` and serves read-only
+  - Dedicated root directory: `/opt/gns3-ssh-proxy/tftp`; the HTTP API is its only writer
+  - UDP TFTP is a separate opt-in Compose profile, chrooted as `tftp` and mounted read-only
   - TFTP has no client authentication; restrict enabled UDP access with the host firewall
 - **HTTP/HTTPS Reverse Proxy** (v0.3.0+):
-  - Access device web UIs through the Nginx listener (8022)
+  - Access device web UIs through the authenticated HTTP listener (8022)
   - URL format: `http://proxy:8022/http-proxy/<device_ip>:<port>/`
   - HTTPS upstream certificates are verified; devices need a certificate trusted by the proxy
   - No SSH tunnel needed for external web UI access
@@ -46,20 +46,16 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
 ## Architecture
 
 ```
-MCP Server (main.py)          SSH Proxy (Multi-Service)    Network Devices
-    |                              |                             |
-    | HTTP API (port 8022)         | FastAPI + Supervisor        |
-    |----------------------------->| - SSH automation (8022)     |
-    |                              | - TFTP server (69/udp, opt-in)|
-    |                              | - HTTP proxy (8022)         |
-    |                              |                             |
-    |                              | SSH connections (Netmiko)   |
-    |                              |---------------------------->|
-    |                              | Read-only TFTP fetches       |
-    |                              |---------------------------->|
-    |                              | HTTP/HTTPS reverse proxy    |
-    |<-----------------------------|<===========================>|
-    | JSON responses               |                             |
+Main Compose deployment:
+  MCP -> Nginx service (8022, www-data, no TFTP mount)
+       -> FastAPI service (127.0.0.1:8080, gns3proxy, authenticated)
+       -> Netmiko / bounded HTTP relay -> lab devices
+       -> TFTP storage (HTTP API writer; optional UDP reader service)
+
+GNS3-managed proxy node:
+  GNS3 port mapping -> same image in API-only mode (0.0.0.0:8022)
+                    -> authenticated FastAPI routes -> lab devices
+  No supervisor or Nginx sidecar is used inside the node.
 
 Storage:
   - Buffer: Continuous stream (10MB max)
@@ -67,8 +63,9 @@ Storage:
   - TFTP: dedicated host directory `/opt/gns3-ssh-proxy/tftp` (not world-writable)
 
 Ports:
-  - 8022/tcp: Nginx listener for FastAPI and device reverse proxy
-  - 69/udp: TFTP server when `TFTP_UDP_ENABLED=true` (read-only)
+  - 8022/tcp: Nginx public listener in main Compose; direct FastAPI listener in GNS3-managed nodes
+  - 8080/tcp: private loopback API upstream in main Compose
+  - 69/udp: separate TFTP service only with the `tftp-udp` Compose profile
 ```
 
 ## Quick Start
@@ -88,8 +85,8 @@ docker build -t chistokhinsv/gns3-ssh-proxy:latest .
 cp .env.example .env
 # Edit .env and set CONTROLLER_PASSWORD plus PROXY_API_KEY
 
-# Start main proxy with discovery enabled
-docker-compose up -d --build gns3-ssh-proxy-main
+# Start the main API and Nginx ingress (discovery is disabled by default)
+docker compose up -d --build gns3-ssh-proxy-api gns3-ssh-proxy-nginx
 ```
 
 Every HTTP route except GET /health requires HTTP Basic authentication with
@@ -104,36 +101,11 @@ recreated or updated with this environment value; without it the proxy exits
 closed. Protect the GNS3 project/template configuration because administrators
 with access to that environment can read the key.
 
-#### Or Use Docker Run:
-
-**Lab Proxy (Inside GNS3):**
-```bash
-docker run -d \
-  --name gns3-ssh-proxy \
-  --network host \
-  --restart unless-stopped \
-  -v /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp \
-  -e PROXY_API_KEY \
-  chistokhinsv/gns3-ssh-proxy:latest
-```
-
-**Main Proxy (On GNS3 Host, static registry + TFTP + HTTP Proxy):**
-```bash
-docker run -d \
-  --name gns3-ssh-proxy-main \
-  --network host \
-  --restart unless-stopped \
-  -v /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp \
-  -e TFTP_UDP_ENABLED=false \
-  -e WIDGET_MANAGER_ENABLED=false \
-  -e PROXY_STATIC_REGISTRY='[{"proxy_id":"7217fd86-302f-460b-b764-5b96c9310f67","hostname":"R1","project_id":"2de2a4cc-0418-4280-880b-e283051f7d9d","url":"http://192.168.1.20:5005"}]' \
-  -e PROXY_API_KEY \
-  chistokhinsv/gns3-ssh-proxy:latest
-
-# Exposed ports:
-#   8022/tcp - Nginx (FastAPI REST API and device reverse proxy)
-#   69/udp   - TFTP server only when TFTP_UDP_ENABLED=true (read-only)
-```
+Do not use a single `docker run` container for the main deployment: its API,
+Nginx ingress, shared auth hash, and writable state are separate Compose
+services/volumes. GNS3-managed Docker nodes use the image's default `lab` mode;
+it exposes the authenticated FastAPI API directly on port 8022 so GNS3 can map
+that port to the node endpoint.
 
 ### 3. Verify
 
@@ -195,7 +167,7 @@ On graceful shutdown, the proxy closes admission for new sessions/jobs, signals 
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
 - **GET /tftp/file?filename=...** - Stream a regular file; same per-file cap and basename checks.
 - Directory limits default to 256 MiB total and 512 entries (`TFTP_MAX_TOTAL_BYTES`, `TFTP_MAX_FILES`). Symlinks and non-files are not exposed by the HTTP inventory.
-- UDP TFTP is disabled by default. With `TFTP_UDP_ENABLED=true`, it is chrooted to the dedicated root and runs as the `tftp` user with read-only filesystem permissions. Use a host firewall allowlist for trusted lab networks; do not expose UDP TFTP to untrusted networks. Device-to-proxy TFTP writes are disabled.
+- UDP TFTP is disabled unless the `tftp-udp` Compose profile is enabled: `docker compose --profile tftp-udp up -d`. The daemon is chrooted, runs as `tftp`, uses `--read-only`, and mounts the storage read-only. TFTP has no client authentication; restrict UDP/69 with a host firewall. Device-to-proxy TFTP writes are disabled.
 
 ### HTTP Client (v0.3.0+)
 - **POST /http-client** - Make HTTP/HTTPS requests to devices
@@ -215,7 +187,7 @@ The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actio
   - Each URL must be an HTTP(S) origin with explicit port; no credentials or URL path are accepted
   - The MCP client separately requires the URL hostname to match `SSH_PROXY_URL` or `SSH_PROXY_ALLOWED_HOSTS` before attaching Basic credentials
   - Automatic discovery is off by default; use the optional `proxy-discovery` Compose profile to start the isolated helper
-  - Includes TFTP and HTTP proxy status (v0.3.0+)
+  - Reports TFTP/Nginx process status as unknown because they are separate services
 
 Traffic widgets are disabled by default. They scan the host `/proc` namespace for `ubridge` processes and create/update/delete GNS3 drawings. To opt in with Compose, use the separate `docker-compose.widgets.yml` override, which grants host PID visibility and enables the manager:
 
@@ -290,7 +262,7 @@ curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
 Router# copy tftp://10.1.1.254/new-config.txt running-config
 ```
 
-The TFTP protocol has no client authentication. `TFTP_UDP_ENABLED` defaults to `false`; when enabled, the daemon is jailed to the TFTP root, runs as the `tftp` user, and cannot write or create files. Device-to-proxy uploads such as `copy running-config tftp://...` are intentionally unavailable. Upload files through the authenticated HTTP/MCP API instead.
+The TFTP protocol has no client authentication. UDP is opt-in through the `tftp-udp` Compose profile; the daemon is jailed to the TFTP root, runs as the `tftp` user, and cannot write or create files. Device-to-proxy uploads such as `copy running-config tftp://...` are intentionally unavailable. Upload files through the authenticated HTTP/MCP API instead.
 
 ### HTTP Client Usage (v0.3.0+)
 
@@ -411,9 +383,9 @@ Example error response:
 
 ## Environment Variables
 
-See `.env.example` for configuration options:
+See `.env.example` for configuration options. In main Compose mode FastAPI listens on private loopback port 8080 and Nginx exposes port 8022; the image's default GNS3-managed `lab` mode serves FastAPI directly on port 8022.
 
-- `API_PORT`: API port (default: 8022)
+- `PROXY_RUN_MODE`: deployment entrypoint mode (`main` in Compose; image default `lab` for GNS3-managed nodes)
 - `LOG_LEVEL`: Logging level (default: INFO)
 - `MAX_BUFFER_SIZE`: UTF-8 byte cap for each session buffer (default: 10 MiB; range 256 KiB-64 MiB)
 - `TRIM_BUFFER_SIZE`: UTF-8 byte target after buffer overflow (default: 5 MiB; range 256 KiB-64 MiB and no greater than `MAX_BUFFER_SIZE`)
@@ -432,10 +404,10 @@ Proxy startup fails when configured HTTP concurrency/body caps or WebSocket conc
 
 ## Diagnostic Tools (v0.2.1+)
 
-The SSH proxy container includes diagnostic tools for network troubleshooting and automation:
+The image includes diagnostic tools for troubleshooting. The authenticated `proxy_ping` API is disabled in both Compose deployments because they grant no `CAP_NET_RAW`; package presence does not enable the route.
 
 ### Network Diagnostics
-- `ping` - Test network connectivity
+- `ping` - Installed in the image; the HTTP/MCP ping endpoint is disabled in Compose
 - `traceroute` - Trace network path to destination
 - `ip` - Advanced IP routing and interface management
 - `ss` - Socket statistics
@@ -453,35 +425,19 @@ The SSH proxy container includes diagnostic tools for network troubleshooting an
 - `python3` (3.13) - Python interpreter
 - `bash` - Shell scripting
 
-### Shared Directory
+### Compose service access
 
-The `/opt/gns3-ssh-proxy/` directory is mounted from the host, allowing you to:
-- Share ansible playbooks between host and container
-- Exchange scripts and configuration files
-- Store troubleshooting data persistently
+In the main Compose deployment, inspect the API service separately from Nginx:
 
-**Example - Run ansible playbook from container:**
 ```bash
-# On GNS3 host: place playbook in /opt/gns3-ssh-proxy/
-sudo cp my-playbook.yml /opt/gns3-ssh-proxy/
-
-# Inside container: run playbook
-docker exec -it gns3-ssh-proxy-main bash
-cd /opt/gns3-ssh-proxy
-ansible-playbook my-playbook.yml -i inventory.ini
+docker logs gns3-ssh-proxy-api
+docker logs gns3-ssh-proxy-nginx
 ```
 
-**Example - Network diagnostics:**
-```bash
-# Ping from container
-docker exec gns3-ssh-proxy-main ping -c 3 10.10.10.1
-
-# DNS lookup
-docker exec gns3-ssh-proxy-main dig example.com
-
-# Check interface configuration
-docker exec gns3-ssh-proxy-main ip addr show
-```
+The main API container has a read-only root filesystem and only dedicated TFTP,
+auth/state volumes plus a temporary `/tmp`. Only the TFTP subtree is
+bind-mounted from the host; the former general `/opt/gns3-ssh-proxy` shared
+directory is not.
 
 ## Development
 
@@ -523,7 +479,7 @@ Current version: **0.2.2** (Rebuild - SSH Dependencies Verified)
 - **NEW**: DNS tools (dig, nslookup)
 - **NEW**: HTTP client (curl) - fixes healthcheck functionality
 - **NEW**: ansible-core for network automation playbooks
-- **NEW**: Shared directory `/opt/gns3-ssh-proxy/` for exchanging scripts/configs with host
+- **NEW (historical)**: Shared directory `/opt/gns3-ssh-proxy/` for exchanging scripts/configs with host; current deployment uses the dedicated TFTP storage path and no general-purpose shared workspace
 - **ENHANCED**: Docker image now suitable for interactive troubleshooting and automation
 - **SIZE**: Image increased by ~100-150MB to ~500-550MB total
 

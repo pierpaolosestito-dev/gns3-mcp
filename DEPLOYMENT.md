@@ -1,280 +1,89 @@
-# SSH Proxy Deployment Guide
+# SSH Proxy Deployment
 
-Deployment instructions for GNS3 SSH Proxy service.
+The image supports two deployment roles. The main proxy uses separate FastAPI and Nginx Compose services. A GNS3-managed proxy node uses the same image in API-only mode because GNS3 cannot attach a Compose sidecar to an individual Docker node.
 
-## Prerequisites
+## Main proxy with the repository Compose file
 
-- Docker Desktop (for building)
-- Docker Hub account (chistokhinsv)
-- SSH access to GNS3 host(s)
-- GNS3 server running on target host
-
-## Build & Deploy Workflow
-
-### 1. Build Docker Image
+1. Copy `.env.example` to `.env` in the repository root.
+2. Set `GNS3_HOST`, `GNS3_USER`, `GNS3_PASSWORD`, `MCP_API_KEY`, and `SSH_PROXY_API_KEY`. Use a random proxy key of at least 32 characters; Compose passes the same value to the API as `PROXY_API_KEY`.
+3. Start the stack:
 
 ```bash
-cd ssh-proxy
-docker build -t chistokhinsv/gns3-ssh-proxy:v0.1.0 .
+docker compose up -d --build
 ```
 
-### 2. Push to Docker Hub
+The main proxy consists of:
+
+- `gns3-ssh-proxy-api`: FastAPI as the non-root `gns3proxy` user on `127.0.0.1:8080`.
+- `gns3-ssh-proxy-nginx`: Nginx as `www-data` on host port 8022. It has no TFTP mount or Linux capabilities.
+- `gns3-mcp`: the MCP server.
+
+The API and Nginx have separate containers and one process each. The API root filesystem is read-only; only the dedicated TFTP, auth, and widget-state volumes are writable, with `/tmp` on a bounded tmpfs. The TFTP host bind mount is `/opt/gns3-ssh-proxy/tftp`.
+
+Every proxy route except `GET`/`HEAD /health` requires HTTP Basic authentication (username `proxy`, password `SSH_PROXY_API_KEY`). Basic authentication does not encrypt traffic. Keep the listener on a trusted network or terminate verified TLS before remote access. Host networking is used to reach isolated GNS3 lab networks; restrict access with host firewall rules.
+
+Check service status and logs:
 
 ```bash
-# Login (already done for chistokhinsv)
-docker login -u chistokhinsv
-
-# Push image
-docker push chistokhinsv/gns3-ssh-proxy:v0.1.0
-```
-
-### 3. Deploy to GNS3 Host
-
-**Option A: Pull from Docker Hub**
-```bash
-# SSH to GNS3 server
-ssh gns3
-
-# Pull image
-docker pull chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# Run container with --network host
-docker run -d \
-  --name gns3-ssh-proxy \
-  --network host \
-  --restart unless-stopped \
-  -e API_PORT=8022 \
-  -e LOG_LEVEL=INFO \
-  chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# Verify
-curl http://localhost:8022/health
-docker logs -f gns3-ssh-proxy
-```
-
-**Option B: Build Directly on GNS3 Host** (faster, recommended)
-```bash
-# On local machine - create tarball
-cd ssh-proxy
-tar czf /tmp/ssh-proxy.tar.gz Dockerfile requirements.txt server/
-
-# Copy to GNS3 host
-scp /tmp/ssh-proxy.tar.gz gns3:/tmp/
-
-# On GNS3 host - extract and build
-ssh gns3
-cd /tmp && tar xzf ssh-proxy.tar.gz
-docker build -t chistokhinsv/gns3-ssh-proxy:v0.1.0 .
-
-# Run container
-docker run -d \
-  --name gns3-ssh-proxy \
-  --network host \
-  --restart unless-stopped \
-  -e API_PORT=8022 \
-  -e LOG_LEVEL=INFO \
-  chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# Verify
+docker compose ps
+docker logs gns3-ssh-proxy-api
+docker logs gns3-ssh-proxy-nginx
 curl http://localhost:8022/health
 ```
 
-## Network Mode: host
+The repository root Compose file starts both API and Nginx by default. Do not replace them with one `docker run` container: they share auth/state volumes and have different users and mount permissions.
 
-**CRITICAL**: The container MUST use `--network host` to access GNS3 lab devices.
+### Standalone proxy-only Compose
 
-- Lab devices have isolated network addresses (e.g., 10.10.10.0/24)
-- Only accessible from GNS3 host's network stack
-- Bridge/NAT modes won't work
-
-## Deploy to Multiple GNS3 Servers
+To run only the proxy services, copy `ssh-proxy/.env.example` to `ssh-proxy/.env`, set `PROXY_API_KEY` and the controller settings, then:
 
 ```bash
-# Server 1
-ssh gns3-server1
-docker pull chistokhinsv/gns3-ssh-proxy:v0.1.0
-docker run -d --name gns3-ssh-proxy --network host --restart unless-stopped chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# Server 2
-ssh gns3-server2
-docker pull chistokhinsv/gns3-ssh-proxy:v0.1.0
-docker run -d --name gns3-ssh-proxy --network host --restart unless-stopped chistokhinsv/gns3-ssh-proxy:v0.1.0
-```
-
-## Container Management
-
-```bash
-# Check status
-docker ps | grep gns3-ssh-proxy
-
-# View logs
-docker logs -f gns3-ssh-proxy
-
-# Stop container
-docker stop gns3-ssh-proxy
-
-# Restart container
-docker restart gns3-ssh-proxy
-
-# Remove container
-docker rm -f gns3-ssh-proxy
-```
-
-## Updating to New Version
-
-```bash
-# 1. Build new version locally
 cd ssh-proxy
-docker build -t chistokhinsv/gns3-ssh-proxy:v0.2.0 .
-
-# 2. Push to Docker Hub
-docker push chistokhinsv/gns3-ssh-proxy:v0.2.0
-
-# 3. Update on GNS3 host
-ssh gns3
-docker stop gns3-ssh-proxy
-docker rm gns3-ssh-proxy
-docker pull chistokhinsv/gns3-ssh-proxy:v0.2.0
-docker run -d --name gns3-ssh-proxy --network host --restart unless-stopped chistokhinsv/gns3-ssh-proxy:v0.2.0
+docker compose up -d --build
 ```
 
-## Troubleshooting
+This Compose file starts the same API and Nginx services without the MCP server.
 
-### Container Won't Start
+### Optional services
+
+UDP TFTP is unauthenticated and read-only. Enable it only on trusted lab networks and restrict UDP/69 with a host firewall:
 
 ```bash
-# Check Docker logs
-docker logs gns3-ssh-proxy
-
-# Check if port 8022 is available
-netstat -tuln | grep 8022
-
-# Kill process using port 8022
-lsof -i:8022
-kill <PID>
+docker compose --profile tftp-udp up -d
 ```
 
-### SSH Connection Fails
+The daemon runs as `tftp`, is chrooted, has a read-only TFTP mount, and uses `--read-only`. The authenticated FastAPI TFTP API remains the only writer. `TFTP_UDP_ENABLED` is no longer a Compose switch; older `true` values passed directly to the API entrypoint fail with migration guidance.
 
-1. **Verify GNS3 lab is running**:
-   ```bash
-   # From GNS3 host
-   ping 10.10.10.1
-   ```
-
-2. **Check device SSH config** (use console tools):
-   ```
-   send_console('R1', 'show ip ssh\n')
-   send_console('R1', 'show running-config | include username\n')
-   ```
-
-3. **Test SSH directly**:
-   ```bash
-   # From GNS3 host
-   ssh admin@10.10.10.1
-   ```
-
-### API Not Responding
+Automatic Docker proxy discovery is off by default. To enable the isolated helper:
 
 ```bash
-# Check container is running
-docker ps | grep gns3-ssh-proxy
-
-# Check health endpoint
-curl http://localhost:8022/health
-
-# Check API from MCP server
-curl http://<GNS3_HOST>:8022/health
+docker compose --profile proxy-discovery up -d
 ```
 
-## MCP Server Configuration
+The helper has no network listener, but its Docker socket still grants broad Docker Engine authority if compromised. Prefer the static `PROXY_STATIC_REGISTRY` when possible.
 
-Update MCP server to point to SSH proxy:
+Traffic widgets are disabled by default. The optional `docker-compose.widgets.yml` override grants host PID visibility and enables drawing mutations:
 
 ```bash
-# In .env or environment
-export SSH_PROXY_URL=http://192.168.1.20:8022
-
-# Or in code
-SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", "http://localhost:8022")
+docker compose -f docker-compose.yml -f docker-compose.widgets.yml up -d
 ```
 
-## Security Considerations
+## GNS3-managed proxy nodes
 
-- SSH proxy has **no authentication** (intended for internal GNS3 network)
-- Runs on port 8022 (not exposed externally)
-- Credentials stored in memory only (not persisted to disk)
-- Use GNS3 host firewall to restrict access
+Use `chistokhinsv/gns3-ssh-proxy` as a Docker node image and set `PROXY_API_KEY` in the node's server-side environment. The image defaults to `PROXY_RUN_MODE=lab`: it starts only the authenticated FastAPI application on `0.0.0.0:8022`, drops Linux capabilities before Uvicorn, and serves the static viewer from FastAPI. Configure GNS3 to expose the node's port 8022 so the MCP can reach its console-port mapping. Do not set `PROXY_RUN_MODE=main` on an individual node; that mode binds to loopback for the Compose Nginx sidecar.
 
-## Port Reference
+The proxy exits during startup if `PROXY_API_KEY` is missing, shorter than 32 characters, or contains a line break. Existing nodes need the key added to their environment and a restart/recreation. Protect project/template configuration because users with access to it may be able to read the key.
 
-- **8022**: SSH proxy API (FastAPI)
-- **80/3080**: GNS3 server API
-- **22**: SSH to devices (from proxy)
-- **5000+**: Telnet consoles (for console tools)
+## TFTP storage and permissions
 
-## Version Management
+The API entrypoint initializes the dedicated TFTP directory and applies ACLs so the authenticated API identity can write while UID `tftp` can only read/search. Startup fails if the mounted filesystem cannot apply and verify the ACL policy. Uploads use safe basenames, stream through the API, and are bounded by `TFTP_MAX_FILE_BYTES`, `TFTP_MAX_TOTAL_BYTES`, and `TFTP_MAX_FILES`.
 
-Tag images with version numbers:
+## Image build
+
+Build the shared image from `ssh-proxy/` when publishing or importing it into GNS3:
 
 ```bash
-# Build with version
-docker build -t chistokhinsv/gns3-ssh-proxy:v0.1.0 .
 docker build -t chistokhinsv/gns3-ssh-proxy:latest .
-
-# Push both tags
-docker push chistokhinsv/gns3-ssh-proxy:v0.1.0
-docker push chistokhinsv/gns3-ssh-proxy:latest
 ```
 
-## Complete Example
-
-```bash
-# ========================================
-# On Development Machine
-# ========================================
-
-# 1. Build image
-cd "<path-to-gns3-mcp>\ssh-proxy"
-docker build -t chistokhinsv/gns3-ssh-proxy:v0.1.0 .
-
-# 2. Push to Docker Hub
-docker push chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# ========================================
-# On GNS3 Host
-# ========================================
-
-# 3. SSH to GNS3
-ssh gns3
-
-# 4. Pull and run
-docker pull chistokhinsv/gns3-ssh-proxy:v0.1.0
-docker run -d \
-  --name gns3-ssh-proxy \
-  --network host \
-  --restart unless-stopped \
-  chistokhinsv/gns3-ssh-proxy:v0.1.0
-
-# 5. Verify
-curl http://localhost:8022/health
-docker logs gns3-ssh-proxy
-
-# ========================================
-# On MCP Client (Claude Desktop/Code)
-# ========================================
-
-# 6. SSH guest credentials
-# Do not put guest credentials in chat, MCP arguments, source files, or shell history.
-# SSH configure currently accepts ordinary credentials and has no protected secret input.
-# Use it only after a protected provider is available and the proxy is secured (H1/H4d).
-```
-
-## Success Criteria
-
-- [ ] Container runs without errors
-- [ ] Health check returns `{"status": "healthy"}`
-- [ ] Guest SSH credentials are handled only through a protected provider; this is not yet implemented (H4d)
-- [ ] Can execute commands and retrieve output
-- [ ] Command history tracked correctly
-- [ ] Sessions persist across MCP server restarts (container restart loses sessions)
+The default image role is `lab`; the repository Compose service explicitly selects `main`. The Dockerfile no longer starts supervisord or combines API, Nginx, and UDP TFTP in one process container.

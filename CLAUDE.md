@@ -13,7 +13,7 @@ MCP server providing programmatic access to GNS3 network simulation labs. Includ
 ## Current Version: v0.61.0 (MCP Server) / v0.3.0 (SSH Proxy)
 
 **Latest Release:** v0.61.0 - configure auto-update question + update check (GM-110), console reopens dropped connections (GM-108), selected project kept (GM-109)
-**SSH Proxy:** v0.3.0 - Multi-Service Architecture (TFTP server, HTTP reverse proxy, HTTP client)
+**SSH Proxy:** v0.3.0 - Separate Compose API/Nginx services plus API-only GNS3-managed mode
 
 ### Recent Changes (v0.26.0 - v0.61.0)
 
@@ -78,12 +78,12 @@ MCP server providing programmatic access to GNS3 network simulation labs. Includ
 - **Tool Count**: 12 tools (down from 15 in v0.47.0) - 20% reduction
 - **search_tools()**: Updated TOOL_REGISTRY with new actions
 
-**SSH Proxy v0.3.0** - Multi-Service Architecture (TFTP, HTTP reverse proxy, HTTP client)
-- **TFTP Server**: authenticated HTTP file management; UDP port 69 is disabled by default and read-only when enabled, confined to `/opt/gns3-ssh-proxy/tftp`
-- **HTTP Reverse Proxy**: nginx on port 8023, URL: `http://proxy:8023/http-proxy/<ip>:<port>/`
+**SSH Proxy v0.3.0** - Separate Compose API/Nginx services and GNS3-managed API mode
+- **TFTP Server**: authenticated HTTP file management; UDP port 69 runs only in the opt-in `tftp-udp` Compose profile and mounts storage read-only
+- **HTTP Reverse Proxy**: authenticated listener on port 8022, URL: `http://proxy:8022/http-proxy/<ip>:<port>/`
 - **HTTP Client**: RESTful endpoint for making HTTP/HTTPS requests to device APIs
 - **MCP Tools**: Added `tftp` and `http_client` CRUD-style tools (14 tools total now)
-- **Supervisor**: Runs FastAPI, TFTP, and nginx in single container
+- **Deployment**: FastAPI and Nginx use separate Compose services; UDP TFTP is a separate opt-in service, while GNS3-managed proxy nodes run API-only
 - **GitHub Actions**: Manual workflow for Docker build/push with automated Docker Hub description updates
 - **Documentation**: Updated ssh-proxy/README.md with features, architecture, API endpoints, usage examples
 

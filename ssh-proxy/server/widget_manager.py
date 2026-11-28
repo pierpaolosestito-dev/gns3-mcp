@@ -61,7 +61,7 @@ logger = logging.getLogger(__name__)
 WIDGET_WIDTH = 100
 WIDGET_HEIGHT = 60
 UPDATE_INTERVAL = 15  # seconds
-STATE_FILE = "/opt/gns3-ssh-proxy/widgets.json"
+STATE_FILE = "/var/lib/gns3-ssh-proxy/widgets.json"
 UBRIDGE_DISCOVERY_CACHE_TTL = 60  # seconds - how often to refresh ubridge port discovery
 
 

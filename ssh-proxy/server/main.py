@@ -18,7 +18,6 @@ import ipaddress
 import logging
 import os
 import stat
-import subprocess
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -31,6 +30,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from .models import (
@@ -112,6 +112,10 @@ logging.basicConfig(
     datefmt='%H:%M:%S %d.%m.%Y'
 )
 logger = logging.getLogger(__name__)
+PROXY_RUN_MODE = os.getenv("PROXY_RUN_MODE", "lab")
+if PROXY_RUN_MODE not in {"main", "lab"}:
+    raise RuntimeError("PROXY_RUN_MODE must be main or lab")
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 # ============================================================================
 # Application Lifecycle
@@ -209,7 +213,10 @@ async def lifespan(app: FastAPI):
 
     session_sweeper_task = asyncio.create_task(session_manager.run_session_ttl_sweeper())
 
-    logger.info(f"SSH Proxy Service ready on port {os.getenv('API_PORT', 8022)}")
+    if PROXY_RUN_MODE == "main":
+        logger.info("SSH Proxy API ready on internal loopback port 8080")
+    else:
+        logger.info("GNS3-managed SSH Proxy API ready on port 8022")
 
     yield
 
@@ -953,10 +960,10 @@ async def get_proxy_registry():
         - discovery_mode: str - static, isolated_helper, static_and_helper, or unavailable
         - proxies: list - Discovered lab proxies
         - count: int - Number of proxies found
-        - tftp_enabled: bool - TFTP server status (v0.3.0)
+        - tftp_enabled: bool | None - TFTP UDP runtime status (unknown from this service)
         - tftp_port: int - TFTP server port (69)
         - tftp_root: str - TFTP directory path
-        - http_proxy_enabled: bool - HTTP reverse proxy status (v0.3.0)
+        - http_proxy_enabled: bool | None - Nginx runtime status (unknown from this service)
         - http_proxy_devices: list - Registered devices for reverse proxy
 
     Example response:
@@ -975,10 +982,11 @@ async def get_proxy_registry():
                 }
             ],
             "count": 1,
-            "tftp_enabled": true,
+            "tftp_enabled": null,
             "tftp_port": 69,
             "tftp_root": "/opt/gns3-ssh-proxy/tftp",
-            "http_proxy_enabled": true,
+            "http_proxy_enabled": null,
+            "service_status_note": "Nginx and UDP TFTP run in separate Compose services; inspect Compose health/profile state.",
             "http_proxy_devices": [...]
         }
 
@@ -992,40 +1000,20 @@ async def get_proxy_registry():
         registry_available = bool(proxy_discovery and proxy_discovery.registry_available)
         discovery_mode = proxy_discovery.discovery_mode if proxy_discovery else "unavailable"
 
-        # Check TFTP server status (v0.3.0)
-        tftp_enabled = False
-        try:
-            result = subprocess.run(
-                ["pgrep", "-f", "in.tftpd"],
-                capture_output=True,
-                timeout=2
-            )
-            tftp_enabled = result.returncode == 0
-        except Exception:
-            pass
-
-        # Check nginx reverse proxy status (v0.3.0)
-        http_proxy_enabled = False
-        try:
-            result = subprocess.run(
-                ["pgrep", "-f", "nginx"],
-                capture_output=True,
-                timeout=2
-            )
-            http_proxy_enabled = result.returncode == 0
-        except Exception:
-            pass
-
         return {
             "available": registry_available,
             "discovery_mode": discovery_mode,
             "proxies": [p.to_dict() for p in proxies],
             "count": len(proxies),
             "message": None if registry_available else "No proxy registry source is configured.",
-            "tftp_enabled": tftp_enabled,
+            "tftp_enabled": None,
             "tftp_port": 69,
             "tftp_root": str(TFTP_ROOT),
-            "http_proxy_enabled": http_proxy_enabled,
+            "http_proxy_enabled": None,
+            "service_status_note": (
+                "Nginx and UDP TFTP run in separate Compose services; their process state "
+                "is not observable from the FastAPI container. Use Compose health/profile state."
+            ),
             "http_proxy_devices": list(http_proxy_devices.values())
         }
 
@@ -1045,11 +1033,14 @@ async def get_proxy_registry():
 # ============================================================================
 
 PROXY_PING_OUTPUT_LIMIT = 4096
+PROXY_PING_ENABLED = _env_flag("PROXY_PING_ENABLED", False)
 
 
 @app.post("/local/ping", response_model=ProxyPingResponse)
 async def local_ping(request: ProxyPingRequest):
     """Run a bounded ICMP check against a literal IP, without a shell."""
+    if not PROXY_PING_ENABLED:
+        raise HTTPException(status_code=404, detail="Proxy ping is disabled in this deployment")
     started_at = time.monotonic()
     try:
         target = ipaddress.ip_address(request.target)
@@ -1209,30 +1200,18 @@ async def tftp_management(request: Request):
             )
 
         if control.action == "status":
-            try:
-                result = subprocess.run(
-                    ["pgrep", "-f", "in.tftpd"],
-                    capture_output=True,
-                    timeout=5
-                )
-                running = result.returncode == 0
-
-                return TFTPResponse(
-                    success=True,
-                    action="status",
-                    message=f"TFTP UDP server: {'running' if running else 'stopped'}",
-                    udp_enabled=os.getenv("TFTP_UDP_ENABLED", "false").lower() == "true",
-                    max_file_bytes=MAX_TFTP_FILE_BYTES,
-                    max_total_bytes=MAX_TFTP_TOTAL_BYTES,
-                    max_files=MAX_TFTP_FILES,
-                )
-            except Exception:
-                return TFTPResponse(
-                    success=False,
-                    action="status",
-                    error="Failed to check TFTP UDP status",
-                    udp_enabled=os.getenv("TFTP_UDP_ENABLED", "false").lower() == "true",
-                )
+            return TFTPResponse(
+                success=True,
+                action="status",
+                message=(
+                    "UDP TFTP is managed by the separate Compose tftp-udp profile; "
+                    "its live process state is not observable from the API service."
+                ),
+                udp_enabled=None,
+                max_file_bytes=MAX_TFTP_FILE_BYTES,
+                max_total_bytes=MAX_TFTP_TOTAL_BYTES,
+                max_files=MAX_TFTP_FILES,
+            )
         raise HTTPException(status_code=400, detail="Unknown TFTP action")
 
     except HTTPException:
@@ -1320,8 +1299,8 @@ async def tftp_upload_file(
             if projected_total > MAX_TFTP_TOTAL_BYTES:
                 raise HTTPException(status_code=413, detail="TFTP storage total-byte limit reached")
 
-            # Root owns HTTP-created files; the TFTP group can read them but
-            # cannot modify them through the unauthenticated UDP protocol.
+            # The authenticated API user owns HTTP-created files; the TFTP UID
+            # can read them but cannot modify them through unauthenticated UDP.
             os.fchmod(temp_fd, 0o640)
             os.fsync(temp_fd)
             os.close(temp_fd)
@@ -1697,32 +1676,11 @@ async def http_proxy_management(request: HTTPProxyRequest):
             )
 
         elif request.action == "reload":
-            # Reload nginx configuration
-            try:
-                result = subprocess.run(
-                    ["nginx", "-s", "reload"],
-                    capture_output=True,
-                    timeout=5
-                )
-
-                if result.returncode == 0:
-                    return HTTPProxyResponse(
-                        success=True,
-                        action="reload",
-                        message="Nginx configuration reloaded"
-                    )
-                else:
-                    return HTTPProxyResponse(
-                        success=False,
-                        action="reload",
-                        error=f"Nginx reload failed: {result.stderr.decode()}"
-                    )
-            except Exception as e:
-                return HTTPProxyResponse(
-                    success=False,
-                    action="reload",
-                    error=str(e)
-                )
+            return HTTPProxyResponse(
+                success=False,
+                action="reload",
+                error="Nginx runs in a separate Compose service; manage reload through deployment orchestration",
+            )
 
         else:
             raise HTTPException(status_code=400, detail=f"Unknown action: {request.action}")
@@ -2415,6 +2373,13 @@ async def widgets_ui():
     return WIDGETS_HTML
 
 
+# GNS3-managed proxy nodes have no Nginx sidecar. Preserve their static
+# topology viewer from the authenticated FastAPI listener; Compose main keeps
+# serving these assets through its separate Nginx service.
+if PROXY_RUN_MODE == "lab" and STATIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+
+
 # ============================================================================
 # Main Entry Point
 # ============================================================================
@@ -2422,10 +2387,12 @@ async def widgets_ui():
 if __name__ == "__main__":
     import uvicorn
 
-    port = int(os.getenv("API_PORT", 8022))
+    host, port = (
+        ("127.0.0.1", 8080) if PROXY_RUN_MODE == "main" else ("0.0.0.0", 8022)
+    )
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host=host,
         port=port,
         log_level="info"
     )
