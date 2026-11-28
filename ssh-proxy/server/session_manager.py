@@ -717,7 +717,7 @@ class SSHSessionManager:
         return {
             "completed": False,
             "job_id": job.job_id,
-            "message": f"Command running. Poll GET /ssh/job/{job.job_id} for status.",
+            "message": f"Command running. Poll GET /ssh/job/{node_name}/{job.job_id} for status.",
             "started_at": job.started_at
         }
 
@@ -924,7 +924,7 @@ class SSHSessionManager:
         return {
             "completed": False,
             "job_id": job.job_id,
-            "message": f"Config commands running. Poll GET /ssh/job/{job.job_id} for status.",
+            "message": f"Config commands running. Poll GET /ssh/job/{node_name}/{job.job_id} for status.",
             "started_at": job.started_at
         }
 

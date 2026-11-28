@@ -898,7 +898,7 @@ async def ssh_get_history_impl(
 
 async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id: str) -> str:
     """
-    Get specific command's full output
+    Get a job's scoped status and, explicitly, its full retained output.
 
     Use ssh_get_history() to find job_id, then get full output.
 
@@ -907,7 +907,7 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
         job_id: Job ID from history
 
     Returns:
-        JSON with full Job details (command, output, timestamps, etc.)
+        JSON with status metadata, output, and error when available. Command text is not returned.
 
     Example:
         # 1. Get history
@@ -923,10 +923,20 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
 
     async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
-            response = await client.get(f"{proxy_url}/ssh/history/{node_name}/{job_id}")
+            response = await client.get(
+                f"{proxy_url}/ssh/history/{node_name}/{job_id}",
+                params={"include_output": True},
+            )
 
             if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
+                job = response.json()
+                if (
+                    not isinstance(job, dict)
+                    or job.get("job_id") != job_id
+                    or job.get("node_name") != node_name
+                ):
+                    return json.dumps({"error": "Invalid job output response"}, indent=2)
+                return json.dumps(job, indent=2)
             else:
                 error_data = response.json()
                 return json.dumps(
@@ -1111,7 +1121,7 @@ async def ssh_get_job_status_impl(
     app: "IAppContext", node_name: str, job_id: str, include_output: bool = False
 ) -> str:
     """
-    Check job status by job_id through the proxy associated with a node.
+    Check a node-scoped job through that node's configured proxy.
 
     Use this to poll long-running commands that returned job_id.
 
@@ -1146,7 +1156,10 @@ async def ssh_get_job_status_impl(
     proxy_url = _get_proxy_url_for_node(app, node_name)
     async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
-            response = await client.get(f"{proxy_url}/ssh/job/{job_id}")
+            response = await client.get(
+                f"{proxy_url}/ssh/job/{node_name}/{job_id}",
+                params={"include_output": include_output},
+            )
 
             if response.status_code == 200:
                 job = response.json()
@@ -1164,6 +1177,20 @@ async def ssh_get_job_status_impl(
                         indent=2,
                     )
                 output = job.get("output")
+                output_size_bytes = job.get("output_size_bytes")
+                if (
+                    not isinstance(output_size_bytes, int)
+                    or isinstance(output_size_bytes, bool)
+                    or output_size_bytes < 0
+                ):
+                    return json.dumps({"error": "Invalid job status response"}, indent=2)
+                if include_output and not isinstance(output, str):
+                    return json.dumps({"error": "Invalid job status response"}, indent=2)
+                if (
+                    include_output
+                    and len(output.encode("utf-8", errors="replace")) != output_size_bytes
+                ):
+                    return json.dumps({"error": "Invalid job status response"}, indent=2)
                 result = {
                     "job_id": job_id,
                     "node_name": node_name,
@@ -1172,11 +1199,7 @@ async def ssh_get_job_status_impl(
                     "completed_at": job.get("completed_at"),
                     "execution_time": job.get("execution_time"),
                     "output_truncated": job.get("output_truncated") is True,
-                    "output_size_bytes": (
-                        len(output.encode("utf-8", errors="replace"))
-                        if isinstance(output, str)
-                        else 0
-                    ),
+                    "output_size_bytes": output_size_bytes,
                 }
                 if include_output:
                     if isinstance(output, str):

@@ -49,6 +49,7 @@ from .models import (
     HTTPProxyRequest,
     HTTPProxyResponse,
     Job,
+    JobStatusResponse,
     ProxyPingRequest,
     ProxyPingResponse,
     ReadBufferRequest,
@@ -454,7 +455,7 @@ async def send_command(request: SendCommandRequest):
     For long-running commands (e.g., 15-minute installations):
     - Set read_timeout up to 900 seconds (the maximum accepted value)
     - Set wait_timeout=0 to return job_id immediately
-    - Poll GET /ssh/job/{job_id} for status
+    - Poll GET /ssh/job/{node_name}/{job_id} for scoped status
 
     Returns:
         CommandResponse with completed=True/False, job_id, output
@@ -675,42 +676,58 @@ async def get_history(
         )
 
 
-@app.get("/ssh/history/{node_name}/{job_id}", response_model=Job)
+def _job_status_response(job: Job, include_output: bool) -> JobStatusResponse:
+    output_size_bytes = len(job.output.encode("utf-8", errors="replace"))
+    return JobStatusResponse(
+        job_id=job.job_id,
+        node_name=job.node_name,
+        status=job.status,
+        started_at=job.started_at,
+        completed_at=job.completed_at,
+        execution_time=job.execution_time,
+        output_truncated=job.output_truncated,
+        output_size_bytes=output_size_bytes,
+        output=job.output if include_output else None,
+        error=job.error if include_output else None,
+    )
+
+
+def _job_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail=ErrorResponse(
+            error="Job not found",
+            details="No job exists for the requested node and ID.",
+        ).model_dump(),
+    )
+
+
+@app.get(
+    "/ssh/history/{node_name}/{job_id}",
+    response_model=JobStatusResponse,
+    response_model_exclude_none=True,
+)
 async def get_job_output(
     node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
     job_id: str = ApiPath(..., min_length=36, max_length=36),
+    include_output: bool = Query(default=False),
 ):
     """
-    Get specific command's full output
+    Get scoped status and optionally the command output.
 
     Returns:
-        Job with full output and metadata
+        Job status by default; output and error only with include_output=true.
     """
-    if not session_manager.has_session(node_name):
-        raise HTTPException(
-            status_code=404,
-            detail=ErrorResponse(
-                error=f"No SSH session for {node_name}",
-                details="Call POST /ssh/configure first"
-            ).model_dump()
-        )
-
     try:
         job = session_manager.get_job(node_name, job_id)
-
-        if not job:
-            raise HTTPException(
-                status_code=404,
-                detail=ErrorResponse(
-                    error=f"Job {job_id} not found",
-                    details=f"No job with ID {job_id} in session {node_name}"
-                ).model_dump()
-            )
-
-        return job
+        if not job or job.node_name != node_name:
+            raise _job_not_found()
+        return _job_status_response(job, include_output)
 
     except HTTPException:
         raise
+    except ValueError:
+        raise _job_not_found() from None
     except Exception as e:
         logger.error("SSH job retrieval failed (%s)", type(e).__name__)
         raise HTTPException(
@@ -770,30 +787,40 @@ async def get_status(node_name: str = ApiPath(..., min_length=1, max_length=MAX_
         )
 
 
-@app.get("/ssh/job/{job_id}", response_model=Job)
-async def get_job_status(job_id: str = ApiPath(..., min_length=36, max_length=36)):
+@app.get(
+    "/ssh/job/{node_name}/{job_id}",
+    response_model=JobStatusResponse,
+    response_model_exclude_none=True,
+)
+async def get_job_status(
+    node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
+    job_id: str = ApiPath(..., min_length=36, max_length=36),
+    include_output: bool = Query(default=False),
+):
     """
-    Check job status by job_id (for async polling)
-
-    Searches all sessions for the job.
+    Check a job only within the requested node's SSH session.
 
     Returns:
-        Job with status and output
+        Job status by default; output and error only with include_output=true.
     """
-    # Search all sessions for job
-    for node_name, session_info in session_manager.sessions.items():
-        job = next((j for j in session_info.jobs if j.job_id == job_id), None)
-        if job:
-            return job
-
-    # Job not found
-    raise HTTPException(
-        status_code=404,
-        detail=ErrorResponse(
-            error=f"Job {job_id} not found",
-            details="Job may have been cleaned up or doesn't exist"
-        ).model_dump()
-    )
+    try:
+        job = session_manager.get_job(node_name, job_id)
+        if not job or job.node_name != node_name:
+            raise _job_not_found()
+        return _job_status_response(job, include_output)
+    except HTTPException:
+        raise
+    except ValueError:
+        raise _job_not_found() from None
+    except Exception as e:
+        logger.error("SSH job status read failed (%s)", type(e).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail=ErrorResponse(
+                error="Job status check failed",
+                details="The proxy could not read the requested job.",
+            ).model_dump(),
+        )
 
 
 @app.post("/ssh/cleanup", response_model=CleanupResponse)

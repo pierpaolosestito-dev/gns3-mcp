@@ -172,8 +172,10 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:8
 ### SSH Data Retrieval
 - **POST /ssh/read_buffer** - Read continuous buffer (diff/last_page/num_pages/all)
 - **GET /ssh/history/{node_name}** - List command history
-- **GET /ssh/history/{node_name}/{job_id}** - Get specific command output
-- **GET /ssh/job/{job_id}** - Poll job status (async commands)
+- **GET /ssh/history/{node_name}/{job_id}** - Get node-scoped job status; output/error require `?include_output=true`
+- **GET /ssh/job/{node_name}/{job_id}** - Poll status only within the owning node session; output/error require `?include_output=true`
+
+Job lookups require the exact owner node and job ID. Both job-detail routes omit command/output/error by default; setting `include_output=true` returns only the retained output and error for that node's job. The legacy global `GET /ssh/job/{job_id}` route is removed.
 
 ### SSH input and output limits
 

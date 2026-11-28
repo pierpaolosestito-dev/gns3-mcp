@@ -213,7 +213,7 @@ ssh-proxy/server/main.py costruisce FastAPI, avvia SSHSessionManager, DockerProx
 | POST /ssh/configure | Crea o rimpiazza sessione SSH Netmiko |
 | POST /ssh/send_command, POST /ssh/send_config_set | Comando o configurazione sulla sessione |
 | POST /ssh/read_buffer | Legge il buffer sessione |
-| GET /ssh/history/{node_name}, GET /ssh/history/{node_name}/{job_id}, GET /ssh/status/{node_name}, GET /ssh/job/{job_id} | Storico, output job e stato |
+| GET /ssh/history/{node_name}, GET /ssh/history/{node_name}/{job_id}, GET /ssh/status/{node_name}, GET /ssh/job/{node_name}/{job_id} | Storico e stato/output job vincolati al nodo |
 | POST /ssh/cleanup | Rimozione sessioni |
 | GET /proxy/registry | Rileva e descrive proxy host/lab |
 | POST /local/execute | Esegue comando shell nel container |
@@ -578,7 +578,7 @@ The Lab Setup, Node Setup, SSH Setup, Troubleshooting and Topology Discovery pro
 
 Il batch SSH valida tipi, campi e limiti di tutte le operazioni prima di inviare richieste, poi esegue in sequenza e riporta status per indice, tipo e nodo. Distingue completato, fallito, pending, incerto e non tentato; conserva `job_id` quando presente e interrompe l'invio dopo fallimento, job ancora attivo o risultato incerto. Le operazioni precedenti non vengono annullate. `configure`, `command`, `read`, `job_status` e `disconnect` hanno classificazioni basate sulle rispettive forme di risposta, non sulla sola assenza di eccezioni.
 
-`job_status` è esposto come operazione read-only nel batch: usa il proxy mappato per `node_name`, richiede un `job_id` UUID canonico e confronta il nodo restituito con quello richiesto. Un job mancante sul proxy (404) è distinto da un errore di trasporto o da un job terminato con errore. Per default vengono restituiti solo stato, timestamp e byte di output; comando e output non sono inclusi. `include_output=true` richiede esplicitamente l'output completo disponibile e l'eventuale errore del job. L'endpoint proxy restituisce internamente il modello Job completo; il wrapper MCP lo filtra prima di costruire la risposta.
+`job_status` è esposto come operazione read-only nel batch: usa il proxy mappato per `node_name`, richiede un `job_id` UUID canonico e chiama una route proxy scoped che cerca solo nella sessione di quel nodo. Il wrapper MCP valida comunque che `node_name` e `job_id` della risposta coincidano con la richiesta. Un job mancante per quel nodo (404) è distinto da un errore di trasporto o da un job terminato con errore. Per default vengono restituiti solo stato, timestamp, byte di output conservato e `output_truncated`; comando, output ed errore non sono inclusi. `include_output=true` abilita esplicitamente l'output bounded e l'eventuale errore. Anche l'API diretta del proxy applica lo stesso scope e opt-in; il precedente endpoint globale per UUID non esiste più.
 
 ### A3c4 - Discovery, istruzioni e metadata
 
@@ -586,7 +586,7 @@ Aggiornati schema e docstring del tool `ssh`, tabella README/instructions e `TOO
 
 Verifica eseguita: compilazione statica dei moduli Python modificati e `git diff --check`. Nessun test automatico e nessun controller GNS3 o proxy live sono stati eseguiti.
 
-La specifica di polling è limitata alla versione implementata del servizio SSH proxy nel repository: `ssh-proxy/server/main.py` espone `GET /ssh/job/{job_id}` e `Job` include comando/output completi. La route non filtra per nodo lato server; il wrapper MCP applica il controllo di associazione e la redazione d'output.
+La specifica di polling è limitata alla versione implementata del servizio SSH proxy nel repository. H1f4 aggiorna il contratto: `GET /ssh/job/{node_name}/{job_id}` e `GET /ssh/history/{node_name}/{job_id}` usano `SSHSessionManager.get_job(node_name, job_id)`; entrambe restituiscono `JobStatusResponse` senza command/output/error per default, con `include_output=true` esplicito per output/error. `output_size_bytes` e `output_truncated` restano sempre disponibili. Il vecchio lookup globale `GET /ssh/job/{job_id}` è stato rimosso.
 
 ## Aggiornamento working tree successivo alla baseline - A3d (2026-11-27)
 

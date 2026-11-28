@@ -101,6 +101,20 @@ class Job(BaseModel):
     sequence_number: int = Field(..., description="Execution order (0, 1, 2, ...)")
 
 
+class JobStatusResponse(BaseModel):
+    """Scoped job status; sensitive command output is returned only on request."""
+    job_id: str = Field(..., description="Unique job identifier (UUID)")
+    node_name: str = Field(..., description="Node/device that owns the job")
+    status: Literal["running", "completed", "failed"]
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+    execution_time: Optional[float] = None
+    output_truncated: bool = Field(default=False, description="Whether retained output was truncated")
+    output_size_bytes: int = Field(..., ge=0, description="UTF-8 bytes of output retained by the proxy")
+    output: Optional[str] = Field(default=None, description="Included only when include_output=true")
+    error: Optional[str] = Field(default=None, description="Included only when include_output=true")
+
+
 class JobSummary(BaseModel):
     """Abbreviated job info for history listings"""
     job_id: str
