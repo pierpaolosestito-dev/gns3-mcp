@@ -209,7 +209,7 @@ async def configure_ssh_impl(
     Args:
         node_name: Node identifier
         device_dict: Netmiko device configuration dict
-        persist: Keep session credentials in proxy memory for reconnection; this is not protected input
+        persist: Deprecated compatibility flag; accepted but ignored by the proxy
         force: Force recreation even if session exists (v0.1.6)
         proxy: Proxy to route through - "host" (default) or proxy_id from registry (v0.26.0)
         session_timeout: Session timeout in seconds (default: 4 hours = 14400) (v0.27.0)
@@ -246,55 +246,83 @@ async def configure_ssh_impl(
             # Success - SSH connection established
             if response.status_code == 200:
                 # Store proxy URL mapping for ssh_command routing (v0.26.0)
+                try:
+                    response_data = response.json()
+                except Exception:
+                    return json.dumps(
+                        {
+                            "error": "Invalid SSH proxy response",
+                            "details": "The proxy returned an unreadable configuration response.",
+                        },
+                        indent=2,
+                    )
+                session_id = response_data.get("session_id") if isinstance(response_data, dict) else None
+                try:
+                    if not isinstance(session_id, str) or str(UUID(session_id)) != session_id:
+                        raise ValueError("Invalid session identifier")
+                except (ValueError, AttributeError):
+                    return json.dumps(
+                        {
+                            "error": "Invalid SSH proxy response",
+                            "details": "The proxy did not return a valid session identifier.",
+                        },
+                        indent=2,
+                    )
                 app.ssh_proxy_mapping[node_name] = proxy_url
-
-                # Add proxy info to response
-                result = response.json()
-                result["proxy_url"] = proxy_url
-                result["proxy"] = proxy
-
-                return json.dumps(result, indent=2)
+                return json.dumps(
+                    {
+                        "session_id": session_id,
+                        "node_name": node_name,
+                        "connected": True,
+                        "device_type": device_dict.get("device_type"),
+                        "host": device_dict.get("host"),
+                        "version": response_data.get("version")
+                        if isinstance(response_data.get("version"), str)
+                        else None,
+                        "proxy_url": proxy_url,
+                        "proxy": proxy,
+                    },
+                    indent=2,
+                )
 
             # SSH connection error (400) or server error (500)
             try:
                 error_data = response.json()
             except Exception:
-                # JSON parsing failed - return raw response
                 return json.dumps(
                     {
-                        "error": f"HTTP {response.status_code}",
-                        "details": response.text,
-                        "suggestion": "Unexpected response format from SSH proxy",
+                        "error": "SSH connection failed",
+                        "details": "The proxy returned an unreadable configuration error.",
                     },
                     indent=2,
                 )
 
-            # Extract error details from FastAPI HTTPException response
-            detail = error_data.get("detail", {})
-
-            # Handle structured error response
-            if isinstance(detail, dict):
-                return json.dumps(
-                    {
-                        "error": detail.get("error", f"HTTP {response.status_code} error"),
-                        "details": detail.get("details"),
-                        "ssh_connection_error": detail.get("ssh_connection_error"),
-                    },
-                    indent=2,
-                )
-            else:
-                # detail is a string or other type
-                return json.dumps(
-                    {"error": f"HTTP {response.status_code} error", "details": str(detail)},
-                    indent=2,
-                )
+            detail = error_data.get("detail", {}) if isinstance(error_data, dict) else {}
+            connection_error = detail.get("ssh_connection_error") if isinstance(detail, dict) else None
+            error_type = (
+                connection_error.get("error_type")
+                if isinstance(connection_error, dict)
+                else None
+            )
+            allowed_error_types = {
+                "authentication_failed", "connection_refused", "timeout", "host_unreachable", "unknown"
+            }
+            return json.dumps(
+                {
+                    "error": "SSH connection failed",
+                    "error_type": error_type if error_type in allowed_error_types else "unknown",
+                    "details": "The proxy could not establish the requested guest session; raw diagnostics are omitted.",
+                    "suggestion": "Check the device address, SSH service, and authorized credential source.",
+                },
+                indent=2,
+            )
 
         except httpx.RequestError as e:
             # Network/connection errors
             return json.dumps(
                 {
                     "error": "Failed to connect to SSH proxy service",
-                    "details": str(e),
+                    "details": "The proxy request failed; raw transport diagnostics are omitted.",
                     "suggestion": "Ensure SSH proxy service is running: docker ps | grep gns3-ssh-proxy",
                 },
                 indent=2,
@@ -305,7 +333,7 @@ async def configure_ssh_impl(
             return json.dumps(
                 {
                     "error": "Unexpected error",
-                    "details": str(e),
+                    "details": f"SSH configuration failed ({type(e).__name__}); raw diagnostics are omitted.",
                     "suggestion": "Check SSH proxy logs for details",
                 },
                 indent=2,
@@ -408,8 +436,8 @@ async def ssh_send_command_impl(
                     )
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get("error", "Command failed"),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "Command execution failed",
+                        "details": "The proxy could not complete the SSH command; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
@@ -422,7 +450,13 @@ async def ssh_send_command_impl(
                     total=wait_timeout,
                     message="SSH command failed (exception)",
                 )
-            return json.dumps({"error": "SSH command failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "SSH command failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 async def ssh_send_config_set_impl(
@@ -508,8 +542,8 @@ async def ssh_send_config_set_impl(
                     )
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get("error", "Config failed"),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "SSH configuration failed",
+                        "details": "The proxy could not complete the configuration operation; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
@@ -522,7 +556,13 @@ async def ssh_send_config_set_impl(
                     total=wait_timeout,
                     message="SSH config commands failed (exception)",
                 )
-            return json.dumps({"error": "SSH config failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "SSH configuration failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -599,7 +639,7 @@ async def ssh_read_buffer_impl(
             if response.status_code == 200:
                 result = response.json()
                 output = result.get("output") if isinstance(result, dict) else None
-                if isinstance(output, str) and output.startswith("Error: Invalid regex pattern:"):
+                if isinstance(output, str) and output.startswith("Error: Invalid regex pattern"):
                     return json.dumps(
                         {"error": "Invalid regex pattern", "details": output}, indent=2
                     )
@@ -616,15 +656,21 @@ async def ssh_read_buffer_impl(
                 error_data = {}
             detail = error_data.get("detail") if isinstance(error_data, dict) else None
             if isinstance(detail, dict):
-                error = detail.get("error", "Buffer read failed")
-                details = detail.get("details")
+                error = "Buffer read failed"
+                details = "The proxy could not read the requested buffer; raw diagnostics are omitted."
             else:
                 error = "Buffer read failed"
-                details = detail if isinstance(detail, str) else response.text
+                details = "The proxy returned an unreadable buffer error; raw diagnostics are omitted."
             return json.dumps({"error": error, "details": details}, indent=2)
 
         except Exception as e:
-            return json.dumps({"error": "Buffer read failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Buffer read failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -672,16 +718,20 @@ async def ssh_get_history_impl(
                 error_data = response.json()
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get(
-                            "error", "History retrieval failed"
-                        ),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "History retrieval failed",
+                        "details": "The proxy could not read the requested session history; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
 
         except Exception as e:
-            return json.dumps({"error": "History retrieval failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "History retrieval failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id: str) -> str:
@@ -719,14 +769,20 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
                 error_data = response.json()
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get("error", "Job not found"),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "Job output unavailable",
+                        "details": "The proxy could not return the requested job; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
 
         except Exception as e:
-            return json.dumps({"error": "Job retrieval failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Job retrieval failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -758,7 +814,13 @@ async def ssh_get_status_impl(app: "IAppContext", node_name: str) -> str:
                 )
 
         except Exception as e:
-            return json.dumps({"error": "Status check failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Status check failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -808,14 +870,20 @@ async def ssh_disconnect_impl(app: "IAppContext", node_name: str) -> str:
                 error_data = response.json()
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get("error", "Disconnect failed"),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "SSH disconnect failed",
+                        "details": "The proxy could not disconnect the requested session; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
 
         except Exception as e:
-            return json.dumps({"error": "Disconnect failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Disconnect failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 async def ssh_cleanup_sessions_impl(
@@ -856,14 +924,20 @@ async def ssh_cleanup_sessions_impl(
                 error_data = response.json()
                 return json.dumps(
                     {
-                        "error": error_data.get("detail", {}).get("error", "Cleanup failed"),
-                        "details": error_data.get("detail", {}).get("details"),
+                        "error": "SSH cleanup failed",
+                        "details": "The proxy could not complete session cleanup; raw diagnostics are omitted.",
                     },
                     indent=2,
                 )
 
         except Exception as e:
-            return json.dumps({"error": "Cleanup failed", "details": str(e)}, indent=2)
+            return json.dumps(
+                {
+                    "error": "Cleanup failed",
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
+                },
+                indent=2,
+            )
 
 
 # ============================================================================
@@ -954,11 +1028,11 @@ async def ssh_get_job_status_impl(
                 error_data = {}
             detail = error_data.get("detail") if isinstance(error_data, dict) else None
             if isinstance(detail, dict):
-                error = detail.get("error", "Job not found")
-                details = detail.get("details")
+                error = "Job status unavailable"
+                details = "The proxy could not read the requested job; raw diagnostics are omitted."
             else:
-                error = "Job not found"
-                details = detail if isinstance(detail, str) else response.text
+                error = "Job status unavailable"
+                details = "The proxy returned an unreadable job error; raw diagnostics are omitted."
             return json.dumps(
                 {
                     "error": error,
@@ -979,7 +1053,7 @@ async def ssh_get_job_status_impl(
                     "status": "unknown",
                     "job_id": job_id,
                     "node_name": node_name,
-                    "details": str(e),
+                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
                 },
                 indent=2,
             )
@@ -1010,7 +1084,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
 
             Operation types and parameters:
 
-            - "configure": node_name, device_dict; optional persist, force, proxy,
+            - "configure": node_name, device_dict; optional deprecated persist, force, proxy,
               and session_timeout (default 14400 seconds).
             - "command": node_name and command (string for one command, list of
               strings for configuration mode); optional expect_string, read_timeout,

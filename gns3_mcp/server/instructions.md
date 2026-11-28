@@ -212,6 +212,7 @@ proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # bound
 - `host` is the device's lab IP. `proxy` on `configure` (default `host`) picks a lab proxy for isolated networks: `query_resource("proxies://")`. Later operations, including `read` and `job_status`, follow the proxy mapped to that node; `read` may override it explicitly.
 - `proxy_ping` accetta solo un IP letterale, 1-5 pacchetti e timeout di 1-5 secondi; per una rete isolata si può specificare il `proxy_id`. Il target `@` è riservato e non può essere usato per eseguire comandi locali.
 - Options: `force: True` for a fresh session (after a lab restart), `session_timeout`; per command `expect_string`, `read_timeout`, `wait_timeout` (long jobs report progress).
+- `persist` is a deprecated compatibility input and has no effect; the proxy does not save guest credentials for reconnect. SSH configuration fields remain ordinary, unprotected tool arguments until H4d adds a configured secret provider.
 - Sessions expire after 30 min idle and are recreated on the next `configure`.
 - `read` uses the SSH output buffer and accepts `mode`, `pages`, `pattern`, `case_insensitive`, `invert`, `before`, `after`, and `context` filters.
 - Poll a long command with `{"type": "job_status", "node_name": "R1", "job_id": "<job_id>"}`. A running result is `pending`; the default includes status, timestamps, and output size only. Set `include_output: true` only when the full job output is needed.

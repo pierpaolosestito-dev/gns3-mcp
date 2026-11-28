@@ -366,7 +366,7 @@ If commands fail with "Socket is closed" errors:
 
 ## Error Handling
 
-SSH connection failures provide detailed error classification:
+SSH connection failures provide a classified, redacted error; raw exception text and command contents are omitted:
 
 - **authentication_failed**: Guest authentication failed. Re-provision credentials out of band; do not pass passwords through MCP console or SSH tools.
 - **connection_refused**: SSH is not enabled; enable it through a credential-safe process.
@@ -380,7 +380,7 @@ Example error response:
   "ssh_connection_error": {
     "error_type": "authentication_failed",
     "error": "SSH authentication failed",
-    "details": "Permission denied (publickey,password)",
+    "details": "The connection was rejected by the SSH endpoint.",
     "suggestion": "Use console tools to configure SSH access first:\n1. send_console..."
   }
 }

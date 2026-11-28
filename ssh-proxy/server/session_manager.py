@@ -50,7 +50,7 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
         return SSHConnectionError(
             error_type="authentication_failed",
             error="SSH authentication failed",
-            details=error_str,
+            details="The connection was rejected by the SSH endpoint.",
             suggestion=(
                 "SSH authentication failed. Verify that the authorized guest account was "
                 "provisioned out of band. This MCP/proxy has no protected guest-secret input; "
@@ -64,7 +64,7 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
         return SSHConnectionError(
             error_type="connection_refused",
             error="SSH connection refused",
-            details=error_str,
+            details="The SSH endpoint refused the connection.",
             suggestion=(
                 "SSH server not running on device. "
                 "Use console tools to enable SSH:\n"
@@ -82,7 +82,7 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
         return SSHConnectionError(
             error_type="timeout",
             error="SSH connection timeout",
-            details=error_str,
+            details="The SSH connection deadline expired.",
             suggestion=(
                 "Connection timed out. Possible causes:\n"
                 "1. Wrong IP address - verify with: list_nodes()\n"
@@ -97,7 +97,7 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
         return SSHConnectionError(
             error_type="host_unreachable",
             error="Host unreachable",
-            details=error_str,
+            details="The SSH endpoint was not reachable from the proxy.",
             suggestion=(
                 "Network unreachable. Check:\n"
                 "1. GNS3 project is open: open_project('ProjectName')\n"
@@ -111,15 +111,25 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
     return SSHConnectionError(
         error_type="unknown",
         error="SSH connection failed",
-        details=error_str,
+        details="The proxy could not establish the SSH connection. Inspect protected proxy diagnostics.",
         suggestion=(
             "Unexpected error. Check:\n"
             "1. Device type is correct (cisco_ios, juniper, arista_eos, etc.)\n"
             "2. SSH is configured on device (use console tools)\n"
             "3. GNS3 lab is running and node is started\n"
-            "See error details above for more information."
+            "Raw connection diagnostics are intentionally omitted from the response."
         )
     )
+
+
+def _safe_operation_error(exception: Exception, operation: str) -> str:
+    """Classify an exception without returning its message or embedded command."""
+    message = str(exception).lower()
+    if "socket is closed" in message or "socket error" in message:
+        return "SSH connection closed; the session is no longer usable."
+    if "timed out" in message or "timeout" in message:
+        return f"SSH {operation} timed out."
+    return f"SSH {operation} failed ({type(exception).__name__})."
 
 
 # ============================================================================
@@ -152,10 +162,27 @@ class SSHSessionManager:
     TRIM_BUFFER_SIZE = 5 * 1024 * 1024  # 5MB
     MAX_HISTORY_JOBS = 1000  # Per session
     SESSION_TTL = 4 * 60 * 60  # 4 hours in seconds (v0.27.0, changed from 30 minutes)
+    _SENSITIVE_FIELD_RE = re.compile(
+        r"(?i)\b(username|password|passwd|secret|token|api[_ -]?key|community|authorization)\b"
+        r"(\s*(?:[:=]\s*|\s+))(?:\d+\s+)?(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+    )
 
     def __init__(self):
         self.sessions: Dict[str, SessionInfo] = {}
         self.connections: Dict[str, ConnectHandler] = {}  # Netmiko connections
+        # References to the active connection's known secrets, used only to redact
+        # output. SessionInfo intentionally contains no guest credentials.
+        self._redaction_secrets: Dict[str, Tuple[str, ...]] = {}
+
+    def redact_sensitive_text(self, node_name: str, value: str) -> str:
+        """Remove configured secret literals and common credential assignments."""
+        redacted = value
+        for secret in self._redaction_secrets.get(node_name, ()):
+            if secret:
+                redacted = redacted.replace(secret, "[REDACTED]")
+        return self._SENSITIVE_FIELD_RE.sub(
+            lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", redacted
+        )
 
     # ========================================================================
     # Session Lifecycle
@@ -165,7 +192,6 @@ class SSHSessionManager:
         self,
         node_name: str,
         device_config: SSHDeviceConfig,
-        persist: bool,
         force_recreate: bool,
         session_timeout: int = 14400
     ) -> Tuple[str, Optional[SSHConnectionError]]:
@@ -216,12 +242,12 @@ class SSHSessionManager:
             logger.info(f"SSH connection established: {node_name}")
 
         except (NetmikoAuthenticationException, NetmikoTimeoutException, SSHException) as e:
-            logger.error(f"SSH connection failed for {node_name}: {e}")
+            logger.warning("SSH connection failed for %s (%s)", node_name, type(e).__name__)
             error = classify_ssh_error(e)
             return "", error
 
         except Exception as e:
-            logger.error(f"Unexpected error connecting to {node_name}: {e}")
+            logger.error("Unexpected SSH connection failure for %s (%s)", node_name, type(e).__name__)
             error = classify_ssh_error(e)
             return "", error
 
@@ -231,8 +257,8 @@ class SSHSessionManager:
         session = SessionInfo(
             session_id=session_id,
             node_name=node_name,
-            device_config=device_config,
-            persist=persist,
+            device_type=device_config.device_type,
+            host=device_config.host,
             created_at=now,
             last_activity=now,  # Initialize activity timestamp (v0.1.6)
             session_timeout=session_timeout,  # Per-session timeout (v0.27.0)
@@ -244,6 +270,11 @@ class SSHSessionManager:
 
         self.sessions[node_name] = session
         self.connections[node_name] = connection
+        self._redaction_secrets[node_name] = tuple(
+            value
+            for value in (device_config.username, device_config.password, device_config.secret)
+            if value
+        )
 
         logger.info(f"Session created: {node_name} ({session_id})")
         return session_id, None
@@ -251,6 +282,7 @@ class SSHSessionManager:
     async def disconnect_session(self, node_name: str) -> bool:
         """Disconnect and cleanup session"""
         if node_name not in self.sessions:
+            self._redaction_secrets.pop(node_name, None)
             return False
 
         # Close Netmiko connection
@@ -262,6 +294,7 @@ class SSHSessionManager:
 
         # Remove session
         del self.sessions[node_name]
+        self._redaction_secrets.pop(node_name, None)
         logger.info(f"Session removed: {node_name}")
         return True
 
@@ -330,7 +363,7 @@ class SSHSessionManager:
 
         except Exception as e:
             # Any exception = connection dead
-            logger.warning(f"Health check failed for {node_name}: {e}")
+            logger.warning("SSH health check failed for %s (%s)", node_name, type(e).__name__)
             return False
 
     # ========================================================================
@@ -363,7 +396,7 @@ class SSHSessionManager:
         job = Job(
             job_id=str(uuid.uuid4()),
             node_name=node_name,
-            command=command,
+            command=self.redact_sensitive_text(node_name, command),
             output="",
             status="running",
             error=None,
@@ -408,11 +441,11 @@ class SSHSessionManager:
                     }
                 except Exception as e:
                     # Command failed or timed out
-                    error_msg = str(e)
-                    logger.error(f"Command failed: {error_msg}")
+                    error_msg = job.error or "SSH command failed."
+                    logger.warning("SSH command failed for %s (%s)", node_name, type(e).__name__)
 
                     # Detect error type and provide helpful message (v0.1.6)
-                    if "Socket is closed" in error_msg:
+                    if "connection closed" in error_msg.lower():
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
                             "Session was stale and has been removed. "
@@ -477,6 +510,7 @@ class SSHSessionManager:
                 command,
                 **netmiko_kwargs
             )
+            output = self.redact_sensitive_text(node_name, output)
 
             # Log output size for debugging
             logger.info(f"Command output size: {len(output)} bytes")
@@ -490,7 +524,7 @@ class SSHSessionManager:
             # Append to buffer
             await self._append_to_buffer(node_name, output)
 
-            logger.info(f"Command completed: {node_name} - {command[:50]}... ({job.execution_time:.2f}s)")
+            logger.info("SSH command completed for %s in %.2fs", node_name, job.execution_time)
             return output
 
         except Exception as e:
@@ -498,7 +532,7 @@ class SSHSessionManager:
 
             # Detect socket closure and cleanup stale session (v0.1.6)
             if "Socket is closed" in error_str or "Socket error" in error_str:
-                logger.error(f"Stale session detected for {node_name}, cleaning up")
+                logger.warning("Stale SSH session for %s; cleaning up", node_name)
 
                 # Mark job as failed
                 job.status = "failed"
@@ -511,18 +545,17 @@ class SSHSessionManager:
 
                 # Raise informative error
                 raise RuntimeError(
-                    f"SSH session closed for {node_name}. "
-                    "Session removed. Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
-                )
+                    "SSH connection closed; the session was removed. Reconnect through an approved credential-safe process."
+                ) from None
 
             # Other errors - just mark job as failed
             job.status = "failed"
-            job.error = error_str
+            job.error = _safe_operation_error(e, "command")
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
 
-            logger.error(f"Command failed: {node_name} - {command}: {e}")
-            raise
+            logger.warning("SSH command failed for %s (%s)", node_name, type(e).__name__)
+            raise RuntimeError(job.error) from None
 
     # ========================================================================
     # Config Commands
@@ -550,7 +583,7 @@ class SSHSessionManager:
         job = Job(
             job_id=str(uuid.uuid4()),
             node_name=node_name,
-            command=f"config_set: {command_str[:100]}...",  # Truncate for display
+            command=f"config_set: {self.redact_sensitive_text(node_name, command_str[:100])}...",
             output="",
             status="running",
             error=None,
@@ -593,11 +626,11 @@ class SSHSessionManager:
                     }
                 except Exception as e:
                     # Config command failed or timed out
-                    error_msg = str(e)
-                    logger.error(f"Config failed: {error_msg}")
+                    error_msg = job.error or "SSH configuration failed."
+                    logger.warning("SSH configuration failed for %s (%s)", node_name, type(e).__name__)
 
                     # Detect error type and provide helpful message (v0.1.6)
-                    if "Socket is closed" in error_msg:
+                    if "connection closed" in error_msg.lower():
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
                             "Session was stale and has been removed. "
@@ -654,6 +687,7 @@ class SSHSessionManager:
                 config_commands,
                 exit_config_mode=exit_config_mode
             )
+            output = self.redact_sensitive_text(node_name, output)
 
             job.output = output
             job.status = "completed"
@@ -670,7 +704,7 @@ class SSHSessionManager:
 
             # Detect socket closure and cleanup stale session (v0.1.6)
             if "Socket is closed" in error_str or "Socket error" in error_str:
-                logger.error(f"Stale session detected for {node_name}, cleaning up")
+                logger.warning("Stale SSH session for %s; cleaning up", node_name)
 
                 # Mark job as failed
                 job.status = "failed"
@@ -683,17 +717,16 @@ class SSHSessionManager:
 
                 # Raise informative error
                 raise RuntimeError(
-                    f"SSH session closed for {node_name}. "
-                    "Session removed. Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
-                )
+                    "SSH connection closed; the session was removed. Reconnect through an approved credential-safe process."
+                ) from None
 
             # Other errors - just mark job as failed
             job.status = "failed"
-            job.error = error_str
+            job.error = _safe_operation_error(e, "configuration")
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
-            logger.error(f"Config commands failed: {node_name}: {e}")
-            raise
+            logger.warning("SSH configuration failed for %s (%s)", node_name, type(e).__name__)
+            raise RuntimeError(job.error) from None
 
     # ========================================================================
     # Buffer Management (Storage System 1)
@@ -821,8 +854,8 @@ class SSHSessionManager:
         flags = re.IGNORECASE if case_insensitive else 0
         try:
             regex = re.compile(pattern, flags)
-        except re.error as e:
-            return f"Error: Invalid regex pattern: {e}"
+        except re.error:
+            return "Error: Invalid regex pattern."
 
         lines = text.splitlines()
         matching_indices = set()

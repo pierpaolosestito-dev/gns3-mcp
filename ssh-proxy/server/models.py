@@ -74,7 +74,7 @@ class ConfigureSSHRequest(BaseModel):
     device: SSHDeviceConfig = Field(..., description="SSH device configuration")
     persist: bool = Field(
         default=True,
-        description="Keep session credentials in proxy memory for reconnection; no protected secret input"
+        description="Deprecated compatibility input; guest credentials are not saved for reconnection"
     )
     force_recreate: bool = Field(
         default=False,
@@ -254,7 +254,10 @@ class SessionStatusResponse(BaseModel):
     buffer_size: int
     total_commands: int
     created_at: Optional[datetime]
-    persist: bool
+    persist: bool = Field(
+        default=False,
+        description="Always false: guest credentials are not saved for reconnect",
+    )
 
 
 class CleanupResponse(BaseModel):
@@ -289,19 +292,19 @@ class SSHConnectionError(BaseModel):
                 {
                     "error_type": "authentication_failed",
                     "error": "Authentication failed",
-                    "details": "Permission denied (publickey,password)",
+                    "details": "The connection was rejected by the SSH endpoint.",
                     "suggestion": "Verify that the authorized guest account was provisioned out of band. Do not pass or store guest credentials in MCP prompts, console commands, or project documentation; this service has no protected guest-secret input."
                 },
                 {
                     "error_type": "connection_refused",
                     "error": "Connection refused",
-                    "details": "[Errno 10061] No connection could be made",
+                    "details": "The SSH endpoint refused the connection.",
                     "suggestion": "SSH server may not be running. Use console tools to enable SSH: send_console('R1', 'ip ssh version 2')"
                 },
                 {
                     "error_type": "timeout",
                     "error": "Connection timeout",
-                    "details": "Timed out trying to connect to 10.10.10.10:22",
+                    "details": "The SSH connection deadline expired.",
                     "suggestion": "Check network connectivity. Verify IP address is correct and device is reachable."
                 }
             ]
@@ -439,8 +442,8 @@ class SessionInfo(BaseModel):
     """Internal session state (not exposed in API)"""
     session_id: str
     node_name: str
-    device_config: SSHDeviceConfig
-    persist: bool
+    device_type: str
+    host: str
     created_at: datetime
     last_activity: datetime = Field(
         description="Last activity timestamp - updated on every operation"
@@ -451,7 +454,7 @@ class SessionInfo(BaseModel):
     )
     buffer: str = ""
     buffer_read_pos: int = 0
-    jobs: List[Job] = []
+    jobs: List[Job] = Field(default_factory=list)
     sequence_counter: int = 0
 
     model_config = {"arbitrary_types_allowed": True}

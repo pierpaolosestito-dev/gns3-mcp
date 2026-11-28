@@ -27,6 +27,8 @@ from typing import Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse
 from starlette.background import BackgroundTask
@@ -177,6 +179,22 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+    """Do not echo credential-bearing SSH request fields in FastAPI's 422 body."""
+    if request.url.path.startswith("/ssh/"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "error": "Invalid SSH request",
+                    "details": "One or more SSH request fields are invalid.",
+                }
+            },
+        )
+    return await request_validation_exception_handler(request, exc)
+
 # Add CORS middleware to allow internal proxies to check main proxy availability
 app.add_middleware(
     CORSMiddleware,
@@ -304,13 +322,12 @@ async def configure_ssh(request: ConfigureSSHRequest):
         Session info if successful
 
     Raises:
-        HTTPException 400: SSH connection failed (with detailed error)
+        HTTPException 400: SSH connection failed (with redacted error)
     """
     try:
         session_id, error = await session_manager.create_session(
             node_name=request.node_name,
             device_config=request.device,
-            persist=request.persist,
             force_recreate=request.force_recreate,
             session_timeout=request.session_timeout  # Per-session timeout (v0.27.0)
         )
@@ -336,11 +353,16 @@ async def configure_ssh(request: ConfigureSSHRequest):
             version=app.version
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error in configure_ssh: {e}")
+        logger.error("SSH configuration request failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Internal server error", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="SSH configuration failed",
+                details="The proxy could not establish the requested session.",
+            ).model_dump()
         )
 
 
@@ -386,10 +408,13 @@ async def send_command(request: SendCommandRequest):
         return CommandResponse(**result)
 
     except Exception as e:
-        logger.error(f"Error in send_command: {e}")
+        logger.error("SSH command request failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Command execution failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Command execution failed",
+                details="The proxy could not complete the SSH command.",
+            ).model_dump()
         )
 
 
@@ -423,10 +448,13 @@ async def send_config_set(request: SendConfigSetRequest):
         return CommandResponse(**result)
 
     except Exception as e:
-        logger.error(f"Error in send_config_set: {e}")
+        logger.error("SSH configuration command request failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Config commands failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Configuration commands failed",
+                details="The proxy could not complete the SSH configuration operation.",
+            ).model_dump()
         )
 
 
@@ -489,10 +517,13 @@ async def read_buffer(request: ReadBufferRequest):
         )
 
     except Exception as e:
-        logger.error(f"Error in read_buffer: {e}")
+        logger.error("SSH buffer read failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Buffer read failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Buffer read failed",
+                details="The proxy could not read the requested session buffer.",
+            ).model_dump()
         )
 
 
@@ -532,10 +563,13 @@ async def get_history(
         )
 
     except Exception as e:
-        logger.error(f"Error in get_history: {e}")
+        logger.error("SSH history read failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="History retrieval failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="History retrieval failed",
+                details="The proxy could not read the requested session history.",
+            ).model_dump()
         )
 
 
@@ -573,10 +607,13 @@ async def get_job_output(node_name: str, job_id: str):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error in get_job_output: {e}")
+        logger.error("SSH job retrieval failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Job retrieval failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Job retrieval failed",
+                details="The proxy could not read the requested job.",
+            ).model_dump()
         )
 
 
@@ -609,19 +646,22 @@ async def get_status(node_name: str):
             connected=True,
             node_name=node_name,
             session_id=session_info.session_id,
-            device_type=session_info.device_config.device_type,
-            host=session_info.device_config.host,
+            device_type=session_info.device_type,
+            host=session_info.host,
             buffer_size=len(session_info.buffer),
             total_commands=len(session_info.jobs),
             created_at=session_info.created_at,
-            persist=session_info.persist
+            persist=False
         )
 
     except Exception as e:
-        logger.error(f"Error in get_status: {e}")
+        logger.error("SSH status read failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Status check failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Status check failed",
+                details="The proxy could not read the requested session status.",
+            ).model_dump()
         )
 
 
@@ -673,10 +713,13 @@ async def cleanup_sessions(request: CleanupRequest):
         )
 
     except Exception as e:
-        logger.error(f"Error in cleanup_sessions: {e}")
+        logger.error("SSH session cleanup failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Cleanup failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Cleanup failed",
+                details="The proxy could not complete session cleanup.",
+            ).model_dump()
         )
 
 
