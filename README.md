@@ -152,6 +152,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |
+| `project_archive` | Read-only inspection of an allowlisted local `.gns3project`; validates ZIP/Zstandard members and returns a bounded redacted dependency manifest without extraction |
 | `lab_plan` | Validate and diff declarative topology, runtime dependencies, and E1 guest intents; apply with whole-plan confirmation, topological lifecycle, verified configurations, preview-only checks, and redacted evidence |
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; currently Cisco IOS, RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. Prerequisite attestations are operator claims; Alpine SSH does not provision accounts or verify remote login |
@@ -214,6 +215,10 @@ GNS3 regenerates project/topology IDs and preserves resource-pool membership. De
 `project_manifest(project_id=...)` requires an exact canonical project UUID and never falls back to MCP's current project selection. It reads project/lock state, GNS3 version, nodes, links, drawings, snapshots, exact referenced templates, controller image catalog entries, and only the per-compute Docker/VirtualBox/VMware/interface inventories needed by observed nodes. The JSON reports source API, scope, timestamps, truncation, and unknown/partial results. Template defaults and node properties are listed as separate references.
 
 The response is always `partial`: GNS3's current API cannot list arbitrary project files, README is deliberately not read, and archive-member inventory belongs to export/import work in C3. QEMU/Dynamips/IOU image catalog matches do not prove that the file exists on a particular compute; IOU license, guest startup, UDP peer reachability, and service readiness are not checked. Cloud interface checks use the matched template mapping (up to 64 ports); larger mappings are reported as truncated and not fully checked. Node-level mapping overrides are not resolved by this join. Drawing SVG/text, snapshot names/descriptions, guest configuration, credentials, and raw controller errors are omitted. Reads are limited to eight concurrent requests, 20 seconds per request and 180 seconds total. Inventories have per-source record limits, at most 32 referenced computes and 64 per-compute asset/interface inventory requests scheduled. Every manifest JSON response requests identity encoding and is capped at 8 MiB during streaming; unexpected compressed responses are rejected, oversized sources are marked unavailable/partial, and existing client consumers without the opt-in cap retain their normal behavior. The serialized manifest is capped at 4 MiB: if exceeded, the tool returns a valid partial summary with counts of omitted topology/dependency records. This is a dependency observation, not a reservation or boot guarantee.
+
+### Project archive inspection
+
+`project_archive(action="inspect", file_path=...)` inspects only a regular `.gns3project` file beneath `GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS`; the feature is disabled when that allowlist is empty. The scanner hashes the input, prevalidates ZIP/ZIP64 central-directory size and entry count before opening it with Python's ZIP reader, checks canonical member paths and contained relative symlinks, and verifies every member's decompressed size and CRC without extracting or uploading any content. It supports stored, deflate, bzip2, LZMA and ZIP Zstandard method 93. The manifest includes bounded relative member names, size/category totals, project UUID/name/version/revision, topology counts, template/compute IDs and allowlisted asset basenames. Node properties, variables, credentials, guest configuration, drawing/link bodies and full local paths are omitted. Controller or compute availability is not verified. Default caps are 20 GiB compressed, 40 GiB per member and aggregate uncompressed data, 20,000 entries and 1,800 seconds; the central directory, `project.gns3` metadata and output have fixed 64 MiB, 4 MiB and 2 MiB caps. The scanner is read-only and serialized to one active inspection per MCP process.
 
 ### Example
 
@@ -804,6 +809,12 @@ docker-compose up -d
 | `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS` | No | Disabled | Local directories the MCP may read for GNS3 image uploads and Docker archive loads; separated by the OS path separator |
 | `GNS3_IMAGE_UPLOAD_MAX_BYTES` | No | `21474836480` | Maximum size in bytes (20 GiB) for a GNS3 image or Docker archive upload |
 | `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
+| `GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS` | No | Disabled | Local directories readable for project archive inspection; separated by the OS path separator |
+| `GNS3_PROJECT_ARCHIVE_MAX_BYTES` | No | `21474836480` | Maximum compressed `.gns3project` size in bytes (20 GiB) |
+| `GNS3_PROJECT_ARCHIVE_MAX_MEMBER_BYTES` | No | `42949672960` | Maximum uncompressed size of one archive member (40 GiB) |
+| `GNS3_PROJECT_ARCHIVE_MAX_UNCOMPRESSED_BYTES` | No | `42949672960` | Maximum aggregate uncompressed archive size (40 GiB) |
+| `GNS3_PROJECT_ARCHIVE_MAX_ENTRIES` | No | `20000` | Maximum files and directories in one archive |
+| `GNS3_PROJECT_ARCHIVE_TIMEOUT` | No | `1800` | Maximum seconds for one full archive integrity scan |
 
 See [.env.example](.env.example) for complete list.
 

@@ -45,7 +45,6 @@ from models import (
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
-from ssh_proxy_state import cleanup_ssh_sessions_for_project
 from prompts import (
     render_lab_setup_prompt,
     render_node_setup_prompt,
@@ -53,28 +52,17 @@ from prompts import (
     render_topology_discovery_prompt,
     render_troubleshooting_prompt,
 )
+from ssh_proxy_state import cleanup_ssh_sessions_for_project
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from tools.appliance_tools import appliance_impl, install_image_templates_impl
+from tools.compute_network_tools import compute_network_interface_inventory_impl
+from tools.compute_tools import compute_inventory_impl
+from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.console_tools import (
     console_batch_impl,
 )
-from tools.compute_tools import compute_inventory_impl
-from tools.compute_network_tools import compute_network_interface_inventory_impl
-from tools.compute_vm_tools import compute_vm_inventory_impl
-from tools.lab_inventory_tools import lab_inventory_impl
-from tools.project_manifest_tools import project_manifest_impl
-from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
-from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
-from tools.lab_plan_tools import (
-    LabPlanV1,
-    lab_plan_apply_impl,
-    lab_plan_diff_impl,
-    lab_plan_validate_impl,
-)
-from tools.snapshot_tools import snapshot_impl
-from tools.workflow_catalog_tools import workflow_catalog_impl
-from tools.workflow_runner_tools import workflow_run_impl
 from tools.docker_image_tools import (
     docker_image_delete_impl,
     docker_image_inventory_impl,
@@ -83,33 +71,31 @@ from tools.docker_image_tools import (
     docker_image_pull_status_impl,
 )
 from tools.docker_template_tools import create_docker_template_impl
-from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
+from tools.drawing_plan_tools import drawing_plan_impl
+from tools.dynamips_template_tools import create_dynamips_template_impl
+from tools.http_client_tools import (
+    http_client_impl,
+)
+from tools.image_compatibility_tools import image_compatibility_impl
+from tools.image_tools import list_images_impl
+from tools.image_upload_tools import upload_image_impl
+from tools.iou_template_tools import create_iou_template_impl
+from tools.lab_inventory_tools import lab_inventory_impl
+from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
+from tools.lab_plan_tools import (
+    LabPlanV1,
+    lab_plan_apply_impl,
+    lab_plan_diff_impl,
+    lab_plan_validate_impl,
+)
+from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
+from tools.link_plan_tools import link_batch_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
     create_ethernet_hub_template_impl,
     create_ethernet_switch_template_impl,
     create_vpcs_template_impl,
 )
-from tools.drawing_plan_tools import drawing_plan_impl
-from tools.project_docs_plan_tools import project_docs_plan_impl
-from tools.http_client_tools import (
-    http_client_impl,
-)
-from tools.image_tools import list_images_impl
-from tools.image_compatibility_tools import image_compatibility_impl
-from tools.qemu_disk_tools import (
-    qemu_image_create_impl,
-    qemu_node_disk_create_impl,
-    qemu_node_disk_delete_impl,
-    qemu_node_disk_resize_impl,
-)
-from tools.image_upload_tools import upload_image_impl
-from tools.appliance_tools import appliance_impl, install_image_templates_impl
-from tools.dynamips_template_tools import create_dynamips_template_impl
-from tools.iou_template_tools import create_iou_template_impl
-from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
-from tools.template_base_config_tools import template_base_config_impl
-from tools.link_plan_tools import link_batch_plan_impl
 from tools.node_tools import (
     configure_node_network_impl,
     delete_node_plan_impl,
@@ -119,13 +105,22 @@ from tools.node_tools import (
     set_node_plan_impl,
     write_node_file_impl,
 )
+from tools.project_archive_tools import project_archive_inspect_impl
+from tools.project_docs_plan_tools import project_docs_plan_impl
+from tools.project_duplicate_tools import project_duplicate_impl
+from tools.project_manifest_tools import project_manifest_impl
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
     delete_project_plan_impl,
     open_project_impl,
 )
-from tools.project_duplicate_tools import project_duplicate_impl
+from tools.qemu_disk_tools import (
+    qemu_image_create_impl,
+    qemu_node_disk_create_impl,
+    qemu_node_disk_delete_impl,
+    qemu_node_disk_resize_impl,
+)
 from tools.resource_tools import (
     list_nodes as list_nodes_impl,
 )
@@ -135,9 +130,15 @@ from tools.resource_tools import (
 from tools.resource_tools import (
     query_resource as query_resource_impl,
 )
+from tools.snapshot_tools import snapshot_impl
+from tools.template_base_config_tools import template_base_config_impl
+from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
 from tools.tftp_tools import (
     tftp_impl,
 )
+from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
+from tools.workflow_catalog_tools import workflow_catalog_impl
+from tools.workflow_runner_tools import workflow_run_impl
 from update_check import update_notice
 
 # Read version from package __init__.py (single source of truth for PyPI package)
@@ -1778,6 +1779,24 @@ async def project_manifest(
     """Build a redacted read-only manifest of one project's observable dependencies and coverage."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await project_manifest_impl(app, project_id=project_id)
+
+
+@mcp.tool(
+    name="project_archive",
+    tags={"project", "archive", "backup", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def project_archive(
+    action: Annotated[Literal["inspect"], "Inspect a local GNS3 project archive without extracting it"],
+    file_path: Annotated[
+        str,
+        "Local .gns3project file under GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS; the full path is never returned",
+    ],
+) -> str:
+    """Validate and inspect an allowlisted GNS3 project archive without extraction or upload."""
+    if action != "inspect":
+        return json.dumps({"error": "Unsupported project archive action"})
+    return await project_archive_inspect_impl(file_path)
 
 
 @mcp.tool(
@@ -3990,6 +4009,13 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Build a redacted read-only dependency manifest with exact project, template, compute and image evidence; generic project files remain unenumerable",
         "actions": ["manifest"],
+    },
+    "project_archive": {
+        "categories": ["project", "archive", "backup", "inventory"],
+        "capabilities": ["read-only", "archive-validation", "dependency-manifest"],
+        "resources": [],
+        "description": "Inspect one allowlisted local GNS3 project archive with bounded decompression and a redacted member/dependency manifest",
+        "actions": ["inspect"],
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],
