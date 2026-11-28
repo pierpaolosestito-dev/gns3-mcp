@@ -639,11 +639,14 @@ Run GNS3 MCP Server in Docker for isolated deployment, easier management, and mu
 - GNS3 server running and accessible
 - Network access to GNS3 server
 
-**Step 1: Download docker-compose.yml**
+**Step 1: Get the repository sources**
 
 ```bash
-curl -O https://raw.githubusercontent.com/ChistokhinSV/gns3-mcp/master/docker-compose.yml
+git clone https://github.com/ChistokhinSV/gns3-mcp.git
+cd gns3-mcp
 ```
+
+The Compose file builds the MCP server and SSH proxy from this checkout, so keep the complete repository directory on the Docker host.
 
 **Step 2: Create .env file**
 
@@ -654,6 +657,7 @@ GNS3_PORT=80
 GNS3_USER=admin
 GNS3_PASSWORD=your-password
 MCP_API_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+SSH_PROXY_API_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 HTTP_PORT=8000
 LOG_LEVEL=INFO
 EOF
@@ -663,14 +667,14 @@ Or copy from template:
 ```bash
 curl -O https://raw.githubusercontent.com/ChistokhinSV/gns3-mcp/master/.env.example
 mv .env.example .env
-# Edit .env with your credentials
+# Edit .env with your GNS3 credentials; keep the generated MCP and SSH proxy keys
 ```
 
 **Step 3: Start services**
 
 ```bash
-# Start MCP server and SSH proxy
-docker-compose up -d
+# Build the repository version and start MCP server plus SSH proxy
+docker-compose up -d --build
 
 # View logs
 docker-compose logs -f
@@ -732,6 +736,8 @@ docker-compose up -d
 | `GNS3_USER` | Yes | - | GNS3 username |
 | `GNS3_PASSWORD` | Yes | - | GNS3 password |
 | `MCP_API_KEY` | Yes | - | Key clients send in the `MCP_API_KEY` header; container exits without it |
+| `SSH_PROXY_API_KEY` | Yes for Docker Compose / when using SSH proxy | - | Shared secret matching `PROXY_API_KEY` on each proxy; MCP sends HTTP Basic auth as user `proxy` |
+| `SSH_PROXY_ALLOWED_HOSTS` | No | configured proxy host only | Comma-separated additional hostnames allowed for registry-discovered lab proxies; MCP never sends the proxy key to other hosts |
 | `HTTP_PORT` | No | `8000` | MCP server port |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `GNS3_MCP_UPDATE_CHECK` | No | `true` | `false`: `gns3_connection check` does not look up newer releases on PyPI |
@@ -747,6 +753,8 @@ docker-compose up -d
 See [.env.example](.env.example) for complete list.
 
 Set `GNS3_MCP_MUTATION_POLICY=read_only` to run the MCP with writes disabled. Previews and observed reads remain available; project open/close and node lifecycle changes count as GNS3 state changes. Console sends/keystrokes, arbitrary SSH commands (including local proxy execution), and HTTP requests to caller-selected URLs are blocked because their effects cannot be classified reliably. A mixed console or SSH batch containing one blocked command is rejected before any element runs. SSH session setup/status/read/disconnect and TFTP list/status/download remain available. TFTP upload/delete and topology diagram export to local files are blocked. The selected policy appears in `gns3_connection(action="check")`. The policy covers calls through MCP tools; direct access to SSH-proxy routes must be restricted separately at the proxy/network boundary. The default `allow` preserves existing behavior, and unsupported policy values stop server startup.
+
+The SSH proxy requires `SSH_PROXY_API_KEY` in the MCP environment and the same value as `PROXY_API_KEY` on each proxy container. The proxy accepts HTTP Basic credentials (username `proxy`); MCP tools attach them automatically. `/health` is the only unauthenticated HTTP route. Registry-discovered proxy URLs are trusted only when their hostname matches `SSH_PROXY_URL` or an explicit `SSH_PROXY_ALLOWED_HOSTS` entry. Basic authentication does not encrypt the key in transit, so keep proxy traffic on a trusted network or terminate verified TLS before remote access.
 
 ### Multiple GNS3 Controllers
 

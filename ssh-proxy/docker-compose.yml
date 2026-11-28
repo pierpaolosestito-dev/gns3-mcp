@@ -1,6 +1,9 @@
 services:
   # Main proxy on GNS3 host - with Docker API discovery enabled
   gns3-ssh-proxy-main:
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: chistokhinsv/gns3-ssh-proxy:latest
     container_name: gns3-ssh-proxy-main
     network_mode: host
@@ -21,6 +24,7 @@ services:
       - CONTROLLER_PORT=${CONTROLLER_PORT:-80}
       - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-admin}
       - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-}  # Set in .env file
+      - PROXY_API_KEY=${PROXY_API_KEY:?Set PROXY_API_KEY to a random secret of at least 32 characters}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8022/health"]
       interval: 30s

@@ -20,6 +20,8 @@ services:
       - GNS3_PASSWORD=${GNS3_PASSWORD}
       - GNS3_USE_HTTPS=${GNS3_USE_HTTPS:-false}
       - GNS3_VERIFY_SSL=${GNS3_VERIFY_SSL:-true}
+      - SSH_PROXY_API_KEY=${SSH_PROXY_API_KEY:-}
+      - SSH_PROXY_ALLOWED_HOSTS=${SSH_PROXY_ALLOWED_HOSTS:-}
       - MCP_API_KEY=${MCP_API_KEY:?MCP_API_KEY must be set in .env}
     restart: unless-stopped
     healthcheck:
@@ -34,17 +36,23 @@ services:
   # SSH proxy - enables SSH access to lab devices
   # REQUIRES network_mode: host to access isolated lab networks
   ssh-proxy:
+    build:
+      context: ./ssh-proxy
+      dockerfile: Dockerfile
     image: chistokhinsv/gns3-ssh-proxy:latest
     container_name: gns3-ssh-proxy
     network_mode: host
-    env_file:
-      - .env
     environment:
       - API_PORT=8022
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - MAX_BUFFER_SIZE=${MAX_BUFFER_SIZE:-10485760}
       - TRIM_BUFFER_SIZE=${TRIM_BUFFER_SIZE:-5242880}
       - MAX_HISTORY_JOBS=${MAX_HISTORY_JOBS:-1000}
+      - CONTROLLER_HOST=${CONTROLLER_HOST:-${GNS3_HOST:-localhost}}
+      - CONTROLLER_PORT=${CONTROLLER_PORT:-${GNS3_PORT:-80}}
+      - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-${GNS3_USER:-admin}}
+      - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-${GNS3_PASSWORD:-}}
+      - PROXY_API_KEY=${SSH_PROXY_API_KEY:?SSH_PROXY_API_KEY must be set in .env}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8022/health"]

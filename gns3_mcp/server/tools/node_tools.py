@@ -25,6 +25,7 @@ from error_utils import (
 )
 from fastmcp import Context
 from models import ErrorCode, NodeInfo, NodeSummary
+from ssh_proxy_client import SSH_PROXY_AUTH
 
 if TYPE_CHECKING:
     from interfaces import IAppContext, IGns3Client
@@ -2630,7 +2631,7 @@ async def _cleanup_ssh_sessions_for_node(ssh_proxy_mapping: Dict[str, str], node
     Note:
         Errors are logged but not raised - session cleanup should not block node deletion.
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
         try:
             # Get all registered proxies
             all_proxies = []

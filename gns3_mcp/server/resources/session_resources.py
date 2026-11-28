@@ -12,6 +12,7 @@ import httpx
 from error_utils import create_error_response
 from models import ErrorCode
 from tabulate import tabulate
+from ssh_proxy_client import SSH_PROXY_AUTH
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -141,7 +142,7 @@ async def list_ssh_sessions_impl(app: "IAppContext", project_id: str | None = No
     Returns:
         Formatted text table of SSH session information with proxy details for each session
     """
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             # If project_id provided, get nodes in the project to filter sessions
             if project_id:
@@ -238,7 +239,7 @@ async def get_ssh_session_impl(app: "IAppContext", node_name: str) -> str:
     # Get proxy URL for this node (defaults to host if not in mapping)
     proxy_url = app.ssh_proxy_mapping.get(node_name, SSH_PROXY_URL)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{proxy_url}/ssh/status/{node_name}")
 
@@ -292,7 +293,7 @@ async def get_ssh_history_impl(
     # Get proxy URL for this node (defaults to host if not in mapping)
     proxy_url = app.ssh_proxy_mapping.get(node_name, SSH_PROXY_URL)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             params = {"limit": limit}
             if search:
@@ -350,7 +351,7 @@ async def get_ssh_buffer_impl(
     # Get proxy URL for this node (defaults to host if not in mapping)
     proxy_url = app.ssh_proxy_mapping.get(node_name, SSH_PROXY_URL)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(
                 f"{proxy_url}/ssh/buffer/{node_name}", params={"mode": mode, "pages": pages}
@@ -441,7 +442,7 @@ async def get_proxy_registry_impl(app: "IAppContext") -> str:
         - Lab proxies (if available)
         - Type field: "host" or "gns3_internal"
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
         try:
             # Build host proxy entry (always present)
             host_proxy = {
@@ -493,7 +494,7 @@ async def list_proxy_sessions_impl(app: "IAppContext") -> str:
     Returns:
         Formatted text table of all SSH sessions with proxy details
     """
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             # Collect proxy URLs to query: host + lab proxies
             proxy_urls = [
@@ -571,7 +572,7 @@ async def list_project_proxies_impl(app: "IAppContext", project_id: str) -> str:
     Returns:
         JSON array of proxy summaries for the specified project
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{SSH_PROXY_URL}/proxy/registry")
 
@@ -601,7 +602,7 @@ async def get_proxy_impl(app: "IAppContext", proxy_id: str) -> str:
     Returns:
         JSON object with full proxy details
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{SSH_PROXY_URL}/proxy/registry")
 

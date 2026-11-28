@@ -22,6 +22,7 @@ from error_utils import create_error_response, validation_error
 from fastmcp import Context
 from models import ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
+from ssh_proxy_client import SSH_PROXY_AUTH
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -69,7 +70,7 @@ async def _resolve_proxy_url(proxy: str) -> str:
         return SSH_PROXY_URL
 
     # Look up lab proxy from registry
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{SSH_PROXY_URL}/proxy/registry")
 
@@ -124,7 +125,7 @@ async def execute_local_command(
     Returns:
         JSON with success, output, exit_code, execution_time
     """
-    async with httpx.AsyncClient(timeout=timeout + 10) as client:
+    async with httpx.AsyncClient(timeout=timeout + 10, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/local/execute",
@@ -217,7 +218,7 @@ async def configure_ssh_impl(
             indent=2,
         )
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/configure",
@@ -365,7 +366,7 @@ async def ssh_send_command_impl(
             message=f"Executing SSH command (timeout: {wait_timeout}s)...",
         )
 
-    async with httpx.AsyncClient(timeout=read_timeout + wait_timeout + 10) as client:
+    async with httpx.AsyncClient(timeout=read_timeout + wait_timeout + 10, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/send_command",
@@ -474,7 +475,7 @@ async def ssh_send_config_set_impl(
             message=f"Executing SSH config commands (timeout: {wait_timeout}s)...",
         )
 
-    async with httpx.AsyncClient(timeout=wait_timeout + 60) as client:
+    async with httpx.AsyncClient(timeout=wait_timeout + 60, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/send_config_set",
@@ -578,7 +579,7 @@ async def ssh_read_buffer_impl(
             {"error": "Proxy resolution failed", "details": str(e)}, indent=2
         )
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/read_buffer",
@@ -657,7 +658,7 @@ async def ssh_get_history_impl(
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             params = {"limit": limit}
             if search:
@@ -708,7 +709,7 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{proxy_url}/ssh/history/{node_name}/{job_id}")
 
@@ -743,7 +744,7 @@ async def ssh_get_status_impl(app: "IAppContext", node_name: str) -> str:
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{proxy_url}/ssh/status/{node_name}")
 
@@ -781,7 +782,7 @@ async def ssh_disconnect_impl(app: "IAppContext", node_name: str) -> str:
     # Get proxy URL for this node (v0.26.0)
     proxy_url = _get_proxy_url_for_node(app, node_name)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             # Use cleanup endpoint to disconnect specific node
             # Keep all nodes EXCEPT the one we want to disconnect
@@ -842,7 +843,7 @@ async def ssh_cleanup_sessions_impl(
     if keep_nodes is None:
         keep_nodes = []
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.post(
                 f"{SSH_PROXY_URL}/ssh/cleanup",
@@ -907,7 +908,7 @@ async def ssh_get_job_status_impl(
         return json.dumps({"error": "include_output must be a boolean"}, indent=2)
 
     proxy_url = _get_proxy_url_for_node(app, node_name)
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
         try:
             response = await client.get(f"{proxy_url}/ssh/job/{job_id}")
 

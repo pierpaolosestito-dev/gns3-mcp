@@ -1,0 +1,86 @@
+"""Authentication for MCP requests to SSH proxy instances."""
+
+import os
+from urllib.parse import urlsplit
+
+import httpx
+
+
+def _configured_proxy_url() -> str:
+    host = os.getenv("GNS3_HOST", "localhost")
+    return os.getenv("SSH_PROXY_URL", f"http://{host}:8022")
+
+
+def _host_from_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port  # Access validates malformed/out-of-range ports.
+    except ValueError as exc:
+        raise RuntimeError("SSH proxy URLs must be valid HTTP(S) origins") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or (port is not None and port == 0)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise RuntimeError("SSH proxy URLs must be HTTP(S) origins without URL credentials")
+    return parsed.hostname.lower().rstrip(".")
+
+
+def _allowed_hosts() -> frozenset[str]:
+    hosts = {_host_from_url(_configured_proxy_url())}
+    configured_hosts = os.getenv("SSH_PROXY_ALLOWED_HOSTS", "")
+    for value in configured_hosts.split(","):
+        candidate = value.strip()
+        if not candidate:
+            continue
+        try:
+            parsed = urlsplit(f"//{candidate}")
+            port = parsed.port
+        except ValueError as exc:
+            raise RuntimeError("SSH_PROXY_ALLOWED_HOSTS must be a comma-separated host list") from exc
+        if (
+            not parsed.hostname
+            or port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError("SSH_PROXY_ALLOWED_HOSTS must be a comma-separated host list")
+        hosts.add(parsed.hostname.lower().rstrip("."))
+    return frozenset(hosts)
+
+
+class SSHProxyAuth(httpx.Auth):
+    """Attach Basic credentials only to explicitly trusted proxy hosts."""
+
+    def __init__(self) -> None:
+        self._api_key = os.getenv("SSH_PROXY_API_KEY", "")
+        self._allowed_hosts = _allowed_hosts()
+
+    def auth_flow(self, request: httpx.Request):
+        if (
+            len(self._api_key) < 32
+            or "\n" in self._api_key
+            or "\r" in self._api_key
+        ):
+            raise RuntimeError("SSH_PROXY_API_KEY must be configured with at least 32 characters")
+
+        if (
+            request.url.scheme not in {"http", "https"}
+            or request.url.host.lower().rstrip(".") not in self._allowed_hosts
+            or request.url.username
+            or request.url.password
+        ):
+            raise RuntimeError("Refusing to send SSH proxy credentials to an untrusted host")
+
+        yield from httpx.BasicAuth("proxy", self._api_key).auth_flow(request)
+
+
+SSH_PROXY_AUTH = SSHProxyAuth()

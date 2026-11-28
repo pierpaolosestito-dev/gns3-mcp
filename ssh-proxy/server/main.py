@@ -11,6 +11,8 @@ Port: 8022 (SSH-like mnemonic)
 __version__ = "0.5.12"
 
 import base64
+import binascii
+import hmac
 import logging
 import os
 import subprocess
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 
@@ -84,6 +86,10 @@ widget_manager: Optional[WidgetManager] = None
 async def lifespan(app: FastAPI):
     """Initialize and cleanup resources"""
     global session_manager, proxy_discovery, widget_manager
+
+    proxy_api_key = os.getenv("PROXY_API_KEY", "")
+    if len(proxy_api_key) < 32 or "\n" in proxy_api_key or "\r" in proxy_api_key:
+        raise RuntimeError("PROXY_API_KEY must be configured with at least 32 characters")
 
     logger.info("SSH Proxy Service starting...")
     session_manager = SSHSessionManager()
@@ -157,6 +163,39 @@ app.add_middleware(
     allow_methods=["GET"],  # Only need GET for /version check
     allow_headers=["*"],
 )
+
+
+def _has_valid_proxy_credentials(request: Request) -> bool:
+    """Validate HTTP Basic credentials without logging the supplied secret."""
+    expected_key = os.getenv("PROXY_API_KEY", "")
+    authorization = request.headers.get("authorization", "")
+    try:
+        scheme, encoded = authorization.split(" ", 1)
+        if scheme.lower() != "basic":
+            return False
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        username, supplied_key = decoded.split(":", 1)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return False
+
+    return (
+        bool(expected_key)
+        and hmac.compare_digest(username.encode("utf-8"), b"proxy")
+        and hmac.compare_digest(supplied_key.encode("utf-8"), expected_key.encode("utf-8"))
+    )
+
+
+@app.middleware("http")
+async def require_proxy_authentication(request: Request, call_next):
+    """Protect every FastAPI route except the minimal public health check."""
+    public_health_probe = request.url.path == "/health" and request.method in {"GET", "HEAD"}
+    if not public_health_probe and not _has_valid_proxy_credentials(request):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Proxy authentication required"},
+            headers={"WWW-Authenticate": 'Basic realm="GNS3 SSH Proxy"'},
+        )
+    return await call_next(request)
 
 
 # ============================================================================

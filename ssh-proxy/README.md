@@ -78,7 +78,7 @@ Ports:
 
 ```bash
 cd ssh-proxy
-docker build -t chistokhinsv/gns3-ssh-proxy:0.4.1 .
+docker build -t chistokhinsv/gns3-ssh-proxy:latest .
 ```
 
 ### 2. Deploy with Docker Compose (Recommended)
@@ -87,11 +87,23 @@ docker build -t chistokhinsv/gns3-ssh-proxy:0.4.1 .
 ```bash
 # Create .env file with GNS3 credentials
 cp .env.example .env
-# Edit .env and set GNS3_PASSWORD
+# Edit .env and set CONTROLLER_PASSWORD plus PROXY_API_KEY
 
 # Start main proxy with discovery enabled
-docker-compose up -d gns3-ssh-proxy-main
+docker-compose up -d --build gns3-ssh-proxy-main
 ```
+
+Every HTTP route except GET /health requires HTTP Basic authentication with
+username proxy and the key in PROXY_API_KEY. The MCP sends the matching
+SSH_PROXY_API_KEY automatically. Browser access prompts for the same credentials.
+HTTP Basic does not encrypt traffic; use a trusted network or terminate verified
+TLS before exposing the proxy outside the host.
+
+For GNS3-managed proxy nodes, set the same `PROXY_API_KEY` in the node's
+server-side container environment before starting it. Existing nodes must be
+recreated or updated with this environment value; without it the proxy exits
+closed. Protect the GNS3 project/template configuration because administrators
+with access to that environment can read the key.
 
 #### Or Use Docker Run:
 
@@ -102,7 +114,8 @@ docker run -d \
   --network host \
   --restart unless-stopped \
   -v /opt/gns3-ssh-proxy:/opt/gns3-ssh-proxy \
-  chistokhinsv/gns3-ssh-proxy:0.4.1
+  -e PROXY_API_KEY \
+  chistokhinsv/gns3-ssh-proxy:latest
 ```
 
 **Main Proxy (On GNS3 Host, with Discovery + TFTP + HTTP Proxy):**
@@ -113,11 +126,12 @@ docker run -d \
   --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v /opt/gns3-ssh-proxy:/opt/gns3-ssh-proxy \
-  -e GNS3_HOST=localhost \
-  -e GNS3_PORT=80 \
-  -e GNS3_USERNAME=admin \
-  -e GNS3_PASSWORD=yourpassword \
-  chistokhinsv/gns3-ssh-proxy:0.4.1
+  -e PROXY_API_KEY \
+  -e CONTROLLER_HOST=localhost \
+  -e CONTROLLER_PORT=80 \
+  -e CONTROLLER_USERNAME=admin \
+  -e CONTROLLER_PASSWORD \
+  chistokhinsv/gns3-ssh-proxy:latest
 
 # Exposed ports:
 #   8022/tcp - FastAPI REST API
@@ -128,17 +142,21 @@ docker run -d \
 ### 3. Verify
 
 ```bash
+# Compose reads its .env file but does not export it to this shell.
+# Set this to the same value as PROXY_API_KEY before running the curl examples.
+export PROXY_API_KEY='replace-with-the-shared-random-key'
+
 # Check health
 curl http://localhost:8022/health
 
 # Test proxy discovery (main proxy only)
-curl http://localhost:8022/proxy/registry
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/proxy/registry
 
 # Test TFTP server (v0.3.0+)
-curl -X POST http://localhost:8022/tftp -H "Content-Type: application/json" -d '{"action":"status"}'
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp -H "Content-Type: application/json" -d '{"action":"status"}'
 
 # Test HTTP reverse proxy (v0.3.0+)
-curl http://localhost:8023/http-proxy/10.1.1.1:80/
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:80/
 ```
 
 ## API Endpoints
@@ -153,7 +171,7 @@ curl http://localhost:8023/http-proxy/10.1.1.1:80/
 - **POST /ssh/send_config_set** - Send configuration commands
 
 ### SSH Data Retrieval
-- **GET /ssh/buffer/{node_name}** - Read continuous buffer (diff/last_page/num_pages/all)
+- **POST /ssh/read_buffer** - Read continuous buffer (diff/last_page/num_pages/all)
 - **GET /ssh/history/{node_name}** - List command history
 - **GET /ssh/history/{node_name}/{job_id}** - Get specific command output
 - **GET /ssh/job/{job_id}** - Poll job status (async commands)
@@ -200,7 +218,7 @@ before configuring a session through MCP.
 
 ```bash
 # Send a command on a session configured through an approved secret-handling process
-curl -X POST http://localhost:8022/ssh/send_command \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/ssh/send_command \
   -H "Content-Type: application/json" \
   -d '{
     "node_name": "R1",
@@ -209,19 +227,19 @@ curl -X POST http://localhost:8022/ssh/send_command \
   }'
 
 # Get history
-curl http://localhost:8022/ssh/history/R1?limit=10
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/ssh/history/R1?limit=10
 ```
 
 ### TFTP Server Usage (v0.3.0+)
 
 ```bash
 # List TFTP files
-curl -X POST http://localhost:8022/tftp \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "list"}'
 
 # Upload configuration file
-curl -X POST http://localhost:8022/tftp \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{
     "action": "upload",
@@ -230,17 +248,17 @@ curl -X POST http://localhost:8022/tftp \
   }'
 
 # Download file
-curl -X POST http://localhost:8022/tftp \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "download", "filename": "router-config.txt"}'
 
 # Delete file
-curl -X POST http://localhost:8022/tftp \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "delete", "filename": "old-config.txt"}'
 
 # Check TFTP server status
-curl -X POST http://localhost:8022/tftp \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "status"}'
 
@@ -253,7 +271,7 @@ Router# copy tftp://10.1.1.254/new-config.txt running-config
 
 ```bash
 # Get device web interface
-curl -X POST http://localhost:8022/http-client \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
   -H "Content-Type: application/json" \
   -d '{
     "action": "get",
@@ -263,7 +281,7 @@ curl -X POST http://localhost:8022/http-client \
   }'
 
 # Check device HTTPS API reachability
-curl -X POST http://localhost:8022/http-client \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
   -H "Content-Type: application/json" \
   -d '{
     "action": "status",
@@ -271,7 +289,7 @@ curl -X POST http://localhost:8022/http-client \
   }'
 
 # Get JSON API with custom headers
-curl -X POST http://localhost:8022/http-client \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
   -H "Content-Type: application/json" \
   -d '{
     "action": "get",
@@ -287,7 +305,7 @@ curl -X POST http://localhost:8022/http-client \
 
 ```bash
 # Register device for reverse proxy access
-curl -X POST http://localhost:8022/http-proxy \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
   -H "Content-Type: application/json" \
   -d '{
     "action": "register",
@@ -297,18 +315,18 @@ curl -X POST http://localhost:8022/http-proxy \
   }'
 
 # List registered devices
-curl -X POST http://localhost:8022/http-proxy \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
   -H "Content-Type: application/json" \
   -d '{"action": "list"}'
 
 # Access device web UI through reverse proxy
-curl http://localhost:8023/http-proxy/10.1.1.1:443/
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:443/
 
 # Or open in browser (replace localhost with GNS3 host IP if accessing remotely)
 # http://192.168.1.20:8023/http-proxy/10.1.1.1:443/
 
 # Unregister device
-curl -X POST http://localhost:8022/http-proxy \
+curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
   -H "Content-Type: application/json" \
   -d '{"action": "unregister", "device_name": "R1-WebUI"}'
 ```

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 from mutation_policy import ensure_mutations_allowed
+from ssh_proxy_client import SSH_PROXY_AUTH
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -58,7 +59,7 @@ async def tftp_impl(
             request_data["content"] = content_b64
 
         # Make request to SSH proxy
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
             response = await client.post(f"{SSH_PROXY_URL}/tftp", json=request_data)
             response.raise_for_status()
             return json.dumps(response.json(), indent=2)
