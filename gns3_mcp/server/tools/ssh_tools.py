@@ -936,6 +936,19 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
                     or job.get("node_name") != node_name
                 ):
                     return json.dumps({"error": "Invalid job output response"}, indent=2)
+                output = job.get("output")
+                output_size_bytes = job.get("output_size_bytes")
+                output_evicted = job.get("output_evicted")
+                if (
+                    not isinstance(output, str)
+                    or not isinstance(output_size_bytes, int)
+                    or isinstance(output_size_bytes, bool)
+                    or output_size_bytes < 0
+                    or not isinstance(output_evicted, bool)
+                    or len(output.encode("utf-8", errors="replace")) != output_size_bytes
+                    or (output_evicted and output_size_bytes != 0)
+                ):
+                    return json.dumps({"error": "Invalid job output response"}, indent=2)
                 return json.dumps(job, indent=2)
             else:
                 error_data = response.json()
@@ -1178,10 +1191,13 @@ async def ssh_get_job_status_impl(
                     )
                 output = job.get("output")
                 output_size_bytes = job.get("output_size_bytes")
+                output_evicted = job.get("output_evicted")
                 if (
                     not isinstance(output_size_bytes, int)
                     or isinstance(output_size_bytes, bool)
                     or output_size_bytes < 0
+                    or not isinstance(output_evicted, bool)
+                    or (output_evicted and output_size_bytes != 0)
                 ):
                     return json.dumps({"error": "Invalid job status response"}, indent=2)
                 if include_output and not isinstance(output, str):
@@ -1199,6 +1215,7 @@ async def ssh_get_job_status_impl(
                     "completed_at": job.get("completed_at"),
                     "execution_time": job.get("execution_time"),
                     "output_truncated": job.get("output_truncated") is True,
+                    "output_evicted": output_evicted,
                     "output_size_bytes": output_size_bytes,
                 }
                 if include_output:
@@ -1281,7 +1298,8 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
               invert/before/after/context. Proxy defaults to the node mapping; an
               explicit proxy value overrides it.
             - "job_status": node_name and job_id; include_output is false by default.
-              The `output_truncated` flag remains available without output content.
+              `output_truncated` and `output_evicted` remain available without output content;
+              an evicted job keeps status/metadata but no longer has retained output text.
               Running jobs are reported as pending and stop the batch.
             - "disconnect": node_name.
 

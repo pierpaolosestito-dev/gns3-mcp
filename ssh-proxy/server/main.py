@@ -610,8 +610,9 @@ async def read_buffer(request: ReadBufferRequest):
         return BufferResponse(
             output=output,
             output_truncated=output_truncated,
+            buffer_retention_truncated=session_info.buffer_retention_truncated,
             diff_cursor_advanced=diff_cursor_advanced,
-            buffer_size=len(session_info.buffer.encode("utf-8", errors="replace")),
+            buffer_size=session_info.buffer_size_bytes,
         )
 
     except SSHRegexFilterError as e:
@@ -686,6 +687,7 @@ def _job_status_response(job: Job, include_output: bool) -> JobStatusResponse:
         completed_at=job.completed_at,
         execution_time=job.execution_time,
         output_truncated=job.output_truncated,
+        output_evicted=job.output_evicted,
         output_size_bytes=output_size_bytes,
         output=job.output if include_output else None,
         error=job.error if include_output else None,

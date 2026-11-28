@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 MAX_SSH_REQUEST_BODY_BYTES = 1024 * 1024
@@ -29,8 +30,42 @@ MAX_HISTORY_SEARCH_CHARS = 256
 MAX_CLEANUP_TARGETS = 128
 MAX_JOB_OUTPUT_BYTES = 256 * 1024
 MAX_BUFFER_RESPONSE_BYTES = 256 * 1024
+MAX_RETENTION_SETTING_BYTES = 64 * 1024 * 1024
+MIN_RETENTION_SETTING_BYTES = MAX_BUFFER_RESPONSE_BYTES
 MAX_REGEX_INPUT_BYTES = 1024 * 1024
 REGEX_TIME_BUDGET_SECONDS = 0.05
+
+
+def _bounded_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Parse a resource limit without echoing an untrusted environment value."""
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return default
+    if not re.fullmatch(r"[0-9]+", raw_value):
+        raise RuntimeError(f"{name} must be an integer between {minimum} and {maximum}.")
+    value = int(raw_value)
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{name} must be an integer between {minimum} and {maximum}.")
+    return value
+
+
+# Retention settings are measured in UTF-8 bytes and validated once at startup.
+MAX_BUFFER_SIZE = _bounded_int_env(
+    "MAX_BUFFER_SIZE", 10 * 1024 * 1024, MIN_RETENTION_SETTING_BYTES, MAX_RETENTION_SETTING_BYTES
+)
+TRIM_BUFFER_SIZE = _bounded_int_env(
+    "TRIM_BUFFER_SIZE", 5 * 1024 * 1024, MIN_RETENTION_SETTING_BYTES, MAX_RETENTION_SETTING_BYTES
+)
+if TRIM_BUFFER_SIZE > MAX_BUFFER_SIZE:
+    raise RuntimeError("TRIM_BUFFER_SIZE must not exceed MAX_BUFFER_SIZE.")
+
+MAX_SESSION_JOB_OUTPUT_BYTES = _bounded_int_env(
+    "MAX_SESSION_JOB_OUTPUT_BYTES",
+    16 * 1024 * 1024,
+    MAX_JOB_OUTPUT_BYTES,
+    MAX_RETENTION_SETTING_BYTES,
+)
+MAX_HISTORY_JOBS = _bounded_int_env("MAX_HISTORY_JOBS", 1000, 1, 1000)
 
 OUTPUT_TRUNCATION_MARKER = "\n[SSH output truncated at 262144 UTF-8 bytes]\n"
 

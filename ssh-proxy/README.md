@@ -179,7 +179,7 @@ Job lookups require the exact owner node and job ID. Both job-detail routes omit
 
 ### SSH input and output limits
 
-All `/ssh/*` request bodies are limited to 1 MiB, including chunked requests. Node names are limited to 128 characters; host to 253; device type to 64; username to 128; password/secret to 4096 UTF-8 bytes; and port to 1-65535. Commands are limited to 16 KiB UTF-8; configuration batches to 128 lines, 4096 bytes per line, and 64 KiB total. `session_timeout` is 60-86400 seconds; `read_timeout` 0.1-900; `wait_timeout` 0-120. Buffer reads allow 1-100 pages and at most 100 context lines; history allows 1-100 entries and 256 characters of search; cleanup accepts at most 128 node names. Job and buffer responses are capped at 256 KiB UTF-8 and report `output_truncated`; the cap applies after Netmiko has materialized command output, so it does not bound that transient library allocation. Buffer filters use the `regex` matcher with a 50 ms matching budget and at most 1 MiB input. `expect_string` is restricted to 256 characters, no groups/alternation/braces/backreferences/lookarounds, and at most one quantifier. Netmiko's internal matcher has no per-match timeout; `read_timeout` cannot interrupt one match over accumulated output.
+All `/ssh/*` request bodies are limited to 1 MiB, including chunked requests. Node names are limited to 128 characters; host to 253; device type to 64; username to 128; password/secret to 4096 UTF-8 bytes; and port to 1-65535. Commands are limited to 16 KiB UTF-8; configuration batches to 128 lines, 4096 bytes per line, and 64 KiB total. `session_timeout` is 60-86400 seconds; `read_timeout` 0.1-900; `wait_timeout` 0-120. Buffer reads allow 1-100 pages and at most 100 context lines; history allows 1-100 entries and 256 characters of search; cleanup accepts at most 128 node names. Job and buffer responses are capped at 256 KiB UTF-8 and report `output_truncated`; the cap applies after Netmiko has materialized command output, so it does not bound that transient library allocation. Per-session retained job text is capped at 16 MiB by default and buffer text at 10 MiB; both are measured as UTF-8 bytes, configurable from 256 KiB to 64 MiB. `TRIM_BUFFER_SIZE` defaults to 5 MiB and cannot exceed `MAX_BUFFER_SIZE`; after trimming, reads set `buffer_retention_truncated`. When the aggregate job-output cap is reached, older completed job output is evicted before new output is retained. Job metadata stays available with `output_evicted=true` and `output_truncated=true`. History retains at most 1000 records by default (configurable from 1 to 1000) and never removes a running job to satisfy the count. Buffer filters use the `regex` matcher with a 50 ms matching budget and at most 1 MiB input. `expect_string` is restricted to 256 characters, no groups/alternation/braces/backreferences/lookarounds, and at most one quantifier. Netmiko's internal matcher has no per-match timeout; `read_timeout` cannot interrupt one match over accumulated output.
 
 For `/ssh/read_buffer` with `mode="diff"`, an unfiltered truncated response advances the cursor only through the delivered prefix; the next diff continues with the unread suffix. A truncated filtered diff preserves the cursor and returns `diff_cursor_advanced=false`, since added line numbers/context cannot be mapped safely to source offsets. Retry with a narrower filter or use a paged mode. Other read modes return `diff_cursor_advanced=null`.
 
@@ -406,9 +406,12 @@ See `.env.example` for configuration options:
 
 - `API_PORT`: API port (default: 8022)
 - `LOG_LEVEL`: Logging level (default: INFO)
-- `MAX_BUFFER_SIZE`: Buffer size limit (default: 10MB)
-- `TRIM_BUFFER_SIZE`: Buffer trim size (default: 5MB)
-- `MAX_HISTORY_JOBS`: Max jobs per session (default: 1000)
+- `MAX_BUFFER_SIZE`: UTF-8 byte cap for each session buffer (default: 10 MiB; range 256 KiB-64 MiB)
+- `TRIM_BUFFER_SIZE`: UTF-8 byte target after buffer overflow (default: 5 MiB; range 256 KiB-64 MiB and no greater than `MAX_BUFFER_SIZE`)
+- `MAX_SESSION_JOB_OUTPUT_BYTES`: Aggregate retained job-output cap per session (default: 16 MiB; range 256 KiB-64 MiB)
+- `MAX_HISTORY_JOBS`: Maximum history records per session (default: 1000; range 1-1000; running jobs are preserved)
+
+Invalid retention values prevent proxy startup with an error naming only the setting and its allowed range.
 - `HTTP_EGRESS_ALLOWED_CIDRS`: Allowed lab networks for HTTP client and device proxy (empty denies all)
 - `HTTP_EGRESS_HTTP_PORTS` / `HTTP_EGRESS_HTTPS_PORTS`: Allowed destination ports by scheme (defaults: 80 / 443)
 - `HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES` / `HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES`: Reverse-proxy body caps (defaults: 1 MiB / 16 MiB; hard caps: 16 MiB / 64 MiB)

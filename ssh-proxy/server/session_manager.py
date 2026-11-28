@@ -38,11 +38,15 @@ from .models import (
 )
 from .ssh_limits import (
     MAX_BUFFER_RESPONSE_BYTES,
+    MAX_BUFFER_SIZE as CONFIGURED_MAX_BUFFER_SIZE,
     MAX_EXPECT_PATTERN_CHARS,
+    MAX_HISTORY_JOBS as CONFIGURED_MAX_HISTORY_JOBS,
     MAX_JOB_OUTPUT_BYTES,
+    MAX_SESSION_JOB_OUTPUT_BYTES,
     MAX_REGEX_INPUT_BYTES,
     OUTPUT_TRUNCATION_MARKER,
     REGEX_TIME_BUDGET_SECONDS,
+    TRIM_BUFFER_SIZE as CONFIGURED_TRIM_BUFFER_SIZE,
     truncate_utf8,
     utf8_size,
 )
@@ -191,9 +195,6 @@ class SSHSessionManager:
     - Auto-cleanup on socket errors
     """
 
-    MAX_BUFFER_SIZE = 10 * 1024 * 1024  # 10MB
-    TRIM_BUFFER_SIZE = 5 * 1024 * 1024  # 5MB
-    MAX_HISTORY_JOBS = 1000  # Per session
     SESSION_TTL = 4 * 60 * 60  # 4 hours in seconds (v0.27.0, changed from 30 minutes)
     _SENSITIVE_FIELD_RE = re.compile(
         r"(?i)\b(username|password|passwd|secret|token|api[_ -]?key|community|authorization)\b"
@@ -201,6 +202,10 @@ class SSHSessionManager:
     )
 
     def __init__(self):
+        self.max_buffer_size_bytes = CONFIGURED_MAX_BUFFER_SIZE
+        self.trim_buffer_size_bytes = CONFIGURED_TRIM_BUFFER_SIZE
+        self.max_history_jobs = CONFIGURED_MAX_HISTORY_JOBS
+        self.max_session_job_output_bytes = MAX_SESSION_JOB_OUTPUT_BYTES
         self.sessions: Dict[str, SessionInfo] = {}
         self.connections: Dict[str, ConnectHandler] = {}  # Netmiko connections
         # References to the active connection's known secrets, used only to redact
@@ -212,6 +217,68 @@ class SSHSessionManager:
         self._active_jobs: Dict[str, asyncio.Task] = {}
         self._session_config_fingerprints: Dict[str, str] = {}
         self._session_fingerprint_key = secrets.token_bytes(32)
+
+    def _discard_job_output(self, session: SessionInfo, job: Job, *, mark_evicted: bool) -> None:
+        """Release retained text while preserving the job's operational metadata."""
+        retained_bytes = utf8_size(job.output)
+        if retained_bytes:
+            session.job_output_bytes = max(0, session.job_output_bytes - retained_bytes)
+            job.output = ""
+            if mark_evicted:
+                job.output_evicted = True
+                job.output_truncated = True
+
+    def _retain_job_output(
+        self,
+        session: SessionInfo,
+        job: Job,
+        output: str,
+        was_truncated: bool,
+    ) -> None:
+        """Retain bounded job text under the configured per-session UTF-8 byte budget."""
+        self._discard_job_output(session, job, mark_evicted=False)
+        output_size = utf8_size(output)
+
+        while session.job_output_bytes + output_size > self.max_session_job_output_bytes:
+            oldest_completed = next(
+                (
+                    candidate
+                    for candidate in session.jobs
+                    if candidate.job_id != job.job_id
+                    and candidate.status != "running"
+                    and candidate.output
+                ),
+                None,
+            )
+            if oldest_completed is None:
+                # This should be unreachable with a >= per-job cap, but keep the
+                # invariant even if internal state is inconsistent.
+                job.output = ""
+                job.output_evicted = bool(output)
+                job.output_truncated = job.output_truncated or was_truncated or bool(output)
+                logger.warning("SSH job output omitted for %s to preserve session retention cap", job.node_name)
+                return
+            self._discard_job_output(session, oldest_completed, mark_evicted=True)
+
+        job.output = output
+        job.output_truncated = job.output_truncated or was_truncated
+        job.output_evicted = False
+        session.job_output_bytes += output_size
+
+    def _register_job(self, session: SessionInfo, job: Job) -> None:
+        """Add a job and prune only completed history entries when over its count limit."""
+        session.jobs.append(job)
+        session.sequence_counter += 1
+        while len(session.jobs) > self.max_history_jobs:
+            oldest_completed = next(
+                (candidate for candidate in session.jobs if candidate.status != "running"),
+                None,
+            )
+            if oldest_completed is None:
+                # Never erase an in-flight job to satisfy a history count setting.
+                break
+            self._discard_job_output(session, oldest_completed, mark_evicted=False)
+            session.jobs.remove(oldest_completed)
 
     def _session_config_fingerprint(
         self,
@@ -645,12 +712,7 @@ class SSHSessionManager:
                 execution_time=None,
                 sequence_number=session.sequence_counter
             )
-            session.jobs.append(job)
-            session.sequence_counter += 1
-
-            if len(session.jobs) > self.MAX_HISTORY_JOBS:
-                session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
-                logger.info("Trimmed job history for %s", node_name)
+            self._register_job(session, job)
 
             task = asyncio.create_task(
                 self._run_netmiko_command(node_name, job.job_id, command, netmiko_kwargs)
@@ -770,9 +832,8 @@ class SSHSessionManager:
             # Log output size for debugging
             logger.info("Command output size: %s UTF-8 bytes", utf8_size(output))
 
-            # Update job
-            job.output = output
-            job.output_truncated = was_truncated
+            # Retain output under both the per-job cap and the session aggregate cap.
+            self._retain_job_output(session, job, output, was_truncated)
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
@@ -855,10 +916,7 @@ class SSHSessionManager:
                 sequence_number=session.sequence_counter
             )
 
-            session.jobs.append(job)
-            session.sequence_counter += 1
-            if len(session.jobs) > self.MAX_HISTORY_JOBS:
-                session.jobs = session.jobs[-self.MAX_HISTORY_JOBS:]
+            self._register_job(session, job)
 
             task = asyncio.create_task(
                 self._run_config_set(node_name, job.job_id, config_commands, exit_config_mode)
@@ -967,8 +1025,7 @@ class SSHSessionManager:
             output = self.redact_sensitive_text(node_name, output)
             output, was_truncated = truncate_utf8(output, MAX_JOB_OUTPUT_BYTES)
 
-            job.output = output
-            job.output_truncated = was_truncated
+            self._retain_job_output(session, job, output, was_truncated)
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
@@ -1018,15 +1075,20 @@ class SSHSessionManager:
     # ========================================================================
 
     async def _append_to_buffer(self, node_name: str, output: str):
-        """Append output to continuous buffer"""
+        """Append output and retain at most the configured UTF-8 byte window."""
         session = self.sessions[node_name]
         session.buffer += output
+        session.buffer_size_bytes += utf8_size(output)
 
-        # Trim if needed
-        if len(session.buffer) > self.MAX_BUFFER_SIZE:
-            session.buffer = session.buffer[-self.TRIM_BUFFER_SIZE:]
-            session.buffer_read_pos = 0  # Reset diff position
-            logger.info(f"Buffer trimmed for {node_name}")
+        if session.buffer_size_bytes > self.max_buffer_size_bytes:
+            retained = session.buffer.encode("utf-8", errors="replace")[-self.trim_buffer_size_bytes:]
+            # A byte suffix may begin inside a multibyte code point. Drop that
+            # incomplete prefix rather than retaining invalid UTF-8 or exceeding the cap.
+            session.buffer = retained.decode("utf-8", errors="ignore")
+            session.buffer_size_bytes = utf8_size(session.buffer)
+            session.buffer_read_pos = 0  # The previous diff cursor referred to discarded text.
+            session.buffer_retention_truncated = True
+            logger.info("SSH buffer retention trimmed for %s", node_name)
 
     def get_buffer(
         self,
@@ -1240,7 +1302,9 @@ class SSHSessionManager:
                 started_at=j.started_at,
                 completed_at=j.completed_at,
                 execution_time=j.execution_time,
-                output_size=utf8_size(j.output)
+                output_size=utf8_size(j.output),
+                output_truncated=j.output_truncated,
+                output_evicted=j.output_evicted,
             )
             for j in jobs
         ]

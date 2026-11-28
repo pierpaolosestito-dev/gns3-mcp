@@ -84,6 +84,7 @@ class Job(BaseModel):
     command: str = Field(..., description="Command that was executed")
     output: str = Field(default="", description="Full command output")
     output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
+    output_evicted: bool = Field(default=False, description="Whether retained output was evicted to enforce the session byte budget")
     status: Literal["running", "completed", "failed"] = Field(
         ...,
         description="Job execution status"
@@ -110,6 +111,7 @@ class JobStatusResponse(BaseModel):
     completed_at: Optional[datetime] = None
     execution_time: Optional[float] = None
     output_truncated: bool = Field(default=False, description="Whether retained output was truncated")
+    output_evicted: bool = Field(default=False, description="Whether retained output was evicted to enforce the session byte budget")
     output_size_bytes: int = Field(..., ge=0, description="UTF-8 bytes of output retained by the proxy")
     output: Optional[str] = Field(default=None, description="Included only when include_output=true")
     error: Optional[str] = Field(default=None, description="Included only when include_output=true")
@@ -124,6 +126,8 @@ class JobSummary(BaseModel):
     completed_at: Optional[datetime]
     execution_time: Optional[float]
     output_size: int = Field(description="Output size in bytes")
+    output_truncated: bool = Field(default=False, description="Whether output was truncated or discarded")
+    output_evicted: bool = Field(default=False, description="Whether output text was evicted while metadata was retained")
 
 
 # ============================================================================
@@ -392,6 +396,10 @@ class BufferResponse(BaseModel):
     """Response from buffer read"""
     output: str = Field(description="Buffer content (based on mode)")
     output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
+    buffer_retention_truncated: bool = Field(
+        default=False,
+        description="Whether older buffer content was discarded to enforce the session byte limit.",
+    )
     diff_cursor_advanced: Optional[bool] = Field(
         default=None,
         description="For diff reads, whether the unread cursor advanced; false means a truncated filtered response can be retried or narrowed.",
@@ -619,8 +627,11 @@ class SessionInfo(BaseModel):
         description="Session timeout in seconds (default: 4 hours)"
     )
     buffer: str = ""
+    buffer_size_bytes: int = 0
+    buffer_retention_truncated: bool = False
     buffer_read_pos: int = 0
     jobs: List[Job] = Field(default_factory=list)
+    job_output_bytes: int = 0
     sequence_counter: int = 0
 
     model_config = {"arbitrary_types_allowed": True}

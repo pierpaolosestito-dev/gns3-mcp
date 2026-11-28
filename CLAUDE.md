@@ -652,15 +652,13 @@ Before considering a change complete:
 
 ### Console Buffer Management
 
-- Default: 10MB per session
-- Trim at 5MB when exceeded
-- Adjust `MAX_BUFFER_SIZE` in console_manager.py if needed
+- GNS3 MCP SSH proxy buffer defaults to 10 MiB per session and trims to 5 MiB when it crosses the cap; values are UTF-8 byte counts configured with `MAX_BUFFER_SIZE` and `TRIM_BUFFER_SIZE`.
+- SSH job output retention defaults to 16 MiB per session (`MAX_SESSION_JOB_OUTPUT_BYTES`); older completed output text can be evicted while job metadata remains.
+- SSH proxy history defaults to 1000 jobs per session (`MAX_HISTORY_JOBS`) and preserves running jobs when pruning.
 
 ### Session Timeouts
 
-- Default: 30 minutes (1800 seconds)
-- Cleanup task runs periodically
-- Adjust `SESSION_TIMEOUT` if needed
+- SSH proxy session idle timeout defaults to 4 hours and is checked when the node is configured again; periodic idle-session eviction is tracked separately.
 
 ### Concurrent Connections
 
