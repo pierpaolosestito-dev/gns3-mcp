@@ -139,6 +139,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview, then exact fingerprint confirmation); use exact `project_id` when names are ambiguous |
+| `snapshot` | `list`, `get`, `create`, `delete`, `restore`; mutations require an exact preview hash, and restore uses a pre-restore checkpoint when safe |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact `expected_plan_sha256` confirmation; set property values are redacted) |
 | `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |
 | `link` | `list`, `batch` (connect / disconnect; exact plan preview and confirmation) |
@@ -190,6 +191,16 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 ### Project README updates
 
 `project_docs(action="update", content=...)` previews a full README overwrite; an empty string is supported. `project_docs(action="append", content=...)` previews adding one Markdown block while reading and preserving the previous README only on the server. If that exact block is already present, append returns `already_satisfied` and sends no write. Neither write action returns README text or an unkeyed content digest: previews/results expose process-local HMAC-SHA-256 fingerprints plus byte/character counts and `plan_sha256`. Repeat the same action/content with `confirm=True` and the exact `expected_plan_sha256` to write; the tool rereads the state before POST and verifies the exact stored text by readback without returning it. The combined README limit is 1 MiB. GNS3's project-file POST has no `If-Match`, so a concurrent writer can still race between the final read and write. The process-local confirmation expires when the MCP server restarts. `get` returns the full README verbatim and should be called only when that text is explicitly needed.
+
+### Project snapshots
+
+Use `snapshot(action="list", project_id=...)` to read the snapshot inventory and `get` with an exact snapshot UUID for one record. The controller has no snapshot-item GET route, so `get` selects from the project list. Resources are available at `projects://{project_id}/snapshots/` and `projects://{project_id}/snapshots/{snapshot_id}`. Read access requires `Snapshot.Audit`.
+
+`create`, `delete`, and `restore` first return a preview; repeat the same exact project/action/arguments with `confirm=True` and the preview's `plan_sha256` (as `expected_plan_sha256`) to apply. Confirmations are process-local HMACs and expire when the MCP server restarts. Mutations require the project open, unlocked, and `GNS3_MCP_MUTATION_POLICY` to permit writes. Create additionally requires known runtime state and stopped emulated nodes; snapshot names are safe ASCII basenames.
+
+Restore replaces the project's current `project-files` contents and internally closes/reopens the project. When all node runtime states are known and no emulated node is running, MCP creates a uniquely named pre-restore checkpoint first. If emulated nodes are running, the first preview blocks and asks for a new preview with `allow_without_checkpoint=True`; accepting this can lose guest state as GNS3 closes nodes. Unknown node types/states remain blocked. The project's `auto_start` setting can start nodes on reopen. The private inventory fingerprint includes the README content, read with a 1 MiB transfer cap.
+
+After confirmation, MCP checks the checkpoint record, rereads the project/snapshot/runtime/topology/README state, then sends one bounded restore request without retrying. It verifies that the project is open and its inventories can be read, but GNS3 exposes no API to verify the imported archive payload; a successful result is therefore `completed_payload_unverified`. Partial or uncertain outcomes require inspection before any new attempt. GNS3 snapshots omit image files and nested snapshots, restore is not transactional, the APIs provide no conditional write token, and the fingerprint does not include every remote project/compute file byte. The v3.1.0a7 API has no supported snapshot-description update route.
 
 ### Example
 

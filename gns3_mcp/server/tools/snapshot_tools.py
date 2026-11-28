@@ -1,4 +1,4 @@
-"""Snapshot inventory, lookup, and guarded create/delete plans for GNS3 projects."""
+"""Snapshot inventory, lookup, and guarded lifecycle plans for GNS3 projects."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 _MAX_SNAPSHOTS = 500
 _MAX_TEXT_LENGTH = 4096
+_MAX_PROJECT_INVENTORY_BYTES = 16 * 1024 * 1024
 _PLAN_KEY = secrets.token_bytes(32)
 _ACTIVE_NODE_TYPES = {"qemu", "docker", "dynamips", "vpcs", "vmware", "virtualbox", "iou"}
 _ALWAYS_RUNNING_NODE_TYPES = {
@@ -114,6 +115,7 @@ async def _read_snapshot_inventory(
         "project_id": project_id,
         "name": _bounded_text(raw_project.get("name"), maximum=512),
         "status": _bounded_text(raw_project.get("status"), maximum=64),
+        "auto_start": raw_project.get("auto_start") if type(raw_project.get("auto_start")) is bool else None,
     }
 
     try:
@@ -156,7 +158,7 @@ def _valid_snapshot_name(value: Any) -> bool:
     )
 
 async def _read_mutation_state(
-    app: "IAppContext", project_id: str, *, include_nodes: bool
+    app: "IAppContext", project_id: str, *, include_nodes: bool, include_project_inventory: bool = False
 ) -> tuple[dict[str, Any] | None, str | None]:
     project, snapshots, error = await _read_snapshot_inventory(app, project_id)
     if error:
@@ -210,8 +212,10 @@ async def _read_mutation_state(
         seen_ids.add(node_id)
         nodes.append({"node_id": node_id, "node_type": node_type, "status": status})
         if node_type in _ACTIVE_NODE_TYPES:
-            if status != "stopped":
-                blockers.append({"node_id": node_id, "reason": "emulated_node_not_stopped"})
+            if status in {"started", "suspended", "paused"}:
+                blockers.append({"node_id": node_id, "reason": "emulated_node_running"})
+            elif status != "stopped":
+                blockers.append({"node_id": node_id, "reason": "emulated_node_state_unknown"})
         elif node_type in _ALWAYS_RUNNING_NODE_TYPES:
             if status not in {"started", "stopped"}:
                 blockers.append({"node_id": node_id, "reason": "always_running_node_state_unknown"})
@@ -220,6 +224,54 @@ async def _read_mutation_state(
 
     state["nodes"] = sorted(nodes, key=lambda item: item["node_id"])
     state["create_blockers"] = blockers
+    if include_project_inventory:
+        try:
+            raw_links = await asyncio.wait_for(app.gns3.get_links(project_id), timeout=20)
+            raw_drawings = await asyncio.wait_for(app.gns3.get_drawings(project_id), timeout=20)
+            readme_exists, readme_content = await asyncio.wait_for(
+                app.gns3.get_project_readme_state(project_id, max_bytes=1024 * 1024), timeout=20
+            )
+        except Exception:
+            return None, "project_topology_inventory_unavailable"
+        if type(readme_exists) is not bool or not isinstance(readme_content, str):
+            return None, "project_topology_inventory_invalid"
+        try:
+            readme_bytes = len(readme_content.encode("utf-8"))
+        except UnicodeEncodeError:
+            return None, "project_topology_inventory_invalid"
+        if (
+            not isinstance(raw_links, list)
+            or len(raw_links) > 10000
+            or not isinstance(raw_drawings, list)
+            or len(raw_drawings) > 5000
+            or readme_bytes > 1024 * 1024
+        ):
+            return None, "project_topology_inventory_invalid"
+        try:
+            encoded = json.dumps(
+                {
+                    "nodes": raw_nodes,
+                    "links": raw_links,
+                    "drawings": raw_drawings,
+                    "readme_exists": readme_exists,
+                    "readme_content": readme_content,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return None, "project_topology_inventory_invalid"
+        if len(encoded) > _MAX_PROJECT_INVENTORY_BYTES:
+            return None, "project_topology_inventory_exceeds_limit"
+        state["project_inventory"] = {
+            "node_count": len(raw_nodes),
+            "link_count": len(raw_links),
+            "drawing_count": len(raw_drawings),
+            "readme_present": readme_exists,
+            "fingerprint": hmac.new(_PLAN_KEY, encoded, hashlib.sha256).hexdigest(),
+        }
     return state, None
 
 
@@ -230,6 +282,8 @@ def _build_mutation_plan(
     state: dict[str, Any],
     snapshot_id: str | None,
     name: str | None,
+    allow_without_checkpoint: bool = False,
+    checkpoint_name: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     snapshots = state["snapshots"]
     if action == "create":
@@ -250,6 +304,45 @@ def _build_mutation_plan(
     selected = next((item for item in snapshots if item["snapshot_id"] == snapshot_id), None)
     if selected is None:
         return None, "snapshot_not_found"
+    if action == "restore":
+        blockers = state.get("create_blockers", [])
+        if any(blocker["reason"] != "emulated_node_running" for blocker in blockers):
+            return None, "project_runtime_unknown"
+        checkpoint_will_create = not blockers
+        if not checkpoint_will_create and not allow_without_checkpoint:
+            return None, "checkpoint_unavailable_requires_opt_in"
+        if checkpoint_will_create:
+            if checkpoint_name is None:
+                inventory_fingerprint = state.get("project_inventory", {}).get("fingerprint")
+                if not isinstance(inventory_fingerprint, str):
+                    return None, "project_inventory_unknown"
+                checkpoint_name = (
+                    f"mcp-prerestore-{snapshot_id[:8]}-{inventory_fingerprint[:10]}"
+                )
+            if not _valid_snapshot_name(checkpoint_name):
+                return None, "checkpoint_name_unsafe_or_invalid"
+            if any(record["name"] == checkpoint_name for record in snapshots):
+                return None, "checkpoint_name_already_exists"
+        elif checkpoint_name is not None:
+            return None, "checkpoint_name_not_allowed_without_checkpoint"
+
+        return {
+            "action": action,
+            "target_server": getattr(app.gns3, "base_url", None),
+            "state": state,
+            "request": {
+                "snapshot_id": snapshot_id,
+                "allow_without_checkpoint": allow_without_checkpoint,
+                "checkpoint_name": checkpoint_name,
+            },
+            "selected_snapshot": selected,
+            "checkpoint": {
+                "will_create": checkpoint_will_create,
+                "name": checkpoint_name,
+                "skip_reason": "project_has_running_emulated_nodes" if blockers else None,
+            },
+        }, None
+
     summary = {
         "action": action,
         "target_server": getattr(app.gns3, "base_url", None),
@@ -268,6 +361,13 @@ def _preview_mutation(
     response: dict[str, Any] = {
         "status": status,
         "action": action,
+        "required_privileges": (
+            ["Snapshot.Restore", "Snapshot.Allocate"]
+            if action == "restore" and plan["checkpoint"]["will_create"]
+            else ["Snapshot.Restore"]
+            if action == "restore"
+            else ["Snapshot.Allocate"]
+        ),
         "project": project,
         "project_locked": False,
         "snapshot_count": len(state["snapshots"]),
@@ -286,19 +386,341 @@ def _preview_mutation(
                 1 for node in nodes if node["node_type"] in _ALWAYS_RUNNING_NODE_TYPES
             ),
         }
+        response["project_inventory"] = state.get("project_inventory")
         response["impact"] = "Create a project snapshot archive; this does not bundle image files or nested snapshots."
-    else:
+    elif action == "delete":
         selected = plan["selected_snapshot"]
         response["snapshot"] = selected
         response["impact"] = "Irreversibly delete this snapshot archive and its project snapshot entry."
+    else:
+        response["snapshot"] = plan["selected_snapshot"]
+        response["checkpoint"] = plan["checkpoint"]
+        response["project_inventory"] = state.get("project_inventory")
+        response["runtime"] = {
+            "node_count": len(state.get("nodes", [])),
+            "emulated_nodes_stopped": sum(
+                1
+                for node in state.get("nodes", [])
+                if node["node_type"] in _ACTIVE_NODE_TYPES and node["status"] == "stopped"
+            ),
+            "running_emulated_node_count": sum(
+                1
+                for node in state.get("nodes", [])
+                if node["node_type"] in _ACTIVE_NODE_TYPES and node["status"] != "stopped"
+            ),
+        }
+        response["impact"] = (
+            "GNS3 will close and reopen the project, replace its current project-files content, "
+            "and import the selected snapshot. If explicitly allowed without a checkpoint, closing "
+            "running nodes may lose guest state. The archive does not contain images or nested snapshots."
+        )
+        response["project_runtime_on_reopen"] = {
+            "auto_start": project.get("auto_start"),
+            "note": "GNS3 preserves the current project's auto_start setting during restore; true may start nodes on reopen.",
+        }
+        response["payload_readback"] = "GNS3 exposes no API to compare the restored archive contents after import."
+        if not plan["checkpoint"]["will_create"]:
+            response["high_risk"] = "Explicit allow_without_checkpoint=true permits restore without an automatic checkpoint."
     if reason:
         response["reason"] = reason
     response["limits"] = [
         "GNS3 provides no conditional write token for snapshot actions; state can still race after the final read.",
         "A snapshot contains project files but does not bundle image files or nested snapshots.",
     ]
+    if action == "restore":
+        response["limits"].append(
+            "The confirmation fingerprint covers node/link/drawing metadata and README, not the bytes of every remote compute/project file."
+        )
+        response["limits"].append(
+            "The v3.1.0a7 API exposes no frozen/mutable project field or conditional restore token; remote-compute cleanup failures may be logged without a complete controller-visible proof."
+        )
     response["message"] = "Review this exact plan and repeat with confirm=true and its plan_sha256."
     return response
+
+
+def _restore_context_matches(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    target_snapshot_id: str,
+    checkpoint_record: dict[str, Any] | None,
+) -> bool:
+    for key in ("project", "project_locked", "nodes", "project_inventory"):
+        if before.get(key) != after.get(key):
+            return False
+    before_records = {item["snapshot_id"]: item for item in before.get("snapshots", [])}
+    after_records = {item["snapshot_id"]: item for item in after.get("snapshots", [])}
+    if any(after_records.get(snapshot_id) != item for snapshot_id, item in before_records.items()):
+        return False
+    if target_snapshot_id not in after_records:
+        return False
+    extra_ids = set(after_records) - set(before_records)
+    if checkpoint_record is None:
+        return not extra_ids
+    checkpoint_id = checkpoint_record["snapshot_id"]
+    return extra_ids == {checkpoint_id} and after_records.get(checkpoint_id) == checkpoint_record
+
+
+async def _observe_restored_project(
+    app: "IAppContext",
+    project_id: str,
+    *,
+    target_snapshot_id: str,
+    checkpoint_id: str | None,
+) -> dict[str, Any]:
+    try:
+        projects = await asyncio.wait_for(app.gns3.get_projects(), timeout=20)
+    except Exception:
+        return {"readback_complete": False, "reason": "project_inventory_unavailable"}
+    if not isinstance(projects, list):
+        return {"readback_complete": False, "reason": "project_inventory_invalid"}
+    matches = [
+        item
+        for item in projects
+        if isinstance(item, dict) and _canonical_uuid(item.get("project_id")) == project_id
+    ]
+    if len(matches) != 1:
+        return {"readback_complete": False, "reason": "project_identity_not_unique"}
+    status = matches[0].get("status")
+    if status != "opened":
+        return {
+            "readback_complete": False,
+            "reason": "project_not_observed_open",
+            "project_status": status if isinstance(status, str) else None,
+        }
+    try:
+        nodes, links, drawings, snapshots = await asyncio.wait_for(
+            asyncio.gather(
+                app.gns3.get_nodes(project_id),
+                app.gns3.get_links(project_id),
+                app.gns3.get_drawings(project_id),
+                app.gns3.get_snapshots(project_id),
+            ),
+            timeout=60,
+        )
+    except Exception:
+        return {
+            "readback_complete": False,
+            "reason": "project_inventory_readback_unavailable",
+            "project_status": "opened",
+        }
+    if (
+        not all(isinstance(value, list) for value in (nodes, links, drawings, snapshots))
+        or len(nodes) > 2000
+        or len(links) > 10000
+        or len(drawings) > 5000
+        or len(snapshots) > _MAX_SNAPSHOTS
+        or any(not isinstance(item, dict) for item in nodes + links + drawings + snapshots)
+    ):
+        return {
+            "readback_complete": False,
+            "reason": "project_inventory_readback_invalid",
+            "project_status": "opened",
+        }
+    try:
+        normalized_snapshots = [_snapshot_record(item, project_id) for item in snapshots]
+    except (TypeError, ValueError):
+        return {
+            "readback_complete": False,
+            "reason": "snapshot_inventory_readback_invalid",
+            "project_status": "opened",
+        }
+    snapshot_ids = {item["snapshot_id"] for item in normalized_snapshots}
+    return {
+        "readback_complete": True,
+        "project_status": "opened",
+        "node_count": len(nodes),
+        "link_count": len(links),
+        "drawing_count": len(drawings),
+        "snapshot_count": len(snapshots),
+        "target_snapshot_present": target_snapshot_id in snapshot_ids,
+        "checkpoint_present": checkpoint_id in snapshot_ids if checkpoint_id else None,
+    }
+
+
+async def _restore_snapshot_confirmed(
+    app: "IAppContext", project_id: str, plan: dict[str, Any]
+) -> str:
+    from mutation_policy import MutationPolicyError
+
+    before_state = plan["state"]
+    target_snapshot_id = plan["request"]["snapshot_id"]
+    checkpoint_id: str | None = None
+    checkpoint_record: dict[str, Any] | None = None
+    checkpoint_request_succeeded = False
+    checkpoint_plan = plan["checkpoint"]
+
+    if checkpoint_plan["will_create"]:
+        try:
+            await asyncio.wait_for(
+                app.gns3.create_snapshot(project_id, checkpoint_plan["name"]), timeout=185
+            )
+            checkpoint_request_succeeded = True
+        except MutationPolicyError:
+            return _json(
+                {
+                    "status": "blocked",
+                    "action": "restore",
+                    "project_id": project_id,
+                    "reason": "mutation_policy_changed_before_checkpoint",
+                    "restore_attempted": False,
+                }
+            )
+        except Exception:
+            # A response timeout may occur after GNS3 wrote the checkpoint; reconcile before proceeding.
+            pass
+        try:
+            _after_checkpoint_project, after_checkpoint_snapshots, checkpoint_error = await asyncio.wait_for(
+                _read_snapshot_inventory(app, project_id), timeout=45
+            )
+        except asyncio.TimeoutError:
+            _after_checkpoint_project, after_checkpoint_snapshots, checkpoint_error = None, None, "snapshot_read_deadline_exceeded"
+        except Exception:
+            _after_checkpoint_project, after_checkpoint_snapshots, checkpoint_error = None, None, "snapshot_read_failed"
+        before_ids = {item["snapshot_id"] for item in before_state["snapshots"]}
+        candidates = [
+            item
+            for item in (after_checkpoint_snapshots or [])
+            if item["name"] == checkpoint_plan["name"] and item["snapshot_id"] not in before_ids
+        ]
+        if (
+            checkpoint_error
+            or after_checkpoint_snapshots is None
+            or len(candidates) != 1
+            or not checkpoint_request_succeeded
+        ):
+            return _json(
+                {
+                    "status": "checkpoint_outcome_uncertain",
+                    "action": "restore",
+                    "project_id": project_id,
+                    "reason": checkpoint_error
+                    or ("checkpoint_response_uncertain" if not checkpoint_request_succeeded else "checkpoint_not_uniquely_observed"),
+                    "candidate_snapshot_ids": [item["snapshot_id"] for item in candidates],
+                    "checkpoint_request_response_observed": checkpoint_request_succeeded,
+                    "restore_attempted": False,
+                    "retry_safe": False,
+                }
+            )
+        checkpoint_record = candidates[0]
+        checkpoint_id = checkpoint_record["snapshot_id"]
+
+    try:
+        fresh_state, fresh_error = await asyncio.wait_for(
+            _read_mutation_state(
+                app, project_id, include_nodes=True, include_project_inventory=True
+            ),
+            timeout=120,
+        )
+    except asyncio.TimeoutError:
+        fresh_state, fresh_error = None, "pre_restore_recheck_deadline_exceeded"
+    except Exception:
+        fresh_state, fresh_error = None, "pre_restore_recheck_failed"
+    if fresh_error or fresh_state is None:
+        return _json(
+            {
+                "status": "checkpoint_created_restore_not_attempted" if checkpoint_id else "blocked",
+                "action": "restore",
+                "project_id": project_id,
+                "checkpoint_snapshot_id": checkpoint_id,
+                "reason": fresh_error or "pre_restore_state_unavailable",
+                "restore_attempted": False,
+                "retry_safe": False,
+            }
+        )
+    if not _restore_context_matches(
+        before_state,
+        fresh_state,
+        target_snapshot_id=target_snapshot_id,
+        checkpoint_record=checkpoint_record,
+    ):
+        return _json(
+            {
+                "status": "checkpoint_created_restore_not_attempted" if checkpoint_id else "plan_changed",
+                "action": "restore",
+                "project_id": project_id,
+                "checkpoint_snapshot_id": checkpoint_id,
+                "reason": "project_or_snapshot_state_changed_before_restore",
+                "restore_attempted": False,
+                "retry_safe": False,
+            }
+        )
+
+    request_succeeded = False
+    response_project_id: str | None = None
+    try:
+        response_project = await asyncio.wait_for(
+            app.gns3.restore_snapshot(project_id, target_snapshot_id), timeout=185
+        )
+        request_succeeded = True
+        if isinstance(response_project, dict):
+            response_project_id = _canonical_uuid(response_project.get("project_id"))
+    except MutationPolicyError:
+        return _json(
+            {
+                "status": "checkpoint_created_restore_not_attempted" if checkpoint_id else "blocked",
+                "action": "restore",
+                "project_id": project_id,
+                "checkpoint_snapshot_id": checkpoint_id,
+                "reason": "mutation_policy_changed_before_restore",
+                "restore_attempted": False,
+                "retry_safe": False,
+            }
+        )
+    except Exception:
+        # Restore may have closed/replaced files before the response was lost; never retry blindly.
+        pass
+
+    try:
+        readback = await asyncio.wait_for(
+            _observe_restored_project(
+                app,
+                project_id,
+                target_snapshot_id=target_snapshot_id,
+                checkpoint_id=checkpoint_id,
+            ),
+            timeout=70,
+        )
+    except asyncio.TimeoutError:
+        readback = {"readback_complete": False, "reason": "restore_readback_deadline_exceeded"}
+    except Exception:
+        readback = {"readback_complete": False, "reason": "restore_readback_failed"}
+
+    completed = (
+        request_succeeded
+        and response_project_id == project_id
+        and readback.get("readback_complete") is True
+        and readback.get("project_status") == "opened"
+        and readback.get("target_snapshot_present") is True
+        and (checkpoint_id is None or readback.get("checkpoint_present") is True)
+    )
+    return _json(
+        {
+            "status": "completed_payload_unverified" if completed else "partial_or_uncertain",
+            "action": "restore",
+            "project_id": project_id,
+            "target_snapshot_id": target_snapshot_id,
+            "checkpoint_snapshot_id": checkpoint_id,
+            "high_risk_without_checkpoint": checkpoint_id is None,
+            "checkpoint_create_response_observed": checkpoint_request_succeeded if checkpoint_id else None,
+            "restore_response_observed": request_succeeded,
+            "restore_response_project_id_matches": response_project_id == project_id if request_succeeded else None,
+            "readback": readback,
+            "payload_verified": False,
+            "rollback_attempted": False,
+            "retry_safe": False,
+            "message": (
+                (
+                    "The project was reopened and inventories were readable, but GNS3 exposes no API to compare the "
+                    "restored archive payload. Keep the pre-restore checkpoint for recovery."
+                    if checkpoint_id
+                    else "The project was reopened and inventories were readable, but no checkpoint exists and GNS3 exposes no API to compare the restored archive payload."
+                )
+                if completed
+                else "Restore outcome may be partial or uncertain. Do not repeat automatically; inspect the project and preserve any checkpoint."
+            ),
+        }
+    )
 
 
 async def _snapshot_mutation_impl(
@@ -310,6 +732,8 @@ async def _snapshot_mutation_impl(
     name: str | None,
     confirm: bool,
     expected_plan_sha256: str | None,
+    allow_without_checkpoint: bool,
+    checkpoint_name: str | None,
 ) -> str:
     if action == "create":
         if snapshot_id is not None:
@@ -328,8 +752,21 @@ async def _snapshot_mutation_impl(
         snapshot_id = _canonical_uuid(snapshot_id)
         if snapshot_id is None:
             return _json({"status": "invalid_arguments", "reason": "snapshot_id_must_be_canonical_uuid"})
+    elif action == "restore":
+        if name is not None:
+            return _json({"status": "invalid_arguments", "reason": "name_not_allowed_for_restore"})
+        snapshot_id = _canonical_uuid(snapshot_id)
+        if snapshot_id is None:
+            return _json({"status": "invalid_arguments", "reason": "snapshot_id_must_be_canonical_uuid"})
+        if not isinstance(allow_without_checkpoint, bool):
+            return _json({"status": "invalid_arguments", "reason": "allow_without_checkpoint_must_be_boolean"})
+        if checkpoint_name is not None and not _valid_snapshot_name(checkpoint_name):
+            return _json({"status": "invalid_arguments", "reason": "checkpoint_name_unsafe_or_invalid"})
     else:
         return _json({"status": "invalid_arguments", "reason": "unsupported_snapshot_mutation"})
+
+    if action != "restore" and (allow_without_checkpoint or checkpoint_name is not None):
+        return _json({"status": "invalid_arguments", "reason": "restore_fields_not_allowed_for_action"})
 
     if not isinstance(confirm, bool):
         return _json({"status": "invalid_arguments", "reason": "confirm_must_be_boolean"})
@@ -347,7 +784,13 @@ async def _snapshot_mutation_impl(
 
     try:
         state, state_error = await asyncio.wait_for(
-            _read_mutation_state(app, project_id, include_nodes=action == "create"), timeout=90
+            _read_mutation_state(
+                app,
+                project_id,
+                include_nodes=action in {"create", "restore"},
+                include_project_inventory=action in {"create", "restore"},
+            ),
+            timeout=120,
         )
     except asyncio.TimeoutError:
         return _json({"status": "blocked", "reason": "snapshot_preflight_deadline_exceeded"})
@@ -358,13 +801,26 @@ async def _snapshot_mutation_impl(
     assert state is not None
 
     plan, plan_error = _build_mutation_plan(
-        app, action=action, state=state, snapshot_id=snapshot_id, name=name
+        app,
+        action=action,
+        state=state,
+        snapshot_id=snapshot_id,
+        name=name,
+        allow_without_checkpoint=allow_without_checkpoint,
+        checkpoint_name=checkpoint_name,
     )
     if plan_error:
         status = "not_found" if plan_error == "snapshot_not_found" else "blocked"
         response: dict[str, Any] = {"status": status, "reason": plan_error, "project_id": project_id}
-        if plan_error == "project_runtime_not_snapshot_safe" and state.get("create_blockers"):
+        if state.get("create_blockers"):
             response["blockers"] = state["create_blockers"]
+        if plan_error == "checkpoint_unavailable_requires_opt_in":
+            response["requires_explicit_opt_in"] = True
+            response["opt_in_field"] = "allow_without_checkpoint"
+            response["message"] = (
+                "The project has running emulated nodes, so MCP cannot safely create the pre-restore checkpoint. "
+                "Review the risk, then request a new preview with allow_without_checkpoint=true if you accept it."
+            )
         return _json(response)
     assert plan is not None
     current_hash = _fingerprint(plan)
@@ -380,6 +836,9 @@ async def _snapshot_mutation_impl(
     except MutationPolicyError:
         return _json({"status": "blocked", "reason": "mutation_policy_read_only"})
 
+    if action == "restore":
+        return await _restore_snapshot_confirmed(app, project_id, plan)
+
     before_ids = {record["snapshot_id"] for record in state["snapshots"]}
     request_succeeded = False
     try:
@@ -388,7 +847,11 @@ async def _snapshot_mutation_impl(
         else:
             await asyncio.wait_for(app.gns3.delete_snapshot(project_id, snapshot_id or ""), timeout=45)
         request_succeeded = True
-    except Exception:
+    except Exception as exc:
+        from mutation_policy import MutationPolicyError
+
+        if isinstance(exc, MutationPolicyError):
+            return _json({"status": "blocked", "reason": "mutation_policy_changed_before_dispatch"})
         # Reconcile below; a timed-out or lost response must never trigger an automatic retry.
         pass
 
@@ -476,13 +939,15 @@ async def snapshot_impl(
     name: str | None = None,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
+    allow_without_checkpoint: bool = False,
+    checkpoint_name: str | None = None,
 ) -> str:
-    """Read snapshot metadata or preview/confirm snapshot creation and deletion."""
+    """Read snapshots, or preview/confirm create, delete, and restore actions."""
     normalized_project_id = _canonical_uuid(project_id)
     if normalized_project_id is None:
         return _json({"status": "invalid_arguments", "reason": "project_id_must_be_canonical_uuid"})
 
-    if action in {"create", "delete"}:
+    if action in {"create", "delete", "restore"}:
         return await _snapshot_mutation_impl(
             app,
             action=action,
@@ -491,10 +956,18 @@ async def snapshot_impl(
             name=name,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
+            allow_without_checkpoint=allow_without_checkpoint,
+            checkpoint_name=checkpoint_name,
         )
     if action not in {"list", "get"}:
         return _json({"status": "invalid_arguments", "reason": "unsupported_snapshot_read_action"})
-    if name is not None or confirm or expected_plan_sha256 is not None:
+    if (
+        name is not None
+        or confirm
+        or expected_plan_sha256 is not None
+        or allow_without_checkpoint
+        or checkpoint_name is not None
+    ):
         return _json({"status": "invalid_arguments", "reason": "mutation_fields_not_allowed_for_read"})
     normalized_snapshot_id = _canonical_uuid(snapshot_id) if snapshot_id is not None else None
     if action == "get" and normalized_snapshot_id is None:
@@ -521,6 +994,7 @@ async def snapshot_impl(
             {
                 "status": "ok",
                 "api_scope": "GET /v3/projects/{project_id}/snapshots",
+                "required_privilege": "Snapshot.Audit",
                 "project": project,
                 "snapshot_count": len(snapshots),
                 "snapshots": snapshots,
@@ -543,6 +1017,7 @@ async def snapshot_impl(
         {
             "status": "ok",
             "api_scope": "GET /v3/projects/{project_id}/snapshots (exact local ID selection; no upstream item GET)",
+            "required_privilege": "Snapshot.Audit",
             "project": project,
             "snapshot": selected,
         }

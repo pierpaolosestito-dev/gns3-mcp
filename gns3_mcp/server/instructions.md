@@ -27,6 +27,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | Tool | Actions / operations |
 |---|---|
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete` (impact preview and exact fingerprint confirmation); use `project_id` for close or duplicate names |
+| `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
 | `link` | `list`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
@@ -78,6 +79,15 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `search_tools` | find tools by category or capability |
 
 Workflow prerequisite attestations are operator claims. Verify platform/release/interface against the guest before supplying them. Alpine SSH additionally requires `package_repository_reachable=true` and `ssh_account_provisioned=true`; those claims are not independently established by the runner, which neither provisions accounts nor verifies remote login. Other SSH variants remain catalog-only unless `workflow_catalog` lists an executable runner.
+
+### Snapshot lifecycle
+
+- `snapshot(action="list", project_id=...)` lists snapshots for one canonical project UUID. `get` requires the exact canonical snapshot UUID and resolves it from that list because GNS3 v3.1.0a7 has no item GET route. The matching resources are `projects://{project_id}/snapshots/` and `projects://{project_id}/snapshots/{snapshot_id}`. Read requires `Snapshot.Audit`.
+- `create`, `delete`, and `restore` are preview/confirm flows. Review the preview and repeat with identical arguments, `confirm=True`, and its exact `plan_sha256` in `expected_plan_sha256`. The HMAC confirmation is process-local. Writes require `GNS3_MCP_MUTATION_POLICY` to allow mutations, an open project, and an observed unlocked project. GNS3 v3.1.0a7 does not expose an `If-Match` token for snapshot lifecycle operations, so a concurrent writer can race after the final read.
+- Create requires a safe ASCII basename and known runtime state; emulated nodes must be stopped. Snapshot archives contain project files but not image files or nested snapshots. GNS3 also rejects some unsupported cases such as VirtualBox linked-clone exports.
+- Restore replaces current `project-files` and internally closes/reopens the project. If all node states/types are known and emulated nodes are stopped, MCP first creates a uniquely named checkpoint. Running emulated nodes block the default preview; a separate preview with `allow_without_checkpoint=True` explicitly accepts the risk that closing nodes can lose guest state. Unknown node types/states cannot opt out. `auto_start=true` may start nodes when GNS3 reopens the project.
+- Before restore, MCP requires the checkpoint response and exact new checkpoint record, then rechecks project, lock, snapshot list, node runtime, links, drawings, and README. The README is fingerprinted privately with a 1 MiB cap enforced during HTTP streaming. MCP makes one bounded restore request with no automatic retry. Read-back checks project-open state and inventory readability/identity, not archive payload bytes; success is reported as `completed_payload_unverified`. Partial/uncertain results require inspection. There is no rollback or conditional-write token, and the fingerprint does not cover every remote compute/project file byte.
+- Snapshot description update is unavailable on the supported v3.1.0a7 baseline: the update route/schema exists on GNS3's development branch but not in this tag. Creating a replacement would change snapshot identity and is not equivalent.
 
 ### Drawing plans
 
@@ -257,7 +267,9 @@ Project events: `node.*`, `link.*`, `drawing.*`, `snapshot.restored`, `ping`. Co
 
 ## Resources (`query_resource`)
 
-`projects://`, `projects://<id>`, `projects://<id>/readme`, `projects://<id>/topology_report`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
+`projects://`, `projects://<id>`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
+
+Snapshot resources return bounded allowlisted metadata for the exact project. The detail URI resolves the UUID from the project snapshot list; GNS3 v3.1.0a7 does not expose an item-read endpoint.
 
 ## Connection
 

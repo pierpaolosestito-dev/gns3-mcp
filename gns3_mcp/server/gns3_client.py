@@ -355,6 +355,22 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
+    @guard_controller_mutation
+    async def restore_snapshot(self, project_id: str, snapshot_id: str) -> Dict[str, Any]:
+        """POST /v3/projects/{project_id}/snapshots/{snapshot_id}/restore."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        snapshot_id = _canonical_snapshot_uuid(snapshot_id, "snapshot_id")
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{project_id}/snapshots/{snapshot_id}/restore",
+            headers=self._headers(),
+            timeout=180.0,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 snapshot restore response has an invalid shape")
+        return payload
+
     async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/nodes - list all nodes in project"""
         response = await self.client.get(
@@ -1064,17 +1080,36 @@ class GNS3Client(IGns3Client):
         _, content = await self.get_project_readme_state(project_id)
         return content
 
-    async def get_project_readme_state(self, project_id: str) -> tuple[bool, str]:
-        """Get README state without conflating a missing file and an empty file."""
+    async def get_project_readme_state(
+        self, project_id: str, *, max_bytes: int | None = None
+    ) -> tuple[bool, str]:
+        """Get README state, optionally enforcing a byte cap while streaming the response."""
+        if max_bytes is not None and (
+            type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024 * 1024
+        ):
+            raise ValueError("README max_bytes must be an integer from 1 to 16777216")
         try:
-            response = await self.client.get(
-                f"{self.base_url}/v3/projects/{project_id}/files/README.txt",
-                headers=self._headers(),
-            )
-            if response.status_code == 404:
-                return False, ""
-            response.raise_for_status()
-            return True, response.text
+            url = f"{self.base_url}/v3/projects/{project_id}/files/README.txt"
+            headers = self._headers()
+            if max_bytes is None:
+                response = await self.client.get(url, headers=headers)
+                if response.status_code == 404:
+                    return False, ""
+                response.raise_for_status()
+                return True, response.text
+
+            async with self.client.stream("GET", url, headers=headers) as response:
+                if response.status_code == 404:
+                    return False, ""
+                response.raise_for_status()
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if max_bytes is not None and len(content) + len(chunk) > max_bytes:
+                        raise ValueError("Project README exceeds the requested byte limit")
+                    content.extend(chunk)
+                return True, bytes(content).decode(
+                    response.encoding or "utf-8", errors="replace"
+                )
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 return False, ""

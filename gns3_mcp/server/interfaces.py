@@ -97,6 +97,11 @@ class IGns3Client(ABC):
         """DELETE /v3/projects/{id}/snapshots/{snapshot_id}"""
         pass
 
+    @abstractmethod
+    async def restore_snapshot(self, project_id: str, snapshot_id: str) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/snapshots/{snapshot_id}/restore"""
+        pass
+
     # Node operations
     @abstractmethod
     async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
@@ -441,8 +446,10 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_project_readme_state(self, project_id: str) -> tuple[bool, str]:
-        """GET the project README and distinguish a missing file from empty content.
+    async def get_project_readme_state(
+        self, project_id: str, *, max_bytes: int | None = None
+    ) -> tuple[bool, str]:
+        """GET the project README and distinguish missing/empty, optionally with a transfer cap.
 
         Returns:
             A tuple of (exists, content). A missing README is (False, ""); an

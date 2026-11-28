@@ -1745,14 +1745,16 @@ async def lab_inventory(
 )
 async def snapshot(
     ctx: Context,
-    action: Annotated[Literal["list", "get", "create", "delete"], "List/get snapshots or preview and confirm create/delete"],
+    action: Annotated[Literal["list", "get", "create", "delete", "restore"], "List/get snapshots or preview and confirm create/delete/restore"],
     project_id: Annotated[str, "Exact canonical project UUID; required for every snapshot operation"],
-    snapshot_id: Annotated[str | None, "Exact canonical snapshot UUID; required for get/delete"] = None,
+    snapshot_id: Annotated[str | None, "Exact canonical snapshot UUID; required for get/delete/restore"] = None,
     name: Annotated[str | None, "Safe ASCII snapshot name; required for create"] = None,
-    confirm: Annotated[bool, "Repeat a reviewed create/delete preview with true to apply"] = False,
+    confirm: Annotated[bool, "Repeat a reviewed create/delete/restore preview with true to apply"] = False,
     expected_plan_sha256: Annotated[str | None, "Exact process-local plan fingerprint returned by the preview"] = None,
+    allow_without_checkpoint: Annotated[bool, "Explicitly accept restore without a checkpoint when running nodes prevent checkpoint creation"] = False,
+    checkpoint_name: Annotated[str | None, "Optional safe name for the automatic pre-restore checkpoint"] = None,
 ) -> str:
-    """List/read snapshot metadata, or preview and confirm snapshot creation/deletion."""
+    """List/read snapshot metadata, or preview and confirm snapshot create/delete/restore."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await snapshot_impl(
         app,
@@ -1762,6 +1764,8 @@ async def snapshot(
         name=name,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+        allow_without_checkpoint=allow_without_checkpoint,
+        checkpoint_name=checkpoint_name,
     )
 
 
@@ -3946,8 +3950,8 @@ TOOL_REGISTRY = {
             "projects://{project_id}/snapshots/",
             "projects://{project_id}/snapshots/{snapshot_id}",
         ],
-        "description": "List/read snapshot metadata; create/delete only after exact plan confirmation",
-        "actions": ["list", "get", "create", "delete"],
+        "description": "List/read snapshot metadata; preview and confirm create/delete/restore, with a pre-restore checkpoint when runtime permits",
+        "actions": ["list", "get", "create", "delete", "restore"],
     },
     "lab_plan": {
         "categories": ["lab", "plan", "declarative", "lifecycle"],
