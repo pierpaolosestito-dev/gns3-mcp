@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request, WebSocket
@@ -41,13 +42,11 @@ from .models import (
     CommandResponse,
     ConfigureSSHRequest,
     ConfigureSSHResponse,
+    DisconnectResponse,
     ErrorResponse,
     HistoryResponse,
     HTTPClientRequest,
     HTTPClientResponse,
-    HTTPProxyDevice,
-    HTTPProxyRequest,
-    HTTPProxyResponse,
     Job,
     JobStatusResponse,
     ProxyPingRequest,
@@ -81,6 +80,7 @@ from .session_manager import (
     SSHSessionManager,
     SSHProxyShuttingDownError,
 )
+from .session_identity import make_session_identity
 from .docker_discovery import DockerProxyDiscovery
 from .controller_config import load_controller_settings
 from .widget_manager import WidgetAuthorizationError, WidgetManager, WidgetOperationError
@@ -232,7 +232,9 @@ async def lifespan(app: FastAPI):
 
         # cleanup_sessions skips targets whose per-node lock/job is still in
         # use, so a timed-out Netmiko worker keeps its connection and state.
-        await session_manager.cleanup_sessions(keep_nodes=[], clean_all=True)
+        await session_manager.cleanup_sessions(
+            keep_nodes=[], clean_all=True, all_scopes=True
+        )
 
     # Shutdown preserves controller drawings and persists local widget state.
     if widget_manager:
@@ -490,7 +492,10 @@ async def get_proxy_mode():
 
 
 @app.post("/ssh/configure", response_model=ConfigureSSHResponse)
-async def configure_ssh(request: ConfigureSSHRequest):
+async def configure_ssh(
+    request: ConfigureSSHRequest,
+    project_id: UUID | None = Query(default=None),
+):
     """
     Create or reuse an SSH session bound to an exact connection configuration.
 
@@ -511,7 +516,7 @@ async def configure_ssh(request: ConfigureSSHRequest):
     """
     try:
         session_id, error = await session_manager.create_session(
-            node_name=request.node_name,
+            node_name=make_session_identity(project_id, request.node_name),
             device_config=request.device,
             force_recreate=request.force_recreate,
             session_timeout=request.session_timeout  # Per-session timeout (v0.27.0)
@@ -532,6 +537,7 @@ async def configure_ssh(request: ConfigureSSHRequest):
         return ConfigureSSHResponse(
             session_id=session_id,
             node_name=request.node_name,
+            project_id=str(project_id) if project_id else None,
             connected=True,
             device_type=request.device.device_type,
             host=request.device.host,
@@ -572,7 +578,10 @@ async def configure_ssh(request: ConfigureSSHRequest):
 
 
 @app.post("/ssh/send_command", response_model=CommandResponse)
-async def send_command(request: SendCommandRequest):
+async def send_command(
+    request: SendCommandRequest,
+    project_id: UUID | None = Query(default=None),
+):
     """
     Execute show command with adaptive async
 
@@ -590,7 +599,8 @@ async def send_command(request: SendCommandRequest):
     Raises:
         HTTPException 404: No session for node_name
     """
-    if not session_manager.has_session(request.node_name):
+    session_identity = make_session_identity(project_id, request.node_name)
+    if not session_manager.has_session(session_identity):
         raise HTTPException(
             status_code=404,
             detail=ErrorResponse(
@@ -601,7 +611,7 @@ async def send_command(request: SendCommandRequest):
 
     try:
         result = await session_manager.send_command_adaptive(
-            node_name=request.node_name,
+            node_name=session_identity,
             command=request.command,
             wait_timeout=request.wait_timeout,
             expect_string=request.expect_string,
@@ -609,6 +619,9 @@ async def send_command(request: SendCommandRequest):
             strip_prompt=request.strip_prompt,
             strip_command=request.strip_command
         )
+
+        result["node_name"] = request.node_name
+        result["project_id"] = str(project_id) if project_id else None
 
         return CommandResponse(**result)
 
@@ -635,7 +648,10 @@ async def send_command(request: SendCommandRequest):
 
 
 @app.post("/ssh/send_config_set", response_model=CommandResponse)
-async def send_config_set(request: SendConfigSetRequest):
+async def send_config_set(
+    request: SendConfigSetRequest,
+    project_id: UUID | None = Query(default=None),
+):
     """
     Send configuration commands
 
@@ -644,7 +660,8 @@ async def send_config_set(request: SendConfigSetRequest):
     Returns:
         CommandResponse with job_id and output
     """
-    if not session_manager.has_session(request.node_name):
+    session_identity = make_session_identity(project_id, request.node_name)
+    if not session_manager.has_session(session_identity):
         raise HTTPException(
             status_code=404,
             detail=ErrorResponse(
@@ -655,11 +672,14 @@ async def send_config_set(request: SendConfigSetRequest):
 
     try:
         result = await session_manager.send_config_set_adaptive(
-            node_name=request.node_name,
+            node_name=session_identity,
             config_commands=request.config_commands,
             wait_timeout=request.wait_timeout,
             exit_config_mode=request.exit_config_mode
         )
+
+        result["node_name"] = request.node_name
+        result["project_id"] = str(project_id) if project_id else None
 
         return CommandResponse(**result)
 
@@ -686,7 +706,10 @@ async def send_config_set(request: SendConfigSetRequest):
 
 
 @app.post("/ssh/read_buffer", response_model=BufferResponse)
-async def read_buffer(request: ReadBufferRequest):
+async def read_buffer(
+    request: ReadBufferRequest,
+    project_id: UUID | None = Query(default=None),
+):
     """
     Read continuous buffer with optional grep filtering
 
@@ -705,7 +728,8 @@ async def read_buffer(request: ReadBufferRequest):
     Returns:
         BufferResponse with output (filtered if pattern provided) and buffer_size
     """
-    if not session_manager.has_session(request.node_name):
+    session_identity = make_session_identity(project_id, request.node_name)
+    if not session_manager.has_session(session_identity):
         raise HTTPException(
             status_code=404,
             detail=ErrorResponse(
@@ -726,7 +750,7 @@ async def read_buffer(request: ReadBufferRequest):
 
     try:
         output, output_truncated, diff_cursor_advanced = session_manager.get_buffer(
-            request.node_name,
+            session_identity,
             request.mode,
             request.pages,
             pattern=request.pattern,
@@ -736,9 +760,11 @@ async def read_buffer(request: ReadBufferRequest):
             after=request.after,
             context=request.context
         )
-        session_info = session_manager.get_session_info(request.node_name)
+        session_info = session_manager.get_session_info(session_identity)
 
         return BufferResponse(
+            node_name=request.node_name,
+            project_id=str(project_id) if project_id else None,
             output=output,
             output_truncated=output_truncated,
             buffer_retention_truncated=session_info.buffer_retention_truncated,
@@ -767,6 +793,7 @@ async def get_history(
     node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
     limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT),
     search: Optional[str] = Query(default=None, max_length=MAX_HISTORY_SEARCH_CHARS),
+    project_id: UUID | None = Query(default=None),
 ):
     """
     List command history in execution order
@@ -778,7 +805,8 @@ async def get_history(
     - limit: Max number of jobs to return (default: 50, max: 100)
     - search: Filter by command text (case-insensitive)
     """
-    if not session_manager.has_session(node_name):
+    session_identity = make_session_identity(project_id, node_name)
+    if not session_manager.has_session(session_identity):
         raise HTTPException(
             status_code=404,
             detail=ErrorResponse(
@@ -788,11 +816,12 @@ async def get_history(
         )
 
     try:
-        jobs = session_manager.get_history(node_name, limit, search)
-        session_info = session_manager.get_session_info(node_name)
+        jobs = session_manager.get_history(session_identity, limit, search)
+        session_info = session_manager.get_session_info(session_identity)
 
         return HistoryResponse(
             node_name=node_name,
+            project_id=str(project_id) if project_id else None,
             total_commands=len(session_info.jobs),
             jobs=jobs
         )
@@ -813,6 +842,7 @@ def _job_status_response(job: Job, include_output: bool) -> JobStatusResponse:
     return JobStatusResponse(
         job_id=job.job_id,
         node_name=job.node_name,
+        project_id=job.project_id,
         status=job.status,
         started_at=job.started_at,
         completed_at=job.completed_at,
@@ -844,6 +874,7 @@ async def get_job_output(
     node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
     job_id: str = ApiPath(..., min_length=36, max_length=36),
     include_output: bool = Query(default=False),
+    project_id: UUID | None = Query(default=None),
 ):
     """
     Get scoped status and optionally the command output.
@@ -852,8 +883,9 @@ async def get_job_output(
         Job status by default; output and error only with include_output=true.
     """
     try:
-        job = session_manager.get_job(node_name, job_id)
-        if not job or job.node_name != node_name:
+        session_identity = make_session_identity(project_id, node_name)
+        job = session_manager.get_job(session_identity, job_id)
+        if not job or job.node_name != node_name or job.project_id != (str(project_id) if project_id else None):
             raise _job_not_found()
         return _job_status_response(job, include_output)
 
@@ -873,18 +905,23 @@ async def get_job_output(
 
 
 @app.get("/ssh/status/{node_name}", response_model=SessionStatusResponse)
-async def get_status(node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS)):
+async def get_status(
+    node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
+    project_id: UUID | None = Query(default=None),
+):
     """
     Check SSH session status
 
     Returns:
         SessionStatusResponse with connection info
     """
-    if not session_manager.has_session(node_name):
+    session_identity = make_session_identity(project_id, node_name)
+    if not session_manager.has_session(session_identity):
         # Return disconnected status
         return SessionStatusResponse(
             connected=False,
             node_name=node_name,
+            project_id=str(project_id) if project_id else None,
             session_id=None,
             device_type=None,
             host=None,
@@ -895,11 +932,12 @@ async def get_status(node_name: str = ApiPath(..., min_length=1, max_length=MAX_
         )
 
     try:
-        session_info = session_manager.get_session_info(node_name)
+        session_info = session_manager.get_session_info(session_identity)
 
         return SessionStatusResponse(
             connected=True,
-            node_name=node_name,
+            node_name=session_info.node_name,
+            project_id=session_info.project_id,
             session_id=session_info.session_id,
             device_type=session_info.device_type,
             host=session_info.host,
@@ -920,6 +958,72 @@ async def get_status(node_name: str = ApiPath(..., min_length=1, max_length=MAX_
         )
 
 
+@app.get("/ssh/sessions", response_model=list[SessionStatusResponse])
+async def list_ssh_sessions(project_id: UUID | None = Query(default=None)):
+    """List active sessions without refreshing their inactivity TTL."""
+    try:
+        expected_project_id = str(project_id) if project_id else None
+        return [
+            SessionStatusResponse(
+                connected=True,
+                node_name=session.node_name,
+                project_id=session.project_id,
+                session_id=session.session_id,
+                device_type=session.device_type,
+                host=session.host,
+                buffer_size=len(session.buffer.encode("utf-8", errors="replace")),
+                total_commands=len(session.jobs),
+                created_at=session.created_at,
+                persist=False,
+            )
+            for session in session_manager.list_session_infos()
+            if project_id is None or session.project_id == expected_project_id
+        ]
+    except Exception as e:
+        logger.error("SSH session list failed (%s)", type(e).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail=ErrorResponse(
+                error="Session list failed",
+                details="The proxy could not list active SSH sessions.",
+            ).model_dump(),
+        ) from None
+
+
+@app.delete("/ssh/session/{node_name}", response_model=DisconnectResponse)
+async def disconnect_ssh_session(
+    node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
+    project_id: UUID | None = Query(default=None),
+):
+    """Disconnect one exact session; an absent session is an idempotent success."""
+    try:
+        session_identity = make_session_identity(project_id, node_name)
+        disconnected = await session_manager.disconnect_session(session_identity)
+        return DisconnectResponse(
+            node_name=node_name,
+            project_id=str(project_id) if project_id else None,
+            status="disconnected" if disconnected else "already_disconnected",
+        )
+    except SSHSessionBusyError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "SSH session busy",
+                "error_code": e.error_code,
+                "details": "A command/configuration job is still running for this SSH session.",
+            },
+        ) from None
+    except Exception as e:
+        logger.error("SSH session disconnect failed (%s)", type(e).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail=ErrorResponse(
+                error="SSH disconnect failed",
+                details="The proxy could not disconnect the requested session.",
+            ).model_dump(),
+        ) from None
+
+
 @app.get(
     "/ssh/job/{node_name}/{job_id}",
     response_model=JobStatusResponse,
@@ -929,6 +1033,7 @@ async def get_job_status(
     node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
     job_id: str = ApiPath(..., min_length=36, max_length=36),
     include_output: bool = Query(default=False),
+    project_id: UUID | None = Query(default=None),
 ):
     """
     Check a job only within the requested node's SSH session.
@@ -937,8 +1042,9 @@ async def get_job_status(
         Job status by default; output and error only with include_output=true.
     """
     try:
-        job = session_manager.get_job(node_name, job_id)
-        if not job or job.node_name != node_name:
+        session_identity = make_session_identity(project_id, node_name)
+        job = session_manager.get_job(session_identity, job_id)
+        if not job or job.node_name != node_name or job.project_id != (str(project_id) if project_id else None):
             raise _job_not_found()
         return _job_status_response(job, include_output)
     except HTTPException:
@@ -957,7 +1063,10 @@ async def get_job_status(
 
 
 @app.post("/ssh/cleanup", response_model=CleanupResponse)
-async def cleanup_sessions(request: CleanupRequest):
+async def cleanup_sessions(
+    request: CleanupRequest,
+    project_id: UUID | None = Query(default=None),
+):
     """
     Clean orphaned/all SSH sessions
 
@@ -969,7 +1078,8 @@ async def cleanup_sessions(request: CleanupRequest):
     try:
         cleaned, kept, busy = await session_manager.cleanup_sessions(
             keep_nodes=request.keep_nodes,
-            clean_all=request.clean_all
+            clean_all=request.clean_all,
+            project_id=str(project_id) if project_id else None,
         )
 
         return CleanupResponse(
@@ -1003,19 +1113,20 @@ async def get_proxy_registry():
 
     Returns:
         JSON object with:
-        - available: bool - Whether at least one registry source is available
-        - discovery_mode: str - static, isolated_helper, static_and_helper, or unavailable
+        - available: bool - Whether the configured proxy inventory endpoint is available
+        - inventory_complete: bool - Whether configured sources prove this is the full proxy set
+        - discovery_mode: str - host_only, static, isolated_helper, static_and_helper, or unavailable
         - proxies: list - Discovered lab proxies
         - count: int - Number of proxies found
         - tftp_enabled: bool | None - TFTP UDP runtime status (unknown from this service)
         - tftp_port: int - TFTP server port (69)
         - tftp_root: str - TFTP directory path
         - http_proxy_enabled: bool | None - Nginx runtime status (unknown from this service)
-        - http_proxy_devices: list - Registered devices for reverse proxy
 
     Example response:
         {
             "available": true,
+            "inventory_complete": true,
             "discovery_mode": "static",
             "proxies": [
                 {
@@ -1033,26 +1144,33 @@ async def get_proxy_registry():
             "tftp_port": 69,
             "tftp_root": "/opt/gns3-ssh-proxy/tftp",
             "http_proxy_enabled": null,
-            "service_status_note": "Nginx and UDP TFTP run in separate Compose services; inspect Compose health/profile state.",
-            "http_proxy_devices": [...]
+            "service_status_note": "Nginx and UDP TFTP run in separate Compose services; inspect Compose health/profile state."
         }
 
     Notes:
         - Static URLs are validated here and checked against the MCP-side
           SSH_PROXY_ALLOWED_HOSTS policy before credentials are sent.
+        - With no registered lab proxies and no required helper, mode is host_only;
+          the host proxy is still a complete, usable target.
         - Proxy IDs are persistent GNS3 node UUIDs (survive container recreation).
     """
     try:
         proxies = await proxy_discovery.discover_proxies() if proxy_discovery else []
         registry_available = bool(proxy_discovery and proxy_discovery.registry_available)
+        inventory_complete = bool(proxy_discovery and proxy_discovery.inventory_complete)
         discovery_mode = proxy_discovery.discovery_mode if proxy_discovery else "unavailable"
 
         return {
             "available": registry_available,
+            "inventory_complete": inventory_complete,
             "discovery_mode": discovery_mode,
             "proxies": [p.to_dict() for p in proxies],
             "count": len(proxies),
-            "message": None if registry_available else "No proxy registry source is configured.",
+            "message": (
+                None
+                if inventory_complete
+                else "The proxy registry is unavailable or its required discovery snapshot is stale."
+            ),
             "tftp_enabled": None,
             "tftp_port": 69,
             "tftp_root": str(TFTP_ROOT),
@@ -1060,8 +1178,7 @@ async def get_proxy_registry():
             "service_status_note": (
                 "Nginx and UDP TFTP run in separate Compose services; their process state "
                 "is not observable from the FastAPI container. Use Compose health/profile state."
-            ),
-            "http_proxy_devices": list(http_proxy_devices.values())
+            )
         }
 
     except Exception as e:
@@ -1633,115 +1750,6 @@ async def http_proxy_websocket_root(websocket: WebSocket, host_port: str):
 async def http_proxy_websocket_path(websocket: WebSocket, host_port: str, path: str):
     """Relay a bounded device WebSocket while preserving its path and query."""
     await relay_websocket(websocket, host_port)
-
-# Simple in-memory device registry (would be persistent in production)
-http_proxy_devices: dict = {}
-
-@app.post("/http-proxy", response_model=HTTPProxyResponse)
-async def http_proxy_management(request: HTTPProxyRequest):
-    """
-    Manage HTTP/HTTPS reverse proxy (CRUD-style with action parameter)
-
-    Nginx reverse proxy exposes device web UIs through port 8022.
-    Access devices at: http://proxy-host:8022/http-proxy/{device_ip}:{port}/path
-
-    Actions:
-        - register: Register device for proxying
-        - unregister: Remove device from proxy
-        - list: List registered devices
-        - reload: Reload nginx configuration (automatic on register/unregister)
-
-    Args:
-        request: HTTPProxyRequest with action and device details
-
-    Returns:
-        HTTPProxyResponse with devices list or operation status
-
-    Examples:
-        # Register device
-        POST /http-proxy {
-            "action": "register",
-            "device_name": "Router1",
-            "device_ip": "10.1.1.1",
-            "device_port": 443
-        }
-
-        # List devices
-        POST /http-proxy {"action": "list"}
-
-        # Unregister device
-        POST /http-proxy {"action": "unregister", "device_name": "Router1"}
-
-        # Then access: http://192.168.1.20:8022/http-proxy/10.1.1.1:443/
-    """
-    try:
-        if request.action == "register":
-            if not all([request.device_name, request.device_ip, request.device_port]):
-                raise HTTPException(
-                    status_code=400,
-                    detail="device_name, device_ip, and device_port required for register"
-                )
-
-            # Get proxy host from environment or use localhost
-            proxy_host = os.getenv("CONTROLLER_HOST", "localhost")
-            proxy_url = f"http://{proxy_host}:8022/http-proxy/{request.device_ip}:{request.device_port}/"
-
-            http_proxy_devices[request.device_name] = {
-                "device_name": request.device_name,
-                "device_ip": request.device_ip,
-                "device_port": request.device_port,
-                "proxy_url": proxy_url
-            }
-
-            return HTTPProxyResponse(
-                success=True,
-                action="register",
-                message=f"Registered {request.device_name} at {proxy_url}"
-            )
-
-        elif request.action == "unregister":
-            if not request.device_name:
-                raise HTTPException(status_code=400, detail="device_name required for unregister")
-
-            if request.device_name in http_proxy_devices:
-                del http_proxy_devices[request.device_name]
-                return HTTPProxyResponse(
-                    success=True,
-                    action="unregister",
-                    message=f"Unregistered {request.device_name}"
-                )
-            else:
-                raise HTTPException(status_code=404, detail=f"Device not found: {request.device_name}")
-
-        elif request.action == "list":
-            devices = [HTTPProxyDevice(**d) for d in http_proxy_devices.values()]
-
-            return HTTPProxyResponse(
-                success=True,
-                action="list",
-                devices=devices
-            )
-
-        elif request.action == "reload":
-            return HTTPProxyResponse(
-                success=False,
-                action="reload",
-                error="Nginx runs in a separate Compose service; manage reload through deployment orchestration",
-            )
-
-        else:
-            raise HTTPException(status_code=400, detail=f"Unknown action: {request.action}")
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[HTTP-PROXY] Error in {request.action}: {e}")
-        return HTTPProxyResponse(
-            success=False,
-            action=request.action,
-            error=str(e)
-        )
-
 
 # ============================================================================
 # Traffic Widget Endpoints (v0.4.0)

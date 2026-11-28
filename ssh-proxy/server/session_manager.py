@@ -54,6 +54,7 @@ from .ssh_limits import (
     truncate_utf8,
     utf8_size,
 )
+from .session_identity import SessionIdentity, make_session_identity, split_session_identity
 
 logger = logging.getLogger(__name__)
 
@@ -228,15 +229,15 @@ class SSHSessionManager:
         self.trim_buffer_size_bytes = CONFIGURED_TRIM_BUFFER_SIZE
         self.max_history_jobs = CONFIGURED_MAX_HISTORY_JOBS
         self.max_session_job_output_bytes = MAX_SESSION_JOB_OUTPUT_BYTES
-        self.sessions: Dict[str, SessionInfo] = {}
-        self.connections: Dict[str, ConnectHandler] = {}  # Netmiko connections
+        self.sessions: Dict[SessionIdentity, SessionInfo] = {}
+        self.connections: Dict[SessionIdentity, ConnectHandler] = {}  # Netmiko connections
         # References to the active connection's known secrets, used only to redact
         # output. SessionInfo intentionally contains no guest credentials.
-        self._redaction_secrets: Dict[str, Tuple[str, ...]] = {}
-        self._target_operation_locks: Dict[str, asyncio.Lock] = {}
-        self._target_lock_users: Dict[str, int] = {}
+        self._redaction_secrets: Dict[SessionIdentity, Tuple[str, ...]] = {}
+        self._target_operation_locks: Dict[SessionIdentity, asyncio.Lock] = {}
+        self._target_lock_users: Dict[SessionIdentity, int] = {}
         self._target_lock_guard = asyncio.Lock()
-        self._active_jobs: Dict[str, asyncio.Task] = {}
+        self._active_jobs: Dict[SessionIdentity, asyncio.Task] = {}
         self.max_sessions = MAX_SSH_SESSIONS
         self.max_active_jobs = MAX_ACTIVE_SSH_JOBS
         self.session_sweep_interval_seconds = SSH_SESSION_SWEEP_INTERVAL_SECONDS
@@ -247,7 +248,7 @@ class SSHSessionManager:
         self._accepting_work = True
         self._shutdown_event = asyncio.Event()
         self._session_creation_tasks: set[asyncio.Task] = set()
-        self._session_config_fingerprints: Dict[str, str] = {}
+        self._session_config_fingerprints: Dict[SessionIdentity, str] = {}
         self._session_fingerprint_key = secrets.token_bytes(32)
 
     def _discard_job_output(self, session: SessionInfo, job: Job, *, mark_evicted: bool) -> None:
@@ -387,7 +388,7 @@ class SSHSessionManager:
             raise
 
     @asynccontextmanager
-    async def _target_operation_lock(self, node_name: str):
+    async def _target_operation_lock(self, node_name: SessionIdentity):
         """Serialize one target while allowing independent nodes to operate concurrently."""
         async with self._target_lock_guard:
             lock = self._target_operation_locks.get(node_name)
@@ -413,7 +414,7 @@ class SSHSessionManager:
                 else:
                     self._target_lock_users[node_name] = users
 
-    def _active_job_for(self, node_name: str) -> Optional[asyncio.Task]:
+    def _active_job_for(self, node_name: SessionIdentity) -> Optional[asyncio.Task]:
         # Completed tasks are removed by their done callback after the Job has
         # been reconciled. Treat the brief done-but-callback-pending window as
         # busy instead of admitting another operation against stale job state.
@@ -455,7 +456,11 @@ class SSHSessionManager:
             operation = operation_factory()
             task = asyncio.create_task(operation)
             self._register_job(session, job)
-            self._track_active_job(job.node_name, job.job_id, task)
+            self._track_active_job(
+                make_session_identity(job.project_id, job.node_name),
+                job.job_id,
+                task,
+            )
             return task
         except BaseException:
             if task is not None and not task.done():
@@ -468,7 +473,7 @@ class SSHSessionManager:
         finally:
             self._release_active_job_slot()
 
-    def _track_active_job(self, node_name: str, job_id: str, task: asyncio.Task) -> None:
+    def _track_active_job(self, node_name: SessionIdentity, job_id: str, task: asyncio.Task) -> None:
         self._active_jobs[node_name] = task
 
         def _finished(completed_task: asyncio.Task) -> None:
@@ -510,7 +515,7 @@ class SSHSessionManager:
 
         task.add_done_callback(_finished)
 
-    def redact_sensitive_text(self, node_name: str, value: str) -> str:
+    def redact_sensitive_text(self, node_name: SessionIdentity, value: str) -> str:
         """Remove configured secret literals and common credential assignments."""
         redacted = value
         for secret in self._redaction_secrets.get(node_name, ()):
@@ -526,7 +531,7 @@ class SSHSessionManager:
 
     async def create_session(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         device_config: SSHDeviceConfig,
         force_recreate: bool,
         session_timeout: int = 14400
@@ -556,7 +561,7 @@ class SSHSessionManager:
 
     async def _create_session_locked(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         device_config: SSHDeviceConfig,
         force_recreate: bool,
         session_timeout: int = 14400
@@ -647,7 +652,8 @@ class SSHSessionManager:
         now = datetime.now(timezone.utc)
         session = SessionInfo(
             session_id=session_id,
-            node_name=node_name,
+            node_name=split_session_identity(node_name)[1],
+            project_id=split_session_identity(node_name)[0],
             device_type=device_config.device_type,
             host=device_config.host,
             created_at=now,
@@ -671,7 +677,7 @@ class SSHSessionManager:
         logger.info(f"Session created: {node_name} ({session_id})")
         return session_id, None
 
-    async def disconnect_session(self, node_name: str) -> bool:
+    async def disconnect_session(self, node_name: SessionIdentity) -> bool:
         """Disconnect and cleanup session"""
         async with self._target_operation_lock(node_name):
             if self._active_job_for(node_name) is not None:
@@ -680,7 +686,7 @@ class SSHSessionManager:
                 )
             return await self._disconnect_session_locked(node_name)
 
-    async def _disconnect_session_locked(self, node_name: str) -> bool:
+    async def _disconnect_session_locked(self, node_name: SessionIdentity) -> bool:
         """Disconnect a session while the caller holds its per-target operation lock."""
         if node_name not in self.sessions:
             self._redaction_secrets.pop(node_name, None)
@@ -710,11 +716,15 @@ class SSHSessionManager:
         logger.info(f"Session removed: {node_name}")
         return True
 
-    def has_session(self, node_name: str) -> bool:
+    def has_session(self, node_name: SessionIdentity) -> bool:
         """Check if session exists"""
         return node_name in self.sessions
 
-    def get_session_info(self, node_name: str) -> Optional[SessionInfo]:
+    def list_session_infos(self) -> list[SessionInfo]:
+        """Return a stable session snapshot without renewing any session TTL."""
+        return sorted(self.sessions.values(), key=lambda session: (session.project_id or "", session.node_name))
+
+    def get_session_info(self, node_name: SessionIdentity) -> Optional[SessionInfo]:
         """Get session info (or None)"""
         session = self.sessions.get(node_name)
         if session is not None:
@@ -725,12 +735,12 @@ class SSHSessionManager:
     # Session Health and Activity Tracking (v0.1.6)
     # ========================================================================
 
-    def _update_activity(self, node_name: str) -> None:
+    def _update_activity(self, node_name: SessionIdentity) -> None:
         """Update last_activity timestamp for session"""
         if node_name in self.sessions:
             self.sessions[node_name].last_activity = datetime.now(timezone.utc)
 
-    def _is_session_expired(self, node_name: str) -> bool:
+    def _is_session_expired(self, node_name: SessionIdentity) -> bool:
         """Check if session has exceeded its TTL (v0.27.0: per-session timeout)"""
         if node_name not in self.sessions:
             return True
@@ -830,7 +840,7 @@ class SSHSessionManager:
             "background_tasks": len(background),
         }
 
-    async def _is_session_healthy(self, node_name: str) -> bool:
+    async def _is_session_healthy(self, node_name: SessionIdentity) -> bool:
         """
         Check if SSH session is still alive
 
@@ -878,7 +888,7 @@ class SSHSessionManager:
 
     async def send_command_adaptive(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         command: str,
         wait_timeout: int,
         **netmiko_kwargs
@@ -904,7 +914,8 @@ class SSHSessionManager:
             # command, configure, disconnect, or cleanup request now sees it.
             job = Job(
                 job_id=str(uuid.uuid4()),
-                node_name=node_name,
+                node_name=split_session_identity(node_name)[1],
+                project_id=split_session_identity(node_name)[0],
                 command=self.redact_sensitive_text(node_name, command),
                 output="",
                 status="running",
@@ -986,7 +997,7 @@ class SSHSessionManager:
 
     async def _run_netmiko_command(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         job_id: str,
         command: str,
         netmiko_kwargs: Dict,
@@ -1001,7 +1012,7 @@ class SSHSessionManager:
 
     async def _execute_netmiko_command(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         job_id: str,
         command: str,
         netmiko_kwargs: Dict
@@ -1087,7 +1098,7 @@ class SSHSessionManager:
 
     async def send_config_set_adaptive(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         config_commands: list,
         wait_timeout: int,
         exit_config_mode: bool
@@ -1106,7 +1117,8 @@ class SSHSessionManager:
             command_str = "\n".join(config_commands)
             job = Job(
                 job_id=str(uuid.uuid4()),
-                node_name=node_name,
+                node_name=split_session_identity(node_name)[1],
+                project_id=split_session_identity(node_name)[0],
                 command=f"config_set: {self.redact_sensitive_text(node_name, command_str[:100])}...",
                 output="",
                 status="running",
@@ -1188,7 +1200,7 @@ class SSHSessionManager:
 
     async def _run_config_set(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         job_id: str,
         config_commands: list,
         exit_config_mode: bool,
@@ -1203,7 +1215,7 @@ class SSHSessionManager:
 
     async def _execute_config_set(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         job_id: str,
         config_commands: list,
         exit_config_mode: bool
@@ -1274,7 +1286,7 @@ class SSHSessionManager:
     # Buffer Management (Storage System 1)
     # ========================================================================
 
-    async def _append_to_buffer(self, node_name: str, output: str):
+    async def _append_to_buffer(self, node_name: SessionIdentity, output: str):
         """Append output and retain at most the configured UTF-8 byte window."""
         session = self.sessions[node_name]
         session.buffer += output
@@ -1292,7 +1304,7 @@ class SSHSessionManager:
 
     def get_buffer(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         mode: str = "diff",
         pages: int = 1,
         pattern: Optional[str] = None,
@@ -1474,7 +1486,7 @@ class SSHSessionManager:
 
     def get_history(
         self,
-        node_name: str,
+        node_name: SessionIdentity,
         limit: int = 50,
         search: Optional[str] = None
     ) -> list[JobSummary]:
@@ -1513,7 +1525,7 @@ class SSHSessionManager:
         # Return last N jobs
         return summaries[-limit:]
 
-    def get_job(self, node_name: str, job_id: str) -> Optional[Job]:
+    def get_job(self, node_name: SessionIdentity, job_id: str) -> Optional[Job]:
         """Get specific job with full output"""
         if node_name not in self.sessions:
             raise ValueError(f"No session for {node_name}")
@@ -1531,7 +1543,9 @@ class SSHSessionManager:
     async def cleanup_sessions(
         self,
         keep_nodes: list[str],
-        clean_all: bool
+        clean_all: bool,
+        project_id: str | None = None,
+        all_scopes: bool = False,
     ) -> Tuple[list[str], list[str], list[str]]:
         """
         Clean orphaned/all sessions
@@ -1546,32 +1560,39 @@ class SSHSessionManager:
         if clean_all:
             # Clean all sessions
             for node_name in list(self.sessions.keys()):
+                session = self.sessions.get(node_name)
+                if not all_scopes and (session is None or session.project_id != project_id):
+                    continue
                 if self._active_job_for(node_name) is not None or self._target_lock_users.get(node_name, 0):
-                    kept.append(node_name)
-                    busy.append(node_name)
+                    kept.append(split_session_identity(node_name)[1])
+                    busy.append(split_session_identity(node_name)[1])
                     continue
                 try:
                     if await self.disconnect_session(node_name):
-                        cleaned.append(node_name)
+                        cleaned.append(split_session_identity(node_name)[1])
                 except SSHSessionBusyError:
-                    kept.append(node_name)
-                    busy.append(node_name)
+                    kept.append(split_session_identity(node_name)[1])
+                    busy.append(split_session_identity(node_name)[1])
         else:
             # Clean sessions not in keep_nodes
             for node_name in list(self.sessions.keys()):
-                if node_name not in keep_nodes:
+                session = self.sessions.get(node_name)
+                if not all_scopes and (session is None or session.project_id != project_id):
+                    continue
+                logical_node_name = split_session_identity(node_name)[1]
+                if logical_node_name not in keep_nodes:
                     if self._active_job_for(node_name) is not None or self._target_lock_users.get(node_name, 0):
-                        kept.append(node_name)
-                        busy.append(node_name)
+                        kept.append(split_session_identity(node_name)[1])
+                        busy.append(split_session_identity(node_name)[1])
                         continue
                     try:
                         if await self.disconnect_session(node_name):
-                            cleaned.append(node_name)
+                            cleaned.append(split_session_identity(node_name)[1])
                     except SSHSessionBusyError:
-                        kept.append(node_name)
-                        busy.append(node_name)
+                        kept.append(split_session_identity(node_name)[1])
+                        busy.append(split_session_identity(node_name)[1])
                 else:
-                    kept.append(node_name)
+                    kept.append(split_session_identity(node_name)[1])
 
         logger.info("Cleanup: cleaned=%s, kept=%s, busy=%s", cleaned, kept, busy)
         return cleaned, kept, busy

@@ -18,6 +18,7 @@ import math
 import os
 import re
 from typing import TYPE_CHECKING, Any, Dict, List
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -25,7 +26,15 @@ from error_utils import create_error_response, validation_error
 from fastmcp import Context
 from models import ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
-from ssh_proxy_client import SSH_PROXY_AUTH
+from ssh_proxy_client import create_ssh_proxy_client
+from ssh_proxy_state import (
+    cleanup_ssh_sessions_for_project,
+    disconnect_ssh_proxy_session,
+    recover_ssh_proxy_mapping,
+    resolve_authorized_proxy_url,
+    serialize_ssh_proxy_node,
+    ssh_mapping_key,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -197,73 +206,23 @@ def _bound_batch_output(result_data: Any, remaining_bytes: int) -> int:
 # ============================================================================
 
 
-def _get_proxy_url_for_node(app: "IAppContext", node_name: str) -> str:
-    """
-    Get proxy URL for a node from stored mapping
-
-    Args:
-        app: Application context
-        node_name: Node identifier
-
-    Returns:
-        Proxy URL for this node (defaults to SSH_PROXY_URL if not mapped)
-    """
-    return app.ssh_proxy_mapping.get(node_name, SSH_PROXY_URL)
+def _current_ssh_project_id(app: "IAppContext") -> str | None:
+    project_id = getattr(app, "current_project_id", None)
+    if not isinstance(project_id, str) or not project_id:
+        return None
+    try:
+        normalized = str(UUID(project_id))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return normalized if normalized == project_id else None
 
 
 async def _resolve_proxy_url(proxy: str) -> str:
-    """
-    Resolve proxy parameter to proxy URL
-
-    Args:
-        proxy: Either "host" or a proxy_id from registry
-
-    Returns:
-        Proxy URL (e.g., "http://192.168.1.20:8022" or "http://localhost:5004")
-
-    Raises:
-        ValueError: If proxy_id not found in registry
-    """
-    # Host proxy is default
-    if proxy == "host":
-        return SSH_PROXY_URL
-
-    # Look up lab proxy from registry
-    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
-        try:
-            response = await client.get(f"{SSH_PROXY_URL}/proxy/registry")
-
-            if response.status_code == 200:
-                data = response.json()
-                proxies = data.get("proxies", [])
-
-                # Find proxy by proxy_id
-                for p in proxies:
-                    if p.get("proxy_id") == proxy:
-                        proxy_url = p.get("url")
-
-                        # Fix localhost URLs - replace with GNS3 host IP
-                        # Registry returns "http://localhost:5004" but from MCP server perspective
-                        # we need "http://192.168.1.20:5004" (GNS3 host IP)
-                        if proxy_url.startswith("http://localhost:"):
-                            port = proxy_url.split(":")[-1]
-                            proxy_url = f"http://{_gns3_host}:{port}"
-
-                        return proxy_url
-
-                # Proxy not found
-                available_ids = [p.get("proxy_id") for p in proxies]
-                raise ValueError(
-                    f"Proxy '{proxy}' not found in registry. "
-                    f"Available proxies: {available_ids}. "
-                    f'Use query_resource("proxies://") to list all proxies.'
-                )
-            else:
-                raise ValueError(f"Failed to fetch proxy registry: HTTP {response.status_code}")
-
-        except httpx.RequestError as e:
-            raise ValueError(f"Failed to connect to proxy registry: {e}")
-
+    """Resolve a proxy ID through the validated, authenticated registry."""
+    proxy_url, status = await resolve_authorized_proxy_url(proxy)
+    if proxy_url is None:
+        raise ValueError(f"Proxy registry resolution failed ({status})")
+    return proxy_url
 
 # ============================================================================
 # Typed proxy diagnostics
@@ -313,7 +272,7 @@ async def proxy_ping_impl(
         )
 
     request_timeout = count * (timeout_seconds + 1) + 10
-    async with httpx.AsyncClient(timeout=request_timeout, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=request_timeout) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/local/ping",
@@ -341,6 +300,7 @@ async def proxy_ping_impl(
 # ============================================================================
 
 
+@serialize_ssh_proxy_node
 async def configure_ssh_impl(
     app: "IAppContext",
     node_name: str,
@@ -381,6 +341,13 @@ async def configure_ssh_impl(
     Returns:
         JSON with session_id, connected, device_type, proxy_url
     """
+    project_id = _current_ssh_project_id(app)
+    mapping_key = ssh_mapping_key(project_id, node_name)
+    if mapping_key is None:
+        return json.dumps(
+            {"error": "Project scope required", "details": "Open or select a GNS3 project before configuring SSH."},
+            indent=2,
+        )
     # Resolve proxy URL from proxy parameter
     try:
         proxy_url = await _resolve_proxy_url(proxy)
@@ -394,10 +361,75 @@ async def configure_ssh_impl(
             indent=2,
         )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    previous_proxy_url, recovery_status = await recover_ssh_proxy_mapping(
+        app, project_id, node_name
+    )
+    if recovery_status in {"ambiguous", "inventory_incomplete", "registry_unavailable", "registry_incomplete"}:
+        return json.dumps(
+            {
+                "error": "SSH session ownership is unresolved",
+                "error_code": recovery_status,
+                "details": "The complete authorized proxy inventory did not identify one safe owner; no session was configured or disconnected.",
+            },
+            indent=2,
+        )
+    is_rebind = (
+        previous_proxy_url is not None
+        and previous_proxy_url.rstrip("/") != proxy_url.rstrip("/")
+    )
+
+    def with_rebind_context(
+        result: dict[str, Any],
+        *,
+        previous_session_removed: bool,
+        target_session_state: str,
+    ) -> dict[str, Any]:
+        if is_rebind:
+            result.update(
+                {
+                    "status": "rebind_incomplete",
+                    "previous_proxy_url": previous_proxy_url,
+                    "requested_proxy_url": proxy_url,
+                    "previous_proxy_session_removed": previous_session_removed,
+                    "mapping_preserved": True,
+                    "target_session_state": target_session_state,
+                }
+            )
+        return result
+
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
+            previous_session_removed = False
+            if is_rebind:
+                try:
+                    removed, teardown_status = await disconnect_ssh_proxy_session(
+                        client,
+                        previous_proxy_url,
+                        node_name,
+                        project_id=project_id,
+                    )
+                except Exception:
+                    removed, teardown_status = False, "transport_error"
+                if not removed:
+                    return json.dumps(
+                        {
+                            "error": "SSH proxy rebind failed",
+                            "status": "rebind_incomplete",
+                            "stage": "previous_proxy_teardown",
+                            "error_code": teardown_status,
+                            "details": "The previous proxy did not confirm removal of this node's session; the target proxy was not configured.",
+                            "previous_proxy_url": previous_proxy_url,
+                            "requested_proxy_url": proxy_url,
+                            "previous_proxy_session_removed": False,
+                            "mapping_preserved": True,
+                        },
+                        indent=2,
+                    )
+                previous_session_removed = True
+
             response = await client.post(
                 f"{proxy_url}/ssh/configure",
+                params={"project_id": project_id},
                 json={
                     "node_name": node_name,
                     "device": device_dict,
@@ -414,10 +446,31 @@ async def configure_ssh_impl(
                     response_data = response.json()
                 except Exception:
                     return json.dumps(
-                        {
-                            "error": "Invalid SSH proxy response",
-                            "details": "The proxy returned an unreadable configuration response.",
-                        },
+                        with_rebind_context(
+                            {
+                                "error": "Invalid SSH proxy response",
+                                "details": "The proxy returned an unreadable configuration response.",
+                            },
+                            previous_session_removed=previous_session_removed,
+                            target_session_state="unknown",
+                        ),
+                        indent=2,
+                    )
+                if (
+                    not isinstance(response_data, dict)
+                    or response_data.get("node_name") != node_name
+                    or response_data.get("project_id") != project_id
+                    or response_data.get("connected") is not True
+                ):
+                    return json.dumps(
+                        with_rebind_context(
+                            {
+                                "error": "Invalid SSH proxy response",
+                                "details": "The proxy response did not confirm the requested project and node identity.",
+                            },
+                            previous_session_removed=previous_session_removed,
+                            target_session_state="unknown",
+                        ),
                         indent=2,
                     )
                 session_id = response_data.get("session_id") if isinstance(response_data, dict) else None
@@ -426,13 +479,17 @@ async def configure_ssh_impl(
                         raise ValueError("Invalid session identifier")
                 except (ValueError, AttributeError):
                     return json.dumps(
-                        {
-                            "error": "Invalid SSH proxy response",
-                            "details": "The proxy did not return a valid session identifier.",
-                        },
+                        with_rebind_context(
+                            {
+                                "error": "Invalid SSH proxy response",
+                                "details": "The proxy did not return a valid session identifier.",
+                            },
+                            previous_session_removed=previous_session_removed,
+                            target_session_state="unknown",
+                        ),
                         indent=2,
                     )
-                app.ssh_proxy_mapping[node_name] = proxy_url
+                app.ssh_proxy_mapping[mapping_key] = proxy_url
                 return json.dumps(
                     {
                         "session_id": session_id,
@@ -451,17 +508,28 @@ async def configure_ssh_impl(
 
             session_conflict = _known_session_conflict(response)
             if session_conflict is not None:
-                return json.dumps(session_conflict, indent=2)
+                return json.dumps(
+                    with_rebind_context(
+                        session_conflict,
+                        previous_session_removed=previous_session_removed,
+                        target_session_state="unknown" if previous_session_removed else "not_contacted",
+                    ),
+                    indent=2,
+                )
 
             # SSH connection error (400) or server error (500)
             try:
                 error_data = response.json()
             except Exception:
                 return json.dumps(
-                    {
-                        "error": "SSH connection failed",
-                        "details": "The proxy returned an unreadable configuration error.",
-                    },
+                    with_rebind_context(
+                        {
+                            "error": "SSH connection failed",
+                            "details": "The proxy returned an unreadable configuration error.",
+                        },
+                        previous_session_removed=previous_session_removed,
+                        target_session_state="unknown" if previous_session_removed else "not_connected",
+                    ),
                     indent=2,
                 )
 
@@ -476,34 +544,54 @@ async def configure_ssh_impl(
                 "authentication_failed", "connection_refused", "timeout", "host_unreachable", "unknown"
             }
             return json.dumps(
-                {
-                    "error": "SSH connection failed",
-                    "error_type": error_type if error_type in allowed_error_types else "unknown",
-                    "details": "The proxy could not establish the requested guest session; raw diagnostics are omitted.",
-                    "suggestion": "Check the device address, SSH service, and authorized credential source.",
-                },
+                with_rebind_context(
+                    {
+                        "error": "SSH connection failed",
+                        "error_type": error_type if error_type in allowed_error_types else "unknown",
+                        "details": "The proxy could not establish the requested guest session; raw diagnostics are omitted.",
+                        "suggestion": "Check the device address, SSH service, and authorized credential source.",
+                    },
+                    previous_session_removed=previous_session_removed,
+                    target_session_state="unknown" if previous_session_removed else "not_connected",
+                ),
                 indent=2,
             )
 
         except httpx.RequestError as e:
             # Network/connection errors
             return json.dumps(
-                {
-                    "error": "Failed to connect to SSH proxy service",
-                    "details": "The proxy request failed; raw transport diagnostics are omitted.",
-                    "suggestion": "Ensure SSH proxy service is running: docker ps | grep gns3-ssh-proxy",
-                },
+                with_rebind_context(
+                    {
+                        "error": "Failed to connect to SSH proxy service",
+                        "details": "The proxy request failed; raw transport diagnostics are omitted.",
+                        "suggestion": "Ensure SSH proxy service is running: docker ps | grep gns3-ssh-proxy",
+                    },
+                    previous_session_removed=locals().get("previous_session_removed", False),
+                    target_session_state=(
+                        "unknown"
+                        if locals().get("previous_session_removed", False)
+                        else "not_connected"
+                    ),
+                ),
                 indent=2,
             )
 
         except Exception as e:
             # Unexpected errors
             return json.dumps(
-                {
-                    "error": "Unexpected error",
-                    "details": f"SSH configuration failed ({type(e).__name__}); raw diagnostics are omitted.",
-                    "suggestion": "Check SSH proxy logs for details",
-                },
+                with_rebind_context(
+                    {
+                        "error": "Unexpected error",
+                        "details": f"SSH configuration failed ({type(e).__name__}); raw diagnostics are omitted.",
+                        "suggestion": "Check SSH proxy logs for details",
+                    },
+                    previous_session_removed=locals().get("previous_session_removed", False),
+                    target_session_state=(
+                        "unknown"
+                        if locals().get("previous_session_removed", False)
+                        else "not_connected"
+                    ),
+                ),
                 indent=2,
             )
 
@@ -564,7 +652,35 @@ async def ssh_send_command_impl(
         )
 
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        if owner_state == "not_found":
+            return json.dumps(
+                {
+                    "connected": False,
+                    "node_name": node_name,
+                    "project_id": project_id,
+                    "session_id": None,
+                    "device_type": None,
+                    "host": None,
+                    "buffer_size": 0,
+                    "total_commands": 0,
+                    "created_at": None,
+                    "persist": False,
+                },
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
     # Progress notification for long commands (v0.39.0)
     if ctx and wait_timeout > 10:
@@ -574,10 +690,11 @@ async def ssh_send_command_impl(
             message=f"Executing SSH command (timeout: {wait_timeout}s)...",
         )
 
-    async with httpx.AsyncClient(timeout=read_timeout + wait_timeout + 10, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=read_timeout + wait_timeout + 10) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/send_command",
+                params={"project_id": project_id},
                 json={
                     "node_name": node_name,
                     "command": command,
@@ -591,6 +708,12 @@ async def ssh_send_command_impl(
 
             if response.status_code == 200:
                 result = response.json()
+                if (
+                    not isinstance(result, dict)
+                    or result.get("node_name") != node_name
+                    or result.get("project_id") != project_id
+                ):
+                    return json.dumps({"error": "Invalid SSH command response"}, indent=2)
                 # Progress notification for completion (v0.39.0)
                 if ctx and wait_timeout > 10:
                     await ctx.report_progress(
@@ -672,7 +795,19 @@ async def ssh_send_config_set_impl(
         )
 
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
     # Progress notification for long operations (v0.39.0)
     if ctx and wait_timeout > 10:
@@ -682,10 +817,11 @@ async def ssh_send_config_set_impl(
             message=f"Executing SSH config commands (timeout: {wait_timeout}s)...",
         )
 
-    async with httpx.AsyncClient(timeout=wait_timeout + 60, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=wait_timeout + 60) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/send_config_set",
+                params={"project_id": project_id},
                 json={
                     "node_name": node_name,
                     "config_commands": config_commands,
@@ -696,6 +832,12 @@ async def ssh_send_config_set_impl(
 
             if response.status_code == 200:
                 result = response.json()
+                if (
+                    not isinstance(result, dict)
+                    or result.get("node_name") != node_name
+                    or result.get("project_id") != project_id
+                ):
+                    return json.dumps({"error": "Invalid SSH configuration response"}, indent=2)
                 # Progress notification for completion (v0.39.0)
                 if ctx and wait_timeout > 10:
                     await ctx.report_progress(
@@ -784,12 +926,20 @@ async def ssh_read_buffer_impl(
     Returns:
         JSON with output, byte size, truncation status, and diff cursor handling status
     """
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
     try:
-        proxy_url = (
-            _get_proxy_url_for_node(app, node_name)
-            if proxy is None
-            else await _resolve_proxy_url(proxy)
-        )
+        owner_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+        if owner_url is None:
+            return json.dumps(
+                {"error": "SSH session owner unavailable", "error_code": owner_state}, indent=2
+            )
+        proxy_url = owner_url if proxy is None else await _resolve_proxy_url(proxy)
+        if proxy_url.rstrip("/") != owner_url.rstrip("/"):
+            return json.dumps(
+                {"error": "Proxy does not own the selected project session"}, indent=2
+            )
     except Exception:
         return json.dumps(
             {
@@ -799,10 +949,11 @@ async def ssh_read_buffer_impl(
             indent=2,
         )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
             response = await client.post(
                 f"{proxy_url}/ssh/read_buffer",
+                params={"project_id": project_id},
                 json={
                     "node_name": node_name,
                     "mode": mode,
@@ -823,7 +974,12 @@ async def ssh_read_buffer_impl(
                     return json.dumps(
                         {"error": "Invalid regex pattern", "details": output}, indent=2
                     )
-                if not isinstance(result, dict) or not isinstance(output, str):
+                if (
+                    not isinstance(result, dict)
+                    or not isinstance(output, str)
+                    or result.get("node_name") != node_name
+                    or result.get("project_id") != project_id
+                ):
                     return json.dumps(
                         {"error": "Invalid buffer response", "details": "Expected output text from SSH proxy."},
                         indent=2,
@@ -882,18 +1038,46 @@ async def ssh_get_history_impl(
         ssh_get_history('R1', search='interface')
     """
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        if owner_state == "not_found":
+            return json.dumps(
+                {"status": "success", "message": f"No active SSH session for {node_name}"},
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
             params = {"limit": limit}
+            params["project_id"] = project_id
             if search:
                 params["search"] = search
 
-            response = await client.get(f"{proxy_url}/ssh/history/{node_name}", params=params)
+            response = await client.get(
+                f"{proxy_url}/ssh/history/{quote(node_name, safe='')}", params=params
+            )
 
             if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
+                result = response.json()
+                if (
+                    not isinstance(result, dict)
+                    or result.get("node_name") != node_name
+                    or result.get("project_id") != project_id
+                    or not isinstance(result.get("jobs"), list)
+                ):
+                    return json.dumps({"error": "Invalid SSH history response"}, indent=2)
+                return json.dumps(result, indent=2)
             else:
                 error_data = response.json()
                 return json.dumps(
@@ -937,13 +1121,25 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
         ssh_get_command_output('R1', 'abc123-def456...')
     """
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
             response = await client.get(
-                f"{proxy_url}/ssh/history/{node_name}/{job_id}",
-                params={"include_output": True},
+                f"{proxy_url}/ssh/history/{quote(node_name, safe='')}/{job_id}",
+                params={"include_output": True, "project_id": project_id},
             )
 
             if response.status_code == 200:
@@ -952,6 +1148,7 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
                     not isinstance(job, dict)
                     or job.get("job_id") != job_id
                     or job.get("node_name") != node_name
+                    or job.get("project_id") != project_id
                 ):
                     return json.dumps({"error": "Invalid job output response"}, indent=2)
                 output = job.get("output")
@@ -1001,14 +1198,53 @@ async def ssh_get_status_impl(app: "IAppContext", node_name: str) -> str:
         JSON with connected, session_id, device_type, buffer_size, total_commands
     """
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        if owner_state == "not_found":
+            return json.dumps(
+                {
+                    "connected": False,
+                    "node_name": node_name,
+                    "project_id": project_id,
+                    "session_id": None,
+                    "device_type": None,
+                    "host": None,
+                    "buffer_size": 0,
+                    "total_commands": 0,
+                    "created_at": None,
+                    "persist": False,
+                },
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            response = await client.get(f"{proxy_url}/ssh/status/{node_name}")
+            response = await client.get(
+                f"{proxy_url}/ssh/status/{quote(node_name, safe='')}",
+                params={"project_id": project_id},
+            )
 
             if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
+                result = response.json()
+                if (
+                    not isinstance(result, dict)
+                    or result.get("node_name") != node_name
+                    or result.get("project_id") != project_id
+                    or not isinstance(result.get("connected"), bool)
+                ):
+                    return json.dumps({"error": "Invalid SSH status response"}, indent=2)
+                return json.dumps(result, indent=2)
             else:
                 # Should not happen, but handle gracefully
                 return json.dumps(
@@ -1031,6 +1267,7 @@ async def ssh_get_status_impl(app: "IAppContext", node_name: str) -> str:
 # ============================================================================
 
 
+@serialize_ssh_proxy_node
 async def ssh_disconnect_impl(app: "IAppContext", node_name: str) -> str:
     """
     Disconnect SSH session for specific node
@@ -1045,39 +1282,63 @@ async def ssh_disconnect_impl(app: "IAppContext", node_name: str) -> str:
         ssh_disconnect('R1')
     """
     # Get proxy URL for this node (v0.26.0)
-    proxy_url = _get_proxy_url_for_node(app, node_name)
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        if owner_state == "not_found":
+            return json.dumps(
+                {
+                    "status": "success",
+                    "message": f"No active SSH session for {node_name}",
+                },
+                indent=2,
+            )
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            # Use cleanup endpoint to disconnect specific node
-            # Keep all nodes EXCEPT the one we want to disconnect
-            response = await client.delete(f"{proxy_url}/ssh/session/{node_name}")
-
-            if response.status_code == 200:
-                # Clean up proxy mapping (v0.26.0)
-                app.ssh_proxy_mapping.pop(node_name, None)
-
-                return json.dumps(
-                    {"status": "success", "message": f"Disconnected SSH session for {node_name}"},
-                    indent=2,
-                )
-            elif response.status_code == 404:
-                # Clean up proxy mapping even if session not found (v0.26.0)
-                app.ssh_proxy_mapping.pop(node_name, None)
-
-                return json.dumps(
-                    {"status": "success", "message": f"No active SSH session for {node_name}"},
-                    indent=2,
-                )
-            else:
-                error_data = response.json()
+            removed, result_status = await disconnect_ssh_proxy_session(
+                client,
+                proxy_url,
+                node_name,
+                project_id=project_id,
+            )
+            if removed:
+                mapping_key = ssh_mapping_key(project_id, node_name)
+                if mapping_key is not None:
+                    app.ssh_proxy_mapping.pop(mapping_key, None)
                 return json.dumps(
                     {
-                        "error": "SSH disconnect failed",
-                        "details": "The proxy could not disconnect the requested session; raw diagnostics are omitted.",
+                        "status": "success",
+                        "message": (
+                            f"Disconnected SSH session for {node_name}"
+                            if result_status == "disconnected"
+                            else f"No active SSH session for {node_name}"
+                        ),
                     },
                     indent=2,
                 )
+            return json.dumps(
+                {
+                    "error": "SSH disconnect failed",
+                    "error_code": result_status,
+                    "details": (
+                        "A command/configuration job is active; the session mapping was preserved."
+                        if result_status == "SSH_SESSION_BUSY"
+                        else "The proxy did not confirm removal; the session mapping was preserved."
+                    ),
+                },
+                indent=2,
+            )
 
         except Exception as e:
             return json.dumps(
@@ -1113,34 +1374,41 @@ async def ssh_cleanup_sessions_impl(
     """
     if keep_nodes is None:
         keep_nodes = []
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps(
+            {"error": "Project scope required", "details": "Open or select a GNS3 project before cleaning SSH sessions."},
+            indent=2,
+        )
 
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
-        try:
-            response = await client.post(
-                f"{SSH_PROXY_URL}/ssh/cleanup",
-                json={"keep_nodes": keep_nodes, "clean_all": clean_all},
-            )
-
-            if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
-            else:
-                error_data = response.json()
-                return json.dumps(
-                    {
-                        "error": "SSH cleanup failed",
-                        "details": "The proxy could not complete session cleanup; raw diagnostics are omitted.",
-                    },
-                    indent=2,
-                )
-
-        except Exception as e:
-            return json.dumps(
-                {
-                    "error": "Cleanup failed",
-                    "details": f"Proxy request failed ({type(e).__name__}); raw diagnostics are omitted.",
-                },
-                indent=2,
-            )
+    if (
+        not isinstance(clean_all, bool)
+        or not isinstance(keep_nodes, list)
+        or len(keep_nodes) > 128
+        or any(not isinstance(node, str) or not node or len(node) > MAX_SSH_NODE_NAME_CHARS for node in keep_nodes)
+    ):
+        return json.dumps(
+            {"error": "Invalid cleanup request", "details": "Cleanup requires up to 128 non-empty node names."},
+            indent=2,
+        )
+    try:
+        result = await cleanup_ssh_sessions_for_project(
+            app,
+            project_id,
+            keep_nodes=keep_nodes,
+            clean_all=clean_all,
+        )
+        return json.dumps({"project_id": project_id, **result}, indent=2)
+    except Exception as e:
+        return json.dumps(
+            {
+                "status": "incomplete",
+                "project_id": project_id,
+                "error": "SSH cleanup could not be completed",
+                "error_type": type(e).__name__,
+            },
+            indent=2,
+        )
 
 
 # ============================================================================
@@ -1184,12 +1452,24 @@ async def ssh_get_job_status_impl(
     if not isinstance(include_output, bool):
         return json.dumps({"error": "include_output must be a boolean"}, indent=2)
 
-    proxy_url = _get_proxy_url_for_node(app, node_name)
-    async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+    project_id = _current_ssh_project_id(app)
+    if project_id is None:
+        return json.dumps({"error": "Project scope required", "details": "Open or select a GNS3 project before using SSH sessions."}, indent=2)
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(app, project_id, node_name)
+    if proxy_url is None:
+        return json.dumps(
+            {
+                "error": "SSH session owner unavailable",
+                "error_code": owner_state,
+                "details": "The session is absent or its owner cannot be established from a complete authorized proxy inventory.",
+            },
+            indent=2,
+        )
+    async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
             response = await client.get(
-                f"{proxy_url}/ssh/job/{node_name}/{job_id}",
-                params={"include_output": include_output},
+                f"{proxy_url}/ssh/job/{quote(node_name, safe='')}/{job_id}",
+                params={"include_output": include_output, "project_id": project_id},
             )
 
             if response.status_code == 200:
@@ -1207,6 +1487,8 @@ async def ssh_get_job_status_impl(
                         },
                         indent=2,
                     )
+                if job.get("project_id") != project_id:
+                    return json.dumps({"error": "Invalid job status response"}, indent=2)
                 output = job.get("output")
                 output_size_bytes = job.get("output_size_bytes")
                 output_evicted = job.get("output_evicted")

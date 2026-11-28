@@ -45,6 +45,7 @@ from models import (
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
+from ssh_proxy_state import cleanup_ssh_sessions_for_project
 from prompts import (
     render_lab_setup_prompt,
     render_node_setup_prompt,
@@ -1119,6 +1120,24 @@ async def project(
             expected_plan_sha256=expected_plan_sha256,
         )
         if deleted_id:
+            try:
+                result_data = json.loads(result)
+            except (TypeError, json.JSONDecodeError):
+                result_data = None
+            if (
+                isinstance(result_data, dict)
+                and result_data.get("verification") == "project_absent_from_visible_inventory"
+            ):
+                cleanup_result = await cleanup_ssh_sessions_for_project(app, deleted_id)
+                result_data["ssh_session_cleanup"] = cleanup_result
+                if cleanup_result.get("status") != "complete":
+                    result_data["status"] = "success_with_warning"
+                    result_data["message"] = (
+                        str(result_data.get("message", "Project deletion was verified."))
+                        + " Project-scoped SSH cleanup was incomplete; inspect ssh_session_cleanup "
+                        + "before retrying or removing retained session mappings."
+                    )
+                result = json.dumps(result_data, indent=2, ensure_ascii=False)
             await _select_current_project(
                 app,
                 None if deleted_id == app.current_project_id else app.current_project_id,
@@ -3428,7 +3447,7 @@ async def ssh(
 
     SSH Proxy Services (v0.3.0):
     - **TFTP Files**: Bounded authenticated HTTP management via the tftp tool; UDP is disabled by default and read-only when enabled
-    - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8023/http-proxy/<ip>:<port>/
+    - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8022/http-proxy/<ip>:<port>/
     - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool); read-only policy blocks caller-selected targets
 
     Two phases: validate the complete request, then execute operations sequentially.
@@ -3599,7 +3618,7 @@ async def http_client(
 
     v0.3.0: HTTP client integration for accessing device APIs and web UIs
 
-    **Reverse HTTP/HTTPS proxy available** at http://proxy:8023/http-proxy/<device_ip>:<port>/
+    **Reverse HTTP/HTTPS proxy available** at http://proxy:8022/http-proxy/<device_ip>:<port>/
     for external device web UI access without SSH tunnel.
 
     Actions:
@@ -3621,9 +3640,9 @@ async def http_client(
 
     Reverse Proxy Alternative:
         Instead of using this tool, you can also access device web UIs through the
-        reverse proxy at http://proxy:8023/http-proxy/<device_ip>:<port>/
+        reverse proxy at http://proxy:8022/http-proxy/<device_ip>:<port>/
 
-        Example: http://proxy:8023/http-proxy/10.1.1.1:443/ for HTTPS device
+        Example: http://proxy:8022/http-proxy/10.1.1.1:443/ for HTTPS device
 
         The reverse proxy handles SSL termination and provides persistent access
         without needing to make API calls.
@@ -3666,7 +3685,7 @@ async def http_client(
         }
 
         # Alternative: Use reverse proxy (no tool needed)
-        # Access: http://proxy:8023/http-proxy/10.1.1.1:443/dashboard
+        # Access: http://proxy:8022/http-proxy/10.1.1.1:443/dashboard
     """
     app: IAppContext = ctx.request_context.lifespan_context
     return await http_client_impl(app, action, url, timeout, verify_ssl, headers)

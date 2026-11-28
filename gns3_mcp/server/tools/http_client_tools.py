@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 from mutation_policy import ensure_mutations_allowed
-from ssh_proxy_client import SSH_PROXY_AUTH
+from ssh_proxy_client import create_ssh_proxy_client
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -61,11 +61,7 @@ async def http_client_impl(
             request_data["headers"] = headers
 
         # Make request to SSH proxy
-        async with httpx.AsyncClient(
-            timeout=30.0,
-            auth=SSH_PROXY_AUTH,
-            trust_env=False,
-        ) as client:
+        async with create_ssh_proxy_client(timeout=30.0) as client:
             response = await client.post(f"{SSH_PROXY_URL}/http-client", json=request_data)
             response.raise_for_status()
             return json.dumps(response.json(), indent=2)

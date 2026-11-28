@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 from mutation_policy import ensure_mutations_allowed
-from ssh_proxy_client import SSH_PROXY_AUTH
+from ssh_proxy_client import create_ssh_proxy_client
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -75,7 +75,7 @@ async def tftp_impl(
                 return json.dumps({"success": False, "action": action, "error": "content exceeds TFTP_MAX_FILE_BYTES"}, indent=2)
 
         timeout = httpx.Timeout(60.0)
-        async with httpx.AsyncClient(timeout=timeout, auth=SSH_PROXY_AUTH) as client:
+        async with create_ssh_proxy_client(timeout=timeout) as client:
             if action == "upload":
                 response = await client.put(
                     f"{SSH_PROXY_URL}/tftp/file",

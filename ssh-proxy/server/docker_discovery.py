@@ -41,6 +41,18 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise RuntimeError(f"{name} must be true or false")
+
+
 def _validate_registry_uuid(value: Any, field: str) -> str:
     if not isinstance(value, str) or len(value) != 36:
         raise ValueError(f"Static proxy registry {field} must be a UUID")
@@ -285,10 +297,19 @@ class DockerProxyDiscovery:
         self.static_proxies = load_static_proxy_registry()
         self.helper_proxies: list[ProxyInfo] = []
         self.helper_available = False
+        self.helper_required = _env_flag("PROXY_DISCOVERY_HELPER_REQUIRED", False)
 
     @property
     def registry_available(self) -> bool:
-        return bool(self.static_proxies) or self.helper_available
+        # The API process itself is always a valid host-proxy target. When no
+        # remote registry source is configured, the host is the complete set
+        # unless the operator explicitly requires the discovery helper.
+        return bool(self.static_proxies) or self.helper_available or not self.helper_required
+
+    @property
+    def inventory_complete(self) -> bool:
+        """Whether the configured registry sources prove the full proxy set."""
+        return self.registry_available and (not self.helper_required or self.helper_available)
 
     @property
     def discovery_mode(self) -> str:
@@ -298,6 +319,8 @@ class DockerProxyDiscovery:
             return "static"
         if self.helper_available:
             return "isolated_helper"
+        if not self.helper_required:
+            return "host_only"
         return "unavailable"
 
     async def discover_proxies(self) -> List[ProxyInfo]:

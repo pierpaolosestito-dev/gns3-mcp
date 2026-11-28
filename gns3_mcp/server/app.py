@@ -51,8 +51,8 @@ class AppContext(IAppContext):
     cleanup_task: asyncio.Task | None = field(default=None)
     # v0.38.0: Background authentication task (non-blocking startup)
     auth_task: asyncio.Task | None = field(default=None)
-    # v0.26.0: Multi-proxy SSH support - maps node_name to proxy_url for routing
-    ssh_proxy_mapping: Dict[str, str] = field(default_factory=dict)
+    # Project-aware process-local cache: (project_id, node_name) -> proxy URL.
+    ssh_proxy_mapping: Dict[tuple[str, str], str] = field(default_factory=dict)
     # v0.54.0: Notification stream manager
     notification_manager: NotificationManager = field(default_factory=NotificationManager)
 

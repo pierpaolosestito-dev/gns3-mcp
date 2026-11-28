@@ -64,6 +64,14 @@ class SSHProxyAuth(httpx.Auth):
         self._api_key = os.getenv("SSH_PROXY_API_KEY", "")
         self._allowed_hosts = _allowed_hosts()
 
+    def allows_url(self, value: str) -> bool:
+        """Check a registry origin before returning it to routing callers."""
+        try:
+            host = _host_from_url(value)
+        except (TypeError, RuntimeError):
+            return False
+        return host in self._allowed_hosts
+
     def auth_flow(self, request: httpx.Request):
         if (
             len(self._api_key) < 32
@@ -84,3 +92,15 @@ class SSHProxyAuth(httpx.Auth):
 
 
 SSH_PROXY_AUTH = SSHProxyAuth()
+
+
+def create_ssh_proxy_client(
+    *, timeout: float | httpx.Timeout = 5.0
+) -> httpx.AsyncClient:
+    """Build a proxy client with authentication and network routing fixed."""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        auth=SSH_PROXY_AUTH,
+        follow_redirects=False,
+        trust_env=False,
+    )

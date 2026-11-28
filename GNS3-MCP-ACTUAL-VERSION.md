@@ -810,3 +810,67 @@ Rimosso `CORSMiddleware` con wildcard e credentials. Il middleware FastAPI rifiu
 Nginx applica CSP e security headers alle risposte pubbliche; il listener API-only applica policy corrispondente nel middleware. La CSP vieta script inline/handler, plugin, framing e form cross-origin; consente lo script D3 da `d3js.org`, style-attribute inline necessari al comportamento D3, risorse data per immagini/font e connessioni solo same-origin. `/http-proxy/` riceve gli header anti-sniff/referrer/frame/permissions ma conserva la CSP del device. La UI Swagger/Redoc FastAPI e disabilitata perche usa bootstrap inline incompatibile con CSP; `/openapi.json` autenticato resta disponibile. CORS non e necessario per le UI, che ora chiamano solo la propria origin.
 
 Modificati `ssh-proxy/server/main.py`, `ssh-proxy/config/nginx.conf`, `ssh-proxy/static/app.js`, `index.html`, `style.css`, i nuovi asset widgets, il backlog e questa analisi. Verifiche statiche: `python -m compileall -q ssh-proxy/server`, `node --check` sui due script UI, scansioni di CORS/handler inline/stili inline/sink DOM, controllo del routing esatto `/widgets` e asset, conteggio degli ID pagina e `git diff --check` passano. Nessun test automatico, browser, runtime, container, proxy o controller live.
+
+
+## Aggiornamento working tree - H2a1 route SSH e lifecycle per nodo (2026-11-28, verifica statica)
+
+La matrice caller → metodo/path → FastAPI → Nginx è stata riallineata per SSH:
+
+| Consumer MCP/resource | Metodo e path proxy | FastAPI | Nginx |
+|---|---|---|---|
+| configure SSH | POST /ssh/configure | POST /ssh/configure | location /ssh/ inoltra al gateway FastAPI |
+| command/config set | POST /ssh/send_command, POST /ssh/send_config_set | route POST corrispondenti | stessa location autenticata |
+| buffer tool/resource | POST /ssh/read_buffer con node_name e filtri nel JSON | ReadBufferRequest tipizzato | stessa location autenticata |
+| status/history/job/output | GET /ssh/status/{node_name}, /ssh/history/{node_name}[/{job_id}], /ssh/job/{node_name}/{job_id} | route scoped già esistenti | stessa location autenticata |
+| session inventory resource | GET /proxy/registry, poi GET /ssh/sessions su ogni proxy scelto | registry e nuova route di session list | /proxy/ e /ssh/ inoltrate con Basic auth |
+| disconnect singolo, rebind e node delete | DELETE /ssh/session/{node_name} | nuova route esatta; 200 con status disconnected/already_disconnected, 409 SSH_SESSION_BUSY | stessa location autenticata |
+| cleanup globale esplicito | POST /ssh/cleanup | route esistente, scope keep_nodes/clean_all | stessa location autenticata |
+
+GET /ssh/sessions restituisce solo SessionStatusResponse per sessioni attive. SessionManager.list_session_infos crea uno snapshot ordinato senza chiamare get_session_info e quindi senza aggiornare last_activity/TTL. Il buffer MCP/resource ora usa la POST effettivamente implementata e passa i campi supportati; la tabella risorse non presume più last_command, che non appartiene al response model.
+
+Il teardown per nodo è ora idempotente e distinto dal cleanup globale. Il proxy chiama disconnect_session(node_name), che serializza con l I/O Netmiko e restituisce 409 se esiste un job attivo. Sessione assente è un 200 esplicito; un 404 della route non è considerato teardown riuscito. Il client valida node_name e status prima di modificare il mapping. In un rebind con mapping noto, un lock MCP per nodo serializza configure/disconnect/node-delete; prima elimina la sessione sul vecchio proxy, poi configura il target e pubblica il nuovo mapping soltanto dopo un session UUID valido. Se il teardown o la risposta del nuovo target falliscono, il mapping precedente resta disponibile e il risultato espone rebind_incomplete, indicando se il vecchio target è stato rimosso o se il target nuovo è incerto. Se il mapping è assente, non si presume una sessione sul proxy host: una prima configure verso un proxy di laboratorio procede direttamente e il mapping resta assente finché la risposta non è valida.
+
+Dopo la cancellazione di un nodo, il cleanup usa solo il proxy associato al nome nodo (o SSH_PROXY_URL come fallback), senza enumerare o disconnettere sessioni con lo stesso nome su tutti i proxy. Elimina il mapping solo dopo una risposta 200 DisconnectResponse valida; in caso di busy, 404, transport error o risposta non valida mantiene la route precedente per consentire riconciliazione. La route globale /ssh/cleanup resta disponibile soltanto per richieste esplicite.
+
+La location Nginx autenticata /ssh/ inoltra i nuovi metodi GET e DELETE insieme alle route già esistenti; non è stata aperta una location aggiuntiva. FastAPI applica l autenticazione H1b anche alle nuove route.
+
+Verifiche statiche: `python -m compileall -q gns3_mcp/server ssh-proxy/server` e `git diff --check`; la scansione dei consumer MCP/resource e delle route ha trovato corrispondenza per lista sessioni, buffer e disconnect. Nessun test automatico, import runtime, proxy, container o controller live è stato eseguito. Il mapping inizialmente limitato al nome nodo è stato esteso da H2a4 con identità per progetto e recovery bounded.
+## Aggiornamento working tree - H2a4, H2a2 e H2a3 (2026-11-28, verifica statica)
+
+### Identità e recovery SSH per progetto
+
+Il proxy usa `ProjectNodeIdentity(project_id, node_name)` come chiave immutabile per sessioni, connessioni, lock, fingerprint credenziali e job attivi. `project_id` è UUID canonico; le richieste legacy senza progetto restano nel namespace semplice `node_name` e non vengono associate automaticamente a un progetto. Tutte le route operative SSH accettano `project_id` come query e restituiscono/verificano la stessa identità nella risposta. `GET /ssh/sessions` restituisce uno snapshot senza aggiornare il TTL; cleanup scoped non attraversa altri progetti, mentre lo shutdown è l'unico percorso che esplicita `all_scopes`.
+
+Il mapping dell'AppContext usa `(project_id, node_name) -> proxy_url`. `ssh_proxy_state.py` costruisce i client con Basic auth, `follow_redirects=False` e `trust_env=False`; ogni URL di registry è validata e limitata agli host autorizzati. Il reader impone limiti JSON, rifiuta chiavi duplicate, valida l'intero envelope `/proxy/registry`, ogni record e ogni sessione, confronta `count`, UUID e scope, limita numero di sessioni/record, parallelismo e deadline complessiva. `host_only` è inventario completo del solo proxy host se non si attende il helper; con `PROXY_DISCOVERY_HELPER_REQUIRED=true`, snapshot helper assente/stale rende l'inventario incompleto anche quando esistono record statici.
+
+Il recovery ricostruisce il mapping solo dopo aver letto l'intero inventario autorizzato e aver trovato una sola sessione con project/node esatti. Nessuna corrispondenza consente una nuova configure solo dopo scansione completa; sessioni legacy omonime, duplicati, schema errato, registry non disponibile, timeout o risultati multipli bloccano le operazioni che richiederebbero un proprietario. Le risposte operative e le risorse status/history/buffer/job verificano `project_id` e `node_name`; gli ID nodo nei path sono URL-encoded e gli errori risorsa non riflettono testo grezzo del proxy.
+
+Configure, rebind, disconnect, delete-node cleanup e cleanup progetto sono serializzati per coppia progetto/nodo. Un rebind A→B rimuove prima la sessione esatta da A e pubblica B solo dopo risposta configure valida con session UUID canonico; busy/failure mantiene il mapping precedente. Delete progetto, dopo assenza verificata nel controller, scandisce ogni proxy autorizzato e disconnette solo sessioni del project UUID eliminato. Il risultato distingue cleanup completo, busy, parziale e inventario incompleto; mapping non confermati restano disponibili. Se l'inventario completo prova che non esiste una sessione, status restituisce `connected=false` e disconnect è idempotente senza contattare un target.
+
+### Matrice caller → route → Nginx → autenticazione
+
+| Consumer | Richiesta MCP → proxy | Route FastAPI | Nginx e autenticazione |
+|---|---|---|---|
+| SSH configure | POST `/ssh/configure?project_id={uuid}` | POST `/ssh/configure` | `/ssh/` → upstream fisso; Basic richiesta |
+| SSH command/config | POST `/ssh/send_command` o `/ssh/send_config_set?project_id={uuid}` | POST corrispondenti | `/ssh/`; Basic richiesta |
+| Buffer tool/resource | POST `/ssh/read_buffer?project_id={uuid}`, filtri nel JSON | POST `/ssh/read_buffer` | `/ssh/`; Basic richiesta |
+| Session status/history | GET `/ssh/status/{node}` o `/ssh/history/{node}?project_id={uuid}` | GET corrispondenti | `/ssh/`; Basic richiesta |
+| Job status/output | GET `/ssh/job/{node}/{job_id}` o `/ssh/history/{node}/{job_id}`, con scope/query opt-in output | GET scoped corrispondenti | `/ssh/`; Basic richiesta |
+| Inventory resource/recovery | GET `/proxy/registry`, poi GET `/ssh/sessions` su ogni proxy autorizzato | GET corrispondenti; risposta aggregata e filtrata MCP | `/proxy/` e `/ssh/`; Basic richiesta |
+| Disconnect/rebind/node-delete | DELETE `/ssh/session/{node}?project_id={uuid}` sul proxy proprietario | DELETE scoped; 200 `disconnected`/`already_disconnected`, 409 `SSH_SESSION_BUSY` | `/ssh/`; Basic richiesta |
+| Cleanup per progetto | GET registry/sessioni, poi DELETE esatto per ogni sessione del progetto | GET/DELETE sopra; nessuna pulizia globale implicita | `/proxy/` e `/ssh/`; Basic richiesta |
+| Ping diagnostico | POST `/local/ping` | POST `/local/ping` | location esatta `/local/ping`; Basic richiesta |
+| HTTP client | POST `/http-client` | POST `/http-client` | `/http-client`; Basic richiesta |
+| TFTP list/status/delete, upload, download | POST `/tftp`, PUT `/tftp/file`, GET `/tftp/file` | route FastAPI corrispondenti | location `/tftp`/`/tftp/file`; Basic richiesta |
+| Relay device HTTP/WebSocket | path `/http-proxy/{ip}:{port}/...` | route HTTP e WebSocket `/http-proxy/{host_port}[/{path}]` | solo prefisso slash `/http-proxy/` verso gateway fisso; Basic richiesta |
+| Health | GET o HEAD `/health` | route health | location esatta, unica eccezione pubblica GET/HEAD |
+
+FastAPI verifica la chiave per ogni route protetta anche in modalità API-only GNS3-managed. Nginx non usa una destinazione proxy ricavata dal path; il relay device è validato dal gateway. L'inventario risorse globale resta esplicito se `project_id` manca; il filtro presente ma vuoto/malformato è rifiutato e non si allarga a tutti i progetti.
+
+### Endpoint legacy HTTP proxy e porte
+
+La route di gestione esatta `POST /http-proxy`, il dizionario registry in-memory e i modelli esclusivi sono stati rimossi dopo una ricerca repository-wide senza consumer. Restano le route HTTP/WebSocket `/http-proxy/{ip}:{port}/...`, il relay bounded FastAPI e la location Nginx `/http-proxy/`; non richiedono registrazione device. Non è stata aggiunta una location per il percorso esatto senza slash.
+
+La porta pubblica/esterna del proxy è 8022 (Nginx in Compose main; FastAPI diretto in modalità API-only GNS3-managed). FastAPI nel Compose main è upstream privato su loopback:8080. La scansione attiva non trova `8023` né una variabile configurabile `API_PORT`. `API_BIND_PORT` esiste soltanto come variabile interna dell'entrypoint e assume 8080 in modalità `main` o 8022 in modalità `lab`; il README proxy lo dichiara esplicitamente. Le menzioni 8023 negli archivi storici non sono state riscritte.
+
+Verifica H2a: `python -m compileall -q gns3_mcp/server ssh-proxy/server`, `git diff --check` e ricerche statiche su client HTTP proxy, route FastAPI, location Nginx, `8023`, `API_PORT`, route/modelli registry legacy e riferimenti mapping node-only. Nessun test, import runtime, browser, proxy, container, Compose o controller live è stato avviato. Lo stato SSH proxy è effimero e il recovery dipende dalla raggiungibilità degli inventari autorizzati; un inventario incompleto fallisce chiuso. La Basic auth non cifra il traffico HTTP, come già documentato in H1.

@@ -69,6 +69,11 @@ Ports:
   - 69/udp: separate TFTP service only with the `tftp-udp` Compose profile
 ```
 
+There is no configurable `API_PORT` setting. The entrypoint uses the internal
+`API_BIND_PORT` variable to select fixed ports by `PROXY_RUN_MODE`: `main` binds
+FastAPI to loopback port 8080 behind Nginx, while `lab` binds it to port 8022
+inside the GNS3-managed proxy node.
+
 ## Quick Start
 
 ### 1. Build Docker Image
@@ -152,7 +157,9 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:8
 
 ### SSH Session Management
 - **POST /ssh/configure** - Create/recreate SSH session
+- **GET /ssh/sessions** - List active session status without refreshing idle TTL
 - **GET /ssh/status/{node_name}** - Check session status
+- **DELETE /ssh/session/{node_name}** - Disconnect one exact session; returns an idempotent 200 status when it is already absent and 409 SSH_SESSION_BUSY while a job is active
 - **POST /ssh/cleanup** - Clean orphaned/all sessions
 
 ### SSH Command Execution
@@ -166,6 +173,8 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:8
 - **GET /ssh/job/{node_name}/{job_id}** - Poll status only within the owning node session; output/error require `?include_output=true`
 
 Job lookups require the exact owner node and job ID. Both job-detail routes omit command/output/error by default; setting `include_output=true` returns only the retained output and error for that node's job. The legacy global `GET /ssh/job/{job_id}` route is removed.
+
+The MCP switches a node from one proxy to another only after the old proxy confirms this exact-node DELETE. The old mapping remains in place if teardown fails; if the new configure then fails, the old session is already removed and the result says the rebind is incomplete so a retry can reconcile it. Node deletion uses only that node's mapped proxy; the global cleanup endpoint is reserved for explicit cleanup operations.
 
 ### SSH input and output limits
 
@@ -196,9 +205,9 @@ On graceful shutdown, the proxy closes admission for new sessions/jobs, signals 
   - `action: "status"` - Check device reachability (HEAD request)
   - Supports custom headers and SSL verification options
 
-### HTTP Reverse Proxy Management
+### HTTP Device Reverse Proxy
 
-The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actions, but Nginx does not forward that exact path. It is therefore not available through the public 8022 listener and remains under H2a. The device relay path itself does not use the in-memory registry; FastAPI validates every target against the HTTP egress policy.
+The unused `POST /http-proxy` register/list/unregister handler and its in-memory device registry have been removed. The device relay path `/http-proxy/{ip}:{port}/...` remains available through Nginx and FastAPI validates every target against the HTTP egress policy; it does not require device registration.
 
 - **Access device web UIs**: `http://proxy:8022/http-proxy/<device_ip>:<port>/`
 
@@ -207,6 +216,8 @@ The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actio
   - Static `PROXY_STATIC_REGISTRY` entries work without Docker socket access
   - Each URL must be an HTTP(S) origin with explicit port; no credentials or URL path are accepted
   - The MCP client separately requires the URL hostname to match `SSH_PROXY_URL` or `SSH_PROXY_ALLOWED_HOSTS` before attaching Basic credentials
+  - `available` means the configured inventory can be used; `inventory_complete` is true only when every expected source is present and fresh
+  - With no registered lab proxies and no required helper, `discovery_mode` is `host_only`; the host proxy remains a complete target
   - Automatic discovery is off by default; use the optional `proxy-discovery` Compose profile to start the isolated helper
   - Reports TFTP/Nginx process status as unknown because they are separate services
 
@@ -220,7 +231,7 @@ The widget API filters project lists, topology, and bridge statistics to the con
 
 Enable this only on a trusted deployment. Setting `WIDGET_MANAGER_ENABLED=true` without the override does not grant host process visibility.
 
-With Docker Compose, automatic proxy discovery is disabled by default. Enable the isolated helper with `docker compose --profile proxy-discovery up -d`; it shares a bounded registry snapshot with the API and has no HTTP listener. The helper still has full Docker Engine authority through its socket if compromised, so prefer `PROXY_STATIC_REGISTRY` and enable the helper only when that tradeoff is acceptable.
+With Docker Compose, automatic proxy discovery is disabled by default. Enable the isolated helper with `docker compose --profile proxy-discovery up -d`; it shares a bounded registry snapshot with the API and has no HTTP listener. Set `PROXY_DISCOVERY_HELPER_REQUIRED=true` in the environment used by Compose when that helper is an expected source. `/proxy/registry.inventory_complete` then stays false if its snapshot is absent, invalid, or stale, even if a static registry also exists. Without this flag, helper discovery is opportunistic; an empty optional registry is a complete `host_only` inventory, and a static-only registry is considered complete. The helper still has full Docker Engine authority through its socket if compromised, so prefer `PROXY_STATIC_REGISTRY` and enable the helper only when that tradeoff is acceptable.
 
 ## Usage Example
 
@@ -333,7 +344,7 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:4
 
 ```
 
-Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations must be literal IPs in `HTTP_EGRESS_ALLOWED_CIDRS` and use a scheme-specific allowed port. Request and total raw response bodies, response headers, and execution time have hard caps (defaults: 1 MiB request and 16 MiB response; hard caps: 16 MiB and 64 MiB). Each proxy process admits at most 4 active HTTP relays (range 1-128 subject to a 160 MiB aggregate payload budget) and 16 WebSockets (range 1-64 subject to a 128 MiB aggregate queue budget) by default. HTTP overload returns 429 with code `HTTP_RELAY_LIMIT`; WebSocket overload is accepted and closed with 1013. The HTTP reservation spans downstream response delivery and releases on completion, disconnect, or error. Same-device redirects are rebased through the proxy path, external redirects are suppressed, and cookies are scoped per device. WebSockets are supported with TLS verification for `wss`, a 1 MiB hard message limit and a configured duration cap; proxy Basic credentials are not forwarded to the device. The exact `/http-proxy` registry-management path is not forwarded by Nginx yet and remains tracked by H2a.
+Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations must be literal IPs in `HTTP_EGRESS_ALLOWED_CIDRS` and use a scheme-specific allowed port. Request and total raw response bodies, response headers, and execution time have hard caps (defaults: 1 MiB request and 16 MiB response; hard caps: 16 MiB and 64 MiB). Each proxy process admits at most 4 active HTTP relays (range 1-128 subject to a 160 MiB aggregate payload budget) and 16 WebSockets (range 1-64 subject to a 128 MiB aggregate queue budget) by default. HTTP overload returns 429 with code `HTTP_RELAY_LIMIT`; WebSocket overload is accepted and closed with 1013. The HTTP reservation spans downstream response delivery and releases on completion, disconnect, or error. Same-device redirects are rebased through the proxy path, external redirects are suppressed, and cookies are scoped per device. WebSockets are supported with TLS verification for `wss`, a 1 MiB hard message limit and a configured duration cap; proxy Basic credentials are not forwarded to the device. Device relay access uses the `/http-proxy/` prefix; the removed registry-management endpoint was unused by this route.
 
 ## Session Management (v0.1.6)
 

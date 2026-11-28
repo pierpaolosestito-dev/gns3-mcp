@@ -81,6 +81,7 @@ class Job(BaseModel):
     """Command execution job with full output and metadata"""
     job_id: str = Field(..., description="Unique job identifier (UUID)")
     node_name: str = Field(..., description="Node/device name")
+    project_id: Optional[str] = Field(default=None, description="Project scope; null identifies a legacy unscoped session")
     command: str = Field(..., description="Command that was executed")
     output: str = Field(default="", description="Full command output")
     output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
@@ -106,6 +107,7 @@ class JobStatusResponse(BaseModel):
     """Scoped job status; sensitive command output is returned only on request."""
     job_id: str = Field(..., description="Unique job identifier (UUID)")
     node_name: str = Field(..., description="Node/device that owns the job")
+    project_id: Optional[str] = Field(default=None, description="Project scope; null identifies a legacy unscoped session")
     status: Literal["running", "completed", "failed"]
     started_at: datetime
     completed_at: Optional[datetime] = None
@@ -352,6 +354,7 @@ class ConfigureSSHResponse(BaseModel):
     """Response from SSH configuration"""
     session_id: str
     node_name: str
+    project_id: Optional[str] = None
     connected: bool
     device_type: str
     host: str
@@ -360,6 +363,8 @@ class ConfigureSSHResponse(BaseModel):
 
 class CommandResponse(BaseModel):
     """Response from command execution (adaptive async)"""
+    node_name: str = Field(..., description="Node/device that owns the command job")
+    project_id: Optional[str] = Field(default=None, description="Project scope; null identifies a legacy unscoped session")
     completed: bool = Field(description="Whether command finished in wait_timeout")
     job_id: str = Field(description="Job ID for history/polling")
     output: str = Field(default="", description="Command output (if completed)")
@@ -394,6 +399,8 @@ class CommandResponse(BaseModel):
 
 class BufferResponse(BaseModel):
     """Response from buffer read"""
+    node_name: str = Field(..., description="Node/device whose buffer was read")
+    project_id: Optional[str] = Field(default=None, description="Project scope; null identifies a legacy unscoped session")
     output: str = Field(description="Buffer content (based on mode)")
     output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
     buffer_retention_truncated: bool = Field(
@@ -410,6 +417,7 @@ class BufferResponse(BaseModel):
 class HistoryResponse(BaseModel):
     """Response from command history listing"""
     node_name: str
+    project_id: Optional[str] = None
     total_commands: int = Field(description="Total commands executed")
     jobs: List[JobSummary] = Field(description="Job summaries in execution order")
 
@@ -418,6 +426,7 @@ class SessionStatusResponse(BaseModel):
     """Response from session status check"""
     connected: bool
     node_name: str
+    project_id: Optional[str] = Field(default=None, description="Project scope; null identifies a legacy unscoped session")
     session_id: Optional[str]
     device_type: Optional[str]
     host: Optional[str]
@@ -428,6 +437,14 @@ class SessionStatusResponse(BaseModel):
         default=False,
         description="Always false: guest credentials are not saved for reconnect",
     )
+
+
+class DisconnectResponse(BaseModel):
+    """Idempotent response from a per-node SSH session disconnect."""
+
+    node_name: str
+    project_id: Optional[str] = None
+    status: Literal["disconnected", "already_disconnected"]
 
 
 class CleanupResponse(BaseModel):
@@ -580,35 +597,6 @@ class HTTPClientResponse(BaseModel):
 
 
 # ============================================================================
-# HTTP Reverse Proxy (v0.3.0)
-# ============================================================================
-
-class HTTPProxyRequest(BaseModel):
-    """Request for HTTP reverse proxy management"""
-    action: str = Field(..., description="Action: register, unregister, list, reload")
-    device_name: Optional[str] = Field(default=None, description="Device identifier")
-    device_ip: Optional[str] = Field(default=None, description="Device IP address")
-    device_port: Optional[int] = Field(default=None, description="Device HTTP/HTTPS port")
-
-
-class HTTPProxyDevice(BaseModel):
-    """Registered device for HTTP reverse proxy"""
-    device_name: str
-    device_ip: str
-    device_port: int
-    proxy_url: str
-
-
-class HTTPProxyResponse(BaseModel):
-    """Response from HTTP reverse proxy operations"""
-    success: bool
-    action: str
-    devices: Optional[List[HTTPProxyDevice]] = None
-    message: Optional[str] = None
-    error: Optional[str] = None
-
-
-# ============================================================================
 # Internal Session State
 # ============================================================================
 
@@ -616,6 +604,7 @@ class SessionInfo(BaseModel):
     """Internal session state (not exposed in API)"""
     session_id: str
     node_name: str
+    project_id: Optional[str] = None
     device_type: str
     host: str
     created_at: datetime

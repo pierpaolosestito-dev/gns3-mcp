@@ -25,7 +25,13 @@ from error_utils import (
 )
 from fastmcp import Context
 from models import ErrorCode, NodeInfo, NodeSummary
-from ssh_proxy_client import SSH_PROXY_AUTH
+from ssh_proxy_client import create_ssh_proxy_client
+from ssh_proxy_state import (
+    disconnect_ssh_proxy_session,
+    recover_ssh_proxy_mapping,
+    serialize_ssh_proxy_node,
+    ssh_mapping_key,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext, IGns3Client
@@ -2618,11 +2624,11 @@ async def create_node_impl(
         )
 
 
-async def _cleanup_ssh_sessions_for_node(ssh_proxy_mapping: Dict[str, str], node_name: str) -> None:
-    """Clean up SSH sessions for a node on all registered proxies (v0.34.0)
-
-    Called automatically when a node is deleted. Attempts to disconnect SSH sessions
-    on all proxies (host + lab proxies) and cleans up proxy mappings.
+@serialize_ssh_proxy_node
+async def _cleanup_ssh_sessions_for_node(
+    ssh_proxy_mapping: Dict[tuple[str, str], str], project_id: str, node_name: str
+) -> None:
+    """Clean up the SSH session only on the proxy currently mapped to the node.
 
     Args:
         ssh_proxy_mapping: SSH proxy node mapping
@@ -2631,50 +2637,38 @@ async def _cleanup_ssh_sessions_for_node(ssh_proxy_mapping: Dict[str, str], node
     Note:
         Errors are logged but not raised - session cleanup should not block node deletion.
     """
-    async with httpx.AsyncClient(timeout=10.0, auth=SSH_PROXY_AUTH) as client:
+    mapping_key = ssh_mapping_key(project_id, node_name)
+    if mapping_key is None:
+        return
+    proxy_url, owner_state = await recover_ssh_proxy_mapping(
+        ssh_proxy_mapping, project_id, node_name
+    )
+    if proxy_url is None:
+        if owner_state != "not_found":
+            logger.debug("SSH node cleanup owner unresolved (%s); no proxy contacted", owner_state)
+        return
+    async with create_ssh_proxy_client(timeout=10.0) as client:
         try:
-            # Get all registered proxies
-            all_proxies = []
-
-            # Always add host proxy
-            all_proxies.append({"proxy_id": "host", "url": SSH_PROXY_URL})
-
-            # Try to get lab proxies from registry
-            try:
-                response = await client.get(f"{SSH_PROXY_URL}/proxy/registry")
-                if response.status_code == 200:
-                    data = response.json()
-                    lab_proxies = data.get("proxies", [])
-                    all_proxies.extend(lab_proxies)
-            except Exception as e:
-                logger.debug(f"Could not fetch lab proxies: {e}")
-
-            # Try to delete SSH session on each proxy
-            for proxy in all_proxies:
-                proxy_url = proxy.get("url")
-                if not proxy_url:
-                    continue
-
-                try:
-                    response = await client.delete(
-                        f"{proxy_url}/ssh/session/{node_name}", timeout=5.0
-                    )
-                    if response.status_code in (200, 404):
-                        logger.debug(
-                            f"Cleaned up SSH session for {node_name} on proxy {proxy.get('proxy_id')}"
-                        )
-                except Exception as e:
-                    # Log but don't fail - session cleanup is best-effort
-                    logger.debug(
-                        f"Could not clean up SSH session for {node_name} on proxy {proxy.get('proxy_id')}: {e}"
-                    )
-
-            # Clean up proxy mapping
-            ssh_proxy_mapping.pop(node_name, None)
-
+            removed, result_status = await disconnect_ssh_proxy_session(
+                client,
+                proxy_url,
+                node_name,
+                project_id=project_id,
+            )
+            if removed:
+                ssh_proxy_mapping.pop(mapping_key, None)
+                logger.debug(
+                    "Cleaned up SSH session for deleted node on its mapped proxy (%s)",
+                    result_status,
+                )
+            else:
+                logger.debug(
+                    "SSH session cleanup was not confirmed for deleted node (%s); mapping preserved",
+                    result_status,
+                )
         except Exception as e:
-            # Log but don't raise - session cleanup should not block node deletion
-            logger.warning(f"SSH session cleanup failed for node {node_name}: {e}")
+            # Cleanup is best-effort; retain the mapping so a later configure can reconcile it.
+            logger.debug("SSH node cleanup failed (%s); mapping preserved", type(e).__name__)
 
 
 def _json_name_list(node_spec: str) -> List[Any] | None:
@@ -2694,7 +2688,7 @@ def _is_node_pattern(node_spec: str) -> bool:
 async def delete_node_impl(
     gns3: "IGns3Client",
     current_project_id: str,
-    ssh_proxy_mapping: Dict[str, str],
+    ssh_proxy_mapping: Dict[tuple[str, str], str],
     node_name: str,
     confirm: bool = False,
 ) -> str:
@@ -2771,7 +2765,7 @@ async def delete_node_impl(
         except Exception as e:
             result.add_failure(name, _http_error_detail(e), suggestion="Check GNS3 server logs")
             continue
-        await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, name)
+        await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, current_project_id, name)
         result.add_success(name)
 
     return result.to_json()
@@ -2780,7 +2774,7 @@ async def delete_node_impl(
 async def _delete_single_node(
     gns3: "IGns3Client",
     current_project_id: str,
-    ssh_proxy_mapping: Dict[str, str],
+    ssh_proxy_mapping: Dict[tuple[str, str], str],
     nodes: List[Dict[str, Any]],
     node_name: str,
 ) -> str:
@@ -2797,7 +2791,7 @@ async def _delete_single_node(
         )
 
     # Clean up SSH sessions on all registered proxies (v0.34.0)
-    await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, node_name)
+    await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, current_project_id, node_name)
 
     return json.dumps({"message": f"Node '{node_name}' deleted successfully"}, indent=2)
 
@@ -3094,7 +3088,7 @@ def _node_delete_links_for(node_id: str, raw_links: list[dict[str, Any]]) -> lis
 async def delete_node_plan_impl(
     gns3: "IGns3Client",
     current_project_id: str,
-    ssh_proxy_mapping: Dict[str, str],
+    ssh_proxy_mapping: Dict[tuple[str, str], str],
     node_spec: str,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
@@ -3304,7 +3298,7 @@ async def delete_node_plan_impl(
         attributed_removed_link_ids.update(removed_link_ids)
         if not node_still_present and not remaining_links:
             deleted_node_ids.add(node_id)
-            await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, name)
+            await _cleanup_ssh_sessions_for_node(ssh_proxy_mapping, current_project_id, name)
             if delete_error is None:
                 results.append(
                     {

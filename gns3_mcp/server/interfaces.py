@@ -846,7 +846,7 @@ class IAppContext(ABC):
     # - gns3: IGns3Client - GNS3 API client
     # - console: IConsoleManager - Console session manager
     # - dependencies: Dependencies - DI container
-    # - ssh_proxy_mapping: Dict[str, str] - Node name to proxy URL mapping
+    # - ssh_proxy_mapping: Dict[tuple[str, str], str] - (project ID, node name) to proxy URL mapping
 
     @property
     @abstractmethod
