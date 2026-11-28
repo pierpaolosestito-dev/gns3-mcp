@@ -92,6 +92,8 @@ class LabNodeSpec(_StrictPlanModel):
     x: StrictInt = Field(ge=-100_000, le=100_000)
     y: StrictInt = Field(ge=-100_000, le=100_000)
     properties: dict[str, Any] = Field(default_factory=dict)
+    desired_runtime_state: Literal["started", "stopped"] | None = None
+    depends_on: list[str] = Field(default_factory=list, max_length=128)
 
 
 class LabLinkSpec(_StrictPlanModel):
@@ -203,6 +205,39 @@ class LabPlanV1(_StrictPlanModel):
             raise ValueError("project README contains unsupported control characters")
 
         node_key_set = set(node_keys)
+        nodes_by_key = {node.key: node for node in self.nodes}
+        for node in self.nodes:
+            if len(node.depends_on) != len(set(node.depends_on)):
+                raise ValueError("node dependencies must be unique")
+            if node.key in node.depends_on:
+                raise ValueError("a node cannot depend on itself")
+            if any(dependency not in node_key_set for dependency in node.depends_on):
+                raise ValueError("node dependencies must reference declared node keys")
+            if node.depends_on and node.desired_runtime_state is None:
+                raise ValueError("nodes with dependencies must declare a desired runtime state")
+            for dependency_key in node.depends_on:
+                dependency = nodes_by_key[dependency_key]
+                if dependency.desired_runtime_state is None:
+                    raise ValueError("dependency nodes must declare a desired runtime state")
+                if (
+                    node.desired_runtime_state == "started"
+                    and dependency.desired_runtime_state != "started"
+                ):
+                    raise ValueError("a started node can depend only on a node also desired started")
+        pending_dependencies = {
+            node.key: set(node.depends_on) for node in self.nodes
+        }
+        while pending_dependencies:
+            ready = sorted(
+                key for key, dependencies in pending_dependencies.items() if not dependencies
+            )
+            if not ready:
+                raise ValueError("node dependency graph must be acyclic")
+            for key in ready:
+                pending_dependencies.pop(key)
+            for dependencies in pending_dependencies.values():
+                dependencies.difference_update(ready)
+
         link_keys = [link.key for link in self.links]
         if len(link_keys) != len(set(link_keys)):
             raise ValueError("link keys must be unique")
@@ -297,6 +332,8 @@ def _redacted_summary(plan: LabPlanV1) -> dict[str, Any]:
                 "coordinates": {"x": node.x, "y": node.y},
                 "property_keys": sorted(node.properties),
                 "properties_sha256": _digest_json(node.properties),
+                "desired_runtime_state": node.desired_runtime_state,
+                "depends_on": node.depends_on,
             }
             for node in plan.nodes
         ],
@@ -339,6 +376,176 @@ def _redacted_summary(plan: LabPlanV1) -> dict[str, Any]:
             for item in plan.verifications
         ],
     }
+
+
+def _runtime_node_orders(
+    nodes: list[LabNodeSpec],
+) -> tuple[list[LabNodeSpec], list[LabNodeSpec], list[LabNodeSpec]]:
+    """Return deterministic topological order, reverse stop order, and start order."""
+    by_key = {node.key: node for node in nodes}
+    plan_order = {node.key: index for index, node in enumerate(nodes)}
+    pending = {node.key: set(node.depends_on) for node in nodes}
+    topological: list[LabNodeSpec] = []
+    while pending:
+        ready = sorted(
+            (key for key, dependencies in pending.items() if not dependencies),
+            key=plan_order.__getitem__,
+        )
+        if not ready:
+            raise ValueError("node dependency graph must be acyclic")
+        for key in ready:
+            topological.append(by_key[key])
+            pending.pop(key)
+        for dependencies in pending.values():
+            dependencies.difference_update(ready)
+    stop_order = [
+        node for node in reversed(topological) if node.desired_runtime_state == "stopped"
+    ]
+    start_order = [
+        node for node in topological if node.desired_runtime_state == "started"
+    ]
+    return topological, stop_order, start_order
+
+
+def _runtime_state_diff(
+    desired: LabNodeSpec,
+    observed: Any,
+    *,
+    node_status: str,
+    changed_property_keys: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Describe runtime readiness without treating unrecognized states as safe."""
+    if desired.desired_runtime_state is None:
+        if node_status == "update_candidate" and changed_property_keys:
+            if isinstance(observed, str) and observed.casefold() != "stopped":
+                return {
+                    "desired": None,
+                    "observed": observed if observed.casefold() in {"started", "stopped", "suspended"} else "unknown",
+                    "status": "blocked" if observed.casefold() in {"started", "suspended"} else "unknown",
+                    "reason": "Compute-backed property updates require a stopped node; declare desired_runtime_state to authorize a stop and final state.",
+                }
+            if not isinstance(observed, str):
+                return {
+                    "desired": None,
+                    "observed": "unknown",
+                    "status": "unknown",
+                    "reason": "Runtime state is unavailable while declared compute-backed properties differ.",
+                }
+        return None
+
+    base = {
+        "desired": desired.desired_runtime_state,
+        "depends_on": desired.depends_on,
+    }
+    if node_status in {"create", "create_pending_preflight"}:
+        return base | {
+            "observed": None,
+            "status": "dependency_pending",
+            "reason": "The exact node must be created and read back before its runtime state can be reconciled.",
+        }
+    if node_status not in {"already_satisfied", "update_candidate"}:
+        return base | {
+            "observed": "unknown",
+            "status": "unknown",
+            "reason": "The node's declared structure is not safely resolved, so its runtime state cannot be reconciled.",
+        }
+    if not isinstance(observed, str):
+        return base | {
+            "observed": "unknown",
+            "status": "unknown",
+            "reason": "The node runtime state is missing or malformed.",
+        }
+    normalized = observed.casefold()
+    if normalized not in {"started", "stopped"}:
+        return base | {
+            "observed": normalized if normalized in {"suspended", "starting", "stopping"} else "unknown",
+            "status": "unknown",
+            "reason": "Only stable started/stopped states can be reconciled by this plan.",
+        }
+
+    if normalized == "started" and desired.desired_runtime_state == "started":
+        if changed_property_keys:
+            return base | {
+                "observed": normalized,
+                "status": "prepare_stop",
+                "final_action": "start",
+                "reason": "The node must be stopped to apply declared compute-backed properties, then started to reach its desired state.",
+            }
+        return base | {"observed": normalized, "status": "already_satisfied"}
+    if normalized == "stopped" and desired.desired_runtime_state == "stopped":
+        return base | {"observed": normalized, "status": "already_satisfied"}
+    action = "start_candidate" if desired.desired_runtime_state == "started" else "stop_candidate"
+    return base | {"observed": normalized, "status": action}
+
+
+def _propagate_dependency_restarts(
+    plan: LabPlanV1, node_diffs: list[dict[str, Any]]
+) -> None:
+    """Stop running dependents before a prerequisite with a required configuration stop."""
+    by_key = {
+        item.get("key"): item
+        for item in node_diffs
+        if isinstance(item.get("key"), str)
+    }
+    for node in plan.nodes:
+        runtime = by_key.get(node.key, {}).get("runtime_state")
+        if (
+            node.desired_runtime_state == "started"
+            and isinstance(runtime, dict)
+            and runtime.get("status") == "already_satisfied"
+            and all(
+                isinstance(by_key.get(dependency, {}).get("runtime_state"), dict)
+                and by_key[dependency]["runtime_state"].get("observed") in {"started", "stopped"}
+                for dependency in node.depends_on
+            )
+            and any(
+                by_key[dependency]["runtime_state"].get("observed") != "started"
+                for dependency in node.depends_on
+            )
+        ):
+            by_key[node.key]["runtime_state"] = runtime | {
+                "status": "prepare_stop",
+                "final_action": "start",
+                "reason": "A declared prerequisite is not currently observed started; this running dependent is stopped and restarted after its prerequisites.",
+            }
+    restart_roots = {
+        node.key
+        for node in plan.nodes
+        if node.desired_runtime_state == "started"
+        and (
+            (
+                isinstance(by_key.get(node.key, {}).get("runtime_state"), dict)
+                and by_key[node.key]["runtime_state"].get("status") == "prepare_stop"
+            )
+            or (
+                by_key.get(node.key, {}).get("status") == "update_candidate"
+                and bool(by_key[node.key].get("changed_property_keys"))
+                and isinstance(runtime, dict)
+                and runtime.get("observed") in {"started", "stopped"}
+            )
+        )
+    }
+    if not restart_roots:
+        return
+
+    changed = True
+    while changed:
+        changed = False
+        for node in plan.nodes:
+            if node.key in restart_roots or node.desired_runtime_state != "started":
+                continue
+            runtime = by_key.get(node.key, {}).get("runtime_state")
+            if not isinstance(runtime, dict) or runtime.get("status") != "already_satisfied":
+                continue
+            if not any(dependency in restart_roots for dependency in node.depends_on):
+                continue
+            by_key[node.key]["runtime_state"] = runtime | {
+                "status": "prepare_stop",
+                "final_action": "start",
+                "reason": "A declared prerequisite must be stopped for an update; this running dependent is stopped and restarted around that transition.",
+            }
+            restart_roots.add(node.key)
+            changed = True
 
 
 def _safe_node_snapshot(node: dict[str, Any]) -> dict[str, Any]:
@@ -788,6 +995,76 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
             item["status"] = "unknown"
             item["reason"] = "Project lock state could not be verified."
 
+    for item in node_diffs:
+        desired = next((node for node in plan.nodes if node.key == item.get("key")), None)
+        if desired is None:
+            continue
+        matches = name_index.get(desired.name.casefold(), [])
+        exact_match = (
+            len(matches) == 1
+            and matches[0].get("name") == desired.name
+            and _canonical_uuid(matches[0].get("template_id")) == str(desired.template_id)
+            and matches[0].get("compute_id") == desired.compute_id
+            and _canonical_uuid(matches[0].get("node_id")) is not None
+        )
+        if exact_match:
+            actual = matches[0]
+            item["runtime_state"] = _runtime_state_diff(
+                desired,
+                actual.get("status"),
+                node_status=item.get("status", "unknown"),
+                changed_property_keys=(
+                    item.get("changed_property_keys")
+                    if isinstance(item.get("changed_property_keys"), list)
+                    else None
+                ),
+            )
+        elif desired.desired_runtime_state is not None:
+            if item.get("status") in {"create", "create_pending_preflight"}:
+                item["runtime_state"] = {
+                    "desired": desired.desired_runtime_state,
+                    "depends_on": desired.depends_on,
+                    "observed": None,
+                    "status": "dependency_pending",
+                    "reason": "The node must be created and read back before its runtime state can be reconciled.",
+                }
+            else:
+                item["runtime_state"] = {
+                    "desired": desired.desired_runtime_state,
+                    "depends_on": desired.depends_on,
+                    "observed": "unknown",
+                    "status": "unknown",
+                    "reason": "The exact node identity is not safely resolved, so its runtime state cannot be targeted.",
+                }
+        elif item.get("status") == "update_candidate" and item.get("changed_property_keys"):
+            item["runtime_state"] = {
+                "desired": None,
+                "observed": "unknown",
+                "status": "unknown",
+                "reason": "The node runtime state is unavailable while declared compute-backed properties differ.",
+            }
+
+    _propagate_dependency_restarts(plan, node_diffs)
+    ordered_nodes, _, _ = _runtime_node_orders(plan.nodes)
+    runtime_by_key = {
+        item.get("key"): item.get("runtime_state")
+        for item in node_diffs
+        if isinstance(item.get("key"), str)
+    }
+    runtime_order = {
+        "stop": [
+            node.key
+            for node in reversed(ordered_nodes)
+            if isinstance(runtime_by_key.get(node.key), dict)
+            and runtime_by_key[node.key].get("status") in {"stop_candidate", "prepare_stop"}
+        ],
+        "start": [
+            node.key
+            for node in ordered_nodes
+            if node.desired_runtime_state == "started"
+        ],
+    }
+
     node_for_key = dict(resolved_nodes)
 
     validator = None
@@ -948,7 +1225,16 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
     all_item_diffs = [*node_diffs, *link_diffs, *note_diffs, *config_diffs, *verification_diffs]
     if readme_diff is not None:
         all_item_diffs.append(readme_diff)
-    statuses = [project_state, *(item.get("status", "unknown") for item in all_item_diffs)]
+    runtime_statuses = [
+        item["runtime_state"].get("status", "unknown")
+        for item in node_diffs
+        if isinstance(item.get("runtime_state"), dict)
+    ]
+    statuses = [
+        project_state,
+        *(item.get("status", "unknown") for item in all_item_diffs),
+        *runtime_statuses,
+    ]
     if any(status in {"blocked", "conflict"} for status in statuses):
         overall_status = "blocked"
     elif any(status in {"unknown", "dependency_pending", "update_candidate", "not_executable"} for status in statuses):
@@ -993,6 +1279,24 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
         ],
     }
     diff_sha256 = _digest_json({"desired_plan_sha256": desired_plan_sha256, "snapshot": snapshot})
+    runtime_tracking = bool(runtime_statuses)
+    runtime_observations = (
+        [
+            {
+                "node_id": item.get("node_id"),
+                "status": item.get("status"),
+                "record_fingerprint": _digest_json(
+                    {key: value for key, value in item.items() if key != "status"}
+                ),
+            }
+            for item in sorted(
+                node_snapshot,
+                key=lambda item: str(item.get("node_id")),
+            )
+        ]
+        if runtime_tracking and nodes_complete
+        else None
+    )
 
     return json.dumps(
         {
@@ -1005,6 +1309,8 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
             "summary": summary,
             "diff": {
                 "nodes": node_diffs,
+                "runtime_order": runtime_order if runtime_tracking else None,
+                "runtime_observations": runtime_observations,
                 "links": link_diffs,
                 "notes": note_diffs,
                 "project_readme": readme_diff,
@@ -1025,6 +1331,7 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
                 "Node keys are plan-local and resolve by unique exact name; GNS3 does not persist arbitrary logical keys.",
                 "Links resolve by endpoint node IDs and port coordinates; malformed/incomplete inventory remains unknown.",
                 "Configuration and verification intents require the E1/E2 runners and are not executable yet.",
+                "Runtime observations are separate controller reads; transitions are reconciled one node at a time through the confirmed node-set planner.",
                 "No project, node, link, note, or README was created or changed.",
             ],
             "apply_available": not any(
@@ -1090,6 +1397,13 @@ def _diff_has_blockers(value: dict[str, Any]) -> bool:
             for item in items
         ):
             return True
+        if section == "nodes" and any(
+            isinstance(item, dict)
+            and isinstance(item.get("runtime_state"), dict)
+            and item["runtime_state"].get("status") in {"blocked", "conflict", "unknown"}
+            for item in items
+        ):
+            return True
     readme = diff.get("project_readme")
     return isinstance(readme, dict) and readme.get("status") in {"blocked", "conflict", "unknown"}
 
@@ -1105,6 +1419,17 @@ def _diff_item_map(value: dict[str, Any], section: str) -> dict[str, dict[str, A
             return None
         result[item["key"]] = item
     return result
+
+
+def _runtime_dependency_ready(value: dict[str, Any], key: str) -> bool:
+    dependency = _diff_record(value, "nodes", key)
+    runtime = dependency.get("runtime_state") if isinstance(dependency, dict) else None
+    return (
+        isinstance(runtime, dict)
+        and runtime.get("desired") == "started"
+        and runtime.get("observed") == "started"
+        and runtime.get("status") == "already_satisfied"
+    )
 
 
 def _unexpected_diff_delta(
@@ -1154,7 +1479,7 @@ def _unexpected_diff_delta(
             return True
 
     allowed: dict[str, set[str]] = {
-        "nodes": {key} if kind == "node" and key else set(),
+        "nodes": {key} if kind in {"node", "node_runtime"} and key else set(),
         "links": set(dependent_link_keys or ()) if kind == "node" else ({key} if kind == "link" and key else set()),
         "notes": {key} if kind == "note" and key else set(),
         "configurations": set(),
@@ -1166,9 +1491,82 @@ def _unexpected_diff_delta(
         if before_map is None or after_map is None:
             return True
         all_keys = set(before_map) | set(after_map)
+        for item_key in all_keys - allowed_keys:
+            if before_map.get(item_key) != after_map.get(item_key):
+                return True
+        if kind == "node_runtime" and section == "nodes" and key:
+            before_target = before_map.get(key)
+            after_target = after_map.get(key)
+            if before_target is None or after_target is None:
+                return True
+            before_other = dict(before_target)
+            after_other = dict(after_target)
+            before_runtime = before_other.pop("runtime_state", None)
+            after_runtime = after_other.pop("runtime_state", None)
+            if before_other != after_other or not isinstance(before_runtime, dict) or not isinstance(after_runtime, dict):
+                return True
+            if any(
+                before_runtime.get(field) != after_runtime.get(field)
+                for field in ("desired", "depends_on")
+            ):
+                return True
+            if before_runtime.get("observed") == after_runtime.get("observed"):
+                return True
+
+    if kind == "node_runtime":
+        before_diff = before.get("diff")
+        after_diff = after.get("diff")
+        before_records = before_diff.get("runtime_observations") if isinstance(before_diff, dict) else None
+        after_records = after_diff.get("runtime_observations") if isinstance(after_diff, dict) else None
+        if not isinstance(before_records, list) or not isinstance(after_records, list):
+            return True
+
+        def observations(records: list[Any]) -> dict[str, Any] | None:
+            result: dict[str, Any] = {}
+            for item in records:
+                if not isinstance(item, dict):
+                    return None
+                node_id = _canonical_uuid(item.get("node_id"))
+                status = item.get("status")
+                fingerprint = item.get("record_fingerprint")
+                if (
+                    node_id is None
+                    or node_id in result
+                    or (status is not None and not isinstance(status, str))
+                    or not isinstance(fingerprint, str)
+                    or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+                ):
+                    return None
+                result[node_id] = {
+                    "status": status.casefold() if isinstance(status, str) else None,
+                    "record_fingerprint": fingerprint.casefold(),
+                }
+            return result
+
+        before_observed = observations(before_records)
+        after_observed = observations(after_records)
+        before_node = _diff_record(before, "nodes", key)
+        after_node = _diff_record(after, "nodes", key)
+        target_id = _canonical_uuid(before_node.get("node_id")) if before_node else None
+        if (
+            before_observed is None
+            or after_observed is None
+            or set(before_observed) != set(after_observed)
+            or target_id is None
+            or after_node is None
+            or _canonical_uuid(after_node.get("node_id")) != target_id
+        ):
+            return True
         if any(
-            before_map.get(item_key) != after_map.get(item_key)
-            for item_key in all_keys - allowed_keys
+            before_observed[node_id] != after_observed[node_id]
+            for node_id in before_observed
+            if node_id != target_id
+        ):
+            return True
+        if (
+            before_observed[target_id]["record_fingerprint"]
+            != after_observed[target_id]["record_fingerprint"]
+            or before_observed[target_id]["status"] == after_observed[target_id]["status"]
         ):
             return True
 
@@ -1227,6 +1625,7 @@ async def _apply_planned_step(
     preview_call: Callable[[], Awaitable[Any]],
     confirm_call: Callable[[str], Awaitable[Any]],
     accepted_statuses: set[str],
+    accepted_runtime_statuses: set[str] | None = None,
     dependent_link_keys: set[str] | None = None,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     """Run one existing preview/confirm planner under the current whole-lab diff."""
@@ -1279,11 +1678,29 @@ async def _apply_planned_step(
     if target is None:
         return "uncertain", after, {"planner_status": _planner_status(applied), "readback": "target_missing_from_diff"}
     if target.get("status") in accepted_statuses:
+        runtime_state = target.get("runtime_state")
+        if accepted_runtime_statuses is not None and (
+            not isinstance(runtime_state, dict)
+            or runtime_state.get("status") not in accepted_runtime_statuses
+        ):
+            observed_runtime_status = (
+                runtime_state.get("status") if isinstance(runtime_state, dict) else None
+            )
+            return (
+                "uncertain" if observed_runtime_status in {"blocked", "conflict", "unknown"} else "failed",
+                after,
+                {
+                "planner_status": _planner_status(applied),
+                "target_status": target.get("status"),
+                    "runtime_status": observed_runtime_status,
+                },
+            )
         baseline.clear()
         baseline.update(after)
         return "completed", after, {
             "planner_status": _planner_status(applied),
             "target_status": target.get("status"),
+            "runtime_status": runtime_state.get("status") if isinstance(runtime_state, dict) else None,
             "target": target,
         }
     if target.get("status") in {"blocked", "conflict", "unknown"}:
@@ -1303,7 +1720,15 @@ def _operation_result(kind: str, key: str, status: str, **details: Any) -> dict[
         canonical_id = _canonical_uuid(details.get(name))
         if canonical_id is not None:
             result[name] = canonical_id
-    for name in ("planner_status", "reason", "stages"):
+    for name in (
+        "planner_status",
+        "reason",
+        "stages",
+        "action",
+        "desired_runtime_state",
+        "observed_runtime_state",
+        "target_status",
+    ):
         if name in details and details[name] is not None:
             result[name] = details[name]
     return result
@@ -1364,6 +1789,8 @@ async def lab_plan_apply_impl(
             "GNS3 changes are sequential and do not form a transaction; completed changes are not rolled back.",
             "Controller reads are separate requests and the final read can still race with another controller client.",
             "A process restart invalidates the process-local global and planner fingerprints.",
+            "Declared runtime transitions use stable GNS3 started/stopped state; this does not prove guest OS readiness or service reachability.",
+            "Dependencies are plan-local; starts follow topological order and planned stops follow reverse dependency order.",
             "Configuration and verification intents are reported as deferred until E1/E2 are implemented.",
         ],
     }
@@ -1418,11 +1845,28 @@ async def lab_plan_apply_impl(
     if isinstance(plan.project, CreateProjectTarget):
         steps.append(("project.create", "project"))
     steps.append(("project.open_select", "project"))
-    steps.extend(("node", item.key) for item in plan.nodes)
+    node_topological, _, start_order = _runtime_node_orders(plan.nodes)
+    initial_nodes = _diff_item_map(baseline, "nodes") or {}
+    pre_stop_specs = [
+        node
+        for node in reversed(node_topological)
+        if isinstance(initial_nodes.get(node.key, {}).get("runtime_state"), dict)
+        and initial_nodes[node.key]["runtime_state"].get("status")
+        in {"stop_candidate", "prepare_stop"}
+    ]
+    runtime_stop_indices: dict[str, int] = {}
+    for node in pre_stop_specs:
+        runtime_stop_indices[node.key] = len(steps)
+        steps.append(("node_runtime", node.key))
+    steps.extend(("node", item.key) for item in node_topological)
     steps.extend(("link", item.key) for item in plan.links)
     steps.extend(("note", item.key) for item in plan.notes)
     if plan.project_readme is not None:
         steps.append(("project_readme", "project_readme"))
+    runtime_start_indices: dict[str, int] = {}
+    for node in start_order:
+        runtime_start_indices[node.key] = len(steps)
+        steps.append(("node_runtime", node.key))
 
     async def stop(
         index: int,
@@ -1443,8 +1887,11 @@ async def lab_plan_apply_impl(
             )
             for remaining_kind, remaining_key in steps[index + 1 :]
         )
+        has_progress = any(item["status"] == "completed" for item in outcomes) or (
+            _diff_hash(latest or baseline) != current_hash
+        )
         response = response_base | {
-            "status": "partial" if any(item["status"] == "completed" for item in outcomes) else status,
+            "status": "partial" if has_progress else status,
             "read_only": False,
             "message": reason,
             "operations": outcomes,
@@ -1657,11 +2104,77 @@ async def lab_plan_apply_impl(
             "unexpected_project_diff_state",
             baseline,
         )
-    project_step_index += 1
+    project_step_index += 1 + len(pre_stop_specs)
 
     node_specs = {item.key: item for item in plan.nodes}
-    link_specs = {item.key: item for item in plan.links}
-    for index, node in enumerate(plan.nodes, start=project_step_index):
+
+    async def apply_runtime_transition(
+        node: LabNodeSpec, action: Literal["start", "stop"]
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+        async def preview_runtime() -> Any:
+            return await set_node_plan_impl(
+                app.gns3,
+                project_id,
+                node.name,
+                action=action,
+                parallel=False,
+                confirm=False,
+            )
+
+        async def confirm_runtime(local_hash: str) -> Any:
+            return await set_node_plan_impl(
+                app.gns3,
+                project_id,
+                node.name,
+                action=action,
+                parallel=False,
+                confirm=True,
+                expected_plan_sha256=local_hash,
+            )
+
+        return await _apply_planned_step(
+            app,
+            plan,
+            baseline,
+            kind="node_runtime",
+            key=node.key,
+            section="nodes",
+            preview_call=preview_runtime,
+            confirm_call=confirm_runtime,
+            accepted_statuses={"create", "update_candidate", "already_satisfied"},
+            accepted_runtime_statuses=(
+                {"already_satisfied", "start_candidate"} if action == "stop" else {"already_satisfied"}
+            ),
+        )
+
+    for node in pre_stop_specs:
+        node_index = runtime_stop_indices[node.key]
+        stage_status, latest, detail = await apply_runtime_transition(node, "stop")
+        if stage_status != "completed":
+            return await stop(
+                node_index,
+                "node_runtime",
+                node.key,
+                stage_status,
+                "Node stop did not reconcile to an observed stopped state; dependent work was not attempted.",
+                detail.get("planner_status") or detail.get("runtime_status"),
+                latest,
+            )
+        runtime_state = detail.get("target", {}).get("runtime_state", {}) if isinstance(detail.get("target"), dict) else {}
+        outcomes.append(
+            _operation_result(
+                "node_runtime",
+                node.key,
+                "completed",
+                action="stop",
+                desired_runtime_state=node.desired_runtime_state,
+                observed_runtime_state=runtime_state.get("observed") if isinstance(runtime_state, dict) else None,
+                target_status=runtime_state.get("status") if isinstance(runtime_state, dict) else None,
+                planner_status=detail.get("planner_status"),
+            )
+        )
+
+    for index, node in enumerate(node_topological, start=project_step_index):
         item = _diff_record(baseline, "nodes", node.key)
         state = item.get("status") if item else "unknown"
         stages: list[dict[str, Any]] = []
@@ -1696,6 +2209,72 @@ async def lab_plan_apply_impl(
             if stage_status != "completed":
                 return await stop(index, "node", node.key, stage_status, "Node creation did not reconcile to the declared node.", detail.get("planner_status"), latest)
             latest_node = _diff_record(latest or baseline, "nodes", node.key) or {}
+            latest_runtime = latest_node.get("runtime_state")
+            runtime_observed = (
+                latest_runtime.get("observed") if isinstance(latest_runtime, dict) else None
+            )
+            if (
+                node.desired_runtime_state is not None
+                and (
+                    not isinstance(latest_runtime, dict)
+                    or latest_runtime.get("status") in {"blocked", "conflict", "unknown"}
+                )
+            ):
+                return await stop(
+                    index,
+                    "node",
+                    node.key,
+                    "uncertain",
+                    "The newly created node's runtime state is not stable and observable; later operations were not attempted.",
+                    "runtime_state_not_observable_after_create",
+                    latest,
+                )
+            post_create_update_keys = set(latest_node.get("changed_property_keys", []))
+            dependencies_ready = all(
+                _runtime_dependency_ready(baseline, dependency_key)
+                for dependency_key in node.depends_on
+            )
+            needs_runtime_stop = (
+                node.desired_runtime_state == "stopped" and runtime_observed == "started"
+            ) or (
+                latest_node.get("status") == "update_candidate"
+                and bool(post_create_update_keys)
+                and runtime_observed != "stopped"
+            ) or (
+                node.desired_runtime_state == "started"
+                and runtime_observed == "started"
+                and not dependencies_ready
+            )
+            if needs_runtime_stop:
+                if node.desired_runtime_state is None or runtime_observed != "started":
+                    return await stop(
+                        index,
+                        "node",
+                        node.key,
+                        "uncertain",
+                        "The newly created node needs a stopped state before the remaining declared settings can be applied, but its runtime target is not safely actionable.",
+                        "runtime_state_not_safely_actionable",
+                        latest,
+                    )
+                runtime_status, latest, runtime_detail = await apply_runtime_transition(node, "stop")
+                stages.append(
+                    {
+                        "action": "stop_before_declared_settings",
+                        "status": runtime_status,
+                        "planner_status": runtime_detail.get("planner_status"),
+                    }
+                )
+                if runtime_status != "completed":
+                    return await stop(
+                        index,
+                        "node",
+                        node.key,
+                        runtime_status,
+                        "The newly created node could not be observed stopped before applying its remaining settings.",
+                        runtime_detail.get("planner_status") or runtime_detail.get("runtime_status"),
+                        latest,
+                    )
+                latest_node = _diff_record(baseline, "nodes", node.key) or {}
             if latest_node.get("status") == "update_candidate":
                 changed_keys = set(latest_node.get("changed_property_keys", []))
                 properties = {key: node.properties[key] for key in changed_keys if key in node.properties}
@@ -1766,7 +2345,7 @@ async def lab_plan_apply_impl(
         else:
             return await stop(index, "node", node.key, "failed", "Node state is not eligible for apply after dependency processing.", "unexpected_node_diff_state", baseline)
 
-    index = project_step_index + len(plan.nodes)
+    index = project_step_index + len(node_topological)
     for link in plan.links:
         item = _diff_record(baseline, "links", link.key)
         state = item.get("status") if item else "unknown"
@@ -1865,6 +2444,87 @@ async def lab_plan_apply_impl(
             outcomes.append(_operation_result("project_readme", "project_readme", "completed", planner_status=detail.get("planner_status")))
         else:
             return await stop(index, "project_readme", "project_readme", "failed" if state == "dependency_pending" else "uncertain", "README state is not eligible for apply.", f"readme_diff_{state}", baseline)
+
+    for node in start_order:
+        node_index = runtime_start_indices[node.key]
+        item = _diff_record(baseline, "nodes", node.key)
+        runtime_state = item.get("runtime_state") if isinstance(item, dict) else None
+        if not isinstance(runtime_state, dict):
+            return await stop(
+                node_index,
+                "node_runtime",
+                node.key,
+                "uncertain",
+                "The node's final runtime state could not be read; dependent starts were not attempted.",
+                "runtime_readback_missing",
+                baseline,
+            )
+        observed = runtime_state.get("observed")
+        state = runtime_state.get("status")
+        if observed == "started" and state == "already_satisfied":
+            outcomes.append(
+                _operation_result(
+                    "node_runtime",
+                    node.key,
+                    "already_satisfied",
+                    action="start",
+                    desired_runtime_state="started",
+                    observed_runtime_state=observed,
+                    target_status=state,
+                )
+            )
+            continue
+        if observed != "stopped" or state != "start_candidate":
+            return await stop(
+                node_index,
+                "node_runtime",
+                node.key,
+                "uncertain",
+                "The node is not observed in a stable stopped state ready to start; dependent starts were not attempted.",
+                f"runtime_diff_{state}",
+                baseline,
+            )
+
+        for dependency_key in node.depends_on:
+            if not _runtime_dependency_ready(baseline, dependency_key):
+                return await stop(
+                    node_index,
+                    "node_runtime",
+                    node.key,
+                    "not_attempted",
+                    "A declared prerequisite is not freshly observed started; this node and later starts were not attempted.",
+                    f"dependency_runtime_not_ready:{dependency_key}",
+                    baseline,
+                )
+
+        stage_status, latest, detail = await apply_runtime_transition(node, "start")
+        if stage_status != "completed":
+            return await stop(
+                node_index,
+                "node_runtime",
+                node.key,
+                stage_status,
+                "Node start did not reconcile to an observed started state; dependent starts were not attempted.",
+                detail.get("planner_status") or detail.get("runtime_status"),
+                latest,
+            )
+        final_runtime = (
+            detail.get("target", {}).get("runtime_state", {})
+            if isinstance(detail.get("target"), dict)
+            else {}
+        )
+        outcomes.append(
+            _operation_result(
+                "node_runtime",
+                node.key,
+                "completed",
+                action="start",
+                desired_runtime_state="started",
+                observed_runtime_state=final_runtime.get("observed") if isinstance(final_runtime, dict) else None,
+                target_status=final_runtime.get("status") if isinstance(final_runtime, dict) else None,
+                planner_status=detail.get("planner_status"),
+            )
+        )
 
     final_hash = _diff_hash(baseline)
     deferred = bool(plan.configurations or plan.verifications)

@@ -1720,16 +1720,16 @@ async def lab_inventory(
 
 @mcp.tool(
     name="lab_plan",
-    tags={"lab", "plan", "declarative", "mutating", "requires-confirmation", "versioned-schema"},
+    tags={"lab", "plan", "declarative", "runtime-state", "dependencies", "mutating", "requires-confirmation", "versioned-schema"},
 )
 async def lab_plan(
     ctx: Context,
-    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare it with GNS3 state, or apply its confirmed structural changes"],
-    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan"],
+    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare topology and runtime state, or apply confirmed structural/lifecycle changes"],
+    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan; nodes may declare started/stopped state and plan-local dependencies"],
     confirm: Annotated[bool, "Required as true to apply changes after reviewing the latest global diff"] = False,
     expected_diff_sha256: Annotated[str | None, "Exact process-local fingerprint returned by the latest lab_plan diff"] = None,
 ) -> str:
-    """Validate, diff, or apply a versioned lab plan; apply requires global confirmation and per-operation reconciliation."""
+    """Validate, diff, or apply declarative topology and optional runtime dependencies with global confirmation and lifecycle read-back."""
     if action == "validate":
         return lab_plan_validate_impl(plan)
     if action == "diff":
@@ -3893,10 +3893,10 @@ TOOL_REGISTRY = {
         "actions": ["snapshot"],
     },
     "lab_plan": {
-        "categories": ["lab", "plan", "declarative"],
-        "capabilities": ["validate", "diff", "apply", "mutating", "requires-confirmation", "versioned-schema"],
+        "categories": ["lab", "plan", "declarative", "lifecycle"],
+        "capabilities": ["validate", "diff", "apply", "runtime-state", "dependencies", "mutating", "requires-confirmation", "versioned-schema"],
         "resources": [],
-        "description": "Validate, diff, or apply version 1.0 lab intent; apply is globally confirmed and reconciled per operation",
+        "description": "Validate, diff, or apply version 1.0 topology and optional started/stopped node dependencies; lifecycle is globally confirmed and reconciled per operation",
         "actions": ["validate", "diff", "apply"],
     },
     "workflow_catalog": {
