@@ -1720,16 +1720,16 @@ async def lab_inventory(
 
 @mcp.tool(
     name="lab_plan",
-    tags={"lab", "plan", "declarative", "runtime-state", "dependencies", "mutating", "requires-confirmation", "versioned-schema"},
+    tags={"lab", "plan", "declarative", "runtime-state", "dependencies", "guest-workflow", "evidence", "mutating", "requires-confirmation", "versioned-schema"},
 )
 async def lab_plan(
     ctx: Context,
-    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare topology and runtime state, or apply confirmed structural/lifecycle changes"],
-    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan; nodes may declare started/stopped state and plan-local dependencies"],
+    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare topology/runtime/workflow readiness, or apply confirmed structural, lifecycle, and supported guest-workflow intents"],
+    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan; nodes may declare runtime dependencies and E1 configuration/verification intents"],
     confirm: Annotated[bool, "Required as true to apply changes after reviewing the latest global diff"] = False,
     expected_diff_sha256: Annotated[str | None, "Exact process-local fingerprint returned by the latest lab_plan diff"] = None,
 ) -> str:
-    """Validate, diff, or apply declarative topology and optional runtime dependencies with global confirmation and lifecycle read-back."""
+    """Validate, diff, or globally confirm declarative topology, lifecycle, and supported guest workflows with redacted evidence."""
     if action == "validate":
         return lab_plan_validate_impl(plan)
     if action == "diff":
@@ -3896,7 +3896,7 @@ TOOL_REGISTRY = {
         "categories": ["lab", "plan", "declarative", "lifecycle"],
         "capabilities": ["validate", "diff", "apply", "runtime-state", "dependencies", "mutating", "requires-confirmation", "versioned-schema"],
         "resources": [],
-        "description": "Validate, diff, or apply version 1.0 topology and optional started/stopped node dependencies; lifecycle is globally confirmed and reconciled per operation",
+        "description": "Validate, diff, and globally confirm version 1.0 topology, runtime dependencies, and supported guest workflows; configuration uses E1 preview/confirmation and verification is preview-only with redacted evidence",
         "actions": ["validate", "diff", "apply"],
     },
     "workflow_catalog": {

@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import re
+import time
 from typing import TYPE_CHECKING, Annotated, Any, Awaitable, Callable, Literal
 from uuid import UUID
 
@@ -31,12 +32,22 @@ from tools.link_plan_tools import link_batch_plan_impl
 from tools.node_tools import node_create_plan_impl, set_node_plan_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_tools import create_project_impl, open_project_impl
+from tools.workflow_runner_tools import workflow_run_impl
+from mutation_policy import get_mutation_policy
+from workflow_catalog import (
+    WorkflowExecutionState,
+    get_workflow_definition,
+    validate_workflow_attestations,
+    validate_workflow_parameters,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
 
 
 _MAX_PLAN_BYTES = 1_048_576
+_LAB_PLAN_GUEST_WORKFLOW_DEADLINE_SECONDS = 360.0
+_MAX_WORKFLOW_EVIDENCE_ITEMS = 8
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PLAN_FINGERPRINT_KEY = os.urandom(32)
 
@@ -123,15 +134,17 @@ class LabNoteSpec(_StrictPlanModel):
 class LabConfigurationIntent(_StrictPlanModel):
     key: str = Field(min_length=1, max_length=64, pattern=_SAFE_KEY.pattern)
     node_key: str = Field(min_length=1, max_length=64, pattern=_SAFE_KEY.pattern)
-    workflow_id: str = Field(min_length=1, max_length=128)
+    workflow_id: str = Field(min_length=1, max_length=160)
     parameters: dict[str, Any] = Field(default_factory=dict)
+    prerequisite_attestations: dict[str, Any] = Field(default_factory=dict)
 
 
 class LabVerificationIntent(_StrictPlanModel):
     key: str = Field(min_length=1, max_length=64, pattern=_SAFE_KEY.pattern)
     node_key: str = Field(min_length=1, max_length=64, pattern=_SAFE_KEY.pattern)
-    workflow_id: str = Field(min_length=1, max_length=128)
+    workflow_id: str = Field(min_length=1, max_length=160)
     parameters: dict[str, Any] = Field(default_factory=dict)
+    prerequisite_attestations: dict[str, Any] = Field(default_factory=dict)
 
 
 class LabPlanV1(_StrictPlanModel):
@@ -263,6 +276,22 @@ class LabPlanV1(_StrictPlanModel):
         for intent in [*self.configurations, *self.verifications]:
             if intent.node_key not in node_key_set:
                 raise ValueError("configuration and verification intents must reference a declared node key")
+            if nodes_by_key[intent.node_key].desired_runtime_state != "started":
+                raise ValueError("nodes referenced by configuration and verification intents must declare desired_runtime_state='started'")
+            definition = get_workflow_definition(intent.workflow_id)
+            if definition is None:
+                raise ValueError("configuration and verification intents must reference a registered workflow ID")
+            try:
+                validate_workflow_parameters(definition, intent.parameters)
+            except Exception as exc:
+                raise ValueError("workflow intent parameters must match the registered strict parameter schema") from exc
+            if definition.execution_state is WorkflowExecutionState.EXECUTABLE and (
+                validate_workflow_attestations(
+                    intent.prerequisite_attestations, intent.workflow_id
+                )
+                is None
+            ):
+                raise ValueError("executable workflow intents must include valid prerequisite attestations")
         note_identities = [
             (note.text, note.x, note.y, note.z, note.font_size, note.color.casefold())
             for note in self.notes
@@ -362,6 +391,8 @@ def _redacted_summary(plan: LabPlanV1) -> dict[str, Any]:
                 "workflow_id": item.workflow_id,
                 "parameter_keys": sorted(item.parameters),
                 "parameters_sha256": _digest_json(item.parameters),
+                "attestation_keys": sorted(item.prerequisite_attestations),
+                "attestations_sha256": _digest_json(item.prerequisite_attestations),
             }
             for item in plan.configurations
         ],
@@ -372,6 +403,8 @@ def _redacted_summary(plan: LabPlanV1) -> dict[str, Any]:
                 "workflow_id": item.workflow_id,
                 "parameter_keys": sorted(item.parameters),
                 "parameters_sha256": _digest_json(item.parameters),
+                "attestation_keys": sorted(item.prerequisite_attestations),
+                "attestations_sha256": _digest_json(item.prerequisite_attestations),
             }
             for item in plan.verifications
         ],
@@ -1213,14 +1246,93 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
             else:
                 readme_diff = {"status": "create" if not exists else "update_candidate", "characters": len(plan.project_readme), "content_fingerprint": _digest_json(plan.project_readme), "previously_existed": exists}
 
-    config_diffs = [
-        {"key": item.key, "node_key": item.node_key, "workflow_id": item.workflow_id, "status": "not_executable", "parameters_fingerprint": _digest_json(item.parameters)}
-        for item in plan.configurations
-    ]
-    verification_diffs = [
-        {"key": item.key, "node_key": item.node_key, "workflow_id": item.workflow_id, "status": "not_executable", "parameters_fingerprint": _digest_json(item.parameters)}
-        for item in plan.verifications
-    ]
+    try:
+        mutation_policy = get_mutation_policy()
+    except Exception:
+        mutation_policy = None
+    node_diff_by_key = {
+        item.get("key"): item
+        for item in node_diffs
+        if isinstance(item.get("key"), str)
+    }
+
+    def intent_diff(item: LabConfigurationIntent | LabVerificationIntent, intent_kind: str) -> dict[str, Any]:
+        definition = get_workflow_definition(item.workflow_id)
+        record: dict[str, Any] = {
+            "key": item.key,
+            "intent_kind": intent_kind,
+            "node_key": item.node_key,
+            "workflow_id": item.workflow_id,
+            "parameters_fingerprint": _digest_json(item.parameters),
+            "attestations_fingerprint": _digest_json(item.prerequisite_attestations),
+        }
+        if definition is None:
+            return record | {
+                "status": "unknown",
+                "reason": "The workflow ID is not present in the server-owned catalog.",
+            }
+        record["workflow_version"] = definition.version
+        record["execution_state"] = definition.execution_state.value
+        if definition.execution_state is not WorkflowExecutionState.EXECUTABLE:
+            return record | {
+                "status": "not_executable",
+                "reason": "The catalog entry has no verified server-owned runner mapping.",
+            }
+        if mutation_policy is None:
+            return record | {
+                "status": "unknown",
+                "reason": "The process mutation policy could not be verified.",
+            }
+        if mutation_policy == "read_only":
+            return record | {
+                "status": "blocked",
+                "reason": "Guest workflows are disabled by GNS3_MCP_MUTATION_POLICY=read_only.",
+            }
+        if lock_state is True:
+            return record | {
+                "status": "blocked",
+                "reason": "The target project is locked; guest workflows cannot run safely.",
+            }
+        if project_id is not None and lock_state is None:
+            return record | {
+                "status": "unknown",
+                "reason": "The target project lock state could not be verified.",
+            }
+        node_diff = node_diff_by_key.get(item.node_key)
+        if not isinstance(node_diff, dict):
+            return record | {
+                "status": "unknown",
+                "reason": "The declared workflow target has no safe node diff record.",
+            }
+        node_status = node_diff.get("status")
+        if node_status in {"blocked", "conflict", "unknown"}:
+            return record | {
+                "status": node_status,
+                "reason": "The declared workflow target node is blocked or unresolved.",
+            }
+        runtime_state = node_diff.get("runtime_state")
+        if (
+            node_status != "already_satisfied"
+            or not isinstance(runtime_state, dict)
+            or runtime_state.get("desired") != "started"
+            or runtime_state.get("observed") != "started"
+            or runtime_state.get("status") != "already_satisfied"
+        ):
+            return record | {
+                "status": "dependency_pending",
+                "reason": "The exact node must be reconciled to its declared settings and observed started before the guest workflow.",
+            }
+        return record | {
+            "status": "ready",
+            "reason": (
+                "The workflow may configure the guest after explicit plan confirmation."
+                if intent_kind == "configuration"
+                else "The workflow can check the guest after explicit plan confirmation; guest state has not been read by diff."
+            ),
+        }
+
+    config_diffs = [intent_diff(item, "configuration") for item in plan.configurations]
+    verification_diffs = [intent_diff(item, "verification") for item in plan.verifications]
 
     all_item_diffs = [*node_diffs, *link_diffs, *note_diffs, *config_diffs, *verification_diffs]
     if readme_diff is not None:
@@ -1324,13 +1436,15 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
                 "project_readme": "GET /v3/projects/{project_id}/files/README.txt",
                 "node_preflight": "lab_preflight (A2b)",
                 "link_preflight": "lab_link_preflight (A2c)",
+                "workflow_catalog": "server-owned E1 catalog; no guest command is sent during diff",
             },
             "interpretation_limits": [
                 "Project, node, link, drawing, and README reads are separate and not an atomic snapshot.",
                 "A diff is not a reservation; another controller client can change state before apply.",
                 "Node keys are plan-local and resolve by unique exact name; GNS3 does not persist arbitrary logical keys.",
                 "Links resolve by endpoint node IDs and port coordinates; malformed/incomplete inventory remains unknown.",
-                "Configuration and verification intents require the E1/E2 runners and are not executable yet.",
+                "Intent readiness uses the local E1 catalog, mutation policy, project lock, and observed GNS3 runtime only; guest state is evaluated by the workflow runner during apply.",
+                "Verification intents run in preview-only mode and pass only when the runner reports already_satisfied; they do not configure the guest.",
                 "Runtime observations are separate controller reads; transitions are reconciled one node at a time through the confirmed node-set planner.",
                 "No project, node, link, note, or README was created or changed.",
             ],
@@ -1482,8 +1596,16 @@ def _unexpected_diff_delta(
         "nodes": {key} if kind in {"node", "node_runtime"} and key else set(),
         "links": set(dependent_link_keys or ()) if kind == "node" else ({key} if kind == "link" and key else set()),
         "notes": {key} if kind == "note" and key else set(),
-        "configurations": set(),
-        "verifications": set(),
+        "configurations": {
+            item.get("key")
+            for item in (_diff_item_map(before, "configurations") or {}).values()
+            if kind in {"node", "node_runtime"} and item.get("node_key") == key
+        },
+        "verifications": {
+            item.get("key")
+            for item in (_diff_item_map(before, "verifications") or {}).values()
+            if kind in {"node", "node_runtime"} and item.get("node_key") == key
+        },
     }
     for section, allowed_keys in allowed.items():
         before_map = _diff_item_map(before, section)
@@ -1494,6 +1616,31 @@ def _unexpected_diff_delta(
         for item_key in all_keys - allowed_keys:
             if before_map.get(item_key) != after_map.get(item_key):
                 return True
+        if kind in {"node", "node_runtime"} and section in {"configurations", "verifications"}:
+            for item_key in allowed_keys:
+                before_intent = before_map.get(item_key)
+                after_intent = after_map.get(item_key)
+                if before_intent == after_intent:
+                    continue
+                if not (
+                    isinstance(before_intent, dict)
+                    and isinstance(after_intent, dict)
+                    and before_intent.get("status") == "dependency_pending"
+                    and after_intent.get("status") == "ready"
+                ):
+                    return True
+                before_static = {
+                    field: value
+                    for field, value in before_intent.items()
+                    if field not in {"status", "reason"}
+                }
+                after_static = {
+                    field: value
+                    for field, value in after_intent.items()
+                    if field not in {"status", "reason"}
+                }
+                if before_static != after_static:
+                    return True
         if kind == "node_runtime" and section == "nodes" and key:
             before_target = before_map.get(key)
             after_target = after_map.get(key)
@@ -1734,6 +1881,110 @@ def _operation_result(kind: str, key: str, status: str, **details: Any) -> dict[
     return result
 
 
+def _safe_workflow_evidence(value: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Keep only bounded identifiers and keyed evidence from server-owned runners."""
+    evidence: list[dict[str, Any]] = []
+    sources = (
+        "evidence",
+        "completed_steps",
+        "completed_commands",
+        "preflight_evidence",
+        "uncertain_step",
+        "uncertain_command_evidence",
+        "command_evidence",
+    )
+    truncated = False
+    safe_token = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+    for source in sources:
+        raw_records = value.get(source)
+        if isinstance(raw_records, dict):
+            raw_records = [raw_records]
+        if not isinstance(raw_records, list):
+            continue
+        for raw in raw_records:
+            if not isinstance(raw, dict):
+                continue
+            record: dict[str, Any] = {}
+            for field in ("requirement_id", "operation_id", "command_id", "condition"):
+                token = raw.get(field)
+                if isinstance(token, str) and safe_token.fullmatch(token):
+                    record[field] = token
+            for field in ("command_fingerprint", "output_fingerprint"):
+                fingerprint = raw.get(field)
+                if isinstance(fingerprint, str) and re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint):
+                    record[field] = fingerprint.casefold()
+            runner_status = raw.get("status")
+            if not isinstance(runner_status, str) or runner_status not in {
+                "completed",
+                "already_satisfied",
+                "uncertain",
+            }:
+                continue
+            record["status"] = runner_status
+            record["raw_output_included"] = False
+            if not any(field in record for field in ("command_id", "operation_id", "requirement_id")):
+                continue
+            if len(evidence) >= _MAX_WORKFLOW_EVIDENCE_ITEMS:
+                truncated = True
+                break
+            evidence.append(record)
+        if truncated:
+            break
+    return evidence, truncated
+
+
+def _workflow_operation_result(
+    intent_kind: str,
+    key: str,
+    status: str,
+    workflow_id: str,
+    *,
+    workflow_version: str | None = None,
+    runner_status: str | None = None,
+    reason: str | None = None,
+    evidence: list[dict[str, Any]] | None = None,
+    evidence_truncated: bool = False,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "kind": intent_kind,
+        "key": key,
+        "status": status,
+        "workflow_id": workflow_id,
+    }
+    for name, value in (
+        ("workflow_version", workflow_version),
+        ("runner_status", runner_status),
+        ("reason", reason),
+    ):
+        if isinstance(value, str) and len(value) <= 160:
+            result[name] = value
+    if evidence:
+        result["evidence"] = evidence
+    if evidence_truncated:
+        result["evidence_truncated"] = True
+    return result
+
+
+def _workflow_payload_matches_target(
+    payload: dict[str, Any],
+    *,
+    workflow_id: str,
+    workflow_version: str,
+    project_id: str,
+    node_id: str,
+) -> bool:
+    target = payload.get("target")
+    target = target if isinstance(target, dict) else {}
+    observed_project_id = payload.get("project_id", target.get("project_id"))
+    observed_node_id = payload.get("node_id", target.get("node_id"))
+    return (
+        payload.get("workflow_id") == workflow_id
+        and payload.get("workflow_version") == workflow_version
+        and _canonical_uuid(observed_project_id) == project_id
+        and _canonical_uuid(observed_node_id) == node_id
+    )
+
+
 async def lab_plan_apply_impl(
     app: "IAppContext",
     value: LabPlanV1 | dict[str, Any],
@@ -1742,7 +1993,7 @@ async def lab_plan_apply_impl(
     expected_diff_sha256: str | None,
     select_current_project: Callable[..., Awaitable[Any]],
 ) -> str:
-    """Apply the structural portion of a lab plan through existing guarded planners."""
+    """Apply a lab plan through existing guarded structural and guest workflow planners."""
     try:
         plan = value if isinstance(value, LabPlanV1) else LabPlanV1.model_validate(value)
         _canonical_plan(plan)
@@ -1780,10 +2031,32 @@ async def lab_plan_apply_impl(
         "target": current.get("target"),
         "diff_sha256": current_hash,
         "diff": current.get("diff"),
-        "deferred_intents": {
+        "workflow_intents": {
             "configurations": len(plan.configurations),
             "verifications": len(plan.verifications),
-            "status": "not_executable_until_E1_E2",
+            "executable": sum(
+                1
+                for intent in (*plan.configurations, *plan.verifications)
+                if (definition := get_workflow_definition(intent.workflow_id)) is not None
+                and definition.execution_state is WorkflowExecutionState.EXECUTABLE
+            ),
+            "catalog_only": sum(
+                1
+                for intent in (*plan.configurations, *plan.verifications)
+                if (definition := get_workflow_definition(intent.workflow_id)) is not None
+                and definition.execution_state is not WorkflowExecutionState.EXECUTABLE
+            ),
+            "status": (
+                "ordered_after_runtime_start"
+                if any(
+                    (definition := get_workflow_definition(intent.workflow_id)) is not None
+                    and definition.execution_state is WorkflowExecutionState.EXECUTABLE
+                    for intent in (*plan.configurations, *plan.verifications)
+                )
+                else "not_executable"
+                if plan.configurations or plan.verifications
+                else "none"
+            ),
         },
         "warnings": [
             "GNS3 changes are sequential and do not form a transaction; completed changes are not rolled back.",
@@ -1791,7 +2064,8 @@ async def lab_plan_apply_impl(
             "A process restart invalidates the process-local global and planner fingerprints.",
             "Declared runtime transitions use stable GNS3 started/stopped state; this does not prove guest OS readiness or service reachability.",
             "Dependencies are plan-local; starts follow topological order and planned stops follow reverse dependency order.",
-            "Configuration and verification intents are reported as deferred until E1/E2 are implemented.",
+            "Configuration intents run after declared node starts; verification intents run afterward in preview-only mode and pass only when already_satisfied is observed.",
+            "Guest workflow previews and writes are blocked by GNS3_MCP_MUTATION_POLICY=read_only; the global diff reports this before apply.",
         ],
     }
     if _diff_has_blockers(current):
@@ -1867,6 +2141,14 @@ async def lab_plan_apply_impl(
     for node in start_order:
         runtime_start_indices[node.key] = len(steps)
         steps.append(("node_runtime", node.key))
+    configuration_indices: dict[str, int] = {}
+    for intent in plan.configurations:
+        configuration_indices[intent.key] = len(steps)
+        steps.append(("configuration", intent.key))
+    verification_indices: dict[str, int] = {}
+    for intent in plan.verifications:
+        verification_indices[intent.key] = len(steps)
+        steps.append(("verification", intent.key))
 
     async def stop(
         index: int,
@@ -1876,8 +2158,14 @@ async def lab_plan_apply_impl(
         reason: str,
         planner_status: str | None = None,
         latest: dict[str, Any] | None = None,
+        *,
+        failed_outcome: dict[str, Any] | None = None,
     ) -> str:
-        outcomes.append(_operation_result(kind, key, status, reason=reason, planner_status=planner_status))
+        outcomes.append(
+            failed_outcome
+            if isinstance(failed_outcome, dict)
+            else _operation_result(kind, key, status, reason=reason, planner_status=planner_status)
+        )
         outcomes.extend(
             _operation_result(
                 remaining_kind,
@@ -2526,8 +2814,372 @@ async def lab_plan_apply_impl(
             )
         )
 
+    guest_deadline = time.monotonic() + _LAB_PLAN_GUEST_WORKFLOW_DEADLINE_SECONDS
+
+    async def run_guest_intent(
+        intent: LabConfigurationIntent | LabVerificationIntent,
+        intent_kind: Literal["configuration", "verification"],
+    ) -> tuple[str, dict[str, Any]]:
+        section = "configurations" if intent_kind == "configuration" else "verifications"
+        definition = get_workflow_definition(intent.workflow_id)
+        if definition is None:
+            return "uncertain", {"reason": "workflow_definition_disappeared", "runner_status": "unknown_workflow"}
+        if definition.execution_state is not WorkflowExecutionState.EXECUTABLE:
+            return "not_executable", {
+                "reason": "The workflow is catalog-only and has no verified runner mapping.",
+                "runner_status": definition.execution_state.value,
+                "workflow_version": definition.version,
+            }
+        intent_record = _diff_record(baseline, section, intent.key)
+        if not isinstance(intent_record, dict) or intent_record.get("status") != "ready":
+            return "failed", {
+                "reason": "The workflow intent is not ready after project, node, and runtime reconciliation.",
+                "runner_status": f"intent_{intent_record.get('status')}" if isinstance(intent_record, dict) else "intent_missing",
+                "workflow_version": definition.version,
+            }
+        project_record = _diff_record(baseline, "project")
+        node_record = _diff_record(baseline, "nodes", intent.node_key)
+        project_id = _canonical_uuid(project_record.get("project_id")) if isinstance(project_record, dict) else None
+        node_id = _canonical_uuid(node_record.get("node_id")) if isinstance(node_record, dict) else None
+        if (
+            not project_id
+            or project_record.get("status") != "already_satisfied"
+            or project_record.get("current_context_selected") is not True
+            or project_record.get("locked") is not False
+            or not node_id
+            or node_record.get("status") != "already_satisfied"
+            or not _runtime_dependency_ready(baseline, intent.node_key)
+        ):
+            return "failed", {
+                "reason": "The exact open, selected, unlocked project and started target node were not freshly observed.",
+                "runner_status": "target_not_ready",
+                "workflow_version": definition.version,
+            }
+        if time.monotonic() >= guest_deadline:
+            return "not_attempted", {
+                "reason": "The bounded total guest-workflow deadline expired before this intent started.",
+                "runner_status": "guest_workflow_deadline_exceeded",
+                "workflow_version": definition.version,
+            }
+
+        try:
+            preview_raw = await workflow_run_impl(
+                app,
+                intent.workflow_id,
+                project_id,
+                node_id,
+                intent.parameters,
+                intent.prerequisite_attestations,
+                confirm=False,
+                _deadline=guest_deadline,
+            )
+        except Exception:
+            return "failed", {
+                "reason": "The workflow preview raised an internal error before a guest mutation was confirmed.",
+                "runner_status": "preview_error",
+                "workflow_version": definition.version,
+            }
+        preview = _json_record(preview_raw)
+        if not isinstance(preview, dict) or not isinstance(preview.get("status"), str):
+            return "failed", {
+                "reason": "The workflow preview response was malformed; no guest mutation was confirmed.",
+                "runner_status": "invalid_preview_response",
+                "workflow_version": definition.version,
+            }
+        preview_status = preview["status"]
+
+        def safe_evidence(result: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, bool]:
+            evidence, truncated = _safe_workflow_evidence(result)
+            valid = bool(evidence) and not truncated and all(
+                item.get("status") in {"completed", "already_satisfied"}
+                for item in evidence
+            )
+            return evidence, truncated, valid
+
+        if preview_status == "already_satisfied":
+            if not _workflow_payload_matches_target(
+                preview,
+                workflow_id=intent.workflow_id,
+                workflow_version=definition.version,
+                project_id=project_id,
+                node_id=node_id,
+            ):
+                return "uncertain", {
+                    "reason": "The runner's satisfied result did not identify the exact declared workflow target/version.",
+                    "runner_status": preview_status,
+                    "workflow_version": definition.version,
+                }
+            evidence, truncated, valid_evidence = safe_evidence(preview)
+            if not valid_evidence:
+                return "uncertain", {
+                    "reason": "The runner reported satisfaction without complete bounded read-back evidence.",
+                    "runner_status": preview_status,
+                    "workflow_version": definition.version,
+                    "evidence": evidence,
+                    "evidence_truncated": truncated,
+                }
+            after = await _read_plan_diff(app, plan)
+            if after is None or _diff_hash(after) != _diff_hash(baseline):
+                return "uncertain", {
+                    "reason": "The global GNS3 diff changed or became unavailable during guest verification.",
+                    "runner_status": preview_status,
+                    "workflow_version": definition.version,
+                    "evidence": evidence,
+                }
+            baseline.clear()
+            baseline.update(after)
+            return "already_satisfied", {
+                "runner_status": preview_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+            }
+
+        if preview_status != "preview":
+            evidence, truncated, _ = _safe_workflow_evidence(preview)
+            return "failed", {
+                "reason": "The guest workflow could not produce a safe preview; no guest mutation was confirmed.",
+                "runner_status": preview_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+                "evidence_truncated": truncated,
+            }
+        if not _workflow_payload_matches_target(
+            preview,
+            workflow_id=intent.workflow_id,
+            workflow_version=definition.version,
+            project_id=project_id,
+            node_id=node_id,
+        ):
+            return "uncertain", {
+                "reason": "The workflow preview did not identify the exact declared workflow target/version.",
+                "runner_status": preview_status,
+                "workflow_version": definition.version,
+            }
+        local_hash = preview.get("plan_sha256")
+        if not isinstance(local_hash, str) or re.fullmatch(r"[a-fA-F0-9]{64}", local_hash) is None:
+            return "failed", {
+                "reason": "The workflow preview did not provide a valid local confirmation fingerprint.",
+                "runner_status": "invalid_workflow_fingerprint",
+                "workflow_version": definition.version,
+            }
+
+        fresh = await _read_plan_diff(app, plan)
+        fresh_hash = _diff_hash(fresh)
+        baseline_hash = _diff_hash(baseline)
+        if fresh is None or fresh_hash is None or baseline_hash is None:
+            return "uncertain", {
+                "reason": "The global lab diff could not be re-read before workflow confirmation.",
+                "runner_status": "global_diff_unavailable_before_confirm",
+                "workflow_version": definition.version,
+            }
+        if not hmac.compare_digest(fresh_hash, baseline_hash):
+            return "not_attempted", {
+                "reason": "The global lab diff changed after workflow preview; no guest mutation was confirmed.",
+                "runner_status": "global_diff_changed_before_confirm",
+                "workflow_version": definition.version,
+            }
+        if intent_kind == "verification":
+            return "failed", {
+                "reason": "The read-only workflow check did not report already_satisfied; the verification failed without applying its preview.",
+                "runner_status": "verification_not_satisfied",
+                "workflow_version": definition.version,
+            }
+        if time.monotonic() >= guest_deadline:
+            return "not_attempted", {
+                "reason": "The bounded total guest-workflow deadline expired before confirmation.",
+                "runner_status": "guest_workflow_deadline_exceeded",
+                "workflow_version": definition.version,
+            }
+
+        try:
+            applied_raw = await workflow_run_impl(
+                app,
+                intent.workflow_id,
+                project_id,
+                node_id,
+                intent.parameters,
+                intent.prerequisite_attestations,
+                confirm=True,
+                expected_plan_sha256=local_hash.casefold(),
+                _deadline=guest_deadline,
+            )
+        except Exception:
+            return "uncertain", {
+                "reason": "The confirmed workflow call raised an internal error; guest state requires inspection.",
+                "runner_status": "apply_error",
+                "workflow_version": definition.version,
+            }
+        applied = _json_record(applied_raw)
+        if not isinstance(applied, dict) or not isinstance(applied.get("status"), str):
+            return "uncertain", {
+                "reason": "The confirmed workflow response was malformed; guest state requires inspection.",
+                "runner_status": "invalid_apply_response",
+                "workflow_version": definition.version,
+            }
+        applied_status = applied["status"]
+        evidence, truncated, valid_evidence = safe_evidence(applied)
+        if applied_status not in {"completed", "already_satisfied"}:
+            no_dispatch_statuses = {
+                "blocked_by_policy",
+                "policy_unavailable",
+                "preflight_blocked",
+                "preflight_timeout",
+                "invalid_confirmation",
+                "plan_changed",
+                "console_busy_timeout",
+                "console_lock_unavailable",
+            }
+            operation_status = "failed" if applied_status in no_dispatch_statuses and not evidence else "uncertain"
+            return operation_status, {
+                "reason": "The confirmed workflow did not reach a verified completed state; inspect the guest before resuming.",
+                "runner_status": applied_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+                "evidence_truncated": truncated,
+            }
+        if not _workflow_payload_matches_target(
+            applied,
+            workflow_id=intent.workflow_id,
+            workflow_version=definition.version,
+            project_id=project_id,
+            node_id=node_id,
+        ) or not valid_evidence:
+            return "uncertain", {
+                "reason": "The workflow did not provide exact-target, complete read-back evidence after confirmation.",
+                "runner_status": applied_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+                "evidence_truncated": truncated,
+            }
+
+        after = await _read_plan_diff(app, plan)
+        after_hash = _diff_hash(after)
+        if after is None or after_hash is None:
+            return "uncertain", {
+                "reason": "The global GNS3 diff could not be read back after guest configuration.",
+                "runner_status": applied_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+            }
+        if not hmac.compare_digest(after_hash, baseline_hash):
+            return "uncertain", {
+                "reason": "The global GNS3 diff changed during guest configuration; inspect before continuing.",
+                "runner_status": applied_status,
+                "workflow_version": definition.version,
+                "evidence": evidence,
+            }
+        baseline.clear()
+        baseline.update(after)
+        return "completed" if applied_status == "completed" else "already_satisfied", {
+            "runner_status": applied_status,
+            "workflow_version": definition.version,
+            "evidence": evidence,
+        }
+
+    for intent in plan.configurations:
+        intent_index = configuration_indices[intent.key]
+        status, detail = await run_guest_intent(intent, "configuration")
+        if status == "not_executable":
+            outcomes.append(
+                _workflow_operation_result(
+                    "configuration",
+                    intent.key,
+                    status,
+                    intent.workflow_id,
+                    workflow_version=detail.get("workflow_version"),
+                    runner_status=detail.get("runner_status"),
+                    reason=detail.get("reason"),
+                )
+            )
+            continue
+        if status in {"completed", "already_satisfied"}:
+            outcomes.append(
+                _workflow_operation_result(
+                    "configuration",
+                    intent.key,
+                    status,
+                    intent.workflow_id,
+                    workflow_version=detail.get("workflow_version"),
+                    runner_status=detail.get("runner_status"),
+                    evidence=detail.get("evidence"),
+                    evidence_truncated=detail.get("evidence_truncated") is True,
+                )
+            )
+            continue
+        return await stop(
+            intent_index,
+            "configuration",
+            intent.key,
+            status,
+            detail.get("reason") or "The configuration workflow did not complete safely.",
+            detail.get("runner_status"),
+            baseline,
+            failed_outcome=_workflow_operation_result(
+                "configuration",
+                intent.key,
+                status,
+                intent.workflow_id,
+                workflow_version=detail.get("workflow_version"),
+                runner_status=detail.get("runner_status"),
+                reason=detail.get("reason"),
+                evidence=detail.get("evidence"),
+                evidence_truncated=detail.get("evidence_truncated") is True,
+            ),
+        )
+
+    for intent in plan.verifications:
+        intent_index = verification_indices[intent.key]
+        status, detail = await run_guest_intent(intent, "verification")
+        if status == "not_executable":
+            outcomes.append(
+                _workflow_operation_result(
+                    "verification",
+                    intent.key,
+                    status,
+                    intent.workflow_id,
+                    workflow_version=detail.get("workflow_version"),
+                    runner_status=detail.get("runner_status"),
+                    reason=detail.get("reason"),
+                )
+            )
+            continue
+        if status in {"completed", "already_satisfied"}:
+            outcomes.append(
+                _workflow_operation_result(
+                    "verification",
+                    intent.key,
+                    status,
+                    intent.workflow_id,
+                    workflow_version=detail.get("workflow_version"),
+                    runner_status=detail.get("runner_status"),
+                    evidence=detail.get("evidence"),
+                    evidence_truncated=detail.get("evidence_truncated") is True,
+                )
+            )
+            continue
+        return await stop(
+            intent_index,
+            "verification",
+            intent.key,
+            status,
+            detail.get("reason") or "The verification workflow did not pass.",
+            detail.get("runner_status"),
+            baseline,
+            failed_outcome=_workflow_operation_result(
+                "verification",
+                intent.key,
+                status,
+                intent.workflow_id,
+                workflow_version=detail.get("workflow_version"),
+                runner_status=detail.get("runner_status"),
+                reason=detail.get("reason"),
+                evidence=detail.get("evidence"),
+                evidence_truncated=detail.get("evidence_truncated") is True,
+            ),
+        )
+
     final_hash = _diff_hash(baseline)
-    deferred = bool(plan.configurations or plan.verifications)
+    deferred = any(item.get("status") == "not_executable" for item in outcomes)
     return json.dumps(
         response_base
         | {
@@ -2538,7 +3190,11 @@ async def lab_plan_apply_impl(
             "last_verified_diff_sha256": final_hash,
             "diff": baseline.get("diff"),
             "operations": outcomes,
-            "message": "Structural lab plan is satisfied." if not deferred else "Structural lab plan is satisfied; guest configuration and verification intents remain deferred until E1/E2.",
+            "message": (
+                "The lab plan, guest configurations, and verifications are satisfied."
+                if not deferred
+                else "The executable lab plan steps are satisfied; catalog-only guest intents remain explicitly not executable."
+            ),
             "resume": None,
         },
         ensure_ascii=False,
@@ -2582,11 +3238,12 @@ def lab_plan_validate_impl(value: LabPlanV1 | dict[str, Any]) -> str:
             "summary": summary,
             "execution": {
                 "performed": False,
-                "scope": "schema validation only; no controller, compute, console, SSH, or filesystem access",
-                "deferred_intents": {
+                "scope": "schema/catalog validation only; no controller, compute, console, SSH, or filesystem access",
+                "workflow_intents": {
                     "configurations": len(plan.configurations),
                     "verifications": len(plan.verifications),
-                    "reason": "These require the structured workflow and wait engines tracked by E1/E2.",
+                    "performed": False,
+                    "reason": "Intent schemas, strict parameters, attestations, and explicit started targets were validated; guest state is not read by validate.",
                 },
             },
         },

@@ -24,6 +24,7 @@ from workflow_catalog import (
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
     get_workflow_definition,
+    validate_workflow_attestations,
     validate_workflow_parameters,
 )
 
@@ -104,66 +105,6 @@ def _server_origin(base_url: object) -> tuple[str, str] | None:
         port = 443 if scheme == "https" else 80
     host_for_origin = f"[{hostname}]" if ":" in hostname else hostname
     return f"{scheme}://{host_for_origin}:{port}", hostname
-
-
-def _safe_attestations(value: object, workflow_id: str) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    if workflow_id == _ALPINE_SSH_WORKFLOW_ID:
-        if set(value) != {
-            "platform_variant",
-            "guest_release",
-            "package_repository_reachable",
-            "ssh_account_provisioned",
-        }:
-            return None
-        if (
-            type(value.get("package_repository_reachable")) is not bool
-            or value["package_repository_reachable"] is not True
-            or type(value.get("ssh_account_provisioned")) is not bool
-            or value["ssh_account_provisioned"] is not True
-        ):
-            return None
-        expected_platform, expected_interface = "linux_alpine_openrc", None
-    else:
-        if set(value) != {
-            "platform_variant",
-            "guest_release",
-            "management_interface",
-        }:
-            return None
-        expected_platform_interface = {
-            _IOS_IPV4_WORKFLOW_ID: ("cisco_ios", _IOS_INTERFACE),
-            _ROUTEROS_IPV4_WORKFLOW_ID: ("mikrotik_routeros", _ROUTEROS_INTERFACE),
-            _ALPINE_IPV4_WORKFLOW_ID: ("linux_alpine_openrc", _ALPINE_INTERFACE),
-        }.get(workflow_id)
-        if expected_platform_interface is None:
-            return None
-        expected_platform, expected_interface = expected_platform_interface
-    platform = value.get("platform_variant")
-    release = value.get("guest_release")
-    if platform != expected_platform or not isinstance(platform, str):
-        return None
-    if (
-        not isinstance(release, str)
-        or not 1 <= len(release) <= 80
-        or release != release.strip()
-        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
-    ):
-        return None
-    result: dict[str, Any] = {
-        "platform_variant": platform,
-        "guest_release": release,
-    }
-    if workflow_id == _ALPINE_SSH_WORKFLOW_ID:
-        result["package_repository_reachable"] = True
-        result["ssh_account_provisioned"] = True
-    if expected_interface is not None:
-        interface = value.get("management_interface")
-        if interface != expected_interface or not isinstance(interface, str):
-            return None
-        result["management_interface"] = interface
-    return result
 
 
 def _parse_console_json(raw: object) -> dict[str, Any] | None:
@@ -812,7 +753,7 @@ async def workflow_run_impl(
         prefix = validated.prefix_length
         if prefix < 1 or prefix > 32:
             return _json({"status": "invalid_parameters", "message": "prefix_length must be between 1 and 32."})
-    attestations = _safe_attestations(prerequisite_attestations, workflow_id)
+    attestations = validate_workflow_attestations(prerequisite_attestations, workflow_id)
     if attestations is None:
         return _json(
             {

@@ -12,7 +12,7 @@ import ipaddress
 import re
 from enum import Enum
 from types import MappingProxyType
-from typing import Mapping, Type
+from typing import Any, Mapping, Type
 
 from pydantic import (
     BaseModel,
@@ -771,3 +771,70 @@ def validate_workflow_parameters(
     """Validate against the definition's fixed model; no caller-provided schema is used."""
     parameter_model = _PARAMETER_MODELS[definition.parameter_model]
     return parameter_model.model_validate(parameters)
+
+
+def validate_workflow_attestations(
+    value: object, workflow_id: str
+) -> dict[str, Any] | None:
+    """Normalize the exact caller claims accepted by the currently mapped runners.
+
+    These values remain caller attestations; the validator does not treat them as
+    independent guest evidence.
+    """
+    if not isinstance(value, dict):
+        return None
+    if workflow_id == ALPINE_SSH_SERVICE_WORKFLOW_ID:
+        if set(value) != {
+            "platform_variant",
+            "guest_release",
+            "package_repository_reachable",
+            "ssh_account_provisioned",
+        }:
+            return None
+        if (
+            type(value.get("package_repository_reachable")) is not bool
+            or value["package_repository_reachable"] is not True
+            or type(value.get("ssh_account_provisioned")) is not bool
+            or value["ssh_account_provisioned"] is not True
+        ):
+            return None
+        expected_platform, expected_interface = "linux_alpine_openrc", None
+    else:
+        if set(value) != {
+            "platform_variant",
+            "guest_release",
+            "management_interface",
+        }:
+            return None
+        expected_platform_interface = {
+            IOS_MANAGEMENT_IPV4_WORKFLOW_ID: ("cisco_ios", "GigabitEthernet0/0"),
+            ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID: ("mikrotik_routeros", "ether1"),
+            ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID: ("linux_alpine_openrc", "eth0"),
+        }.get(workflow_id)
+        if expected_platform_interface is None:
+            return None
+        expected_platform, expected_interface = expected_platform_interface
+    platform = value.get("platform_variant")
+    release = value.get("guest_release")
+    if platform != expected_platform or not isinstance(platform, str):
+        return None
+    if (
+        not isinstance(release, str)
+        or not 1 <= len(release) <= 80
+        or release != release.strip()
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
+    ):
+        return None
+    result: dict[str, Any] = {
+        "platform_variant": platform,
+        "guest_release": release,
+    }
+    if workflow_id == ALPINE_SSH_SERVICE_WORKFLOW_ID:
+        result["package_repository_reachable"] = True
+        result["ssh_account_provisioned"] = True
+    if expected_interface is not None:
+        interface = value.get("management_interface")
+        if interface != expected_interface or not isinstance(interface, str):
+            return None
+        result["management_interface"] = interface
+    return result
