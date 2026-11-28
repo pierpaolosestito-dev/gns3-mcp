@@ -78,10 +78,14 @@ services:
       - CONTROLLER_PORT=${CONTROLLER_PORT:-${GNS3_PORT:-80}}
       - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-${GNS3_USER:-admin}}
       - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-${GNS3_PASSWORD:-}}
+      - PROXY_STATIC_REGISTRY=${PROXY_STATIC_REGISTRY:-}
+      - WIDGET_MANAGER_ENABLED=${WIDGET_MANAGER_ENABLED:-false}
       - PROXY_API_KEY=${SSH_PROXY_API_KEY:?SSH_PROXY_API_KEY must be set in .env}
     volumes:
       # TFTP files have a dedicated, non-world-writable host directory.
       - /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp
+      # Registry snapshots are written by the isolated optional helper.
+      - proxy-discovery-data:/run/gns3-proxy-discovery:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8022/health"]
@@ -90,6 +94,45 @@ services:
       retries: 3
       start_period: 5s
 
+  # Optional fixed-function discovery worker. It alone mounts Docker Engine's
+  # socket and has no listener; the API reads only its bounded registry file.
+  proxy-discovery-helper:
+    build:
+      context: ./ssh-proxy
+      dockerfile: Dockerfile
+    image: chistokhinsv/gns3-ssh-proxy:latest
+    container_name: gns3-proxy-discovery-helper
+    profiles: ["proxy-discovery"]
+    entrypoint: ["python", "-m", "server.discovery_helper"]
+    network_mode: host
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - PROXY_DISCOVERY_INTERVAL_SECONDS=${PROXY_DISCOVERY_INTERVAL_SECONDS:-30}
+      - CONTROLLER_HOST=${CONTROLLER_HOST:-${GNS3_HOST:-localhost}}
+      - CONTROLLER_PORT=${CONTROLLER_PORT:-${GNS3_PORT:-80}}
+      - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-${GNS3_USER:-admin}}
+      - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-${GNS3_PASSWORD:-}}
+    volumes:
+      # :ro does not restrict Docker Engine API operations; keep this mount in
+      # the isolated worker, never in the public proxy API container.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - proxy-discovery-data:/run/gns3-proxy-discovery
+
 networks:
   gns3-network:
     driver: bridge
+
+volumes:
+  proxy-discovery-data:

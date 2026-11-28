@@ -788,22 +788,16 @@ function showInstructionsPage(mainProxyUrl) {
     overlay.innerHTML = `
         <div class="overlay-content instructions">
             <h2>Internal Proxy - Limited Functionality</h2>
-            <p>This proxy is running inside a GNS3 container and cannot monitor traffic.</p>
-            <p>Traffic widgets require the <strong>main proxy</strong> with host access.</p>
+            <p>This proxy is running inside a GNS3 container. Traffic widgets are optional and disabled by default.</p>
+            <p>Standard proxy routing uses a static registry or the optional isolated discovery helper.</p>
 
             <h3>Option 1: Access Main Proxy Directly</h3>
             <p>If the main proxy is running, access it at:</p>
             <p class="code-block"><a href="${mainProxyUrl}">${mainProxyUrl}</a></p>
 
             <h3>Option 2: Deploy Main Proxy</h3>
-            <p>Run this command on your GNS3 host:</p>
-            <pre class="code-block">docker run -d --name gns3-ssh-proxy \\
-  --network host --pid host \\
-  -v /var/run/docker.sock:/var/run/docker.sock:ro \\
-  -e CONTROLLER_PASSWORD=your_password \\
-  chistokhinsv/gns3-ssh-proxy:latest</pre>
-
-            <p class="note">The main proxy needs <code>--pid host</code> to access ubridge traffic stats.</p>
+            <p>Run the standard proxy without host PID or Docker socket access. Configure PROXY_API_KEY and a static PROXY_STATIC_REGISTRY out of band, or enable the optional proxy-discovery Compose profile.</p>
+            <p class="note">Traffic widgets require a separate Compose override that grants host PID visibility. Review the security impact before enabling them.</p>
         </div>
     `;
     overlay.style.display = 'flex';

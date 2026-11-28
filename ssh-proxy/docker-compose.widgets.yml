@@ -1,0 +1,6 @@
+services:
+  # Explicit opt-in: the widget manager scans host /proc for ubridge processes.
+  gns3-ssh-proxy-main:
+    pid: host
+    environment:
+      - WIDGET_MANAGER_ENABLED=true

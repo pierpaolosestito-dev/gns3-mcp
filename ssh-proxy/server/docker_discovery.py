@@ -1,236 +1,318 @@
-"""
-Docker API Proxy Discovery
+"""Read a static registry and the isolated helper's bounded proxy snapshot.
 
-Discovers lab proxies via Docker API by:
-1. Finding containers with gns3-ssh-proxy image and /gns3/init.sh entrypoint
-2. Extracting project_id and node_id from mount paths
-3. Querying GNS3 API for external console ports
-4. Building proxy registry with URLs
-
-Only used by the main proxy on GNS3 host (with /var/run/docker.sock mounted).
-Lab proxies don't need Docker API access.
+The public API process never opens Docker Engine. Static configuration is the
+preferred source; optional automatic discovery is provided by the separate
+``discovery_helper`` worker and a read-only shared-volume snapshot.
 """
 
+import ipaddress
+import json
 import logging
+import math
+import os
 import re
-from typing import Optional, List, Dict, Any
-import docker
-from docker.errors import DockerException
-import httpx
+import stat
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
+MAX_STATIC_REGISTRY_BYTES = 64 * 1024
+MAX_STATIC_PROXY_ENTRIES = 64
+HELPER_SNAPSHOT_PATH = "/run/gns3-proxy-discovery/proxies.json"
+MAX_HELPER_SNAPSHOT_BYTES = 64 * 1024
+MAX_HELPER_SNAPSHOT_AGE_SECONDS = 180
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-fA-F]{12,64}$")
+_ALLOWED_IMAGE_REPOSITORIES = {
+    "chistokhinsv/gns3-ssh-proxy",
+    "docker.io/chistokhinsv/gns3-ssh-proxy",
+}
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in proxy registry")
+        result[key] = value
+    return result
+
+
+def _validate_registry_uuid(value: Any, field: str) -> str:
+    if not isinstance(value, str) or len(value) != 36:
+        raise ValueError(f"Static proxy registry {field} must be a UUID")
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        raise ValueError(f"Static proxy registry {field} must be a UUID") from None
+    canonical = str(parsed)
+    if value.lower() != canonical:
+        raise ValueError(f"Static proxy registry {field} must be a canonical UUID")
+    return canonical
+
+
+def _validate_registry_host(host: str) -> str:
+    if not host or len(host) > 253 or any(ch.isspace() or ord(ch) < 0x21 for ch in host):
+        raise ValueError("Static proxy registry URL host is invalid")
+    if "%" in host:
+        raise ValueError("Static proxy registry URL host zone identifiers are not allowed")
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise ValueError("Static proxy registry URL host is invalid") from None
+    if ascii_host.lower() == "localhost":
+        return "localhost"
+    labels = ascii_host.rstrip(".").split(".")
+    if not labels or any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("Static proxy registry URL host is invalid")
+    return ascii_host.lower().rstrip(".")
+
+
+def _proxy_from_static_entry(entry: Any) -> "ProxyInfo":
+    required = {"proxy_id", "hostname", "project_id", "url"}
+    if not isinstance(entry, dict) or set(entry) != required:
+        raise ValueError(
+            "Each static proxy entry must contain only proxy_id, hostname, project_id, and url"
+        )
+
+    proxy_id = _validate_registry_uuid(entry["proxy_id"], "proxy_id")
+    project_id = _validate_registry_uuid(entry["project_id"], "project_id")
+    hostname = entry["hostname"]
+    raw_url = entry["url"]
+    if (
+        not isinstance(hostname, str)
+        or not hostname.strip()
+        or hostname != hostname.strip()
+        or len(hostname) > 128
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in hostname)
+    ):
+        raise ValueError("Static proxy registry hostname is invalid")
+    if (
+        not isinstance(raw_url, str)
+        or len(raw_url) > 2048
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in raw_url)
+        or "?" in raw_url
+        or "#" in raw_url
+    ):
+        raise ValueError("Static proxy registry URL is invalid")
+    try:
+        parts = urlsplit(raw_url)
+        port = parts.port
+    except ValueError:
+        raise ValueError("Static proxy registry URL is invalid") from None
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or port is None
+        or not 1 <= port <= 65535
+    ):
+        raise ValueError("Static proxy registry URL must be an HTTP(S) origin with an explicit port")
+
+    host = _validate_registry_host(parts.hostname or "")
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    url = urlunsplit((parts.scheme, netloc, "", "", ""))
+    return ProxyInfo(
+        proxy_id=proxy_id,
+        hostname=hostname,
+        project_id=project_id,
+        container_id=None,
+        image=None,
+        url=url,
+        console_port=port,
+        discovered_via="static_config",
+    )
+
+
+def load_static_proxy_registry(raw: Optional[str] = None) -> list["ProxyInfo"]:
+    """Parse and validate a small, out-of-band proxy registry JSON array."""
+    if raw is None:
+        raw = os.getenv("PROXY_STATIC_REGISTRY", "")
+    if not raw:
+        return []
+    if len(raw.encode("utf-8")) > MAX_STATIC_REGISTRY_BYTES:
+        raise ValueError("PROXY_STATIC_REGISTRY exceeds the supported size")
+    try:
+        entries = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+    except (json.JSONDecodeError, UnicodeError, ValueError):
+        raise ValueError("PROXY_STATIC_REGISTRY must contain a JSON array") from None
+    if not isinstance(entries, list) or len(entries) > MAX_STATIC_PROXY_ENTRIES:
+        raise ValueError("PROXY_STATIC_REGISTRY must be an array of at most 64 entries")
+
+    proxies: list[ProxyInfo] = []
+    seen_ids: set[str] = set()
+    for entry in entries:
+        proxy = _proxy_from_static_entry(entry)
+        if proxy.proxy_id in seen_ids:
+            raise ValueError("PROXY_STATIC_REGISTRY contains duplicate proxy IDs")
+        seen_ids.add(proxy.proxy_id)
+        proxies.append(proxy)
+    return proxies
+
+
+def load_helper_proxy_registry(
+    path: str = HELPER_SNAPSHOT_PATH,
+    now: Optional[float] = None,
+) -> tuple[list["ProxyInfo"], bool]:
+    """Read a fresh, bounded, allowlisted snapshot; return (records, available)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        file_descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return [], False
+    except OSError:
+        raise ValueError("Isolated discovery snapshot cannot be read") from None
+
+    try:
+        metadata = os.fstat(file_descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_HELPER_SNAPSHOT_BYTES:
+            raise ValueError("Isolated discovery snapshot is invalid")
+        with os.fdopen(file_descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_HELPER_SNAPSHOT_BYTES + 1)
+    finally:
+        os.close(file_descriptor)
+    if len(raw) > MAX_HELPER_SNAPSHOT_BYTES:
+        raise ValueError("Isolated discovery snapshot exceeds the supported size")
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (UnicodeError, json.JSONDecodeError, ValueError):
+        raise ValueError("Isolated discovery snapshot is invalid") from None
+    if not isinstance(payload, dict) or set(payload) != {"generated_at", "proxies"}:
+        raise ValueError("Isolated discovery snapshot is invalid")
+    generated_at = payload["generated_at"]
+    timestamp_now = now if now is not None else time.time()
+    if (
+        isinstance(generated_at, bool)
+        or not isinstance(generated_at, float)
+        or not math.isfinite(generated_at)
+        or generated_at > timestamp_now + 60
+        or timestamp_now - generated_at > MAX_HELPER_SNAPSHOT_AGE_SECONDS
+    ):
+        return [], False
+    entries = payload["proxies"]
+    if not isinstance(entries, list) or len(entries) > MAX_STATIC_PROXY_ENTRIES:
+        raise ValueError("Isolated discovery snapshot is invalid")
+
+    proxies: list[ProxyInfo] = []
+    seen_ids: set[str] = set()
+    expected = {"proxy_id", "hostname", "project_id", "container_id", "image", "url", "console_port"}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != expected:
+            raise ValueError("Isolated discovery snapshot is invalid")
+        static_fields = {key: entry[key] for key in ("proxy_id", "hostname", "project_id", "url")}
+        proxy = _proxy_from_static_entry(static_fields)
+        container_id = entry["container_id"]
+        image = entry["image"]
+        if (
+            not isinstance(container_id, str)
+            or not _CONTAINER_ID_RE.fullmatch(container_id)
+            or not isinstance(image, str)
+            or len(image) > 256
+            or image.split("@", 1)[0].rsplit(":", 1)[0] not in _ALLOWED_IMAGE_REPOSITORIES
+        ):
+            raise ValueError("Isolated discovery snapshot is invalid")
+        port = entry["console_port"]
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("Isolated discovery snapshot is invalid")
+        if port != proxy.console_port or proxy.proxy_id in seen_ids:
+            raise ValueError("Isolated discovery snapshot is invalid")
+        proxy.container_id = container_id[:12]
+        proxy.image = image
+        proxy.discovered_via = "isolated_helper"
+        seen_ids.add(proxy.proxy_id)
+        proxies.append(proxy)
+    return proxies, True
+
 
 class ProxyInfo:
-    """Information about a discovered lab proxy"""
+    """Minimal identifying information for a registered lab proxy."""
 
     def __init__(
         self,
         proxy_id: str,
         hostname: str,
         project_id: str,
-        container_id: str,
-        image: str,
-        url: Optional[str] = None,
-        console_port: Optional[int] = None
+        container_id: Optional[str],
+        image: Optional[str],
+        url: str,
+        console_port: int,
+        discovered_via: str,
     ):
-        self.proxy_id = proxy_id  # GNS3 node_id (persistent)
-        self.hostname = hostname  # Exact GNS3 node name
+        self.proxy_id = proxy_id
+        self.hostname = hostname
         self.project_id = project_id
-        self.container_id = container_id  # For reference only
+        self.container_id = container_id
         self.image = image
-        self.url = url  # http://gns3_host:console_port
+        self.url = url
         self.console_port = console_port
+        self.discovered_via = discovered_via
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSON serialization"""
         return {
-            'proxy_id': self.proxy_id,
-            'hostname': self.hostname,
-            'project_id': self.project_id,
-            'container_id': self.container_id,
-            'image': self.image,
-            'url': self.url,
-            'console_port': self.console_port,
-            'discovered_via': 'docker_api'
+            "proxy_id": self.proxy_id,
+            "hostname": self.hostname,
+            "project_id": self.project_id,
+            "container_id": self.container_id,
+            "image": self.image,
+            "url": self.url,
+            "console_port": self.console_port,
+            "discovered_via": self.discovered_via,
         }
 
 
 class DockerProxyDiscovery:
-    """Discovers lab proxies via Docker API"""
+    """Backward-compatible registry facade; the API process never talks to Docker."""
 
-    def __init__(self, gns3_host: str, gns3_port: int = 80,
-                 gns3_username: str = "admin", gns3_password: str = ""):
-        """
-        Initialize discovery service
+    def __init__(
+        self,
+        gns3_host: str = "localhost",
+        gns3_port: int = 80,
+        gns3_username: str = "admin",
+        gns3_password: str = "",
+    ):
+        # Retain the old constructor signature for in-repository callers, but
+        # controller credentials and Docker access now belong to the helper.
+        del gns3_host, gns3_port, gns3_username, gns3_password
+        self.static_proxies = load_static_proxy_registry()
+        self.helper_proxies: list[ProxyInfo] = []
+        self.helper_available = False
 
-        Args:
-            gns3_host: GNS3 server hostname/IP
-            gns3_port: GNS3 API port (default: 80)
-            gns3_username: GNS3 username for API auth
-            gns3_password: GNS3 password for API auth
-        """
-        self.gns3_host = gns3_host
-        self.gns3_port = gns3_port
-        self.gns3_username = gns3_username
-        self.gns3_password = gns3_password
-        self.gns3_token: Optional[str] = None
+    @property
+    def registry_available(self) -> bool:
+        return bool(self.static_proxies) or self.helper_available
 
-        # Docker client (will use /var/run/docker.sock if available)
-        self.docker_client: Optional[docker.DockerClient] = None
-        self.docker_available = False
-
-        self._initialize_docker()
-
-    def _initialize_docker(self):
-        """Initialize Docker client"""
-        try:
-            self.docker_client = docker.from_env()
-            # Test connection
-            self.docker_client.ping()
-            self.docker_available = True
-            logger.info("Docker API available - proxy discovery enabled")
-        except DockerException as e:
-            logger.warning(f"Docker API not available: {e}. Proxy discovery disabled.")
-            logger.info("To enable discovery, mount /var/run/docker.sock to the container")
-            self.docker_available = False
-
-    async def _authenticate_gns3(self) -> bool:
-        """
-        Authenticate to GNS3 API and get JWT token
-
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(
-                    f"http://{self.gns3_host}:{self.gns3_port}/v3/access/users/authenticate",
-                    json={"username": self.gns3_username, "password": self.gns3_password}
-                )
-                response.raise_for_status()
-                data = response.json()
-                self.gns3_token = data["access_token"]
-                logger.info("Authenticated to GNS3 API for proxy discovery")
-                return True
-        except Exception as e:
-            logger.error(f"GNS3 authentication failed: {e}")
-            return False
-
-    async def _get_node_console_port(self, project_id: str, node_id: str) -> Optional[int]:
-        """
-        Query GNS3 API for node's external console port
-
-        Args:
-            project_id: GNS3 project UUID
-            node_id: GNS3 node UUID
-
-        Returns:
-            External console port number, or None if not found
-        """
-        if not self.gns3_token:
-            if not await self._authenticate_gns3():
-                return None
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    f"http://{self.gns3_host}:{self.gns3_port}/v3/projects/{project_id}/nodes/{node_id}",
-                    headers={"Authorization": f"Bearer {self.gns3_token}"}
-                )
-                response.raise_for_status()
-                node = response.json()
-                return node.get('console')
-        except Exception as e:
-            logger.error(f"Failed to get console port for node {node_id}: {e}")
-            return None
+    @property
+    def discovery_mode(self) -> str:
+        if self.static_proxies and self.helper_available:
+            return "static_and_helper"
+        if self.static_proxies:
+            return "static"
+        if self.helper_available:
+            return "isolated_helper"
+        return "unavailable"
 
     async def discover_proxies(self) -> List[ProxyInfo]:
-        """
-        Discover all lab proxies via Docker API
-
-        Returns:
-            List of ProxyInfo objects for discovered lab proxies
-        """
-        if not self.docker_available or not self.docker_client:
-            logger.warning("Docker API not available - cannot discover proxies")
-            return []
-
-        proxies = []
-
         try:
-            # List all running containers and filter by Config.Image
-            # (ancestor filter doesn't match containers from old image tags)
-            all_containers = self.docker_client.containers.list()
+            self.helper_proxies, self.helper_available = load_helper_proxy_registry()
+        except ValueError as exc:
+            logger.warning("Ignoring invalid isolated discovery snapshot (%s)", type(exc).__name__)
+            self.helper_proxies = []
+            self.helper_available = False
 
-            containers = []
-            for container in all_containers:
-                config_image = container.attrs.get('Config', {}).get('Image', '')
-                if 'chistokhinsv/gns3-ssh-proxy' in config_image:
-                    containers.append(container)
+        static_ids = {proxy.proxy_id for proxy in self.static_proxies}
+        helper_proxies = [
+            proxy for proxy in self.helper_proxies if proxy.proxy_id not in static_ids
+        ]
+        return list(self.static_proxies) + helper_proxies
 
-            logger.info(f"Found {len(containers)} gns3-ssh-proxy container(s)")
-
-            for container in containers:
-                # Check if it's a lab proxy (has /gns3/init.sh entrypoint)
-                # Main proxy has path 'uvicorn' instead
-                path = container.attrs.get('Path', '')
-                if path != '/gns3/init.sh':
-                    logger.debug(f"Skipping {container.short_id}: not a lab proxy (path={path})")
-                    continue
-
-                # Extract hostname (exact GNS3 node name)
-                hostname = container.attrs['Config']['Hostname']
-
-                # Extract project_id and node_id from mounts
-                project_id = None
-                node_id = None
-
-                for mount in container.attrs.get('Mounts', []):
-                    source = mount.get('Source', '')
-                    # Match: /opt/gns3/projects/{project_id}/project-files/docker/{node_id}/
-                    match = re.search(
-                        r'/opt/gns3/projects/([0-9a-f-]+)/project-files/docker/([0-9a-f-]+)',
-                        source
-                    )
-                    if match:
-                        project_id = match.group(1)
-                        node_id = match.group(2)
-                        break
-
-                if not project_id or not node_id:
-                    logger.warning(f"Skipping {container.short_id}: couldn't extract project_id/node_id")
-                    continue
-
-                # Query GNS3 API for external console port
-                console_port = await self._get_node_console_port(project_id, node_id)
-
-                if not console_port:
-                    logger.warning(f"Skipping {hostname}: couldn't get console port from GNS3 API")
-                    continue
-
-                # Build proxy URL
-                url = f"http://{self.gns3_host}:{console_port}"
-
-                proxy = ProxyInfo(
-                    proxy_id=node_id,  # proxy_id = GNS3 node_id
-                    hostname=hostname,
-                    project_id=project_id,
-                    container_id=container.short_id,
-                    image=container.attrs['Config']['Image'],
-                    url=url,
-                    console_port=console_port
-                )
-
-                proxies.append(proxy)
-                logger.info(f"Discovered lab proxy: {hostname} ({proxy.proxy_id}) at {url}")
-
-        except DockerException as e:
-            logger.error(f"Docker API error during discovery: {e}")
-
-        return proxies
-
-    def close(self):
-        """Close Docker client"""
-        if self.docker_client:
-            self.docker_client.close()
+    def close(self) -> None:
+        """Compatibility no-op; the separate helper owns the Docker client."""

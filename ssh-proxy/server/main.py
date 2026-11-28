@@ -122,6 +122,18 @@ proxy_discovery: Optional[DockerProxyDiscovery] = None
 widget_manager: Optional[WidgetManager] = None
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise RuntimeError(f"{name} must be true or false")
+
+
 def _ssh_admission_http_error(error: Exception) -> HTTPException:
     if isinstance(error, SSHProxyShuttingDownError):
         return HTTPException(
@@ -164,7 +176,8 @@ async def lifespan(app: FastAPI):
     logger.info("SSH Proxy Service starting...")
     session_manager = SSHSessionManager()
 
-    # Initialize proxy discovery (requires Docker socket and GNS3 credentials)
+    # Static registry is preferred. Optional auto-discovery is read from the
+    # isolated helper snapshot; this API process never accesses Docker Engine.
     # Note: Use CONTROLLER_ prefix (GNS3 filters out GNS3_ variables)
     gns3_host = os.getenv("CONTROLLER_HOST", "localhost")
     gns3_port = int(os.getenv("CONTROLLER_PORT", "80"))
@@ -178,19 +191,21 @@ async def lifespan(app: FastAPI):
         gns3_password=gns3_pass
     )
 
-    # Initialize widget manager (v0.4.0)
-    widget_manager = WidgetManager(
-        gns3_host=gns3_host,
-        gns3_port=gns3_port,
-        gns3_username=gns3_user,
-        gns3_password=gns3_pass,
-        proxy_id=os.getenv("PROXY_ID", "main")
-    )
-    try:
+    # Traffic widgets scan /proc for host ubridge processes and mutate GNS3
+    # drawings during startup/shutdown. Keep this feature disabled by default.
+    widget_manager = None
+    if _env_flag("WIDGET_MANAGER_ENABLED", False):
+        widget_manager = WidgetManager(
+            gns3_host=gns3_host,
+            gns3_port=gns3_port,
+            gns3_username=gns3_user,
+            gns3_password=gns3_pass,
+            proxy_id=os.getenv("PROXY_ID", "main")
+        )
         await widget_manager.initialize()
         logger.info("Widget manager initialized")
-    except Exception as e:
-        logger.warning(f"Widget manager init failed (non-fatal): {e}")
+    else:
+        logger.info("Widget manager disabled (set WIDGET_MANAGER_ENABLED=true to opt in)")
 
     session_sweeper_task = asyncio.create_task(session_manager.run_session_ttl_sweeper())
 
@@ -927,14 +942,15 @@ async def cleanup_sessions(request: CleanupRequest):
 @app.get("/proxy/registry")
 async def get_proxy_registry():
     """
-    Get registry of all discovered lab proxies with TFTP and HTTP proxy status (v0.3.0)
+    Return configured/discovered lab proxies and local service status.
 
-    Discovers lab proxies via Docker API (only works on main proxy with
-    /var/run/docker.sock mounted). Includes TFTP server and HTTP reverse proxy information.
+    Static out-of-band entries work without Docker Engine access. Optional
+    automatic discovery is read from the isolated helper's bounded snapshot.
 
     Returns:
         JSON object with:
-        - available: bool - Docker API availability
+        - available: bool - Whether at least one registry source is available
+        - discovery_mode: str - static, isolated_helper, static_and_helper, or unavailable
         - proxies: list - Discovered lab proxies
         - count: int - Number of proxies found
         - tftp_enabled: bool - TFTP server status (v0.3.0)
@@ -946,6 +962,7 @@ async def get_proxy_registry():
     Example response:
         {
             "available": true,
+            "discovery_mode": "static",
             "proxies": [
                 {
                     "proxy_id": "7217fd86-302f-460b-b764-5b96c9310f67",
@@ -954,7 +971,7 @@ async def get_proxy_registry():
                     "url": "http://192.168.1.20:5005",
                     "console_port": 5005,
                     "image": "chistokhinsv/gns3-ssh-proxy:latest",
-                    "discovered_via": "docker_api"
+                    "discovered_via": "static_config"
                 }
             ],
             "count": 1,
@@ -966,20 +983,14 @@ async def get_proxy_registry():
         }
 
     Notes:
-        - Only works on main proxy (with Docker socket mounted)
-        - Lab proxies will return {"available": false, "proxies": [], "count": 0}
-        - Proxy IDs are persistent GNS3 node UUIDs (survive container recreation)
+        - Static URLs are validated here and checked against the MCP-side
+          SSH_PROXY_ALLOWED_HOSTS policy before credentials are sent.
+        - Proxy IDs are persistent GNS3 node UUIDs (survive container recreation).
     """
-    if not proxy_discovery or not proxy_discovery.docker_available:
-        return {
-            "available": False,
-            "proxies": [],
-            "count": 0,
-            "message": "Docker API not available. Mount /var/run/docker.sock to enable discovery."
-        }
-
     try:
-        proxies = await proxy_discovery.discover_proxies()
+        proxies = await proxy_discovery.discover_proxies() if proxy_discovery else []
+        registry_available = bool(proxy_discovery and proxy_discovery.registry_available)
+        discovery_mode = proxy_discovery.discovery_mode if proxy_discovery else "unavailable"
 
         # Check TFTP server status (v0.3.0)
         tftp_enabled = False
@@ -1006,9 +1017,11 @@ async def get_proxy_registry():
             pass
 
         return {
-            "available": True,
+            "available": registry_available,
+            "discovery_mode": discovery_mode,
             "proxies": [p.to_dict() for p in proxies],
             "count": len(proxies),
+            "message": None if registry_available else "No proxy registry source is configured.",
             "tftp_enabled": tftp_enabled,
             "tftp_port": 69,
             "tftp_root": str(TFTP_ROOT),
@@ -1017,10 +1030,13 @@ async def get_proxy_registry():
         }
 
     except Exception as e:
-        logger.error(f"Error discovering proxies: {e}")
+        logger.error("Proxy registry lookup failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=ErrorResponse(error="Proxy discovery failed", details=str(e)).model_dump()
+            detail=ErrorResponse(
+                error="Proxy discovery failed",
+                details="The proxy registry could not be read; inspect server logs.",
+            ).model_dump()
         )
 
 

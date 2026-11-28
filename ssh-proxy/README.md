@@ -8,7 +8,7 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
   - Real-time traffic monitoring widgets embedded in GNS3 topology
   - Mini bar charts showing RX/TX rates via GNS3 Drawing API
   - ubridge TCP hypervisor integration for traffic statistics (v0.4.1)
-  - Auto-discovery of ubridge ports via `/proc` scanning (requires `pid: host`)
+  - Disabled by default; auto-discovery scans `/proc` and widget lifecycle mutates GNS3 drawings
 - **TFTP Server** (v0.3.0+):
   - Authenticated HTTP file management with raw streaming and safe single-component filenames
   - Per-file, total-storage, and inventory-entry caps; overwrite must be explicitly requested
@@ -29,9 +29,9 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
   - Continuous buffer (real-time stream of all output)
   - Command history (per-command audit trail with searchable jobs)
 - **Proxy Discovery** (v0.2.0+):
-  - Automatic discovery of lab proxies via Docker API
-  - Main proxy can discover all lab proxies in GNS3 projects
-  - Requires `/var/run/docker.sock` mount on main proxy
+  - Recommended static registry via `PROXY_STATIC_REGISTRY`, usable without Docker Engine access
+  - Automatic discovery is optional and runs in a fixed-function helper with no network listener
+  - Only the helper mounts Docker's socket; the public API reads its bounded snapshot through a read-only volume
 - **Diagnostic Tools** (v0.2.1+):
   - Network diagnostics: ping, traceroute, ip, ss, netstat
   - DNS tools: dig, nslookup
@@ -117,20 +117,17 @@ docker run -d \
   chistokhinsv/gns3-ssh-proxy:latest
 ```
 
-**Main Proxy (On GNS3 Host, with Discovery + TFTP + HTTP Proxy):**
+**Main Proxy (On GNS3 Host, static registry + TFTP + HTTP Proxy):**
 ```bash
 docker run -d \
   --name gns3-ssh-proxy-main \
   --network host \
   --restart unless-stopped \
-  -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp \
   -e TFTP_UDP_ENABLED=false \
+  -e WIDGET_MANAGER_ENABLED=false \
+  -e PROXY_STATIC_REGISTRY='[{"proxy_id":"7217fd86-302f-460b-b764-5b96c9310f67","hostname":"R1","project_id":"2de2a4cc-0418-4280-880b-e283051f7d9d","url":"http://192.168.1.20:5005"}]' \
   -e PROXY_API_KEY \
-  -e CONTROLLER_HOST=localhost \
-  -e CONTROLLER_PORT=80 \
-  -e CONTROLLER_USERNAME=admin \
-  -e CONTROLLER_PASSWORD \
   chistokhinsv/gns3-ssh-proxy:latest
 
 # Exposed ports:
@@ -213,10 +210,22 @@ The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actio
 - **Access device web UIs**: `http://proxy:8022/http-proxy/<device_ip>:<port>/`
 
 ### Proxy Discovery (v0.2.0+)
-- **GET /proxy/registry** - Get registry of all discovered lab proxies
-  - Only works on main proxy (with Docker socket mounted)
-  - Returns empty list on lab proxies
+- **GET /proxy/registry** - Get registry of configured/discovered lab proxies
+  - Static `PROXY_STATIC_REGISTRY` entries work without Docker socket access
+  - Each URL must be an HTTP(S) origin with explicit port; no credentials or URL path are accepted
+  - The MCP client separately requires the URL hostname to match `SSH_PROXY_URL` or `SSH_PROXY_ALLOWED_HOSTS` before attaching Basic credentials
+  - Automatic discovery is off by default; use the optional `proxy-discovery` Compose profile to start the isolated helper
   - Includes TFTP and HTTP proxy status (v0.3.0+)
+
+Traffic widgets are disabled by default. They scan the host `/proc` namespace for `ubridge` processes and create/update/delete GNS3 drawings. To opt in with Compose, use the separate `docker-compose.widgets.yml` override, which grants host PID visibility and enables the manager:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.widgets.yml up -d
+```
+
+Enable this only on a trusted deployment. Setting `WIDGET_MANAGER_ENABLED=true` without the override does not grant host process visibility.
+
+With Docker Compose, automatic proxy discovery is disabled by default. Enable the isolated helper with `docker compose --profile proxy-discovery up -d`; it shares a bounded registry snapshot with the API and has no HTTP listener. The helper still has full Docker Engine authority through its socket if compromised, so prefer `PROXY_STATIC_REGISTRY` and enable the helper only when that tradeoff is acceptable.
 
 ## Usage Example
 
@@ -521,12 +530,14 @@ Current version: **0.2.2** (Rebuild - SSH Dependencies Verified)
 **v0.2.0 Changes:**
 - **NEW**: Proxy Discovery - Automatic discovery of lab proxies via Docker API
 - **NEW**: Main proxy can discover all lab proxies in GNS3 projects
-- **REQUIRES**: `/var/run/docker.sock` mount on main proxy for discovery
+- **REQUIRES (historical)**: `/var/run/docker.sock` mount on main proxy for discovery; current Compose uses the optional isolated helper
 
 **v0.1.6 Changes:**
 - **NEW**: 30-minute session TTL with automatic expiry detection
 - **NEW**: Session health checks detect stale/closed connections before reuse
 - **NEW**: Auto-cleanup on "Socket is closed" errors
 - **NEW**: Structured error responses with `error_code` and `suggested_action` fields
+
+The v0.2.0 socket requirement above is historical. Current Compose keeps Docker socket access out of the public API service; automatic discovery uses the optional isolated helper described earlier.
 
 See [CLAUDE.md](../CLAUDE.md) for full version history and changelog.
