@@ -3414,6 +3414,8 @@ async def ssh(
     operations: Annotated[
         list[dict],
         "Ordered SSH operations: configure, command, read, job_status, or disconnect. "
+        "Maximum 32 operations and 256 KiB text; 300-second wall-clock deadline and 512 KiB aggregate output cap. "
+        "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and truncated diff reads expose whether the cursor advanced. "
         "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
     ],
 ) -> str:
@@ -3433,6 +3435,16 @@ async def ssh(
     not_attempted. A later operation can fail after earlier guest commands have run;
     no transaction or rollback is provided. A completed command response does not
     prove that the intended device configuration is in effect.
+
+    Limits: at most 32 operations, 256 KiB of input text, 300 seconds wall-clock,
+    and 512 KiB aggregate guest output. If the deadline interrupts a dispatched
+    operation its result is uncertain; remaining operations are not attempted.
+    Buffer/job output is capped at 256 KiB. An unfiltered truncated diff advances
+    only past the delivered prefix; a truncated filtered diff preserves its cursor
+    and reports diff_cursor_advanced=false so it can be retried or narrowed.
+    Job status always reports output_truncated, including when output content is omitted.
+    expect_string accepts only a conservative regex subset because Netmiko has no
+    per-match timeout; read_timeout is bounded but cannot interrupt one regex match.
 
     Supported operation types:
     - "configure": Configure SSH session (equivalent to old ssh_configure). This operation requires

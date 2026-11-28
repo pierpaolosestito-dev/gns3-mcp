@@ -11,10 +11,12 @@ Workflow:
 4. Review history with ssh_get_history() and ssh_get_command_output()
 """
 
+import asyncio
 import ipaddress
 import json
 import math
 import os
+import re
 from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
@@ -32,6 +34,119 @@ if TYPE_CHECKING:
 # SSH Proxy API URL (defaults to GNS3 host IP)
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
+
+MAX_SSH_BATCH_OPERATIONS = 32
+MAX_SSH_BATCH_TEXT_BYTES = 256 * 1024
+MAX_SSH_NODE_NAME_CHARS = 128
+MAX_SSH_COMMAND_BYTES = 16 * 1024
+MAX_SSH_CONFIG_COMMANDS = 128
+MAX_SSH_CONFIG_LINE_BYTES = 4096
+MAX_SSH_CONFIG_TOTAL_BYTES = 64 * 1024
+MAX_SSH_SECRET_BYTES = 4096
+MAX_SSH_PATTERN_CHARS = 256
+MAX_SSH_BATCH_OUTPUT_BYTES = 512 * 1024
+MAX_SSH_BATCH_DURATION_SECONDS = 300
+SSH_BATCH_OUTPUT_TRUNCATION_MARKER = "\n[SSH batch output truncated at 524288 UTF-8 bytes]\n"
+
+
+def _is_safe_netmiko_expect_pattern(pattern: str) -> bool:
+    """Mirror the proxy's conservative grammar for Netmiko's non-timeout matcher."""
+    if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_SSH_PATTERN_CHARS:
+        return False
+    if any(char in pattern for char in ("\x00", "\r", "\n")):
+        return False
+
+    in_character_class = False
+    escaped = False
+    previous_atom = False
+    previous_quantifier = False
+    lazy_suffix = False
+    quantifier_count = 0
+
+    for char in pattern:
+        if escaped:
+            if in_character_class:
+                if char.isalnum() and char not in "dDsSwW":
+                    return False
+            elif char.isdigit() or (char.isalpha() and char not in "dDsSwWbBAZ"):
+                return False
+            escaped = False
+            previous_quantifier = False
+            lazy_suffix = False
+            previous_atom = not (not in_character_class and char in "bBAZ")
+            continue
+
+        if char == "\\":
+            escaped = True
+            previous_atom = False
+            previous_quantifier = False
+            lazy_suffix = False
+            continue
+
+        if in_character_class:
+            if char == "]":
+                in_character_class = False
+                previous_atom = True
+                previous_quantifier = False
+            continue
+
+        if char == "[":
+            in_character_class = True
+            previous_atom = False
+            previous_quantifier = False
+            lazy_suffix = False
+        elif char in "()|{}":
+            return False
+        elif char in "^$":
+            previous_atom = False
+            previous_quantifier = False
+            lazy_suffix = False
+        elif char in "*+?":
+            if char == "?" and previous_quantifier and not lazy_suffix:
+                lazy_suffix = True
+                previous_quantifier = False
+                continue
+            if quantifier_count or not previous_atom:
+                return False
+            quantifier_count += 1
+            previous_atom = False
+            previous_quantifier = True
+            lazy_suffix = False
+        else:
+            previous_atom = True
+            previous_quantifier = False
+            lazy_suffix = False
+
+    if escaped or in_character_class:
+        return False
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
+
+
+def _bound_batch_output(result_data: Any, remaining_bytes: int) -> int:
+    """Cap guest output returned by one MCP batch and report omitted bytes explicitly."""
+    if not isinstance(result_data, dict) or not isinstance(result_data.get("output"), str):
+        return 0
+    output = result_data["output"]
+    encoded = output.encode("utf-8", errors="replace")
+    if len(encoded) <= remaining_bytes:
+        result_data["output"] = encoded.decode("utf-8")
+        return len(encoded)
+
+    marker = SSH_BATCH_OUTPUT_TRUNCATION_MARKER.encode("utf-8")
+    if remaining_bytes <= len(marker):
+        result_data["output"] = ""
+        result_data["output_omitted_due_to_batch_limit"] = True
+        used = 0
+    else:
+        prefix = encoded[: remaining_bytes - len(marker)].decode("utf-8", errors="ignore")
+        result_data["output"] = prefix + SSH_BATCH_OUTPUT_TRUNCATION_MARKER
+        used = len(result_data["output"].encode("utf-8"))
+    result_data["output_truncated"] = True
+    return used
 
 
 # ============================================================================
@@ -122,7 +237,7 @@ async def proxy_ping_impl(
         )
     try:
         target = str(ipaddress.ip_address(target))
-    except ValueError:
+    except Exception:
         return json.dumps(
             {"error": "Invalid target", "details": "target must be a literal IPv4 or IPv6 address"}
         )
@@ -145,8 +260,14 @@ async def proxy_ping_impl(
 
     try:
         proxy_url = await _resolve_proxy_url(proxy)
-    except ValueError as e:
-        return json.dumps({"error": "Proxy resolution failed", "details": str(e)}, indent=2)
+    except Exception:
+        return json.dumps(
+            {
+                "error": "Proxy resolution failed",
+                "details": "The selected SSH proxy could not be resolved; inspect the approved proxy registry and connectivity.",
+            },
+            indent=2,
+        )
 
     request_timeout = count * (timeout_seconds + 1) + 10
     async with httpx.AsyncClient(timeout=request_timeout, auth=SSH_PROXY_AUTH) as client:
@@ -220,11 +341,11 @@ async def configure_ssh_impl(
     # Resolve proxy URL from proxy parameter
     try:
         proxy_url = await _resolve_proxy_url(proxy)
-    except ValueError as e:
+    except Exception:
         return json.dumps(
             {
                 "error": "Proxy resolution failed",
-                "details": str(e),
+                "details": "The selected SSH proxy could not be resolved; inspect the approved proxy registry and connectivity.",
                 "suggestion": 'Check query_resource("proxies://") for available proxies',
             },
             indent=2,
@@ -365,18 +486,20 @@ async def ssh_send_command_impl(
     - Automatically uses correct proxy for isolated networks
 
     For long-running commands (e.g., 15-minute installations):
-    - Set read_timeout=900 (or higher)
+    - Set read_timeout up to 900 seconds (the maximum accepted value)
     - Set wait_timeout=0 to return job_id immediately
     - Poll with: ssh_get_job_status(job_id)
 
     For interactive prompts:
-    - Use expect_string parameter
+    - Use expect_string with a conservative pattern: max 256 characters, at most one
+      quantifier, and no groups, alternation, lookarounds, or backreferences. Netmiko's
+      internal matcher has no per-match timeout; read_timeout is still bounded.
     - Example: expect_string=r"Delete filename.*?"
 
     Args:
         node_name: GNS3 node identifier
         command: Command to execute
-        expect_string: Regex pattern to wait for (overrides prompt detection)
+        expect_string: Conservative regex subset (max 256 chars and one quantifier) to wait for; Netmiko has no per-match regex timeout
         read_timeout: Max time to wait for output (seconds)
         wait_timeout: Time to poll before returning job_id (seconds)
 
@@ -606,7 +729,7 @@ async def ssh_read_buffer_impl(
         proxy: Optional proxy ID or "host" override; omitted uses the node's configured proxy
 
     Returns:
-        JSON with output and buffer_size
+        JSON with output, byte size, truncation status, and diff cursor handling status
     """
     try:
         proxy_url = (
@@ -614,9 +737,13 @@ async def ssh_read_buffer_impl(
             if proxy is None
             else await _resolve_proxy_url(proxy)
         )
-    except ValueError as e:
+    except Exception:
         return json.dumps(
-            {"error": "Proxy resolution failed", "details": str(e)}, indent=2
+            {
+                "error": "Proxy resolution failed",
+                "details": "The selected SSH proxy could not be resolved; inspect the approved proxy registry and connectivity.",
+            },
+            indent=2,
         )
 
     async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
@@ -1009,6 +1136,7 @@ async def ssh_get_job_status_impl(
                     "started_at": job.get("started_at"),
                     "completed_at": job.get("completed_at"),
                     "execution_time": job.get("execution_time"),
+                    "output_truncated": job.get("output_truncated") is True,
                     "output_size_bytes": (
                         len(output.encode("utf-8", errors="replace"))
                         if isinstance(output, str)
@@ -1088,11 +1216,14 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
               and session_timeout (default 14400 seconds).
             - "command": node_name and command (string for one command, list of
               strings for configuration mode); optional expect_string, read_timeout,
-              and wait_timeout. Commands may change guest state.
+              and wait_timeout. expect_string is restricted to a conservative subset;
+              the full batch has a 300-second deadline and 512 KiB aggregate output cap.
+              Commands may change guest state.
             - "read": node_name plus optional mode/pages/pattern/case_insensitive/
               invert/before/after/context. Proxy defaults to the node mapping; an
               explicit proxy value overrides it.
             - "job_status": node_name and job_id; include_output is false by default.
+              The `output_truncated` flag remains available without output content.
               Running jobs are reported as pending and stop the batch.
             - "disconnect": node_name.
 
@@ -1134,17 +1265,31 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     operations_is_list = isinstance(operations, list)
     valid_types = {"configure", "command", "read", "job_status", "disconnect"}
     operations = operations if operations_is_list else []
+    batch_wait_budget_seconds = 0
 
     def _target(op: Any) -> dict[str, Any]:
         node_name = op.get("node_name") if isinstance(op, dict) else None
-        return {"node_name": node_name} if isinstance(node_name, str) else {}
+        if (
+            isinstance(node_name, str)
+            and 0 < len(node_name) <= MAX_SSH_NODE_NAME_CHARS
+            and not any(ord(char) < 32 or ord(char) == 127 for char in node_name)
+        ):
+            return {"node_name": node_name}
+        return {}
 
     def _invalid_batch(index: int | None, message: str) -> str:
         results = [
             {
                 "operation_index": item_index,
-                "operation_type": op.get("type") if isinstance(op, dict) else None,
-                "node_name": op.get("node_name") if isinstance(op, dict) else None,
+                "operation_type": (
+                    op.get("type")
+                    if isinstance(op, dict)
+                    and isinstance(op.get("type"), str)
+                    and len(op.get("type")) <= 16
+                    and op.get("type") in valid_types
+                    else None
+                ),
+                "node_name": _target(op).get("node_name"),
                 "target": _target(op),
                 "success": False,
                 "status": "not_attempted",
@@ -1178,7 +1323,10 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     def _is_timeout(value: Any, *, allow_zero: bool) -> bool:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return False
         return math.isfinite(number) and (number >= 0 if allow_zero else number > 0)
 
     def _optional_field_is(value: Any, expected_type: type) -> bool:
@@ -1186,62 +1334,198 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
 
     if not operations_is_list:
         return _invalid_batch(None, "operations must be a list.")
+    if len(operations) > MAX_SSH_BATCH_OPERATIONS:
+        count = len(operations)
+        return json.dumps(
+            {
+                "status": "invalid_request",
+                "validation_error": {"operation_index": None, "message": "Batch exceeds the 32 operation limit."},
+                "completed": [],
+                "failed": [],
+                "pending": [],
+                "uncertain": [],
+                "not_attempted": [],
+                "skipped": [],
+                "not_attempted_count": count,
+                "results": [],
+                "total_operations": count,
+                "execution_time": round(time.time() - start_time, 2),
+                "warnings": ["No operation was attempted because the batch exceeded its size limit."],
+            },
+            indent=2,
+        )
+
+    batch_text_bytes = 0
+
+    def _add_text_bytes(value: str) -> bool:
+        nonlocal batch_text_bytes
+        if len(value) > MAX_SSH_BATCH_TEXT_BYTES - batch_text_bytes:
+            return False
+        batch_text_bytes += len(value.encode("utf-8", errors="replace"))
+        return batch_text_bytes <= MAX_SSH_BATCH_TEXT_BYTES
+
+    def _valid_text(value: Any, max_bytes: int, allow_empty: bool = False) -> bool:
+        if not isinstance(value, str) or (not allow_empty and not value):
+            return False
+        if len(value) > max_bytes:
+            return False
+        if len(value.encode("utf-8", errors="replace")) > max_bytes:
+            return False
+        return not any(char in value for char in ("\x00", "\r", "\n"))
 
     for idx, op in enumerate(operations):
         if not isinstance(op, dict):
             return _invalid_batch(idx, f"Operation {idx} must be an object.")
+        if len(op) > 16:
+            return _invalid_batch(idx, f"Operation {idx} contains unsupported fields.")
+        for key in op:
+            if not isinstance(key, str) or len(key) > 32 or not _add_text_bytes(key):
+                return _invalid_batch(idx, f"Operation {idx} contains an invalid or oversized field name.")
         op_type = op.get("type")
-        if not isinstance(op_type, str) or op_type not in valid_types:
-            return _invalid_batch(idx, f"Operation {idx} has unsupported type {op_type!r}.")
+        if not isinstance(op_type, str) or len(op_type) > 16 or op_type not in valid_types:
+            return _invalid_batch(idx, f"Operation {idx} has an unsupported type.")
         node_name = op.get("node_name")
-        if not isinstance(node_name, str) or not node_name:
-            return _invalid_batch(idx, f"Operation {idx} must specify a non-empty node_name.")
+        if (
+            not _valid_text(node_name, MAX_SSH_NODE_NAME_CHARS * 4)
+            or len(node_name) > MAX_SSH_NODE_NAME_CHARS
+            or any(ord(char) < 32 or ord(char) == 127 for char in node_name)
+        ):
+            return _invalid_batch(idx, f"Operation {idx} node_name is invalid or exceeds 128 characters.")
         if node_name == "@":
             return _invalid_batch(
                 idx,
                 "The '@' proxy command target is retired. "
                 "Use proxy_ping for bounded ICMP diagnostics.",
             )
+        allowed_fields = {
+            "configure": {"type", "node_name", "device_dict", "persist", "force", "proxy", "session_timeout"},
+            "command": {"type", "node_name", "command", "expect_string", "read_timeout", "wait_timeout"},
+            "read": {"type", "node_name", "mode", "pages", "pattern", "case_insensitive", "invert", "before", "after", "context", "proxy"},
+            "job_status": {"type", "node_name", "job_id", "include_output"},
+            "disconnect": {"type", "node_name"},
+        }[op_type]
+        if len(op) > len(allowed_fields) or set(op) - allowed_fields:
+            return _invalid_batch(idx, f"Operation {idx} contains unsupported fields.")
+        if not _add_text_bytes(node_name) or not _add_text_bytes(op_type):
+            return _invalid_batch(idx, "Batch exceeds the 256 KiB text limit.")
+        if op.get("proxy") is not None:
+            if not _valid_text(op["proxy"], 128) or not _add_text_bytes(op["proxy"]):
+                return _invalid_batch(idx, f"Operation {idx} proxy is invalid or oversized.")
         if op_type == "configure":
-            if not isinstance(op.get("device_dict"), dict):
+            device_dict = op.get("device_dict")
+            if not isinstance(device_dict, dict):
                 return _invalid_batch(idx, f"Configure operation {idx} requires device_dict as an object.")
+            device_fields = {"device_type", "host", "username", "password", "port", "secret"}
+            for key in device_dict:
+                if not isinstance(key, str) or len(key) > 32 or not _add_text_bytes(key):
+                    return _invalid_batch(idx, f"Configure operation {idx} contains an invalid or oversized device field name.")
+            if len(device_dict) > len(device_fields) or set(device_dict) - device_fields:
+                return _invalid_batch(idx, f"Configure operation {idx} contains unsupported device fields.")
+            required_device_fields = (("device_type", 64), ("host", 1012), ("username", 512), ("password", MAX_SSH_SECRET_BYTES))
+            if any(not _valid_text(device_dict.get(key), limit) for key, limit in required_device_fields):
+                return _invalid_batch(idx, f"Configure operation {idx} contains an invalid or oversized device field.")
+            if len(device_dict["device_type"]) > 64 or len(device_dict["host"]) > 253 or len(device_dict["username"]) > 128:
+                return _invalid_batch(idx, f"Configure operation {idx} contains an oversized device field.")
+            if any(not (char.isascii() and (char.isalnum() or char in "_.-")) for char in device_dict["device_type"]):
+                return _invalid_batch(idx, f"Configure operation {idx} has an invalid device_type.")
+            if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in device_dict["host"]):
+                return _invalid_batch(idx, f"Configure operation {idx} has an invalid host.")
+            secret = device_dict.get("secret", "")
+            if not _valid_text(secret, MAX_SSH_SECRET_BYTES, allow_empty=True):
+                return _invalid_batch(idx, f"Configure operation {idx} has an invalid enable secret.")
+            port = device_dict.get("port", 22)
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                return _invalid_batch(idx, f"Configure operation {idx} port must be from 1 to 65535.")
+            for value in device_dict.values():
+                if isinstance(value, str) and not _add_text_bytes(value):
+                    return _invalid_batch(idx, "Batch exceeds the 256 KiB text limit.")
             if not isinstance(op.get("persist", True), bool) or not isinstance(op.get("force", False), bool):
                 return _invalid_batch(idx, f"Configure operation {idx} persist and force must be booleans.")
             if not isinstance(op.get("proxy", "host"), str) or not op.get("proxy", "host"):
                 return _invalid_batch(idx, f"Configure operation {idx} proxy must be a non-empty string.")
-            if not _is_int(op.get("session_timeout", 14400), minimum=1):
-                return _invalid_batch(idx, f"Configure operation {idx} session_timeout must be a positive integer.")
+            if not _is_int(op.get("session_timeout", 14400), minimum=60) or op.get("session_timeout", 14400) > 86400:
+                return _invalid_batch(idx, f"Configure operation {idx} session_timeout must be from 60 to 86400 seconds.")
         if op_type == "command":
             command = op.get("command")
-            if not isinstance(command, str) and not (
-                isinstance(command, list) and all(isinstance(item, str) for item in command)
-            ):
-                return _invalid_batch(idx, f"Command operation {idx} requires a command string or list of strings.")
-            if isinstance(command, list) and not command:
-                return _invalid_batch(idx, f"Command operation {idx} command list must not be empty.")
+            if isinstance(command, list):
+                if not command or len(command) > MAX_SSH_CONFIG_COMMANDS:
+                    return _invalid_batch(idx, f"Command operation {idx} configuration must contain 1 to 128 lines.")
+                if any(not isinstance(item, str) for item in command):
+                    return _invalid_batch(idx, f"Command operation {idx} configuration lines must be strings.")
+                config_bytes = 0
+                for line in command:
+                    if not _valid_text(line, MAX_SSH_CONFIG_LINE_BYTES):
+                        return _invalid_batch(idx, f"Command operation {idx} contains an invalid or oversized configuration line.")
+                    config_bytes += len(line.encode("utf-8", errors="replace"))
+                    if not _add_text_bytes(line):
+                        return _invalid_batch(idx, "Batch exceeds the 256 KiB text limit.")
+                if config_bytes > MAX_SSH_CONFIG_TOTAL_BYTES:
+                    return _invalid_batch(idx, f"Command operation {idx} exceeds the 64 KiB configuration limit.")
+            elif isinstance(command, str):
+                if not _valid_text(command, MAX_SSH_COMMAND_BYTES) or not _add_text_bytes(command):
+                    return _invalid_batch(idx, f"Command operation {idx} is invalid, oversized, or exceeds the batch text limit.")
+            else:
+                return _invalid_batch(idx, f"Command operation {idx} requires a command string or configuration list.")
             if not _optional_field_is(op.get("expect_string"), str):
                 return _invalid_batch(idx, f"Command operation {idx} expect_string must be a string when supplied.")
+            if op.get("expect_string") is not None and (
+                not _is_safe_netmiko_expect_pattern(op["expect_string"])
+                or not _add_text_bytes(op["expect_string"])
+            ):
+                return _invalid_batch(idx, f"Command operation {idx} expect_string is invalid or oversized.")
             if not _is_timeout(op.get("read_timeout", 30.0), allow_zero=False):
                 return _invalid_batch(idx, f"Command operation {idx} read_timeout must be a finite positive number.")
+            if float(op.get("read_timeout", 30.0)) < 0.1 or float(op.get("read_timeout", 30.0)) > 900:
+                return _invalid_batch(idx, f"Command operation {idx} read_timeout must be from 0.1 to 900 seconds.")
             if not _is_int(op.get("wait_timeout", 30)):
                 return _invalid_batch(idx, f"Command operation {idx} wait_timeout must be a non-negative integer.")
+            if op.get("wait_timeout", 30) > 120:
+                return _invalid_batch(idx, f"Command operation {idx} wait_timeout must not exceed 120 seconds.")
+            batch_wait_budget_seconds += op.get("wait_timeout", 30)
+            if batch_wait_budget_seconds > MAX_SSH_BATCH_DURATION_SECONDS:
+                return _invalid_batch(
+                    idx,
+                    "The aggregate command wait_timeout values exceed the 300-second batch budget.",
+                )
         if op_type == "read":
             mode = op.get("mode", "diff")
-            if not isinstance(mode, str) or mode not in {"diff", "last_page", "num_pages", "all"}:
+            if (
+                not isinstance(mode, str)
+                or len(mode) > 16
+                or mode not in {"diff", "last_page", "num_pages", "all"}
+                or not _add_text_bytes(mode)
+            ):
                 return _invalid_batch(idx, f"Read operation {idx} mode must be diff, last_page, num_pages, or all.")
-            if not _is_int(op.get("pages", 1), minimum=1):
-                return _invalid_batch(idx, f"Read operation {idx} pages must be a positive integer.")
+            if not _is_int(op.get("pages", 1), minimum=1) or op.get("pages", 1) > 100:
+                return _invalid_batch(idx, f"Read operation {idx} pages must be from 1 to 100.")
             if not _optional_field_is(op.get("pattern"), str):
                 return _invalid_batch(idx, f"Read operation {idx} pattern must be a string when supplied.")
+            if op.get("pattern") is not None and (
+                len(op["pattern"]) > MAX_SSH_PATTERN_CHARS
+                or any(char in op["pattern"] for char in ("\x00", "\r", "\n"))
+                or not _add_text_bytes(op["pattern"])
+            ):
+                return _invalid_batch(idx, f"Read operation {idx} pattern is invalid or oversized.")
+            if op.get("pattern"):
+                try:
+                    re.compile(op["pattern"])
+                except re.error:
+                    return _invalid_batch(idx, f"Read operation {idx} pattern is invalid or unsupported.")
             if any(not isinstance(op.get(key, False), bool) for key in ("case_insensitive", "invert")):
                 return _invalid_batch(idx, f"Read operation {idx} case_insensitive and invert must be booleans.")
             if any(not _is_int(op.get(key, 0)) for key in ("before", "after", "context")):
                 return _invalid_batch(idx, f"Read operation {idx} context line counts must be non-negative integers.")
+            if any(op.get(key, 0) > 100 for key in ("before", "after", "context")):
+                return _invalid_batch(idx, f"Read operation {idx} context line counts must not exceed 100.")
             if op.get("proxy") is not None and (not isinstance(op["proxy"], str) or not op["proxy"]):
                 return _invalid_batch(idx, f"Read operation {idx} proxy must be a non-empty string when supplied.")
         if op_type == "job_status":
-            if not isinstance(op.get("job_id"), str) or not op["job_id"]:
-                return _invalid_batch(idx, f"Job status operation {idx} requires a non-empty job_id.")
+            if (
+                not isinstance(op.get("job_id"), str)
+                or len(op["job_id"]) != 36
+                or not _add_text_bytes(op["job_id"])
+            ):
+                return _invalid_batch(idx, f"Job status operation {idx} requires a UUID job_id.")
             try:
                 if str(UUID(op["job_id"])) != op["job_id"]:
                     raise ValueError("job_id must use canonical lowercase UUID format")
@@ -1294,6 +1578,8 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             )
 
     outcomes: list[dict[str, Any]] = []
+    batch_output_bytes = 0
+    batch_deadline = time.monotonic() + MAX_SSH_BATCH_DURATION_SECONDS
 
     def _decode_result(result: Any) -> Any:
         if isinstance(result, str):
@@ -1339,63 +1625,86 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             return "completed" if result_data.get("status") == "success" else "uncertain"
         return "uncertain"
 
+    async def _dispatch(op: dict[str, Any]) -> Any:
+        op_type = op["type"]
+        node_name = op["node_name"]
+        if op_type == "configure":
+            return await configure_ssh_impl(
+                app,
+                node_name,
+                op["device_dict"],
+                op.get("persist", True),
+                op.get("force", False),
+                op.get("proxy", "host"),
+                op.get("session_timeout", 14400),
+            )
+        if op_type == "command":
+            command = op["command"]
+            if isinstance(command, list):
+                return await ssh_send_config_set_impl(
+                    app,
+                    node_name,
+                    command,
+                    op.get("wait_timeout", 30),
+                )
+            return await ssh_send_command_impl(
+                app,
+                node_name,
+                command,
+                op.get("expect_string"),
+                op.get("read_timeout", 30.0),
+                op.get("wait_timeout", 30),
+            )
+        if op_type == "read":
+            return await ssh_read_buffer_impl(
+                app,
+                node_name,
+                mode=op.get("mode", "diff"),
+                pages=op.get("pages", 1),
+                pattern=op.get("pattern"),
+                case_insensitive=op.get("case_insensitive", False),
+                invert=op.get("invert", False),
+                before=op.get("before", 0),
+                after=op.get("after", 0),
+                context=op.get("context", 0),
+                proxy=op.get("proxy"),
+            )
+        if op_type == "job_status":
+            return await ssh_get_job_status_impl(
+                app,
+                node_name,
+                op["job_id"],
+                include_output=op.get("include_output", False),
+            )
+        return await ssh_disconnect_impl(app, node_name)
+
     for idx, op in enumerate(operations):
         op_type = op["type"]
         node_name = op["node_name"]
+        remaining_seconds = batch_deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            outcomes.extend(
+                {
+                    "operation_index": later_index,
+                    "operation_type": later_op["type"],
+                    "node_name": later_op["node_name"],
+                    "target": _target(later_op),
+                    "success": False,
+                    "status": "not_attempted",
+                    "skipped": True,
+                    "reason": "The hard 300-second batch deadline expired before this operation was started.",
+                }
+                for later_index, later_op in enumerate(operations[idx:], start=idx)
+            )
+            break
         try:
-            if op_type == "configure":
-                result = await configure_ssh_impl(
-                    app,
-                    node_name,
-                    op["device_dict"],
-                    op.get("persist", True),
-                    op.get("force", False),
-                    op.get("proxy", "host"),
-                    op.get("session_timeout", 14400),
-                )
-            elif op_type == "command":
-                command = op["command"]
-                if isinstance(command, list):
-                    result = await ssh_send_config_set_impl(
-                        app,
-                        node_name,
-                        command,
-                        op.get("wait_timeout", 30),
-                    )
-                else:
-                    result = await ssh_send_command_impl(
-                        app,
-                        node_name,
-                        command,
-                        op.get("expect_string"),
-                        op.get("read_timeout", 30.0),
-                        op.get("wait_timeout", 30),
-                    )
-            elif op_type == "read":
-                result = await ssh_read_buffer_impl(
-                    app,
-                    node_name,
-                    mode=op.get("mode", "diff"),
-                    pages=op.get("pages", 1),
-                    pattern=op.get("pattern"),
-                    case_insensitive=op.get("case_insensitive", False),
-                    invert=op.get("invert", False),
-                    before=op.get("before", 0),
-                    after=op.get("after", 0),
-                    context=op.get("context", 0),
-                    proxy=op.get("proxy"),
-                )
-            elif op_type == "job_status":
-                result = await ssh_get_job_status_impl(
-                    app,
-                    node_name,
-                    op["job_id"],
-                    include_output=op.get("include_output", False),
-                )
-            else:
-                result = await ssh_disconnect_impl(app, node_name)
+            result = await asyncio.wait_for(_dispatch(op), timeout=remaining_seconds)
 
             result_data = _decode_result(result)
+            batch_output_bytes += _bound_batch_output(
+                result_data,
+                MAX_SSH_BATCH_OUTPUT_BYTES - batch_output_bytes,
+            )
             status = _classify(op_type, result_data)
             outcome: dict[str, Any] = {
                 "operation_index": idx,
@@ -1426,7 +1735,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 outcome["error"] = "SSH helper returned a response that could not be classified."
                 outcome["result"] = result_data if result_data is not None else result
             outcomes.append(outcome)
-        except Exception as exc:
+        except asyncio.TimeoutError:
             outcomes.append(
                 {
                     "operation_index": idx,
@@ -1435,8 +1744,22 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                     "target": _target(op),
                     "success": False,
                     "status": "uncertain",
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
+                    "error_type": "BatchDeadlineExceeded",
+                    "error": "The hard 300-second batch deadline expired while the operation was in progress; its outcome may be unknown.",
+                }
+            )
+            status = "uncertain"
+        except Exception:
+            outcomes.append(
+                {
+                    "operation_index": idx,
+                    "operation_type": op_type,
+                    "node_name": node_name,
+                    "target": _target(op),
+                    "success": False,
+                    "status": "uncertain",
+                    "error_type": "UnexpectedError",
+                    "error": "SSH helper failed unexpectedly; inspect the proxy through an approved diagnostic path.",
                 }
             )
             status = "uncertain"
@@ -1447,6 +1770,8 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 if outcomes[-1]["status"] == "pending"
                 else "A preceding operation failed or has an uncertain outcome."
             )
+            if outcomes[-1].get("error_type") == "BatchDeadlineExceeded":
+                stop_reason = "The operation exceeded the batch deadline; its outcome is uncertain and later operations were not sent."
             outcomes.extend(
                 {
                     "operation_index": later_index,
@@ -1496,6 +1821,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 "SSH operations are sequential and non-transactional; completed operations are not rolled back.",
                 "A completed command response does not prove the desired device configuration; failed commands may still have partial effects.",
                 "Pending commands include their job_id and stop later operations until the job is inspected.",
+                "The SSH batch has a hard 300-second wall-clock deadline; a call interrupted after dispatch has an uncertain outcome.",
             ],
         },
         indent=2,

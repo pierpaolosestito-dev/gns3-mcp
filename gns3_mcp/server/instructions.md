@@ -191,7 +191,7 @@ console(operations=[{"type": "send_and_wait", "node_name": "R1",
 - Check the real prompt with `last_page` before choosing a `wait_pattern` (regex).
 - `keystroke` keys: `enter`, `ctrl_c`, `ctrl_z`, `ctrl_d`, `esc`, `tab`, `space`, `up`, `down`, `backspace`.
 - `raw: True` on `send` skips escape processing (e.g. MikroTik). Keep pasted lines short on FortiOS and older IOS.
-- Sessions close after 30 min idle; buffers keep all output (10 MB cap).
+- Sessions close after 30 min idle; the in-memory buffer is capped at 10 MiB. Each buffer response is capped at 256 KiB UTF-8 and sets `output_truncated` when needed. Filter patterns are limited to 256 characters, scan at most 1 MiB, and have a 50 ms matching budget.
 
 ## SSH
 
@@ -211,12 +211,13 @@ proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # bound
 
 - `host` is the device's lab IP. `proxy` on `configure` (default `host`) picks a lab proxy for isolated networks: `query_resource("proxies://")`. Later operations, including `read` and `job_status`, follow the proxy mapped to that node; `read` may override it explicitly.
 - `proxy_ping` accetta solo un IP letterale, 1-5 pacchetti e timeout di 1-5 secondi; per una rete isolata si può specificare il `proxy_id`. Il target `@` è riservato e non può essere usato per eseguire comandi locali.
-- Options: `force: True` for a fresh session (after a lab restart), `session_timeout`; per command `expect_string`, `read_timeout`, `wait_timeout` (long jobs report progress).
+- Options: `force: True` for a fresh session (after a lab restart), `session_timeout` (60-86400 seconds); per command `expect_string`, `read_timeout` (0.1-900 seconds), `wait_timeout` (0-120 seconds; long jobs report progress). `expect_string` is limited to 256 characters and one quantifier; groups, alternation, braces, backreferences, and lookarounds are rejected. Netmiko has no per-match regex timeout; a bounded `read_timeout` cannot interrupt one internal match.
 - `persist` is a deprecated compatibility input and has no effect; the proxy does not save guest credentials for reconnect. SSH configuration fields remain ordinary, unprotected tool arguments until H4d adds a configured secret provider.
 - Sessions expire after 30 min idle and are recreated on the next `configure`.
 - `read` uses the SSH output buffer and accepts `mode`, `pages`, `pattern`, `case_insensitive`, `invert`, `before`, `after`, and `context` filters.
-- Poll a long command with `{"type": "job_status", "node_name": "R1", "job_id": "<job_id>"}`. A running result is `pending`; the default includes status, timestamps, and output size only. Set `include_output: true` only when the full job output is needed.
-- The tool validates the complete batch before execution, runs operations sequentially, and stops on the first failed, pending, or uncertain result. Later operations are `not_attempted`; completed guest/session effects are not rolled back. Inspect a pending job before submitting another command to that node.
+- A truncated unfiltered `read(mode="diff")` advances only past output actually returned, so the next read can continue. A truncated filtered diff preserves its cursor and reports `diff_cursor_advanced: false`; retry with a narrower filter or use a paged mode. Each buffer response is capped at 256 KiB UTF-8.
+- Poll a long command with `{"type": "job_status", "node_name": "R1", "job_id": "<job_id>"}`. A running result is `pending`; the default includes status, timestamps, output size, and `output_truncated` metadata without output text. Set `include_output: true` only when the bounded job output is needed.
+- The tool validates the complete batch before execution, allows at most 32 operations and 256 KiB of input text, then runs operations sequentially under a 300-second wall-clock deadline. Aggregate command wait declarations above 300 seconds are rejected before execution. It stops on the first failed, pending, or uncertain result; a dispatched operation interrupted by the deadline is uncertain and later operations are `not_attempted`. Guest output in one batch is capped at 512 KiB total; per-job and per-buffer responses are capped at 256 KiB and mark `output_truncated`. Completed guest/session effects are not rolled back. Inspect a pending or uncertain operation before submitting another command to that node.
 
 ## Notifications
 

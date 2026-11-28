@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -64,7 +64,13 @@ from .models import (
     WidgetRequest,
     WidgetResponse,
 )
-from .session_manager import SSHSessionManager
+from .ssh_limits import (
+    MAX_HISTORY_LIMIT,
+    MAX_HISTORY_SEARCH_CHARS,
+    MAX_NODE_NAME_CHARS,
+    MAX_SSH_REQUEST_BODY_BYTES,
+)
+from .session_manager import SSHRegexFilterError, SSHSessionManager
 from .docker_discovery import DockerProxyDiscovery
 from .widget_manager import WidgetManager
 from .tftp_storage import (
@@ -178,6 +184,53 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan
 )
+
+
+class SSHRequestBodyLimitMiddleware:
+    """Bound full and chunked request bodies before Pydantic parses SSH inputs."""
+
+    def __init__(self, app, max_bytes: int = MAX_SSH_REQUEST_BODY_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path != "/ssh" and not path.startswith("/ssh/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        raw_length = headers.get(b"content-length", b"")
+        if raw_length.isdigit() and int(raw_length) > self.max_bytes:
+            response = JSONResponse(
+                status_code=413,
+                content={"detail": "SSH request body exceeds the 1 MiB limit."},
+            )
+            await response(scope, receive, send)
+            return
+
+        received_bytes = 0
+
+        async def limited_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="SSH request body exceeds the 1 MiB limit.",
+                    )
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(SSHRequestBodyLimitMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -375,7 +428,7 @@ async def send_command(request: SendCommandRequest):
     Returns output if completes, else returns job_id for polling.
 
     For long-running commands (e.g., 15-minute installations):
-    - Set read_timeout=900 (or higher)
+    - Set read_timeout up to 900 seconds (the maximum accepted value)
     - Set wait_timeout=0 to return job_id immediately
     - Poll GET /ssh/job/{job_id} for status
 
@@ -498,7 +551,7 @@ async def read_buffer(request: ReadBufferRequest):
         )
 
     try:
-        output = session_manager.get_buffer(
+        output, output_truncated, diff_cursor_advanced = session_manager.get_buffer(
             request.node_name,
             request.mode,
             request.pages,
@@ -513,9 +566,16 @@ async def read_buffer(request: ReadBufferRequest):
 
         return BufferResponse(
             output=output,
-            buffer_size=len(session_info.buffer)
+            output_truncated=output_truncated,
+            diff_cursor_advanced=diff_cursor_advanced,
+            buffer_size=len(session_info.buffer.encode("utf-8", errors="replace")),
         )
 
+    except SSHRegexFilterError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Buffer filter rejected", "details": str(e)},
+        ) from None
     except Exception as e:
         logger.error("SSH buffer read failed (%s)", type(e).__name__)
         raise HTTPException(
@@ -529,9 +589,9 @@ async def read_buffer(request: ReadBufferRequest):
 
 @app.get("/ssh/history/{node_name}", response_model=HistoryResponse)
 async def get_history(
-    node_name: str,
-    limit: int = Query(default=50, ge=1, le=1000),
-    search: Optional[str] = Query(default=None)
+    node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
+    limit: int = Query(default=50, ge=1, le=MAX_HISTORY_LIMIT),
+    search: Optional[str] = Query(default=None, max_length=MAX_HISTORY_SEARCH_CHARS),
 ):
     """
     List command history in execution order
@@ -540,7 +600,7 @@ async def get_history(
         HistoryResponse with job summaries
 
     Query Parameters:
-    - limit: Max number of jobs to return (default: 50, max: 1000)
+    - limit: Max number of jobs to return (default: 50, max: 100)
     - search: Filter by command text (case-insensitive)
     """
     if not session_manager.has_session(node_name):
@@ -574,7 +634,10 @@ async def get_history(
 
 
 @app.get("/ssh/history/{node_name}/{job_id}", response_model=Job)
-async def get_job_output(node_name: str, job_id: str):
+async def get_job_output(
+    node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS),
+    job_id: str = ApiPath(..., min_length=36, max_length=36),
+):
     """
     Get specific command's full output
 
@@ -618,7 +681,7 @@ async def get_job_output(node_name: str, job_id: str):
 
 
 @app.get("/ssh/status/{node_name}", response_model=SessionStatusResponse)
-async def get_status(node_name: str):
+async def get_status(node_name: str = ApiPath(..., min_length=1, max_length=MAX_NODE_NAME_CHARS)):
     """
     Check SSH session status
 
@@ -648,7 +711,7 @@ async def get_status(node_name: str):
             session_id=session_info.session_id,
             device_type=session_info.device_type,
             host=session_info.host,
-            buffer_size=len(session_info.buffer),
+            buffer_size=len(session_info.buffer.encode("utf-8", errors="replace")),
             total_commands=len(session_info.jobs),
             created_at=session_info.created_at,
             persist=False
@@ -666,7 +729,7 @@ async def get_status(node_name: str):
 
 
 @app.get("/ssh/job/{job_id}", response_model=Job)
-async def get_job_status(job_id: str):
+async def get_job_status(job_id: str = ApiPath(..., min_length=36, max_length=36)):
     """
     Check job status by job_id (for async polling)
 

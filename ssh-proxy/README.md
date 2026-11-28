@@ -175,6 +175,12 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:8
 - **GET /ssh/history/{node_name}/{job_id}** - Get specific command output
 - **GET /ssh/job/{job_id}** - Poll job status (async commands)
 
+### SSH input and output limits
+
+All `/ssh/*` request bodies are limited to 1 MiB, including chunked requests. Node names are limited to 128 characters; host to 253; device type to 64; username to 128; password/secret to 4096 UTF-8 bytes; and port to 1-65535. Commands are limited to 16 KiB UTF-8; configuration batches to 128 lines, 4096 bytes per line, and 64 KiB total. `session_timeout` is 60-86400 seconds; `read_timeout` 0.1-900; `wait_timeout` 0-120. Buffer reads allow 1-100 pages and at most 100 context lines; history allows 1-100 entries and 256 characters of search; cleanup accepts at most 128 node names. Job and buffer responses are capped at 256 KiB UTF-8 and report `output_truncated`; the cap applies after Netmiko has materialized command output, so it does not bound that transient library allocation. Buffer filters use the `regex` matcher with a 50 ms matching budget and at most 1 MiB input. `expect_string` is restricted to 256 characters, no groups/alternation/braces/backreferences/lookarounds, and at most one quantifier. Netmiko's internal matcher has no per-match timeout; `read_timeout` cannot interrupt one match over accumulated output.
+
+For `/ssh/read_buffer` with `mode="diff"`, an unfiltered truncated response advances the cursor only through the delivered prefix; the next diff continues with the unread suffix. A truncated filtered diff preserves the cursor and returns `diff_cursor_advanced=false`, since added line numbers/context cannot be mapped safely to source offsets. Retry with a narrower filter or use a paged mode. Other read modes return `diff_cursor_advanced=null`.
+
 ### TFTP Management (v0.3.0+)
 - **POST /tftp** - List, delete, or inspect UDP service status. Request bodies are capped at 8 KiB.
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.

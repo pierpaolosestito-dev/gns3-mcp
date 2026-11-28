@@ -155,7 +155,9 @@ proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # proxy
 ```
 
 - `host` is the device's lab IP, not the proxy. `proxy` (default `host`) picks a lab proxy for isolated networks: see `query_resource("proxies://")`.
-- Session options: `force` (fresh session), `session_timeout`, `persist`; command options: `expect_string`, `read_timeout`, `wait_timeout`.
+- Session options: `force` (fresh session), `session_timeout`, `persist`; command options: `expect_string`, `read_timeout` (0.1-900 seconds), `wait_timeout` (0-120 seconds). `expect_string` is limited to 256 characters and one quantifier; groups, alternation, braces, backreferences, and lookarounds are rejected. Netmiko has no timeout for each internal prompt match.
+- SSH buffer responses cap at 256 KiB UTF-8. A truncated unfiltered `read(mode="diff")` advances only past the delivered prefix; a truncated filtered diff preserves its cursor and reports `diff_cursor_advanced: false`, so retry with a narrower filter or use a paged mode.
+- `job_status` reports `output_truncated` even when it omits output text; use `include_output: true` only when the bounded output is needed.
 - Sessions expire after 30 min idle and are recreated automatically; after a lab restart use `force: True`.
 - Netmiko `device_type` values for common images: `references/devices.md`.
 

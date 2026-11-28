@@ -6,7 +6,33 @@ Shared data models for API requests/responses and internal state management.
 
 from datetime import datetime
 from typing import Dict, List, Literal, Optional, Any
-from pydantic import BaseModel, ConfigDict, Field
+import regex
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .ssh_limits import (
+    MAX_BUFFER_PAGES,
+    MAX_CLEANUP_TARGETS,
+    MAX_COMMAND_UTF8_BYTES,
+    MAX_CONFIG_COMMANDS,
+    MAX_CONFIG_LINE_UTF8_BYTES,
+    MAX_CONFIG_TOTAL_UTF8_BYTES,
+    MAX_CONTEXT_LINES,
+    MAX_DEVICE_TYPE_CHARS,
+    MAX_EXPECT_PATTERN_CHARS,
+    MAX_HOST_CHARS,
+    MAX_LAST_READ_SECONDS,
+    MAX_NODE_NAME_CHARS,
+    MAX_READ_TIMEOUT_SECONDS,
+    MAX_SECRET_UTF8_BYTES,
+    MAX_SESSION_TIMEOUT_SECONDS,
+    MAX_USERNAME_CHARS,
+    MAX_WAIT_TIMEOUT_SECONDS,
+    MIN_LAST_READ_SECONDS,
+    MIN_READ_TIMEOUT_SECONDS,
+    MIN_SESSION_TIMEOUT_SECONDS,
+    is_safe_netmiko_expect_pattern,
+    utf8_size,
+)
 
 
 # ============================================================================
@@ -15,15 +41,36 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class SSHDeviceConfig(BaseModel):
     """Netmiko device configuration dictionary"""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     device_type: str = Field(
         ...,
+        min_length=1,
+        max_length=MAX_DEVICE_TYPE_CHARS,
+        pattern=r"^[A-Za-z0-9_.-]+$",
         description="Netmiko device type (cisco_ios, juniper, arista_eos, etc.)"
     )
-    host: str = Field(..., description="Device IP address or hostname")
-    username: str = Field(..., description="SSH username")
-    password: str = Field(..., description="SSH password")
-    port: int = Field(default=22, description="SSH port")
-    secret: str = Field(default="", description="Enable secret (optional)")
+    host: str = Field(..., min_length=1, max_length=MAX_HOST_CHARS, description="Device IP address or hostname")
+    username: str = Field(..., min_length=1, max_length=MAX_USERNAME_CHARS, description="SSH username")
+    password: str = Field(..., min_length=1, max_length=MAX_SECRET_UTF8_BYTES, description="SSH password")
+    port: int = Field(default=22, ge=1, le=65535, description="SSH port")
+    secret: str = Field(default="", max_length=MAX_SECRET_UTF8_BYTES, description="Enable secret (optional)")
+
+    @field_validator("host", "username", "password", "secret")
+    @classmethod
+    def validate_connection_text(cls, value: str) -> str:
+        if any(char in value for char in ("\x00", "\r", "\n")):
+            raise ValueError("SSH connection fields cannot contain NUL or line breaks")
+        if utf8_size(value) > MAX_SECRET_UTF8_BYTES:
+            raise ValueError("SSH connection field exceeds the UTF-8 byte limit")
+        return value
+
+    @field_validator("host")
+    @classmethod
+    def validate_host_whitespace(cls, value: str) -> str:
+        if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("SSH host cannot contain whitespace or control characters")
+        return value
 
 
 # ============================================================================
@@ -36,6 +83,7 @@ class Job(BaseModel):
     node_name: str = Field(..., description="Node/device name")
     command: str = Field(..., description="Command that was executed")
     output: str = Field(default="", description="Full command output")
+    output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
     status: Literal["running", "completed", "failed"] = Field(
         ...,
         description="Job execution status"
@@ -70,7 +118,9 @@ class JobSummary(BaseModel):
 
 class ConfigureSSHRequest(BaseModel):
     """Request to configure SSH session"""
-    node_name: str = Field(..., description="Unique node identifier")
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_name: str = Field(..., min_length=1, max_length=MAX_NODE_NAME_CHARS, description="Unique node identifier")
     device: SSHDeviceConfig = Field(..., description="SSH device configuration")
     persist: bool = Field(
         default=True,
@@ -82,57 +132,108 @@ class ConfigureSSHRequest(BaseModel):
     )
     session_timeout: int = Field(
         default=14400,
+        ge=MIN_SESSION_TIMEOUT_SECONDS,
+        le=MAX_SESSION_TIMEOUT_SECONDS,
         description="Session timeout in seconds (default: 4 hours = 14400s)"
     )
 
 
 class SendCommandRequest(BaseModel):
     """Request to send command via SSH"""
-    node_name: str
-    command: str
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_name: str = Field(..., min_length=1, max_length=MAX_NODE_NAME_CHARS)
+    command: str = Field(..., min_length=1, max_length=MAX_COMMAND_UTF8_BYTES)
     expect_string: Optional[str] = Field(
         default=None,
-        description="Regex pattern to wait for (overrides prompt detection)"
+        max_length=MAX_EXPECT_PATTERN_CHARS,
+        description=(
+            "Conservative regex subset for Netmiko prompt matching (overrides prompt detection); "
+            "max 256 chars, at most one quantifier, no groups/alternation/lookarounds/backreferences. "
+            "Netmiko does not expose a per-match regex timeout."
+        )
     )
     read_timeout: float = Field(
         default=30.0,
+        ge=MIN_READ_TIMEOUT_SECONDS,
+        le=MAX_READ_TIMEOUT_SECONDS,
         description="Max time to wait for output (seconds)"
     )
     wait_timeout: int = Field(
         default=30,
+        ge=0,
+        le=MAX_WAIT_TIMEOUT_SECONDS,
         description="Time to poll before returning job_id (seconds)"
     )
     strip_prompt: bool = Field(default=True, description="Remove trailing prompt")
     strip_command: bool = Field(default=True, description="Remove command echo")
 
+    @field_validator("command")
+    @classmethod
+    def validate_command_text(cls, value: str) -> str:
+        if utf8_size(value) > MAX_COMMAND_UTF8_BYTES or any(char in value for char in ("\x00", "\r", "\n")):
+            raise ValueError("Command exceeds its byte limit or contains a line break")
+        return value
+
+    @field_validator("expect_string")
+    @classmethod
+    def validate_expect_pattern(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not is_safe_netmiko_expect_pattern(value):
+            raise ValueError("expect_string is invalid or outside the bounded pattern subset")
+        return value
+
 
 class SendConfigSetRequest(BaseModel):
     """Request to send configuration commands"""
-    node_name: str
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_name: str = Field(..., min_length=1, max_length=MAX_NODE_NAME_CHARS)
     config_commands: List[str] = Field(
         ...,
+        min_length=1,
+        max_length=MAX_CONFIG_COMMANDS,
         description="List of configuration commands"
     )
-    wait_timeout: int = Field(default=30, description="Adaptive async timeout")
+    wait_timeout: int = Field(default=30, ge=0, le=MAX_WAIT_TIMEOUT_SECONDS, description="Adaptive async timeout")
     exit_config_mode: bool = Field(
         default=True,
         description="Exit configuration mode after commands"
     )
 
+    @field_validator("config_commands")
+    @classmethod
+    def validate_config_commands(cls, commands: List[str]) -> List[str]:
+        total_bytes = 0
+        for command in commands:
+            command_bytes = utf8_size(command)
+            if command_bytes > MAX_CONFIG_LINE_UTF8_BYTES:
+                raise ValueError("A configuration line exceeds its UTF-8 byte limit")
+            if any(char in command for char in ("\x00", "\r", "\n")):
+                raise ValueError("Configuration lines cannot contain NUL or line breaks")
+            total_bytes += command_bytes
+        if total_bytes > MAX_CONFIG_TOTAL_UTF8_BYTES:
+            raise ValueError("Configuration exceeds its total UTF-8 byte limit")
+        return commands
+
 
 class ReadBufferRequest(BaseModel):
     """Request to read SSH buffer with optional grep filtering"""
-    node_name: str = Field(..., description="Node identifier")
-    mode: str = Field(
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_name: str = Field(..., min_length=1, max_length=MAX_NODE_NAME_CHARS, description="Node identifier")
+    mode: Literal["diff", "last_page", "num_pages", "all"] = Field(
         default="diff",
         description="Output mode: diff, last_page, num_pages, all"
     )
     pages: int = Field(
         default=1,
+        ge=1,
+        le=MAX_BUFFER_PAGES,
         description="Number of pages (only with mode='num_pages')"
     )
     pattern: Optional[str] = Field(
         default=None,
+        max_length=MAX_EXPECT_PATTERN_CHARS,
         description="Regex pattern to filter output (grep-style)"
     )
     case_insensitive: bool = Field(
@@ -145,43 +246,84 @@ class ReadBufferRequest(BaseModel):
     )
     before: int = Field(
         default=0,
+        ge=0,
+        le=MAX_CONTEXT_LINES,
         description="Lines of context before match (grep -B)"
     )
     after: int = Field(
         default=0,
+        ge=0,
+        le=MAX_CONTEXT_LINES,
         description="Lines of context after match (grep -A)"
     )
     context: int = Field(
         default=0,
+        ge=0,
+        le=MAX_CONTEXT_LINES,
         description="Lines of context before AND after (grep -C, overrides before/after)"
     )
+
+    @field_validator("pattern")
+    @classmethod
+    def validate_filter_pattern_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and any(char in value for char in ("\x00", "\r", "\n")):
+            raise ValueError("Regex filter cannot contain NUL or line breaks")
+        if value is not None:
+            try:
+                regex.compile(value)
+            except regex.error:
+                raise ValueError("Invalid regex filter") from None
+        return value
 
 
 class SendCommandTimingRequest(BaseModel):
     """Request to send command with timing-based detection"""
-    node_name: str
-    command: str
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_name: str = Field(..., min_length=1, max_length=MAX_NODE_NAME_CHARS)
+    command: str = Field(..., min_length=1, max_length=MAX_COMMAND_UTF8_BYTES)
     last_read: float = Field(
         default=2.0,
+        ge=MIN_LAST_READ_SECONDS,
+        le=MAX_LAST_READ_SECONDS,
         description="Time to wait after last data received (seconds)"
     )
     read_timeout: float = Field(
         default=120.0,
+        ge=MIN_READ_TIMEOUT_SECONDS,
+        le=MAX_READ_TIMEOUT_SECONDS,
         description="Absolute timeout for reading (seconds)"
     )
-    wait_timeout: int = Field(default=30, description="Adaptive async timeout")
+    wait_timeout: int = Field(default=30, ge=0, le=MAX_WAIT_TIMEOUT_SECONDS, description="Adaptive async timeout")
+
+    @field_validator("command")
+    @classmethod
+    def validate_timing_command_text(cls, value: str) -> str:
+        if utf8_size(value) > MAX_COMMAND_UTF8_BYTES or any(char in value for char in ("\x00", "\r", "\n")):
+            raise ValueError("Command exceeds its byte limit or contains a line break")
+        return value
 
 
 class CleanupRequest(BaseModel):
     """Request to cleanup SSH sessions"""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     keep_nodes: List[str] = Field(
-        default=[],
+        default_factory=list,
+        max_length=MAX_CLEANUP_TARGETS,
         description="Node names to preserve"
     )
     clean_all: bool = Field(
         default=False,
         description="Clean all sessions (ignores keep_nodes)"
     )
+
+    @field_validator("keep_nodes")
+    @classmethod
+    def validate_keep_nodes(cls, nodes: List[str]) -> List[str]:
+        if any(not node or len(node) > MAX_NODE_NAME_CHARS for node in nodes):
+            raise ValueError("Cleanup targets must be non-empty node names within the size limit")
+        return nodes
 
 
 # ============================================================================
@@ -203,6 +345,7 @@ class CommandResponse(BaseModel):
     completed: bool = Field(description="Whether command finished in wait_timeout")
     job_id: str = Field(description="Job ID for history/polling")
     output: str = Field(default="", description="Command output (if completed)")
+    output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
     execution_time: Optional[float] = Field(
         default=None,
         description="Execution time in seconds (if completed)"
@@ -234,6 +377,11 @@ class CommandResponse(BaseModel):
 class BufferResponse(BaseModel):
     """Response from buffer read"""
     output: str = Field(description="Buffer content (based on mode)")
+    output_truncated: bool = Field(default=False, description="Whether output was truncated to the proxy byte limit")
+    diff_cursor_advanced: Optional[bool] = Field(
+        default=None,
+        description="For diff reads, whether the unread cursor advanced; false means a truncated filtered response can be retried or narrowed.",
+    )
     buffer_size: int = Field(description="Total buffer size in bytes")
 
 

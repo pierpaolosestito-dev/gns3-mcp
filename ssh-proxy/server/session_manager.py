@@ -11,6 +11,8 @@ Handles connection lifecycle, error detection, and adaptive async execution.
 import asyncio
 import logging
 import re
+import regex
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
@@ -29,8 +31,22 @@ from .models import (
     SSHConnectionError,
     SessionInfo
 )
+from .ssh_limits import (
+    MAX_BUFFER_RESPONSE_BYTES,
+    MAX_EXPECT_PATTERN_CHARS,
+    MAX_JOB_OUTPUT_BYTES,
+    MAX_REGEX_INPUT_BYTES,
+    OUTPUT_TRUNCATION_MARKER,
+    REGEX_TIME_BUDGET_SECONDS,
+    truncate_utf8,
+    utf8_size,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class SSHRegexFilterError(ValueError):
+    """A bounded, caller-supplied buffer filter could not be safely completed."""
 
 
 # ============================================================================
@@ -435,6 +451,7 @@ class SSHSessionManager:
                         "completed": True,
                         "job_id": job.job_id,
                         "output": output,
+                        "output_truncated": job.output_truncated,
                         "execution_time": job.execution_time,
                         "started_at": job.started_at,
                         "completed_at": job.completed_at
@@ -466,6 +483,7 @@ class SSHSessionManager:
                         "completed": False,  # Mark as failed
                         "job_id": job.job_id,
                         "output": job.output if job.output else "",  # Include any partial output
+                        "output_truncated": job.output_truncated,
                         "execution_time": exec_time,
                         "started_at": job.started_at,
                         "completed_at": completed_at,
@@ -511,12 +529,14 @@ class SSHSessionManager:
                 **netmiko_kwargs
             )
             output = self.redact_sensitive_text(node_name, output)
+            output, was_truncated = truncate_utf8(output, MAX_JOB_OUTPUT_BYTES)
 
             # Log output size for debugging
-            logger.info(f"Command output size: {len(output)} bytes")
+            logger.info("Command output size: %s UTF-8 bytes", utf8_size(output))
 
             # Update job
             job.output = output
+            job.output_truncated = was_truncated
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
@@ -620,6 +640,7 @@ class SSHSessionManager:
                         "completed": True,
                         "job_id": job.job_id,
                         "output": output,
+                        "output_truncated": job.output_truncated,
                         "execution_time": job.execution_time,
                         "started_at": job.started_at,
                         "completed_at": job.completed_at
@@ -650,6 +671,7 @@ class SSHSessionManager:
                         "completed": False,  # Mark as failed
                         "job_id": job.job_id,
                         "output": job.output if job.output else "",
+                        "output_truncated": job.output_truncated,
                         "execution_time": exec_time,
                         "started_at": job.started_at,
                         "completed_at": completed_at,
@@ -688,8 +710,10 @@ class SSHSessionManager:
                 exit_config_mode=exit_config_mode
             )
             output = self.redact_sensitive_text(node_name, output)
+            output, was_truncated = truncate_utf8(output, MAX_JOB_OUTPUT_BYTES)
 
             job.output = output
+            job.output_truncated = was_truncated
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
             job.execution_time = (job.completed_at - job.started_at).total_seconds()
@@ -754,7 +778,7 @@ class SSHSessionManager:
         before: int = 0,
         after: int = 0,
         context: int = 0
-    ) -> str:
+    ) -> tuple[str, bool, Optional[bool]]:
         """
         Read continuous buffer (like console read_console)
 
@@ -779,10 +803,10 @@ class SSHSessionManager:
         self._update_activity(node_name)
 
         # Get output based on mode
+        diff_start_pos = session.buffer_read_pos if mode == "diff" else None
         if mode == "diff":
             # Return new output since last read
             output = session.buffer[session.buffer_read_pos:]
-            session.buffer_read_pos = len(session.buffer)
             if not output:
                 output = "No new output"
 
@@ -815,7 +839,27 @@ class SSHSessionManager:
                 context=context
             )
 
-        return output
+        bounded_output, output_truncated = truncate_utf8(output, MAX_BUFFER_RESPONSE_BYTES)
+        diff_cursor_advanced: Optional[bool] = None
+        if mode == "diff":
+            if not output_truncated:
+                session.buffer_read_pos = len(session.buffer)
+                diff_cursor_advanced = True
+            elif not pattern:
+                # The unfiltered output is a direct slice of the source buffer, so
+                # advance only over the prefix actually delivered before the marker.
+                delivered_prefix = bounded_output.removesuffix(OUTPUT_TRUNCATION_MARKER)
+                session.buffer_read_pos = min(
+                    len(session.buffer),
+                    (diff_start_pos or 0) + len(delivered_prefix),
+                )
+                diff_cursor_advanced = True
+            else:
+                # Grep output adds line numbers/context, so a truncated response
+                # cannot be mapped back to a safe source-buffer offset.
+                diff_cursor_advanced = False
+
+        return bounded_output, output_truncated, diff_cursor_advanced
 
     def _grep_filter(
         self,
@@ -851,43 +895,53 @@ class SSHSessionManager:
             before = after = context
 
         # Compile regex pattern
-        flags = re.IGNORECASE if case_insensitive else 0
+        if len(pattern) > MAX_EXPECT_PATTERN_CHARS:
+            raise SSHRegexFilterError("Regex pattern exceeds the 256 character limit.")
+        if len(text) > MAX_REGEX_INPUT_BYTES or utf8_size(text) > MAX_REGEX_INPUT_BYTES:
+            raise SSHRegexFilterError("Regex input exceeds the 1 MiB limit; select a smaller buffer window.")
+
+        flags = regex.IGNORECASE if case_insensitive else 0
         try:
-            regex = re.compile(pattern, flags)
-        except re.error:
-            return "Error: Invalid regex pattern."
+            compiled_pattern = regex.compile(pattern, flags)
+        except regex.error:
+            raise SSHRegexFilterError("Invalid regex pattern.") from None
 
         lines = text.splitlines()
         matching_indices = set()
+        deadline = time.monotonic() + REGEX_TIME_BUDGET_SECONDS
 
         # Find matching lines
         for i, line in enumerate(lines):
-            matches = bool(regex.search(line))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SSHRegexFilterError("Regex filtering exceeded the 50 ms request budget.")
+            try:
+                matches = bool(compiled_pattern.search(line, timeout=remaining))
+            except TimeoutError:
+                raise SSHRegexFilterError("Regex filtering exceeded the 50 ms request budget.") from None
             if invert:
                 matches = not matches
             if matches:
                 matching_indices.add(i)
 
-        # Add context lines
-        indices_with_context = set()
+        # Merge context intervals in O(input lines), even for a pattern matching every line.
+        context_delta = [0] * (len(lines) + 1)
         for idx in matching_indices:
-            # Add lines before
-            for b in range(max(0, idx - before), idx):
-                indices_with_context.add(b)
-            # Add matching line
-            indices_with_context.add(idx)
-            # Add lines after
-            for a in range(idx + 1, min(len(lines), idx + after + 1)):
-                indices_with_context.add(a)
+            start = max(0, idx - before)
+            end = min(len(lines), idx + after + 1)
+            context_delta[start] += 1
+            context_delta[end] -= 1
 
         # Build output with line numbers (1-indexed, grep -n style)
-        if not indices_with_context:
+        if not matching_indices:
             return ""
 
         result = []
-        for idx in sorted(indices_with_context):
-            line_num = idx + 1  # 1-indexed line numbers
-            result.append(f"{line_num}: {lines[idx]}")
+        coverage = 0
+        for idx, line in enumerate(lines):
+            coverage += context_delta[idx]
+            if coverage > 0:
+                result.append(f"{idx + 1}: {line}")
 
         return '\n'.join(result)
 
@@ -925,7 +979,7 @@ class SSHSessionManager:
                 started_at=j.started_at,
                 completed_at=j.completed_at,
                 execution_time=j.execution_time,
-                output_size=len(j.output)
+                output_size=utf8_size(j.output)
             )
             for j in jobs
         ]
