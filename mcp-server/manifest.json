@@ -104,7 +104,7 @@
     },
     {
       "name": "tftp",
-      "description": "TFTP server on the SSH proxy (list, upload, download, delete, status) for device config and firmware transfers"
+      "description": "Authenticated HTTP TFTP file management (list, bounded upload/download, exact delete, status); optional unauthenticated UDP TFTP is disabled by default and read-only when enabled"
     },
     {
       "name": "http_client",

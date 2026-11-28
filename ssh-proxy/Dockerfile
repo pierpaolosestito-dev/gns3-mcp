@@ -15,12 +15,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     openssh-client \
     tftpd-hpa \
+    adduser \
     nginx \
     openssl \
     supervisor \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/gns3-ssh-proxy && chmod 755 /opt/gns3-ssh-proxy \
-    && mkdir -p /opt/gns3-ssh-proxy/tftp && chmod 777 /opt/gns3-ssh-proxy/tftp \
+    && (getent group tftp >/dev/null || addgroup --system tftp) \
+    && (getent passwd tftp >/dev/null || adduser --system --ingroup tftp --no-create-home --home /nonexistent --shell /usr/sbin/nologin --disabled-password --disabled-login tftp) \
+    && usermod --gid tftp --home /nonexistent --shell /usr/sbin/nologin tftp \
+    && mkdir -p /opt/gns3-ssh-proxy/tftp \
+    && chown root:tftp /opt/gns3-ssh-proxy/tftp \
+    && chmod 2750 /opt/gns3-ssh-proxy/tftp \
     && openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
        -keyout /etc/nginx/proxy.key -out /etc/nginx/proxy.crt \
        -subj "/CN=gns3-ssh-proxy" \
@@ -46,7 +52,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Expose ports
 # Port 8022: Unified nginx port (FastAPI + device reverse proxy)
-# Port 69/udp: TFTP server
+# Port 69/udp: optional, read-only TFTP server
 EXPOSE 8022 69/udp
 
 # Environment variables (can be overridden)
@@ -55,6 +61,10 @@ ENV LOG_LEVEL=INFO
 ENV MAX_BUFFER_SIZE=10485760
 ENV TRIM_BUFFER_SIZE=5242880
 ENV MAX_HISTORY_JOBS=1000
+ENV TFTP_UDP_ENABLED=false
+ENV TFTP_MAX_FILE_BYTES=16777216
+ENV TFTP_MAX_TOTAL_BYTES=268435456
+ENV TFTP_MAX_FILES=512
 
 # Run entrypoint script which ensures TFTP directory exists and starts supervisor
 CMD ["/usr/local/bin/docker-entrypoint.sh"]

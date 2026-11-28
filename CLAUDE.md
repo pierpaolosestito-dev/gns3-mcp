@@ -79,7 +79,7 @@ MCP server providing programmatic access to GNS3 network simulation labs. Includ
 - **search_tools()**: Updated TOOL_REGISTRY with new actions
 
 **SSH Proxy v0.3.0** - Multi-Service Architecture (TFTP, HTTP reverse proxy, HTTP client)
-- **TFTP Server**: tftpd-hpa on port 69/udp, read-write access, `/opt/gns3-ssh-proxy/tftp` root
+- **TFTP Server**: authenticated HTTP file management; UDP port 69 is disabled by default and read-only when enabled, confined to `/opt/gns3-ssh-proxy/tftp`
 - **HTTP Reverse Proxy**: nginx on port 8023, URL: `http://proxy:8023/http-proxy/<ip>:<port>/`
 - **HTTP Client**: RESTful endpoint for making HTTP/HTTPS requests to device APIs
 - **MCP Tools**: Added `tftp` and `http_client` CRUD-style tools (14 tools total now)

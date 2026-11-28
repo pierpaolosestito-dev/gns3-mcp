@@ -10,10 +10,11 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
   - ubridge TCP hypervisor integration for traffic statistics (v0.4.1)
   - Auto-discovery of ubridge ports via `/proc` scanning (requires `pid: host`)
 - **TFTP Server** (v0.3.0+):
-  - Read-write TFTP server on port 69/udp
-  - Root directory: `/opt/gns3-ssh-proxy/tftp`
-  - Device firmware uploads/downloads, config file serving
-  - RESTful API for file management (list, upload, download, delete)
+  - Authenticated HTTP file management with raw streaming and safe single-component filenames
+  - Per-file, total-storage, and inventory-entry caps; overwrite must be explicitly requested
+  - Dedicated root directory: `/opt/gns3-ssh-proxy/tftp`, mode `2750`, files `0640`
+  - UDP TFTP is disabled by default; when enabled, it runs in a chroot as `tftp` and serves read-only
+  - TFTP has no client authentication; restrict enabled UDP access with the host firewall
 - **HTTP/HTTPS Reverse Proxy** (v0.3.0+):
   - Access device web UIs through single port (8023)
   - URL format: `http://proxy:8023/http-proxy/<device_ip>:<port>/`
@@ -36,7 +37,6 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
   - DNS tools: dig, nslookup
   - HTTP client: curl
   - Automation: ansible-core, python3, bash
-  - Shared directory: `/opt/gns3-ssh-proxy/` for scripts/playbooks exchange
 - **Adaptive Async Execution**: Commands return immediately or poll based on execution time
 - **Netmiko Integration**: Full support for 200+ network device types
 - **Interactive Prompts**: Handle Y/N confirmations, password prompts, etc.
@@ -50,13 +50,13 @@ MCP Server (main.py)          SSH Proxy (Multi-Service)    Network Devices
     |                              |                             |
     | HTTP API (port 8022)         | FastAPI + Supervisor        |
     |----------------------------->| - SSH automation (8022)     |
-    |                              | - TFTP server (69/udp)      |
+    |                              | - TFTP server (69/udp, opt-in)|
     |                              | - HTTP proxy (8023)         |
     |                              |                             |
     |                              | SSH connections (Netmiko)   |
     |                              |---------------------------->|
-    |                              | TFTP transfers              |
-    |                              |<===========================>|
+    |                              | Read-only TFTP fetches       |
+    |                              |---------------------------->|
     |                              | HTTP/HTTPS reverse proxy    |
     |<-----------------------------|<===========================>|
     | JSON responses               |                             |
@@ -64,11 +64,11 @@ MCP Server (main.py)          SSH Proxy (Multi-Service)    Network Devices
 Storage:
   - Buffer: Continuous stream (10MB max)
   - History: Job records with full output + metadata
-  - TFTP: /opt/gns3-ssh-proxy/tftp (shared with devices)
+  - TFTP: dedicated host directory `/opt/gns3-ssh-proxy/tftp` (not world-writable)
 
 Ports:
   - 8022/tcp: FastAPI REST API
-  - 69/udp: TFTP server
+  - 69/udp: TFTP server when `TFTP_UDP_ENABLED=true` (read-only)
   - 8023/tcp: HTTP/HTTPS reverse proxy (nginx)
 ```
 
@@ -113,7 +113,7 @@ docker run -d \
   --name gns3-ssh-proxy \
   --network host \
   --restart unless-stopped \
-  -v /opt/gns3-ssh-proxy:/opt/gns3-ssh-proxy \
+  -v /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp \
   -e PROXY_API_KEY \
   chistokhinsv/gns3-ssh-proxy:latest
 ```
@@ -125,7 +125,8 @@ docker run -d \
   --network host \
   --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
-  -v /opt/gns3-ssh-proxy:/opt/gns3-ssh-proxy \
+  -v /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp \
+  -e TFTP_UDP_ENABLED=false \
   -e PROXY_API_KEY \
   -e CONTROLLER_HOST=localhost \
   -e CONTROLLER_PORT=80 \
@@ -135,7 +136,7 @@ docker run -d \
 
 # Exposed ports:
 #   8022/tcp - FastAPI REST API
-#   69/udp   - TFTP server
+#   69/udp   - TFTP server only when TFTP_UDP_ENABLED=true (read-only)
 #   8023/tcp - HTTP/HTTPS reverse proxy (nginx)
 ```
 
@@ -177,12 +178,11 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:8
 - **GET /ssh/job/{job_id}** - Poll job status (async commands)
 
 ### TFTP Management (v0.3.0+)
-- **POST /tftp** - CRUD-style TFTP operations
-  - `action: "list"` - List all files in TFTP root
-  - `action: "upload"` - Upload file (requires filename, content in base64)
-  - `action: "download"` - Download file (requires filename, returns base64)
-  - `action: "delete"` - Delete file (requires filename)
-  - `action: "status"` - Check TFTP server status
+- **POST /tftp** - List, delete, or inspect UDP service status. Request bodies are capped at 8 KiB.
+- **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
+- **GET /tftp/file?filename=...** - Stream a regular file; same per-file cap and basename checks.
+- Directory limits default to 256 MiB total and 512 entries (`TFTP_MAX_TOTAL_BYTES`, `TFTP_MAX_FILES`). Symlinks and non-files are not exposed by the HTTP inventory.
+- UDP TFTP is disabled by default. With `TFTP_UDP_ENABLED=true`, it is chrooted to the dedicated root and runs as the `tftp` user with read-only filesystem permissions. Use a host firewall allowlist for trusted lab networks; do not expose UDP TFTP to untrusted networks. Device-to-proxy TFTP writes are disabled.
 
 ### HTTP Client (v0.3.0+)
 - **POST /http-client** - Make HTTP/HTTPS requests to devices
@@ -238,19 +238,20 @@ curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "list"}'
 
-# Upload configuration file
-curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action": "upload",
-    "filename": "router-config.txt",
-    "content": "aG9zdG5hbWUgUm91dGVyMQo="
-  }'
+# Upload configuration file (raw stream; fails if the name already exists)
+curl --user "proxy:${PROXY_API_KEY}" --fail -X PUT \
+  'http://localhost:8022/tftp/file?filename=router-config.txt' \
+  -H "Content-Type: application/octet-stream" --data-binary @router-config.txt
 
-# Download file
-curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
-  -H "Content-Type: application/json" \
-  -d '{"action": "download", "filename": "router-config.txt"}'
+# Replace an existing file only when intended
+curl --user "proxy:${PROXY_API_KEY}" --fail -X PUT \
+  'http://localhost:8022/tftp/file?filename=router-config.txt&overwrite=true' \
+  -H "Content-Type: application/octet-stream" --data-binary @router-config.txt
+
+# Stream a file to local disk
+curl --user "proxy:${PROXY_API_KEY}" --fail \
+  'http://localhost:8022/tftp/file?filename=router-config.txt' \
+  --output router-config.downloaded.txt
 
 # Delete file
 curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
@@ -262,10 +263,11 @@ curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp \
   -H "Content-Type: application/json" \
   -d '{"action": "status"}'
 
-# From device (Cisco IOS example)
-Router# copy running-config tftp://10.1.1.254/backup-config.txt
+# From a device, fetch a file (UDP server must be explicitly enabled and firewall-scoped)
 Router# copy tftp://10.1.1.254/new-config.txt running-config
 ```
+
+The TFTP protocol has no client authentication. `TFTP_UDP_ENABLED` defaults to `false`; when enabled, the daemon is jailed to the TFTP root, runs as the `tftp` user, and cannot write or create files. Device-to-proxy uploads such as `copy running-config tftp://...` are intentionally unavailable. Upload files through the authenticated HTTP/MCP API instead.
 
 ### HTTP Client Usage (v0.3.0+)
 

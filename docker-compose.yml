@@ -22,6 +22,9 @@ services:
       - GNS3_VERIFY_SSL=${GNS3_VERIFY_SSL:-true}
       - SSH_PROXY_API_KEY=${SSH_PROXY_API_KEY:-}
       - SSH_PROXY_ALLOWED_HOSTS=${SSH_PROXY_ALLOWED_HOSTS:-}
+      - TFTP_MAX_FILE_BYTES=${TFTP_MAX_FILE_BYTES:-16777216}
+      - TFTP_MAX_TOTAL_BYTES=${TFTP_MAX_TOTAL_BYTES:-268435456}
+      - TFTP_MAX_FILES=${TFTP_MAX_FILES:-512}
       - MCP_API_KEY=${MCP_API_KEY:?MCP_API_KEY must be set in .env}
     restart: unless-stopped
     healthcheck:
@@ -45,6 +48,10 @@ services:
     environment:
       - API_PORT=8022
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - TFTP_UDP_ENABLED=${TFTP_UDP_ENABLED:-false}
+      - TFTP_MAX_FILE_BYTES=${TFTP_MAX_FILE_BYTES:-16777216}
+      - TFTP_MAX_TOTAL_BYTES=${TFTP_MAX_TOTAL_BYTES:-268435456}
+      - TFTP_MAX_FILES=${TFTP_MAX_FILES:-512}
       - MAX_BUFFER_SIZE=${MAX_BUFFER_SIZE:-10485760}
       - TRIM_BUFFER_SIZE=${TRIM_BUFFER_SIZE:-5242880}
       - MAX_HISTORY_JOBS=${MAX_HISTORY_JOBS:-1000}
@@ -53,6 +60,9 @@ services:
       - CONTROLLER_USERNAME=${CONTROLLER_USERNAME:-${GNS3_USER:-admin}}
       - CONTROLLER_PASSWORD=${CONTROLLER_PASSWORD:-${GNS3_PASSWORD:-}}
       - PROXY_API_KEY=${SSH_PROXY_API_KEY:?SSH_PROXY_API_KEY must be set in .env}
+    volumes:
+      # TFTP files have a dedicated, non-world-writable host directory.
+      - /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8022/health"]

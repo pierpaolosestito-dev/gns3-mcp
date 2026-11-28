@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import stat
 import subprocess
 import time
 from contextlib import asynccontextmanager
@@ -27,7 +28,8 @@ from typing import Optional
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .models import (
     BridgeInfo,
@@ -63,6 +65,18 @@ from .models import (
 from .session_manager import SSHSessionManager
 from .docker_discovery import DockerProxyDiscovery
 from .widget_manager import WidgetManager
+from .tftp_storage import (
+    MAX_TFTP_FILE_BYTES,
+    MAX_TFTP_FILES,
+    MAX_TFTP_TOTAL_BYTES,
+    TFTP_ROOT,
+    TFTPStorageLimitError,
+    open_tftp_file,
+    open_tftp_root,
+    scan_tftp_inventory,
+    stat_tftp_entry,
+    validate_tftp_filename,
+)
 
 # ============================================================================
 # Logging Configuration
@@ -839,120 +853,100 @@ async def local_ping(request: ProxyPingRequest):
 # TFTP Management (v0.3.0)
 # ============================================================================
 
-TFTP_ROOT = Path("/opt/gns3-ssh-proxy/tftp")
+TFTP_CONTROL_MAX_BYTES = 8 * 1024
+TFTP_UPLOAD_TIMEOUT_SECONDS = 60.0
+_TFTP_STORAGE_LOCK = asyncio.Lock()
+
+
+def _iter_tftp_file(file_fd: int, file_size: int):
+    """Stream only the size observed from the already-open file descriptor."""
+    remaining = file_size
+    while remaining > 0:
+        chunk = os.read(file_fd, min(64 * 1024, remaining))
+        if not chunk:
+            return
+        remaining -= len(chunk)
+        yield chunk
 
 @app.post("/tftp", response_model=TFTPResponse)
-async def tftp_management(request: TFTPRequest):
+async def tftp_management(request: Request):
     """
-    Manage TFTP server files (CRUD-style with action parameter)
-
-    TFTP server runs on port 69/udp with root directory /opt/gns3-ssh-proxy/tftp.
-    Devices can upload/download firmware, configs, backups.
-
-    Actions:
-        - list: List files in TFTP directory
-        - upload: Upload file to TFTP (content is base64 encoded)
-        - download: Download file from TFTP (returns base64 encoded content)
-        - delete: Delete file from TFTP
-        - status: TFTP server status
-
-    Args:
-        request: TFTPRequest with action and optional filename/content
-
-    Returns:
-        TFTPResponse with success status, files list, or content
-
-    Examples:
-        # List files
-        POST /tftp {"action": "list"}
-
-        # Upload file
-        POST /tftp {"action": "upload", "filename": "config.txt", "content": "Y29uZmlnIGRhdGE="}
-
-        # Download file
-        POST /tftp {"action": "download", "filename": "config.txt"}
-
-        # Delete file
-        POST /tftp {"action": "delete", "filename": "old-firmware.bin"}
+    List/delete TFTP files or report service status. Binary transfers use the
+    separate streaming PUT/GET /tftp/file routes.
     """
+    declared_length = request.headers.get("content-length")
+    if declared_length:
+        try:
+            if int(declared_length, 10) > TFTP_CONTROL_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="TFTP control request is too large")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > TFTP_CONTROL_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="TFTP control request is too large")
     try:
-        if request.action == "list":
-            # List files in TFTP directory
-            if not TFTP_ROOT.exists():
-                TFTP_ROOT.mkdir(parents=True, exist_ok=True)
+        control = TFTPRequest.model_validate_json(bytes(body))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid TFTP control request")
 
-            files = []
-            for item in TFTP_ROOT.iterdir():
-                stat = item.stat()
-                files.append(TFTPFile(
-                    filename=item.name,
-                    size=stat.st_size,
-                    modified=datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
-                    is_dir=item.is_dir()
-                ))
+    try:
+        if control.action in {"upload", "download"}:
+            raise HTTPException(
+                status_code=410,
+                detail="Binary transfers now use PUT or GET /tftp/file",
+            )
 
+        if control.action == "list":
+            async with _TFTP_STORAGE_LOCK:
+                root_fd = open_tftp_root()
+                try:
+                    records, file_count, total_bytes = scan_tftp_inventory(root_fd)
+                finally:
+                    os.close(root_fd)
             return TFTPResponse(
                 success=True,
                 action="list",
-                files=sorted(files, key=lambda f: f.filename)
+                files=[TFTPFile(**record) for record in records],
+                file_count=file_count,
+                total_bytes=total_bytes,
+                max_file_bytes=MAX_TFTP_FILE_BYTES,
+                max_total_bytes=MAX_TFTP_TOTAL_BYTES,
+                max_files=MAX_TFTP_FILES,
+                message=(
+                    "Storage is over the configured total-byte limit; delete files before uploading."
+                    if total_bytes > MAX_TFTP_TOTAL_BYTES
+                    else None
+                ),
             )
 
-        elif request.action == "upload":
-            if not request.filename or not request.content:
-                raise HTTPException(status_code=400, detail="filename and content required for upload")
-
-            # Decode base64 content and write to file
-            try:
-                file_data = base64.b64decode(request.content)
-            except Exception as e:
-                raise HTTPException(status_code=400, detail=f"Invalid base64 content: {e}")
-
-            file_path = TFTP_ROOT / request.filename
-            file_path.write_bytes(file_data)
-
-            return TFTPResponse(
-                success=True,
-                action="upload",
-                message=f"Uploaded {request.filename} ({len(file_data)} bytes)"
-            )
-
-        elif request.action == "download":
-            if not request.filename:
-                raise HTTPException(status_code=400, detail="filename required for download")
-
-            file_path = TFTP_ROOT / request.filename
-            if not file_path.exists():
-                raise HTTPException(status_code=404, detail=f"File not found: {request.filename}")
-
-            # Read file and encode as base64
-            file_data = file_path.read_bytes()
-            content_b64 = base64.b64encode(file_data).decode('utf-8')
-
-            return TFTPResponse(
-                success=True,
-                action="download",
-                content=content_b64,
-                message=f"Downloaded {request.filename} ({len(file_data)} bytes)"
-            )
-
-        elif request.action == "delete":
-            if not request.filename:
+        if control.action == "delete":
+            if not control.filename:
                 raise HTTPException(status_code=400, detail="filename required for delete")
-
-            file_path = TFTP_ROOT / request.filename
-            if not file_path.exists():
-                raise HTTPException(status_code=404, detail=f"File not found: {request.filename}")
-
-            file_path.unlink()
-
+            try:
+                filename = validate_tftp_filename(control.filename)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            async with _TFTP_STORAGE_LOCK:
+                root_fd = open_tftp_root()
+                try:
+                    entry_stat = stat_tftp_entry(root_fd, filename)
+                    if entry_stat is None:
+                        raise HTTPException(status_code=404, detail="TFTP file not found")
+                    if not stat.S_ISREG(entry_stat.st_mode):
+                        raise HTTPException(status_code=400, detail="TFTP entry is not a regular file")
+                    os.unlink(filename, dir_fd=root_fd)
+                finally:
+                    os.close(root_fd)
             return TFTPResponse(
                 success=True,
                 action="delete",
-                message=f"Deleted {request.filename}"
+                message=f"Deleted {filename}",
             )
 
-        elif request.action == "status":
-            # Check TFTP server status
+        if control.action == "status":
             try:
                 result = subprocess.run(
                     ["pgrep", "-f", "in.tftpd"],
@@ -964,27 +958,210 @@ async def tftp_management(request: TFTPRequest):
                 return TFTPResponse(
                     success=True,
                     action="status",
-                    message=f"TFTP server: {'running' if running else 'stopped'}"
+                    message=f"TFTP UDP server: {'running' if running else 'stopped'}",
+                    udp_enabled=os.getenv("TFTP_UDP_ENABLED", "false").lower() == "true",
+                    max_file_bytes=MAX_TFTP_FILE_BYTES,
+                    max_total_bytes=MAX_TFTP_TOTAL_BYTES,
+                    max_files=MAX_TFTP_FILES,
                 )
-            except Exception as e:
+            except Exception:
                 return TFTPResponse(
                     success=False,
                     action="status",
-                    error=f"Failed to check TFTP status: {e}"
+                    error="Failed to check TFTP UDP status",
+                    udp_enabled=os.getenv("TFTP_UDP_ENABLED", "false").lower() == "true",
                 )
-
-        else:
-            raise HTTPException(status_code=400, detail=f"Unknown action: {request.action}")
+        raise HTTPException(status_code=400, detail="Unknown TFTP action")
 
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"[TFTP] Error in {request.action}: {e}")
-        return TFTPResponse(
-            success=False,
-            action=request.action,
-            error=str(e)
-        )
+    except TFTPStorageLimitError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="TFTP storage is unavailable") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="TFTP storage operation is not permitted") from exc
+    except (OSError, RuntimeError) as exc:
+        logger.warning("[TFTP] Storage control operation failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="TFTP storage operation failed") from exc
+
+
+@app.put("/tftp/file", response_model=TFTPResponse)
+async def tftp_upload_file(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=128),
+    overwrite: bool = Query(default=False),
+):
+    """Upload a raw binary body into the confined TFTP root."""
+    try:
+        filename = validate_tftp_filename(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    declared_length = request.headers.get("content-length")
+    if declared_length:
+        try:
+            if int(declared_length, 10) > MAX_TFTP_FILE_BYTES:
+                raise HTTPException(status_code=413, detail="TFTP file exceeds the configured limit")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+
+    root_fd: int | None = None
+    temp_fd: int | None = None
+    temp_name: str | None = None
+    async with _TFTP_STORAGE_LOCK:
+        try:
+            root_fd = open_tftp_root()
+            current_stat = stat_tftp_entry(root_fd, filename)
+            if current_stat is not None and not stat.S_ISREG(current_stat.st_mode):
+                raise HTTPException(status_code=400, detail="TFTP entry is not a regular file")
+            if current_stat is not None and not overwrite:
+                raise HTTPException(
+                    status_code=409,
+                    detail="TFTP file already exists; set overwrite=true to replace it",
+                )
+
+            _, file_count, total_bytes = scan_tftp_inventory(root_fd)
+            if current_stat is None and file_count >= MAX_TFTP_FILES:
+                raise HTTPException(status_code=413, detail="TFTP file-count limit reached")
+
+            temp_name = f".upload-{os.urandom(16).hex()}"
+            create_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            # Keep the in-progress file unreadable to the read-only UDP user.
+            temp_fd = os.open(temp_name, create_flags, 0o600, dir_fd=root_fd)
+            bytes_written = 0
+            try:
+                async with asyncio.timeout(TFTP_UPLOAD_TIMEOUT_SECONDS):
+                    async for chunk in request.stream():
+                        if bytes_written + len(chunk) > MAX_TFTP_FILE_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail="TFTP file exceeds the configured limit",
+                            )
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(temp_fd, view)
+                            if written <= 0:
+                                raise OSError("TFTP storage write made no progress")
+                            view = view[written:]
+                        bytes_written += len(chunk)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=408, detail="TFTP upload timed out") from exc
+
+            projected_total = total_bytes - (current_stat.st_size if current_stat else 0) + bytes_written
+            if projected_total > MAX_TFTP_TOTAL_BYTES:
+                raise HTTPException(status_code=413, detail="TFTP storage total-byte limit reached")
+
+            # Root owns HTTP-created files; the TFTP group can read them but
+            # cannot modify them through the unauthenticated UDP protocol.
+            os.fchmod(temp_fd, 0o640)
+            os.fsync(temp_fd)
+            os.close(temp_fd)
+            temp_fd = None
+
+            if overwrite:
+                os.replace(
+                    temp_name,
+                    filename,
+                    src_dir_fd=root_fd,
+                    dst_dir_fd=root_fd,
+                )
+            else:
+                os.link(
+                    temp_name,
+                    filename,
+                    src_dir_fd=root_fd,
+                    dst_dir_fd=root_fd,
+                    follow_symlinks=False,
+                )
+                os.unlink(temp_name, dir_fd=root_fd)
+            temp_name = None
+            os.fsync(root_fd)
+            return TFTPResponse(
+                success=True,
+                action="upload",
+                message=f"Uploaded {filename} ({bytes_written} bytes)",
+                file_count=file_count + (1 if current_stat is None else 0),
+                total_bytes=projected_total,
+                max_file_bytes=MAX_TFTP_FILE_BYTES,
+                max_total_bytes=MAX_TFTP_TOTAL_BYTES,
+                max_files=MAX_TFTP_FILES,
+            )
+        except HTTPException:
+            raise
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail="TFTP file already exists") from exc
+        except TFTPStorageLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail="TFTP storage is unavailable") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="TFTP storage operation is not permitted") from exc
+        except (OSError, RuntimeError) as exc:
+            logger.warning("[TFTP] Upload failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=500, detail="TFTP upload failed") from exc
+        finally:
+            if temp_fd is not None:
+                os.close(temp_fd)
+            if root_fd is not None:
+                if temp_name is not None:
+                    try:
+                        os.unlink(temp_name, dir_fd=root_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.warning("[TFTP] Could not remove an incomplete upload")
+                os.close(root_fd)
+
+
+@app.get("/tftp/file")
+async def tftp_download_file(filename: str = Query(..., min_length=1, max_length=128)):
+    """Download a bounded regular file as a streaming octet response."""
+    root_fd: int | None = None
+    try:
+        filename = validate_tftp_filename(filename)
+        root_fd = open_tftp_root()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="TFTP storage is unavailable") from exc
+    except (OSError, RuntimeError) as exc:
+        logger.warning("[TFTP] Download root open failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="TFTP storage is unavailable") from exc
+
+    try:
+        file_fd, file_stat = open_tftp_file(root_fd, filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="TFTP file not found") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="TFTP file is not readable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.warning("[TFTP] Download open failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="TFTP file could not be opened") from exc
+    finally:
+        os.close(root_fd)
+
+    if file_stat.st_size > MAX_TFTP_FILE_BYTES:
+        os.close(file_fd)
+        raise HTTPException(status_code=413, detail="TFTP file exceeds the configured limit")
+
+    return StreamingResponse(
+        _iter_tftp_file(file_fd, file_stat.st_size),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Length": str(file_stat.st_size),
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+        background=BackgroundTask(os.close, file_fd),
+    )
 
 
 # ============================================================================

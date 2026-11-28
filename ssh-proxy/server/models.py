@@ -347,10 +347,9 @@ class ProxyPingResponse(BaseModel):
 # ============================================================================
 
 class TFTPRequest(BaseModel):
-    """Request for TFTP operations"""
-    action: str = Field(..., description="Action: list, upload, download, delete, status")
-    filename: Optional[str] = Field(default=None, description="Filename for upload/download/delete")
-    content: Optional[str] = Field(default=None, description="File content for upload (base64 encoded)")
+    """Small control request for TFTP inventory, deletion, or status."""
+    action: str = Field(..., description="Action: list, delete, status")
+    filename: Optional[str] = Field(default=None, max_length=128, description="Safe filename for delete")
 
 
 class TFTPFile(BaseModel):
@@ -366,9 +365,14 @@ class TFTPResponse(BaseModel):
     success: bool
     action: str
     files: Optional[List[TFTPFile]] = None
-    content: Optional[str] = None  # base64 encoded for download
     message: Optional[str] = None
     error: Optional[str] = None
+    file_count: Optional[int] = None
+    total_bytes: Optional[int] = None
+    max_file_bytes: Optional[int] = None
+    max_total_bytes: Optional[int] = None
+    max_files: Optional[int] = None
+    udp_enabled: Optional[bool] = None
 
 
 # ============================================================================

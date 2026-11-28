@@ -3424,7 +3424,7 @@ async def ssh(
     Use the separate proxy_ping tool for bounded ICMP diagnostics from a proxy.
 
     SSH Proxy Services (v0.3.0):
-    - **TFTP Server**: Available on port 69/udp at /opt/gns3-ssh-proxy/tftp (use tftp tool)
+    - **TFTP Files**: Bounded authenticated HTTP management via the tftp tool; UDP is disabled by default and read-only when enabled
     - **HTTP/HTTPS Reverse Proxy**: Access device web UIs at http://proxy:8023/http-proxy/<ip>:<port>/
     - **HTTP Client Tool**: Make GET requests to device APIs (use http_client tool); read-only policy blocks caller-selected targets
 
@@ -3495,29 +3495,34 @@ async def ssh(
 async def tftp(
     ctx: Context,
     action: Annotated[
-        str,
-        "Action: 'list' (list files), 'upload' (upload file), 'download' (download file), 'delete' (delete file), 'status' (check TFTP server status)",
+        Literal["list", "upload", "download", "delete", "status"],
+        "Action: list files, upload raw bytes, download as base64, delete one file, or check UDP status",
     ],
-    filename: Annotated[str | None, "Filename for upload/download/delete operations"] = None,
+    filename: Annotated[str | None, "Safe single-component ASCII filename for upload/download/delete"] = None,
     content: Annotated[bytes | None, "File content for upload (raw bytes)"] = None,
+    overwrite: Annotated[bool, "Set true only when the previewed target file is intended to be replaced"] = False,
 ) -> str:
     """Manage TFTP server files (CRUD-style)
 
     v0.3.0: TFTP server integration for device firmware/config file serving
 
-    TFTP server runs on SSH proxy (port 69/udp) with root directory /opt/gns3-ssh-proxy/tftp.
-    Provides read-write access for devices to upload/download files.
+    HTTP file access is authenticated by the SSH proxy and confined to safe basenames
+    under its dedicated TFTP root. Uploads/downloads stream as raw bytes between MCP
+    and proxy with configured limits. UDP TFTP has no client authentication, is
+    disabled by default, and is read-only when enabled.
 
     Actions:
         - list: List all files in TFTP root directory
-        - upload: Upload file to TFTP server (requires filename and content)
-        - download: Download file from TFTP server (requires filename)
+        - upload: Upload file to TFTP server (requires filename and content; overwrite defaults false)
+        - download: Download file from TFTP server (requires filename; result is base64)
         - delete: Delete file from TFTP server (requires filename)
         - status: Check TFTP server status
 
     File Content Handling:
-        - Upload: Provide raw bytes in content parameter (base64 encoded automatically)
-        - Download: Returns file content as base64 encoded string
+        - Upload accepts at most TFTP_MAX_FILE_BYTES (default 16 MiB); existing files need overwrite=True.
+        - Download is streamed from the proxy and bounded by the same maximum.
+        - Filenames are single ASCII basenames; path separators and traversal names are rejected.
+        - TFTP UDP is disabled by default; if enabled, it serves files read-only and needs a trusted host firewall scope.
 
     Returns:
         JSON response with success status, action, and results
@@ -3535,8 +3540,8 @@ async def tftp(
         }
 
         # Upload configuration file
-        >>> tftp(action="upload", filename="startup-config.txt", content=b"hostname Router1\\n...")
-        {"success": true, "action": "upload", "message": "Uploaded startup-config.txt"}
+        >>> tftp(action="upload", filename="startup-config.txt", content=b"hostname Router1\\n...", overwrite=True)
+        {"success": true, "action": "upload", "message": "Uploaded startup-config.txt (20 bytes)"}
 
         # Download file
         >>> tftp(action="download", filename="config.txt")
@@ -3551,15 +3556,15 @@ async def tftp(
         {
           "success": true,
           "action": "status",
-          "tftp_enabled": true,
-          "tftp_port": 69,
-          "tftp_root": "/opt/gns3-ssh-proxy/tftp",
-          "file_count": 5,
-          "total_size": 10485760
+          "message": "TFTP UDP server: stopped",
+          "udp_enabled": false,
+          "max_file_bytes": 16777216,
+          "max_total_bytes": 268435456,
+          "max_files": 512
         }
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await tftp_impl(app, action, filename, content)
+    return await tftp_impl(app, action, filename, content, overwrite)
 
 
 # ============================================================================
@@ -3915,7 +3920,7 @@ TOOL_REGISTRY = {
         "categories": ["tftp", "file-transfer"],
         "capabilities": ["CRUD", "mutating"],
         "resources": [],
-        "description": "Manage TFTP server files (list, upload, download, delete, status)",
+        "description": "Manage bounded TFTP files through authenticated HTTP; basename-only, explicit overwrite, UDP read-only and opt-in",
         "actions": ["list", "upload", "download", "delete", "status"],
     },
     "http_client": {

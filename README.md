@@ -20,7 +20,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **Network Topology**: Preview and confirm ordered link batches with topology reconciliation, drawings, SVG/PNG export
 - **Notifications**: Live GNS3 event stream (node/link/drawing changes, logs, compute events)
 - **Docker**: Configure Docker nodes and files; inspect, pull, load, and safely remove per-compute images
-- **Lab Services**: TFTP server and HTTP client/reverse proxy via the SSH proxy container
+- **Lab Services**: bounded, authenticated TFTP file management; UDP TFTP is opt-in and read-only by default
 - **Tool Discovery**: `search_tools()` with category/capability/resource filtering; `query_resource()` reads any resource from clients without resource support
 - **Security**: required API key on every HTTP/SSE entry point (`/health` open for probes), service privilege isolation, HTTPS to GNS3
 
@@ -754,6 +754,8 @@ docker-compose up -d
 See [.env.example](.env.example) for complete list.
 
 Set `GNS3_MCP_MUTATION_POLICY=read_only` to run the MCP with writes disabled. Previews and observed reads remain available; project open/close and node lifecycle changes count as GNS3 state changes. Console sends/keystrokes, arbitrary guest SSH commands, and HTTP requests to caller-selected URLs are blocked because their effects cannot be classified reliably. A mixed console or SSH batch containing one blocked command is rejected before any element runs. SSH session setup/status/read/disconnect, bounded `proxy_ping`, and TFTP list/status/download remain available. TFTP upload/delete and topology diagram export to local files are blocked. The selected policy appears in `gns3_connection(action="check")`. The policy covers calls through MCP tools; direct access to SSH-proxy routes must be restricted separately at the proxy/network boundary. The default `allow` preserves existing behavior, and unsupported policy values stop server startup.
+
+TFTP HTTP file operations accept safe single-component ASCII basenames only. Uploads and downloads stream through the authenticated proxy; one file is capped at 16 MiB by default, storage at 256 MiB and 512 entries. Replacing a file requires `overwrite=True`; delete names one exact file. `TFTP_UDP_ENABLED` defaults to `false`. If enabled, the legacy UDP daemon is jailed to the dedicated TFTP directory and runs as the `tftp` user with read-only filesystem permissions. TFTP has no client authentication, so only enable it behind a host firewall that limits access to trusted lab networks. Device-to-proxy UDP uploads are disabled; use the authenticated MCP upload tool.
 
 The SSH proxy requires `SSH_PROXY_API_KEY` in the MCP environment and the same value as `PROXY_API_KEY` on each proxy container. The proxy accepts HTTP Basic credentials (username `proxy`); MCP tools attach them automatically. `/health` is the only unauthenticated HTTP route. Registry-discovered proxy URLs are trusted only when their hostname matches `SSH_PROXY_URL` or an explicit `SSH_PROXY_ALLOWED_HOSTS` entry. Basic authentication does not encrypt the key in transit, so keep proxy traffic on a trusted network or terminate verified TLS before remote access.
 

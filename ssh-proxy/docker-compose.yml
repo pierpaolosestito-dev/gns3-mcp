@@ -12,13 +12,17 @@ services:
     volumes:
       # Mount Docker socket (read-only) for lab proxy discovery
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Mount directory for sharing scripts/configs with host
-      - /opt/gns3-ssh-proxy:/opt/gns3-ssh-proxy
+      # Mount only the dedicated TFTP root, not a broader host directory.
+      - /opt/gns3-ssh-proxy/tftp:/opt/gns3-ssh-proxy/tftp
     environment:
       # API port (default: 8022)
       - API_PORT=${API_PORT:-8022}
       # Logging level (default: INFO)
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - TFTP_UDP_ENABLED=${TFTP_UDP_ENABLED:-false}
+      - TFTP_MAX_FILE_BYTES=${TFTP_MAX_FILE_BYTES:-16777216}
+      - TFTP_MAX_TOTAL_BYTES=${TFTP_MAX_TOTAL_BYTES:-268435456}
+      - TFTP_MAX_FILES=${TFTP_MAX_FILES:-512}
       # GNS3 controller credentials (CONTROLLER_ prefix, GNS3 filters GNS3_*)
       - CONTROLLER_HOST=${CONTROLLER_HOST:-localhost}
       - CONTROLLER_PORT=${CONTROLLER_PORT:-80}
