@@ -64,9 +64,9 @@ endif
 
 :Report configured state and credential boundary;
 note right
-  SSH configure has no protected guest-secret input.
-  Do not establish an MCP SSH session with chat credentials.
-  Use an approved credential-safe process when available.
+  SSH configure uses only server-mounted secret references.
+  Never provide raw credentials in prompts, tools, or notes.
+  Remote proxies need verified HTTPS before credentials are sent.
 end note
 stop
 @enduml

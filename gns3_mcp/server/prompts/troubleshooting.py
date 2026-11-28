@@ -266,7 +266,7 @@ console(operations=[{{"type": "send_and_wait", "node_name": "R1",
 - **Host unreachable**: Layer 1-3 problem between proxy and device - Steps 3-5. Devices on isolated
   networks need a lab proxy: set `"proxy"` in the `configure` op (ids from `proxies://`).
 - **Timeout on slow commands**: raise `read_timeout` on the command op (see Step 7).
-- **SSH_DISCONNECTED / stale session after a lab restart**: inspect the session and proxy health. This MCP has no protected guest-secret input; do not call SSH `configure` with a password from chat or project docs. Re-establish the guest account out of band and use a credential-safe connection process when one is available.
+- **SSH_DISCONNECTED / stale session after a lab restart**: inspect the session and proxy health. Reconfigure with a server-mounted `password_secret_ref`; never pass a password from chat or project docs. Re-establish the guest account out of band. Remote proxy credentials require verified HTTPS; stop if the configured reference or transport is unavailable.
 
 ## Step 9: Log Collection
 
@@ -326,7 +326,7 @@ Issue detected
   `sessions://console/`, `sessions://ssh/<node_name>`, `sessions://ssh/<node_name>/history`,
   `proxies:///status`, `proxies://`
 - Related prompts: "SSH Setup Workflow", "Topology Discovery Workflow"
-- Prevention: save configs after changes, keep only non-secret IP plan/VLAN details in the project docs and manage guest credentials outside this MCP; it has no protected secret input;
+- Prevention: save configs after changes, keep only non-secret IP plan/VLAN details in project docs, manage guest credentials with server-mounted references, and provision accounts out of band;
   export diagrams as a baseline, stop unused nodes and close unused projects
 """
 

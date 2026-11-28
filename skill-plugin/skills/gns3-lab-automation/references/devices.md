@@ -27,9 +27,10 @@ Prompts are defaults on a fresh image; hostnames change them. Always confirm wit
 
 ## Enabling SSH (minimal)
 
-- Provision the guest account and its credentials out of band through GNS3 Desktop or an
-  approved secret-management process. This MCP has no protected guest-secret input; never
-  send account/password commands through MCP console tools or store credentials in the README.
+- Provision the guest account out of band through GNS3 Desktop or an approved secret
+  manager. Never send account/password commands through MCP console tools or store
+  credentials in the README. For SSH, use only a server-mounted secret reference; remote
+  proxy traffic carrying credentials must use verified HTTPS.
 - **IOS / IOS-XE**: `hostname R1`, `ip domain-name lab.local`, `crypto key generate rsa modulus 2048`,
   `line vty 0 4` -> `login local`, `transport input ssh`.
 - **Arista EOS**: enable management SSH; SSH is on by default once a management IP is set.

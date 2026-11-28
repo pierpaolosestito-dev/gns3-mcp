@@ -113,9 +113,8 @@ def classify_ssh_error(exception: Exception) -> SSHConnectionError:
             details="The connection was rejected by the SSH endpoint.",
             suggestion=(
                 "SSH authentication failed. Verify that the authorized guest account was "
-                "provisioned out of band. This MCP/proxy has no protected guest-secret input; "
-                "do not pass passwords through prompts, console commands, or project docs. "
-                "Use an approved secret-management process before establishing an SSH session."
+                "provisioned out of band and that the MCP server-side secret reference is current. "
+                "Do not pass passwords through prompts, console commands, or project docs."
             )
         )
 
@@ -960,8 +959,7 @@ class SSHSessionManager:
                     if "connection closed" in error_msg.lower():
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
-                            "Session was stale and has been removed. "
-                            "Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
+                            "Session was stale and has been removed. Reconnect with a server-mounted guest secret reference."
                         )
                     elif "timed out" in error_msg.lower() or "timeout" in error_msg.lower():
                         error_code = "TIMEOUT"
@@ -1165,7 +1163,7 @@ class SSHSessionManager:
                         error_code = "SSH_DISCONNECTED"
                         suggested_action = (
                             "Session was stale and has been removed. "
-                            "Reconnect only through an approved credential-safe process; MCP has no protected guest-secret input."
+                            "Reconnect with a server-mounted guest secret reference."
                         )
                     elif "timed out" in error_msg.lower() or "timeout" in error_msg.lower():
                         error_code = "TIMEOUT"

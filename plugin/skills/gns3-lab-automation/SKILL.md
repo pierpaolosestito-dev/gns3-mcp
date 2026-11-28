@@ -140,11 +140,12 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 
 ## Automate over SSH
 
-Provision guest accounts out of band. The MCP SSH `configure` operation accepts
-credentials as ordinary arguments and has no protected guest-secret input. Do not read
-passwords from project docs or pass them through prompts/console commands. The following
-commands apply only to a session already established through an approved credential-safe
-process.
+Provision guest accounts out of band. The MCP SSH `configure` operation accepts only
+server-mounted `password_secret_ref` and optional `enable_secret_ref` values; raw
+credentials are rejected. Do not read passwords from project docs or pass them through
+prompts/console commands. Non-loopback proxies require verified HTTPS, and auto-discovered
+HTTP proxies need a trusted TLS gateway before receiving credentials. The following
+commands apply only to an authorized configured session.
 
 ```python
 ssh(operations=[

@@ -309,8 +309,8 @@ Once you've discovered the topology:
   the full README text; update replaces the entire README
 - console(operations=[{"type": "send", ...}]) - guest-side device access; mutations remain
   subject to the server mutation policy
-- SSH configure accepts ordinary guest credentials and has no protected secret input; do not
-  pass passwords from chat or project docs. Provision accounts out of band
+- SSH configure accepts only server-mounted `password_secret_ref` / optional
+  `enable_secret_ref`; never pass passwords from chat or project docs. Provision accounts out of band
 - export_topology_diagram(...) - creates a local diagram file
 
 Discovery itself is read-only: do not create/start/reconfigure nodes, change links, or write

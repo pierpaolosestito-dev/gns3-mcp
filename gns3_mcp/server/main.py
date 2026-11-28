@@ -3467,9 +3467,10 @@ async def ssh(
     per-match timeout; read_timeout is bounded but cannot interrupt one regex match.
 
     Supported operation types:
-    - "configure": Configure SSH session (equivalent to old ssh_configure). This operation requires
-      guest credentials as ordinary tool arguments; this MCP has no secure guest-secret input path.
-      A different existing target/account/configuration requires force=True; busy jobs block replacement.
+    - "configure": Configure SSH using device_dict fields device_type, host, username, and optional
+      port, plus password_secret_ref and optional enable_secret_ref mounted for the MCP server.
+      Raw password/secret values are rejected. Non-loopback proxies require verified HTTPS;
+      a different existing configuration requires force=True and busy jobs block replacement.
     - "command": Execute command (equivalent to old ssh_command) on a configured guest session
     - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
     - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
@@ -3943,7 +3944,7 @@ TOOL_REGISTRY = {
         "categories": ["ssh", "device-access"],
         "capabilities": ["batch", "mutating"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); busy or mismatched sessions return explicit conflicts; stops on failure or pending job without rollback",
+        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); configure resolves server-mounted password_secret_ref values, rejects raw credentials, and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; stops on failure or pending jobs without rollback",
         "actions": ["batch"],
     },
     "proxy_ping": {

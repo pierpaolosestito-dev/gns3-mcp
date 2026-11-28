@@ -18,12 +18,17 @@ import math
 import os
 import re
 from typing import TYPE_CHECKING, Any, Dict, List
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import httpx
 from error_utils import create_error_response, validation_error
 from fastmcp import Context
+from guest_secrets import (
+    GuestSecretProviderError,
+    is_valid_guest_secret_ref,
+    resolve_guest_secret,
+)
 from models import ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
 from ssh_proxy_client import create_ssh_proxy_client
@@ -51,11 +56,26 @@ MAX_SSH_COMMAND_BYTES = 16 * 1024
 MAX_SSH_CONFIG_COMMANDS = 128
 MAX_SSH_CONFIG_LINE_BYTES = 4096
 MAX_SSH_CONFIG_TOTAL_BYTES = 64 * 1024
-MAX_SSH_SECRET_BYTES = 4096
 MAX_SSH_PATTERN_CHARS = 256
 MAX_SSH_BATCH_OUTPUT_BYTES = 512 * 1024
 MAX_SSH_BATCH_DURATION_SECONDS = 300
 SSH_BATCH_OUTPUT_TRUNCATION_MARKER = "\n[SSH batch output truncated at 524288 UTF-8 bytes]\n"
+
+
+def _guest_secret_transport_is_protected(proxy_url: str) -> bool:
+    """Only permit guest credentials over verified TLS or a loopback socket."""
+    try:
+        parsed = urlsplit(proxy_url)
+        host = parsed.hostname
+        if parsed.scheme == "https" and host:
+            return True
+        if parsed.scheme != "http" or not host:
+            return False
+        if host.lower().rstrip(".") == "localhost":
+            return True
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _known_session_conflict(response: httpx.Response) -> dict | None:
@@ -324,15 +344,15 @@ async def configure_ssh_impl(
     - Sessions auto-expire after timeout period of inactivity
     - Can be customized per session
 
-    IMPORTANT: Enable SSH only through a credential-safe process. This helper accepts guest credentials
-    as ordinary device_dict values and provides no protected secret input. Never
-    pass passwords through MCP prompts, console commands, project documentation, or tool arguments.
+    The MCP batch resolves externally managed password/enable-secret references
+    server-side immediately before calling this helper. Never expose the resolved
+    values in prompts, logs, project documentation, or tool results.
 
     For isolated networks, pass a proxy_id obtained from query_resource("proxies://").
 
     Args:
         node_name: Node identifier
-        device_dict: Netmiko device configuration dict
+        device_dict: Netmiko configuration assembled internally from non-secret fields and mounted secrets
         persist: Deprecated compatibility flag; accepted but ignored by the proxy
         force: Explicitly recreate a session whose target/account/settings differ, or force a fresh connection
         proxy: Proxy to route through - "host" (default) or proxy_id from registry (v0.26.0)
@@ -348,6 +368,15 @@ async def configure_ssh_impl(
             {"error": "Project scope required", "details": "Open or select a GNS3 project before configuring SSH."},
             indent=2,
         )
+    if proxy != "host" and not _guest_secret_transport_is_protected(SSH_PROXY_URL):
+        return json.dumps(
+            {
+                "error": "SSH proxy registry transport is not protected",
+                "error_code": "SSH_SECRET_TRANSPORT_INSECURE",
+                "details": "Resolve remote proxy IDs only through a verified HTTPS or loopback SSH_PROXY_URL endpoint.",
+            },
+            indent=2,
+        )
     # Resolve proxy URL from proxy parameter
     try:
         proxy_url = await _resolve_proxy_url(proxy)
@@ -357,6 +386,16 @@ async def configure_ssh_impl(
                 "error": "Proxy resolution failed",
                 "details": "The selected SSH proxy could not be resolved; inspect the approved proxy registry and connectivity.",
                 "suggestion": 'Check query_resource("proxies://") for available proxies',
+            },
+            indent=2,
+        )
+
+    if not _guest_secret_transport_is_protected(proxy_url):
+        return json.dumps(
+            {
+                "error": "Guest secret transport is not protected",
+                "error_code": "SSH_SECRET_TRANSPORT_INSECURE",
+                "details": "Configure guest credentials only through a verified HTTPS proxy or a loopback proxy endpoint.",
             },
             indent=2,
         )
@@ -1774,7 +1813,17 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 "Use proxy_ping for bounded ICMP diagnostics.",
             )
         allowed_fields = {
-            "configure": {"type", "node_name", "device_dict", "persist", "force", "proxy", "session_timeout"},
+            "configure": {
+                "type",
+                "node_name",
+                "device_dict",
+                "password_secret_ref",
+                "enable_secret_ref",
+                "persist",
+                "force",
+                "proxy",
+                "session_timeout",
+            },
             "command": {"type", "node_name", "command", "expect_string", "read_timeout", "wait_timeout"},
             "read": {"type", "node_name", "mode", "pages", "pattern", "case_insensitive", "invert", "before", "after", "context", "proxy"},
             "job_status": {"type", "node_name", "job_id", "include_output"},
@@ -1791,13 +1840,13 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             device_dict = op.get("device_dict")
             if not isinstance(device_dict, dict):
                 return _invalid_batch(idx, f"Configure operation {idx} requires device_dict as an object.")
-            device_fields = {"device_type", "host", "username", "password", "port", "secret"}
+            device_fields = {"device_type", "host", "username", "port"}
             for key in device_dict:
                 if not isinstance(key, str) or len(key) > 32 or not _add_text_bytes(key):
                     return _invalid_batch(idx, f"Configure operation {idx} contains an invalid or oversized device field name.")
             if len(device_dict) > len(device_fields) or set(device_dict) - device_fields:
                 return _invalid_batch(idx, f"Configure operation {idx} contains unsupported device fields.")
-            required_device_fields = (("device_type", 64), ("host", 1012), ("username", 512), ("password", MAX_SSH_SECRET_BYTES))
+            required_device_fields = (("device_type", 64), ("host", 1012), ("username", 512))
             if any(not _valid_text(device_dict.get(key), limit) for key, limit in required_device_fields):
                 return _invalid_batch(idx, f"Configure operation {idx} contains an invalid or oversized device field.")
             if len(device_dict["device_type"]) > 64 or len(device_dict["host"]) > 253 or len(device_dict["username"]) > 128:
@@ -1806,9 +1855,23 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 return _invalid_batch(idx, f"Configure operation {idx} has an invalid device_type.")
             if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in device_dict["host"]):
                 return _invalid_batch(idx, f"Configure operation {idx} has an invalid host.")
-            secret = device_dict.get("secret", "")
-            if not _valid_text(secret, MAX_SSH_SECRET_BYTES, allow_empty=True):
-                return _invalid_batch(idx, f"Configure operation {idx} has an invalid enable secret.")
+            password_secret_ref = op.get("password_secret_ref")
+            if (
+                not _valid_text(password_secret_ref, 64)
+                or not is_valid_guest_secret_ref(password_secret_ref)
+                or not _add_text_bytes(password_secret_ref)
+            ):
+                return _invalid_batch(
+                    idx,
+                    f"Configure operation {idx} requires a valid password_secret_ref; raw credentials are not accepted.",
+                )
+            enable_secret_ref = op.get("enable_secret_ref")
+            if enable_secret_ref is not None and (
+                not _valid_text(enable_secret_ref, 64)
+                or not is_valid_guest_secret_ref(enable_secret_ref)
+                or not _add_text_bytes(enable_secret_ref)
+            ):
+                return _invalid_batch(idx, f"Configure operation {idx} enable_secret_ref is invalid.")
             port = device_dict.get("port", 22)
             if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
                 return _invalid_batch(idx, f"Configure operation {idx} port must be from 1 to 65535.")
@@ -1953,6 +2016,59 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 indent=2,
             )
 
+    # Validate every configure transport before resolving secrets or dispatching
+    # earlier operations in the same ordered batch. The helper repeats this
+    # check immediately before any per-node teardown/rebind.
+    for idx, op in enumerate(operations):
+        if op["type"] != "configure":
+            continue
+        if op.get("proxy", "host") != "host" and not _guest_secret_transport_is_protected(
+            SSH_PROXY_URL
+        ):
+            return _invalid_batch(
+                idx,
+                "The proxy registry endpoint does not provide protected transport; no SSH operation was attempted.",
+            )
+        try:
+            proxy_url = await _resolve_proxy_url(op.get("proxy", "host"))
+        except Exception:
+            return _invalid_batch(
+                idx,
+                "The configure proxy could not be resolved; no SSH operation was attempted.",
+            )
+        if not _guest_secret_transport_is_protected(proxy_url):
+            return _invalid_batch(
+                idx,
+                "The configure proxy does not provide protected guest-secret transport; no SSH operation was attempted.",
+            )
+
+    # Resolve every configured reference before the first proxy request so a
+    # missing/invalid secret cannot fail halfway through an ordered batch.
+    resolved_guest_credentials: dict[int, dict[str, str]] = {}
+    for idx, op in enumerate(operations):
+        if op["type"] != "configure":
+            continue
+        try:
+            credentials = {
+                "password": resolve_guest_secret(op["password_secret_ref"]),
+            }
+            enable_secret_ref = op.get("enable_secret_ref")
+            if enable_secret_ref is not None:
+                credentials["secret"] = resolve_guest_secret(enable_secret_ref)
+        except GuestSecretProviderError:
+            resolved_guest_credentials.clear()
+            return _invalid_batch(
+                idx,
+                "A server-side guest secret reference could not be resolved; no SSH operation was attempted.",
+            )
+        except Exception:
+            resolved_guest_credentials.clear()
+            return _invalid_batch(
+                idx,
+                "The server-side guest secret provider failed; no SSH operation was attempted.",
+            )
+        resolved_guest_credentials[idx] = credentials
+
     outcomes: list[dict[str, Any]] = []
     batch_output_bytes = 0
     batch_deadline = time.monotonic() + MAX_SSH_BATCH_DURATION_SECONDS
@@ -2001,14 +2117,16 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             return "completed" if result_data.get("status") == "success" else "uncertain"
         return "uncertain"
 
-    async def _dispatch(op: dict[str, Any]) -> Any:
+    async def _dispatch(op: dict[str, Any], operation_index: int) -> Any:
         op_type = op["type"]
         node_name = op["node_name"]
         if op_type == "configure":
+            device_dict = dict(op["device_dict"])
+            device_dict.update(resolved_guest_credentials.pop(operation_index))
             return await configure_ssh_impl(
                 app,
                 node_name,
-                op["device_dict"],
+                device_dict,
                 op.get("persist", True),
                 op.get("force", False),
                 op.get("proxy", "host"),
@@ -2074,7 +2192,7 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             )
             break
         try:
-            result = await asyncio.wait_for(_dispatch(op), timeout=remaining_seconds)
+            result = await asyncio.wait_for(_dispatch(op, idx), timeout=remaining_seconds)
 
             result_data = _decode_result(result)
             batch_output_bytes += _bound_batch_output(
@@ -2162,6 +2280,8 @@ async def ssh_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 for later_index, later_op in enumerate(operations[idx + 1 :], start=idx + 1)
             )
             break
+
+    resolved_guest_credentials.clear()
 
     completed = [item["operation_index"] for item in outcomes if item["status"] == "completed"]
     failed = [item["operation_index"] for item in outcomes if item["status"] == "failed"]

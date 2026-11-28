@@ -1,6 +1,7 @@
 """Authentication for MCP requests to SSH proxy instances."""
 
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -98,9 +99,17 @@ def create_ssh_proxy_client(
     *, timeout: float | httpx.Timeout = 5.0
 ) -> httpx.AsyncClient:
     """Build a proxy client with authentication and network routing fixed."""
+    ca_bundle = os.getenv("SSH_PROXY_CA_BUNDLE", "").strip()
+    verify: bool | str = True
+    if ca_bundle:
+        ca_path = Path(ca_bundle)
+        if not ca_path.is_file():
+            raise RuntimeError("SSH_PROXY_CA_BUNDLE must name a readable CA bundle file")
+        verify = str(ca_path)
     return httpx.AsyncClient(
         timeout=timeout,
         auth=SSH_PROXY_AUTH,
+        verify=verify,
         follow_redirects=False,
         trust_env=False,
     )

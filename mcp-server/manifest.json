@@ -150,8 +150,8 @@
     },
     {
       "name": "node_setup",
-      "description": "Guided node setup: create a node, configure its management IP, document non-secret details, and explain SSH credential limits",
-      "text": "Guided workflow covering node creation, boot, management IP configuration, non-secret README notes, and network connections. Guest credentials and SSH authentication must be handled out of band because the MCP has no protected guest-secret input. Supports Cisco IOS, Linux, and MikroTik."
+      "description": "Guided node setup: create a node, configure its management IP, document non-secret details, and use server-mounted SSH secret references",
+      "text": "Guided workflow covering node creation, boot, management IP configuration, non-secret README notes, and network connections. Guest accounts are provisioned out of band; SSH can use server-mounted non-secret credential references. Supports Cisco IOS, Linux, and MikroTik."
     }
   ],
   "compatibility": {

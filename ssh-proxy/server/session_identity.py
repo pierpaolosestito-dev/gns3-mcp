@@ -30,5 +30,3 @@ def split_session_identity(identity: SessionIdentity) -> tuple[str | None, str]:
     if isinstance(identity, ProjectNodeIdentity):
         return identity.project_id, identity.node_name
     return None, identity
-
-\n

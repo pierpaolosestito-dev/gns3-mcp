@@ -484,7 +484,7 @@ class SSHConnectionError(BaseModel):
                     "error_type": "authentication_failed",
                     "error": "Authentication failed",
                     "details": "The connection was rejected by the SSH endpoint.",
-                    "suggestion": "Verify that the authorized guest account was provisioned out of band. Do not pass or store guest credentials in MCP prompts, console commands, or project documentation; this service has no protected guest-secret input."
+                    "suggestion": "Verify the authorized guest account and server-mounted secret reference. Do not pass or store guest credentials in MCP prompts, console commands, or project documentation."
                 },
                 {
                     "error_type": "connection_refused",

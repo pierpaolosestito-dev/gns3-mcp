@@ -367,9 +367,9 @@ confirmation is needed. Otherwise repeat the same append call with the identical
 confirm=True, and that preview's plan_sha256 as expected_plan_sha256. A changed plan needs
 a fresh preview and hash.
 
-## Step 5: SSH credential limitation
+## Step 5: Guest credential handling
 
-This MCP has no secure guest-password input or secret store. Do not pass a password through an MCP prompt/tool argument or write it to the project README. Create/configure the guest login out of band through GNS3 Desktop or an approved secret-management process. The MCP cannot safely establish an SSH session until a protected credential mechanism is available.
+Create or change the guest login out of band through GNS3 Desktop or an approved secret manager. Never pass a password through an MCP prompt/tool argument, console command, or project README. For an existing account, SSH `configure` accepts a non-secret `password_secret_ref` (and optional `enable_secret_ref`) whose files are mounted on the MCP server. Remote proxies require verified HTTPS; if the reference or secure transport is unavailable, stop before configuring the session.
 
 ## Step 7: Connect to Network (Optional)
 

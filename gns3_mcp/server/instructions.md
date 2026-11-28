@@ -192,15 +192,29 @@ console(operations=[{"type": "send_and_wait", "node_name": "R1",
 - Check the real prompt with `last_page` before choosing a `wait_pattern` (regex).
 - `keystroke` keys: `enter`, `ctrl_c`, `ctrl_z`, `ctrl_d`, `esc`, `tab`, `space`, `up`, `down`, `backspace`.
 - `raw: True` on `send` skips escape processing (e.g. MikroTik). Keep pasted lines short on FortiOS and older IOS.
-- SSH sessions default to a 4-hour idle timeout (`session_timeout` can be 60-86400 seconds). Expiry is checked on the next `configure` request; periodic session eviction remains future work. Buffer retention is 10 MiB by default and job-output retention is 16 MiB per session; both are UTF-8 byte caps configurable from 256 KiB to 64 MiB. The buffer trims to 5 MiB by default when full and reports `buffer_retention_truncated` after older content is discarded. The history limit defaults to 1000 jobs (configurable from 1 to 1000) and does not prune a running job. Each buffer response and retained output per job is capped at 256 KiB UTF-8 and sets `output_truncated` when content is clipped or evicted; job status/history also report `output_evicted`. Filter patterns are limited to 256 characters, scan at most 1 MiB, and have a 50 ms matching budget.
+- SSH sessions default to a 4-hour idle timeout (`session_timeout` can be 60-86400 seconds); a proxy sweeper runs every 60 seconds by default and skips active jobs. Buffer retention is 10 MiB by default and job-output retention is 16 MiB per session; both are UTF-8 byte caps configurable from 256 KiB to 64 MiB. The buffer trims to 5 MiB by default when full and reports `buffer_retention_truncated` after older content is discarded. The history limit defaults to 1000 jobs (configurable from 1 to 1000) and does not prune a running job. Each buffer response and retained output per job is capped at 256 KiB UTF-8 and sets `output_truncated` when content is clipped or evicted; job status/history also report `output_evicted`. Filter patterns are limited to 256 characters, scan at most 1 MiB, and have a 50 ms matching budget.
 
 ## SSH
 
-Guest SSH credentials must be provisioned out of band. The `configure` operation accepts
-credentials as ordinary MCP arguments; this server has no protected guest-secret input.
-Do not pass a guest password from chat or `project_docs`, or store one in the README. Use
-the command examples only after a session has been established through an approved
-credential-safe process.
+Provision guest SSH credentials through an external secret manager or orchestrator and
+mount each value read-only into the MCP process. In `ssh(configure)`, pass only
+`password_secret_ref` and, when required, `enable_secret_ref`; each reference is a safe
+basename for a mounted file in `GNS3_MCP_GUEST_SECRET_DIR` (Compose defaults to
+`/run/secrets`). Files must contain one UTF-8 value, at most 4096 bytes, without a newline.
+Never pass raw `password`/`secret` fields or store values in prompts, `.env`, project docs,
+console commands, or tool results. The MCP resolves every reference before beginning an
+SSH batch and fails closed when a provider/file is missing or invalid. Use the example
+`docker-compose.guest-secrets.example.yml` to grant Compose secrets only to `gns3-mcp`.
+The external manager owns secret lifecycle; this MCP does not store or rotate them.
+
+Guest credentials are sent only over verified HTTPS to non-loopback SSH proxies; HTTP is
+allowed only for a loopback URL. The SSH proxy key uses HTTP Basic and does not encrypt
+traffic. When resolving a proxy ID, `SSH_PROXY_URL` is also used for an authenticated
+registry request and must itself be verified HTTPS or loopback. Automatic GNS3 proxy
+discovery returns HTTP URLs, so use a TLS gateway and a trusted certificate for remote
+lab proxies. The MCP verifies HTTPS with its system CA
+bundle or the read-only file named by `SSH_PROXY_CA_BUNDLE`; redirects and environment
+proxies are disabled. An insecure target is rejected before any prior session is removed.
 
 ```python
 ssh(operations=[
@@ -213,7 +227,7 @@ proxy_ping(target="10.1.0.1", count=2, timeout_seconds=1, proxy="host")  # bound
 - `host` is the device's lab IP. `proxy` on `configure` (default `host`) picks a lab proxy for isolated networks: `query_resource("proxies://")`. Later operations, including `read` and `job_status`, follow the proxy mapped to that node; `read` may override it explicitly.
 - `proxy_ping` accetta solo un IP letterale, 1-5 pacchetti e timeout di 1-5 secondi; per una rete isolata si può specificare il `proxy_id`. Il target `@` è riservato e non può essere usato per eseguire comandi locali.
 - Options: `force: True` for an explicit fresh session or to replace a node's existing target/account/configuration, `session_timeout` (60-86400 seconds); per command `expect_string`, `read_timeout` (0.1-900 seconds), `wait_timeout` (0-120 seconds; long jobs report progress). A mismatched session returns `SSH_SESSION_CONFIG_MISMATCH` until `force: True`; an active job still blocks reconfiguration with `SSH_SESSION_BUSY`. `expect_string` is limited to 256 characters and one quantifier; groups, alternation, braces, backreferences, and lookarounds are rejected. Netmiko has no per-match regex timeout; a bounded `read_timeout` cannot interrupt one internal match.
-- `persist` is a deprecated compatibility input and has no effect; the proxy does not save guest credentials for reconnect. SSH configuration fields remain ordinary, unprotected tool arguments until H4d adds a configured secret provider.
+- `persist` is a deprecated compatibility input and has no effect; the proxy does not save guest credentials for reconnect. Only server-mounted secret references can provide SSH passwords; raw credential fields are rejected.
 - Sessions expire after the configured idle timeout (4 hours by default); a proxy sweeper runs every 60 seconds by default (`SSH_SESSION_SWEEP_INTERVAL_SECONDS`, 5-3600). Configure, command/config, buffer/status/history/job reads, and job completion refresh activity; sessions with an active job are skipped until a later sweep.
 - `read` uses the SSH output buffer and accepts `mode`, `pages`, `pattern`, `case_insensitive`, `invert`, `before`, `after`, and `context` filters.
 - A truncated unfiltered `read(mode="diff")` advances only past output actually returned, so the next read can continue. A truncated filtered diff preserves its cursor and reports `diff_cursor_advanced: false`; retry with a narrower filter or use a paged mode. Each buffer response is capped at 256 KiB UTF-8.

@@ -237,11 +237,17 @@ With Docker Compose, automatic proxy discovery is disabled by default. Enable th
 
 ### Via MCP Tools (Recommended)
 
-The `ssh` MCP tool can execute commands on an already configured session. Its `configure`
-operation accepts guest credentials as ordinary MCP arguments, and the proxy currently has
-no protected secret input. Do not put credentials in prompts, project docs, source files,
-or command examples. Wait for the protected secret provider and proxy hardening (H1/H4d)
-before configuring a session through MCP.
+The `ssh` MCP tool can configure a session with `password_secret_ref` and optional
+`enable_secret_ref`, backed by read-only files mounted into the MCP process by an external
+secret manager/orchestrator. Raw credential fields are rejected. The MCP requires verified
+HTTPS for non-loopback proxy URLs and permits HTTP only on loopback. When a proxy ID is
+resolved, the registry endpoint `SSH_PROXY_URL` must also use verified HTTPS or loopback
+because the lookup uses Basic authentication. GNS3-managed proxy discovery returns HTTP,
+so put a verified TLS gateway in front of a remote lab proxy before sending credentials.
+See the root deployment guide and
+`docker-compose.guest-secrets.example.yml` for the mount contract. The proxy API itself
+still accepts raw credentials in `/ssh/configure`; direct API callers must protect that
+request with TLS or loopback and must not place credentials in docs or logs.
 
 ### Via Direct API
 
@@ -388,10 +394,10 @@ If commands fail with "Socket is closed" errors:
      "completed": false,
      "error": "SSH session closed...",
      "error_code": "SSH_DISCONNECTED",
-     "suggested_action": "Session was stale. Reconnect only through an approved credential-safe process; this proxy has no protected guest-secret input."
+     "suggested_action": "Session was stale. Reconnect with a server-mounted guest secret reference."
    }
    ```
-3. **Reconnect**: Use an approved credential-safe process. This proxy has no protected guest-secret input; do not re-enter guest passwords through MCP.
+3. **Reconnect**: Use the MCP server-mounted secret reference. Do not re-enter guest passwords through chat, console arguments, or project documentation.
 
 ## Error Handling
 

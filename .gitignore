@@ -39,6 +39,9 @@ env/
 .env
 .env.local
 
+# Runtime-only guest credentials and local TLS material
+secrets/
+
 # Logs
 *.log
 

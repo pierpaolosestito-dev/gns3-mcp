@@ -140,7 +140,7 @@ This guided workflow helps you enable SSH access on **{node_name}** ({device_typ
 - Node must be running (check with resource `nodes://<project_id>/`)
 - Console access available (check with resource `sessions://console/{node_name}`)
 - Know the device's management IP address
-- This prompt does not accept or display guest passwords. The MCP has no secure guest credential store. If console asks for any account/password, stop and complete it through GNS3 Desktop or another approved out-of-band process; never send credentials through MCP console calls.
+- This prompt does not accept or display guest passwords. Provision the account out of band; if console asks for a password, complete that step through GNS3 Desktop and never send credentials through MCP console calls. For an already provisioned account, SSH configure can use a server-mounted `password_secret_ref` (and optional `enable_secret_ref`) without receiving the values in the prompt.
 
 ## Step 1: Configure SSH on Device (via Console)
 
@@ -230,9 +230,9 @@ Review the target and keyed content fingerprints. If the result is already_satis
 otherwise repeat the same append request with the identical section, confirm=True, and the
 returned plan_sha256 as expected_plan_sha256. If the plan changes, preview again.
 
-## Step 4: SSH credential limitation
+## Step 4: Configure an SSH session
 
-This MCP has no secure guest-password input or secret store. The SSH `configure` operation accepts credentials in ordinary MCP tool arguments, which may be retained in conversation history. Do not pass guest passwords through this prompt or the SSH tool. Provision the login out of band through GNS3 Desktop or an approved credential-management process. This prompt can guide enabling the SSH service, but it cannot establish or verify an authenticated SSH session safely.
+Guest login creation/password changes still happen out of band through GNS3 Desktop or an approved credential manager. To establish an MCP SSH session for an existing account, ask the operator for the non-secret server-mounted `password_secret_ref`; use `enable_secret_ref` only when a device requires an enable secret. Keep credential values out of this prompt, tool arguments, project docs, and console commands. The MCP refuses raw password fields, resolves all references before the batch starts, and requires verified HTTPS for non-loopback proxy URLs (HTTP is allowed only for loopback). Automatic GNS3 proxy discovery uses HTTP, so remote lab proxies need a verified TLS gateway before credentials can be sent.
 
 ## Troubleshooting
 
@@ -257,7 +257,7 @@ This MCP has no secure guest-password input or secret store. The SSH `configure`
 
 ## Next Steps
 
-Guest credentials must be established and managed outside the MCP. This workflow cannot call SSH `configure` or inspect an SSH session created by an external client because the MCP has no protected guest-secret input. Use GNS3 Desktop or an approved credential-safe SSH client to establish and verify access. Do not re-enter credentials through MCP; wait for protected guest-secret handling and proxy hardening before enabling MCP SSH automation.
+Guest credentials must be established and managed outside the MCP. This workflow can call SSH `configure` only with a non-secret reference already mounted for the MCP server; do not re-enter credentials through MCP. If the configured reference or protected proxy transport is unavailable, stop and report the missing prerequisite without using a raw password or insecure proxy.
 """
 
     return workflow

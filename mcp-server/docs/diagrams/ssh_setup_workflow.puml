@@ -35,18 +35,16 @@ note right
   Do not record usernames, passwords or access strings.
 end note
 
-:Report the current MCP SSH limitation;
+:Use configured MCP SSH credential references;
 note right
-  SSH configure accepts ordinary MCP arguments and has no
-  protected guest-secret input. Do not pass credentials from
-  chat, project docs or console commands.
+  SSH configure accepts server-mounted secret references only.
+  Non-loopback proxies require verified HTTPS; never pass values.
 end note
 
-:Establish and verify an SSH session outside this MCP;
+:Establish and verify the SSH session through MCP;
 note right
-  Use an approved credential-safe process.
-  MCP SSH automation remains unavailable until protected
-  guest-secret handling is implemented and the proxy is secured.
+  Use password_secret_ref and optional enable_secret_ref.
+  The MCP keeps secret values server-side and blocks unsafe targets.
 end note
 stop
 @enduml
