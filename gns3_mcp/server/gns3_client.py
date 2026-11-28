@@ -279,6 +279,29 @@ class GNS3Client(IGns3Client):
         return response.json()
 
     @guard_controller_mutation
+    async def duplicate_project(
+        self,
+        project_id: str,
+        name: str,
+        reset_mac_addresses: bool = False,
+        timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/duplicate - duplicate a project natively."""
+        if type(reset_mac_addresses) is not bool:
+            raise ValueError("reset_mac_addresses must be a boolean")
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/duplicate",
+            headers=self._headers(),
+            json={"name": name, "reset_mac_addresses": reset_mac_addresses},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("GNS3 project duplicate response must be a JSON object")
+        return result
+
+    @guard_controller_mutation
     async def open_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/open - open a project"""
         response = await self.client.post(

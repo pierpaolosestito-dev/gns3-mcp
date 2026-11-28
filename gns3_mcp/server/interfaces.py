@@ -68,6 +68,17 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def duplicate_project(
+        self,
+        project_id: str,
+        name: str,
+        reset_mac_addresses: bool = False,
+        timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/duplicate using the native GNS3 operation."""
+        pass
+
+    @abstractmethod
     async def open_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/open - open a project"""
         pass

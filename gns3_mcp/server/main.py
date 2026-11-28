@@ -124,6 +124,7 @@ from tools.project_tools import (
     delete_project_plan_impl,
     open_project_impl,
 )
+from tools.project_duplicate_tools import project_duplicate_impl
 from tools.resource_tools import (
     list_nodes as list_nodes_impl,
 )
@@ -1023,26 +1024,29 @@ async def _select_current_project(
 async def project(
     ctx: Context,
     action: Annotated[
-        Literal["list", "open", "create", "close", "delete"],
-        "Action: 'list', 'open', 'create', 'close', or 'delete'",
+        Literal["list", "open", "create", "close", "delete", "duplicate"],
+        "Action: 'list', 'open', 'create', 'close', 'delete', or 'duplicate'",
     ],
     name: Annotated[
-        str | None, "Exact project name (required for 'create'; unique for 'open'/'delete' when project_id is omitted)"
+        str | None, "Exact project name (create/duplicate destination; unique for open/delete when project_id is omitted)"
     ] = None,
     project_id: Annotated[
-        str | None, "Exact project UUID for 'open', 'close', or 'delete'; use this when names are duplicated"
+        str | None, "Exact project UUID for open/close/delete, or the source project for duplicate"
     ] = None,
     path: Annotated[str | None, "Optional project directory path (for 'create')"] = None,
+    reset_mac_addresses: Annotated[
+        bool, "For 'duplicate': reset network adapter MAC addresses in the new project (default false)"
+    ] = False,
     format: Annotated[
         str, "Output format: 'table' (default) or 'json' (for 'list' action)"
     ] = "table",
     confirm: Annotated[
         bool,
-        "Required for 'create' and 'delete'. Each action also needs expected_plan_sha256 from its latest preview.",
+        "Required for 'create', 'delete', and 'duplicate'. Each action also needs expected_plan_sha256 from its latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "Fingerprint from the latest 'create' or 'delete' preview; required with confirm=True",
+        "Fingerprint from the latest create/delete/duplicate preview; required with confirm=True",
     ] = None,
 ) -> str:
     """Manage GNS3 projects
@@ -1057,15 +1061,18 @@ async def project(
         - delete: Delete a project by exact UUID or unique exact name with all its nodes, disks and files
           (WARNING: cannot be undone). Preview first, then confirm with the exact expected_plan_sha256;
           the plan is reread before DELETE and the project list is reconciled afterwards.
+        - duplicate: Preview and confirm GNS3's native duplicate for an exact source project UUID. The
+          source must already be open, unlocked, and runtime-safe. The duplicate is not opened or selected.
 
     Args:
         action: Project action to perform
-        name: Exact project name (required for create; unique when used to open/delete)
-        project_id: Exact project UUID for unambiguous open/close/delete targeting
+        name: Exact name (create/duplicate destination; unique when used to open/delete)
+        project_id: Exact project UUID; duplicate requires the source UUID
         path: Optional project directory path (create only)
+        reset_mac_addresses: For duplicate, ask GNS3 to reset adapter MAC addresses
         format: Output format for 'list' action
-        confirm: Required (True) for 'create' and 'delete' to apply their mutations
-        expected_plan_sha256: Required for confirmed create/delete; copy from that action's preview
+        confirm: Required (True) for 'create', 'delete', and 'duplicate' to apply their mutations
+        expected_plan_sha256: Required for confirmed create/delete/duplicate; copy from that action's preview
 
     Returns:
         JSON project list, preview, or operation result. A partial create/open result preserves
@@ -1092,11 +1099,30 @@ async def project(
         # Delete a project (preview first, then confirm with its exact fingerprint)
         >>> project(action="delete", name="Test Lab")
         >>> project(action="delete", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", confirm=True, expected_plan_sha256="<preview hash>")
+
+        # Duplicate a stopped project with a new name (preview, then confirm)
+        >>> project(action="duplicate", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", name="Test Lab Copy")
+        >>> project(action="duplicate", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", name="Test Lab Copy", reset_mac_addresses=True, confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: AppContext = ctx.request_context.lifespan_context
 
     if action == "list":
         return await list_projects_impl(app, format)
+
+    elif action == "duplicate":
+        if path is not None:
+            raise ValueError("path is not valid for 'duplicate'; GNS3 chooses the project directory")
+        return await project_duplicate_impl(
+            app.gns3,
+            project_id=project_id,
+            name=name,
+            reset_mac_addresses=reset_mac_addresses,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+
+    elif reset_mac_addresses:
+        raise ValueError("reset_mac_addresses is only valid for 'duplicate' action")
 
     elif action == "open":
         result, new_project_id = await open_project_impl(app.gns3, name, project_id)
@@ -3849,8 +3875,8 @@ TOOL_REGISTRY = {
         "categories": ["project", "management"],
         "capabilities": ["CRUD", "plan", "mutating"],
         "resources": ["projects://"],
-        "description": "Manage projects by exact ID or unique name; create/delete use plan confirmation, while open/close update process context",
-        "actions": ["list", "open", "create", "close", "delete"],
+        "description": "Manage projects by exact ID or unique name; create/delete/duplicate use plan confirmation, while duplicate leaves MCP selection unchanged",
+        "actions": ["list", "open", "create", "close", "delete", "duplicate"],
     },
     "node": {
         "categories": ["node", "topology"],
@@ -4157,7 +4183,7 @@ async def search_tools(
     Returns tool metadata including description, actions, and applicable resources.
 
     **Categories:**
-    - **project**: Project management (open, create, close)
+    - **project**: Project management (list, open, create, close, delete, duplicate)
     - **node**: Node management (create, delete, configure)
     - **connection**: Network connections and GNS3 server
     - **console**: Console access to devices
