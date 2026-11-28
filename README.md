@@ -152,7 +152,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
 | `lab_plan` | Validate a strict version 1.0 plan, show its redacted diff, or apply confirmed project/node/link/note/README changes with per-operation reconciliation |
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
-| `workflow_run` | Preview and confirm mapped server-owned guest workflows; currently Cisco IOS management IPv4 only, with bounded console steps and redacted verification evidence |
+| `workflow_run` | Preview and confirm mapped server-owned guest workflows; currently Cisco IOS or RouterOS 7.13+ management IPv4, with bounded console steps and redacted verification evidence |
 | `lab_preflight` | Read-only template/compute/asset preflight for candidate nodes; reports blocked and unknown prerequisites without creating nodes |
 | `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied ports and conflicts across proposed links without creating links |
 | `docker_image_inventory` | Read-only Docker image list on an explicit compute |

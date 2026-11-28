@@ -133,6 +133,7 @@ class WorkflowExecutionState(str, Enum):
 
 
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
+ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 
 
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
@@ -235,9 +236,13 @@ class WorkflowDefinition(_StrictFrozenModel):
             raise ValueError("workflow prerequisites, source prompts, and limitations must be explicit")
         # A read-only verification operation may intentionally appear before and
         # after a conditional mutation in the ordered workflow.
+        executable_workflow_ids = {
+            IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
+            ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
+        }
         if (
             self.execution_state is WorkflowExecutionState.EXECUTABLE
-            and self.workflow_id != IOS_MANAGEMENT_IPV4_WORKFLOW_ID
+            and self.workflow_id not in executable_workflow_ids
         ):
             raise ValueError("only a workflow with an implemented server-owned runner can be executable")
         return self
@@ -416,12 +421,12 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         ),
     ),
     WorkflowDefinition(
-        workflow_id="gns3.guest.management_ipv4.configure.mikrotik_routeros",
+        workflow_id=ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
         version="1.0.0",
         platform=WorkflowPlatform.MIKROTIK_ROUTEROS,
         transport=WorkflowTransport.CONSOLE,
         title="Configure MikroTik RouterOS management IPv4",
-        summary="Add and inspect one explicitly confirmed IPv4 address on the RouterOS management interface.",
+        summary="Inspect RouterOS state and add one explicitly confirmed IPv4 address only when the exact L3 interface is empty.",
         parameter_model=WorkflowParameterModelId.MANAGEMENT_IPV4,
         parameters=_IPV4_PARAMETERS,
         prerequisites=(
@@ -439,10 +444,13 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         ),
         source_prompts=(WorkflowPromptSource.NODE_SETUP,),
         limitations=(
-            "The prompt assumes ether1 and uses an add operation; a future runner must inspect for an existing address first.",
+            "The executable mapping supports RouterOS 7.13 or newer stable/long-term releases and requires the attested release to match the observed system version.",
+            "The initial mapping is limited to an Ethernet L3 interface named ether1 that is not a bridge port.",
+            "Any existing address on ether1 other than one exact enabled, static, valid requested address blocks changes; the runner never creates secondary addresses implicitly.",
             "No default gateway or route is configured by this workflow.",
-            "The prompt reads address output but defines no machine-checkable success predicate.",
+            "A configured address and interface record do not prove link state, routing, or reachability.",
         ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
         workflow_id="gns3.guest.ssh_service.enable.cisco_ios",

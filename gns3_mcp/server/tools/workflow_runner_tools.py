@@ -19,6 +19,7 @@ from console_operation_locks import console_operation
 from tools.console_tools import read_console_impl, send_and_wait_console_impl
 from workflow_catalog import (
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
+    ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
     get_workflow_definition,
     validate_workflow_parameters,
@@ -28,6 +29,8 @@ from workflow_catalog import (
 _IOS_IPV4_WORKFLOW_ID = IOS_MANAGEMENT_IPV4_WORKFLOW_ID
 _IOS_INTERFACE = "GigabitEthernet0/0"
 _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
+_ROUTEROS_IPV4_WORKFLOW_ID = ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID
+_ROUTEROS_INTERFACE = "ether1"
 _WORKFLOW_PLAN_KEY = secrets.token_bytes(32)
 _WORKFLOW_DEADLINE_SECONDS = 240.0
 _READ_TIMEOUT_SECONDS = 10.0
@@ -97,7 +100,7 @@ def _server_origin(base_url: object) -> tuple[str, str] | None:
     return f"{scheme}://{host_for_origin}:{port}", hostname
 
 
-def _safe_attestations(value: object) -> dict[str, str] | None:
+def _safe_attestations(value: object, workflow_id: str) -> dict[str, str] | None:
     if not isinstance(value, dict) or set(value) != {
         "platform_variant",
         "guest_release",
@@ -107,7 +110,14 @@ def _safe_attestations(value: object) -> dict[str, str] | None:
     platform = value.get("platform_variant")
     release = value.get("guest_release")
     interface = value.get("management_interface")
-    if platform != "cisco_ios" or not isinstance(platform, str):
+    expected_platform_interface = {
+        _IOS_IPV4_WORKFLOW_ID: ("cisco_ios", _IOS_INTERFACE),
+        _ROUTEROS_IPV4_WORKFLOW_ID: ("mikrotik_routeros", _ROUTEROS_INTERFACE),
+    }.get(workflow_id)
+    if expected_platform_interface is None:
+        return None
+    expected_platform, expected_interface = expected_platform_interface
+    if platform != expected_platform or not isinstance(platform, str):
         return None
     if (
         not isinstance(release, str)
@@ -116,7 +126,7 @@ def _safe_attestations(value: object) -> dict[str, str] | None:
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
     ):
         return None
-    if interface != _IOS_INTERFACE or not isinstance(interface, str):
+    if interface != expected_interface or not isinstance(interface, str):
         return None
     return {
         "platform_variant": platform,
@@ -729,7 +739,10 @@ async def workflow_run_impl(
     definition = get_workflow_definition(workflow_id)
     if definition is None:
         return _json({"status": "unknown_workflow", "message": "Workflow ID is not registered."})
-    if workflow_id != _IOS_IPV4_WORKFLOW_ID or definition.execution_state is not WorkflowExecutionState.EXECUTABLE:
+    if (
+        workflow_id not in {_IOS_IPV4_WORKFLOW_ID, _ROUTEROS_IPV4_WORKFLOW_ID}
+        or definition.execution_state is not WorkflowExecutionState.EXECUTABLE
+    ):
         return _json(
             {
                 "status": "not_executable",
@@ -759,17 +772,17 @@ async def workflow_run_impl(
     prefix = validated.prefix_length
     if prefix < 1 or prefix > 32:
         return _json({"status": "invalid_parameters", "message": "prefix_length must be between 1 and 32."})
-    attestations = _safe_attestations(prerequisite_attestations)
+    attestations = _safe_attestations(prerequisite_attestations, workflow_id)
     if attestations is None:
         return _json(
             {
                 "status": "invalid_attestations",
-                "message": "Confirm cisco_ios, an exact guest release, and GigabitEthernet0/0 as the management interface.",
+                "message": "Confirm the exact platform, guest release, and supported management interface for this workflow.",
             }
         )
 
     try:
-        ensure_mutations_allowed("Cisco IOS workflow guest operations")
+        ensure_mutations_allowed("Guest workflow operations")
     except MutationPolicyError:
         return _json(
             {
@@ -839,6 +852,23 @@ async def workflow_run_impl(
         finally:
             if entered:
                 await lock_context.__aexit__(None, None, None)
+    if workflow_id == _ROUTEROS_IPV4_WORKFLOW_ID:
+        from tools.workflow_runner_routeros import workflow_run_routeros_locked_impl
+
+        return await workflow_run_routeros_locked_impl(
+            app=app,
+            workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            address=address,
+            prefix=prefix,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
     try:
         target, observed, error = await _observe_management_state(
             app, project_id, node_id, _IOS_INTERFACE, deadline, _console_operation_token
