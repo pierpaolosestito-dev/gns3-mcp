@@ -40,12 +40,14 @@ class IGns3Client(ABC):
 
     # Project operations
     @abstractmethod
-    async def get_projects(self) -> List[Dict[str, Any]]:
+    async def get_projects(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""
         pass
 
     @abstractmethod
-    async def get_project_locked(self, project_id: str) -> bool:
+    async def get_project_locked(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> bool:
         """GET /v3/projects/{project_id}/locked - read project lock state"""
         pass
 
@@ -94,7 +96,9 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_snapshots(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_snapshots(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/snapshots - list all snapshots for a project"""
         pass
 
@@ -115,7 +119,9 @@ class IGns3Client(ABC):
 
     # Node operations
     @abstractmethod
-    async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_nodes(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/nodes - list all nodes in project"""
         pass
 
@@ -165,7 +171,9 @@ class IGns3Client(ABC):
 
     # Link operations
     @abstractmethod
-    async def get_links(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_links(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/links - list all links in project"""
         pass
 
@@ -200,6 +208,8 @@ class IGns3Client(ABC):
         image_type: str | None = None,
         availability: str | None = None,
         name: str | None = None,
+        *,
+        max_response_bytes: int | None = None,
     ) -> List[Dict[str, Any]]:
         """GET /v3/images - list controller image inventory"""
         pass
@@ -281,7 +291,7 @@ class IGns3Client(ABC):
 
     # Template operations
     @abstractmethod
-    async def get_templates(self) -> List[Dict[str, Any]]:
+    async def get_templates(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/templates - list all templates"""
         pass
 
@@ -328,27 +338,37 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_compute(self, compute_id: str) -> Dict[str, Any]:
+    async def get_compute(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
         """GET /v3/computes/{compute_id} - get one compute and its available capabilities"""
         pass
 
     @abstractmethod
-    async def get_compute_docker_images(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_docker_images(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/docker/images - list Docker images on one compute"""
         pass
 
     @abstractmethod
-    async def get_compute_virtualbox_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_virtualbox_vms(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/virtualbox/vms - list VirtualBox VMs on one compute"""
         pass
 
     @abstractmethod
-    async def get_compute_vmware_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_vmware_vms(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/vmware/vms - list VMware VMs on one compute"""
         pass
 
     @abstractmethod
-    async def get_compute_network_interfaces(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_network_interfaces(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/compute/network/interfaces via the fixed forward route"""
         pass
 
@@ -394,7 +414,9 @@ class IGns3Client(ABC):
 
     # Drawing operations
     @abstractmethod
-    async def get_drawings(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_drawings(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/drawings - list all drawings"""
         pass
 
@@ -495,7 +517,7 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_version(self) -> Dict[str, Any]:
+    async def get_version(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
         """GET /v3/version - get GNS3 server version"""
         pass
 

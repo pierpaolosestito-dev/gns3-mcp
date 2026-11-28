@@ -19,6 +19,12 @@ from mutation_policy import guard_controller_mutation
 
 logger = logging.getLogger(__name__)
 
+_MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class GNS3ResponseTooLargeError(ValueError):
+    """Raised when an opt-in bounded JSON read exceeds its byte budget."""
+
 
 def _canonical_snapshot_uuid(value: str, field: str) -> str:
     try:
@@ -205,6 +211,60 @@ class GNS3Client(IGns3Client):
             headers["If-Match"] = if_match
         return headers
 
+    async def _get_json(
+        self,
+        url: str,
+        *,
+        headers: Dict[str, str] | None = None,
+        params: Dict[str, str] | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Any:
+        """GET JSON, optionally enforcing a decoded-body limit while streaming."""
+        if max_response_bytes is None:
+            if params is None:
+                response = await self.client.get(url, headers=headers)
+            else:
+                response = await self.client.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            return response.json()
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES:
+            raise ValueError(
+                f"max_response_bytes must be an integer from 1 to {_MAX_BOUNDED_JSON_RESPONSE_BYTES}"
+            )
+
+        body = bytearray()
+        request_headers = dict(headers or {})
+        request_headers["Accept-Encoding"] = "identity"
+        if params is None:
+            response_context = self.client.stream("GET", url, headers=request_headers)
+        else:
+            response_context = self.client.stream(
+                "GET", url, headers=request_headers, params=params
+            )
+        async with response_context as response:
+            response.raise_for_status()
+            content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 returned a compressed response to a bounded identity request")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError:
+                    declared_length = -1
+                if declared_length > max_response_bytes:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 JSON response exceeded the configured byte limit"
+                    )
+
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > max_response_bytes:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 JSON response exceeded the configured byte limit"
+                    )
+                body.extend(chunk)
+        return json.loads(body)
+
     def _extract_error(self, exception: Exception) -> str:
         """Extract detailed error message from exception
 
@@ -227,22 +287,25 @@ class GNS3Client(IGns3Client):
                 return f"HTTP {exception.response.status_code}: {exception.response.text[:200]}"
         return str(exception)
 
-    async def get_projects(self) -> List[Dict[str, Any]]:
+    async def get_projects(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""
         await self._ensure_authenticated()
-        response = await self.client.get(f"{self.base_url}/v3/projects", headers=self._headers())
-        response.raise_for_status()
-        return response.json()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
 
-    async def get_project_locked(self, project_id: str) -> bool:
+    async def get_project_locked(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> bool:
         """GET /v3/projects/{project_id}/locked - read project lock state."""
         await self._ensure_authenticated()
-        response = await self.client.get(
+        locked = await self._get_json(
             f"{self.base_url}/v3/projects/{project_id}/locked",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        locked = response.json()
         if not isinstance(locked, bool):
             raise ValueError("GNS3 project lock response must be a boolean")
         return locked
@@ -330,7 +393,9 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
-    async def get_snapshots(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_snapshots(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/snapshots - list all snapshots for a project
 
         Args:
@@ -340,11 +405,11 @@ class GNS3Client(IGns3Client):
             List of snapshot data dictionaries
         """
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
-        response = await self.client.get(
-            f"{self.base_url}/v3/projects/{project_id}/snapshots", headers=self._headers()
+        snapshots = await self._get_json(
+            f"{self.base_url}/v3/projects/{project_id}/snapshots",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        snapshots = response.json()
         if not isinstance(snapshots, list) or any(not isinstance(item, dict) for item in snapshots):
             raise ValueError("GNS3 snapshot list response has an invalid shape")
         return snapshots
@@ -394,13 +459,15 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 snapshot restore response has an invalid shape")
         return payload
 
-    async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_nodes(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/nodes - list all nodes in project"""
-        response = await self.client.get(
-            f"{self.base_url}/v3/projects/{project_id}/nodes", headers=self._headers()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects/{project_id}/nodes",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     async def get_node_with_etag(self, project_id: str, node_id: str) -> tuple[Dict[str, Any], str | None]:
         """GET one node and return its representation with an optional server ETag."""
@@ -410,13 +477,15 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json(), response.headers.get("ETag")
 
-    async def get_links(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_links(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/links - list all links in project"""
-        response = await self.client.get(
-            f"{self.base_url}/v3/projects/{project_id}/links", headers=self._headers()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects/{project_id}/links",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
@@ -548,6 +617,8 @@ class GNS3Client(IGns3Client):
         image_type: str | None = None,
         availability: str | None = None,
         name: str | None = None,
+        *,
+        max_response_bytes: int | None = None,
     ) -> List[Dict[str, Any]]:
         """GET /v3/images - list images indexed by the GNS3 controller.
 
@@ -563,11 +634,12 @@ class GNS3Client(IGns3Client):
             }.items()
             if value is not None
         }
-        response = await self.client.get(
-            f"{self.base_url}/v3/images", headers=self._headers(), params=params
+        return await self._get_json(
+            f"{self.base_url}/v3/images",
+            headers=self._headers(),
+            params=params,
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
@@ -745,11 +817,13 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
-    async def get_templates(self) -> List[Dict[str, Any]]:
+    async def get_templates(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/templates - list all templates"""
-        response = await self.client.get(f"{self.base_url}/v3/templates", headers=self._headers())
-        response.raise_for_status()
-        return response.json()
+        return await self._get_json(
+            f"{self.base_url}/v3/templates",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
 
     async def get_computes(self, name: str | None = None) -> List[Dict[str, Any]]:
         """GET /v3/computes - list controller-known computes and runtime state."""
@@ -762,55 +836,60 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
-    async def get_compute(self, compute_id: str) -> Dict[str, Any]:
+    async def get_compute(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
         """GET /v3/computes/{compute_id} - get one compute and its capabilities."""
         encoded_compute_id = quote(compute_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def get_compute_docker_images(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_docker_images(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/docker/images - list images on a compute."""
         encoded_compute_id = quote(compute_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/docker/images",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def get_compute_virtualbox_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_virtualbox_vms(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/virtualbox/vms - list VMs on a compute."""
         encoded_compute_id = quote(compute_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/virtualbox/vms",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def get_compute_vmware_vms(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_vmware_vms(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/vmware/vms - list VMs on a compute."""
         encoded_compute_id = quote(compute_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/vmware/vms",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def get_compute_network_interfaces(self, compute_id: str) -> List[Dict[str, Any]]:
+    async def get_compute_network_interfaces(
+        self, compute_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET the fixed compute network interface endpoint through GNS3's forward route."""
         encoded_compute_id = quote(compute_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/compute/network/interfaces",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def pull_compute_docker_image(self, compute_id: str, image: str) -> None:
@@ -983,13 +1062,15 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
-    async def get_drawings(self, project_id: str) -> List[Dict[str, Any]]:
+    async def get_drawings(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/drawings - list all drawings"""
-        response = await self.client.get(
-            f"{self.base_url}/v3/projects/{project_id}/drawings", headers=self._headers()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects/{project_id}/drawings",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def create_drawing(self, project_id: str, drawing_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1061,11 +1142,12 @@ class GNS3Client(IGns3Client):
         )
         response.raise_for_status()
 
-    async def get_version(self) -> Dict[str, Any]:
+    async def get_version(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
         """GET /v3/version - get GNS3 server version"""
-        response = await self.client.get(f"{self.base_url}/v3/version")
-        response.raise_for_status()
-        return response.json()
+        return await self._get_json(
+            f"{self.base_url}/v3/version",
+            max_response_bytes=max_response_bytes,
+        )
 
     async def get_symbol_raw(self, symbol_id: str) -> bytes:
         """GET /v3/symbols/{symbol_id}/raw - get raw symbol file (PNG/SVG)

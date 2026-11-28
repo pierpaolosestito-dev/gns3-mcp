@@ -45,8 +45,11 @@ _MAX_TEMPLATES = 20000
 _MAX_IMAGES_PER_TYPE = 20000
 _MAX_COMPUTES = 32
 _MAX_COMPUTE_ASSET_QUERIES = 64
+_MAX_CLOUD_MAPPING_PORTS = 64
 _MAX_REFERENCE_LENGTH = 1024
 _MAX_ID_LENGTH = 255
+_MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_MANIFEST_OUTPUT_BYTES = 4 * 1024 * 1024
 
 _KNOWN_NO_IMAGE_TYPES = {
     "vpcs",
@@ -71,7 +74,109 @@ _VERSION_FIELDS = (
 
 
 def _json(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+    encoder = json.JSONEncoder(indent=2, ensure_ascii=False, allow_nan=False)
+    chunks: list[str] = []
+    size = 0
+    for chunk in encoder.iterencode(payload):
+        try:
+            chunk_size = len(chunk.encode("utf-8"))
+        except UnicodeEncodeError:
+            return _manifest_output_fallback(payload)
+        if size + chunk_size > _MAX_MANIFEST_OUTPUT_BYTES:
+            return _manifest_output_fallback(payload)
+        chunks.append(chunk)
+        size += chunk_size
+    return "".join(chunks)
+
+
+def _manifest_output_fallback(payload: dict[str, Any]) -> str:
+    """Return a compact, valid manifest summary when full output exceeds its byte budget."""
+    topology = payload.get("topology")
+    topology = topology if isinstance(topology, dict) else {}
+    omitted_records = {
+        key: len(value)
+        for key, value in topology.items()
+        if key in {"nodes", "links", "drawings", "snapshots"} and isinstance(value, list)
+    }
+    node_records = topology.get("nodes", [])
+    if isinstance(node_records, list):
+        omitted_records["node_asset_references"] = sum(
+            len(node.get("asset_references", []))
+            for node in node_records
+            if isinstance(node, dict) and isinstance(node.get("asset_references", []), list)
+        )
+        omitted_records["compute_asset_references"] = sum(
+            len(node.get("compute_asset_references", []))
+            for node in node_records
+            if isinstance(node, dict) and isinstance(node.get("compute_asset_references", []), list)
+        )
+    sources = payload.get("sources")
+    sources = sources if isinstance(sources, dict) else {}
+    source_summary: dict[str, Any] = {}
+    compute_inventory_count = 0
+    for key, source in sources.items():
+        if key == "compute_inventories" and isinstance(source, dict):
+            compute_inventory_count = len(source)
+            source_summary[key] = {
+                compute_id: {
+                    "compute": details.get("compute", {}),
+                    "assets": details.get("assets", {}),
+                }
+                for compute_id, details in sorted(source.items())[:_MAX_COMPUTES]
+                if isinstance(compute_id, str) and isinstance(details, dict)
+            }
+        elif isinstance(source, dict) and key == "images":
+            source_summary[key] = {
+                image_type: _source_view(details)
+                for image_type, details in source.items()
+                if isinstance(image_type, str) and isinstance(details, dict)
+            }
+        elif isinstance(source, dict):
+            source_summary[key] = _source_view(source)
+
+    coverage = payload.get("coverage")
+    coverage = dict(coverage) if isinstance(coverage, dict) else {}
+    partial_sources = coverage.get("partial_sources")
+    if isinstance(partial_sources, list) and len(partial_sources) > 64:
+        coverage["partial_sources_omitted"] = len(partial_sources) - 64
+        coverage["partial_sources"] = partial_sources[:64]
+    if compute_inventory_count > _MAX_COMPUTES:
+        omitted_records["computes"] = compute_inventory_count - _MAX_COMPUTES
+    fallback = {
+        "status": "partial",
+        "read_only": True,
+        "collected_at": payload.get("collected_at"),
+        "target": payload.get("target"),
+        "project": payload.get("project"),
+        "controller_version": payload.get("controller_version"),
+        "topology": {key: [] for key in ("nodes", "links", "drawings", "snapshots")},
+        "coverage": {
+            **coverage,
+            "status": "partial",
+            "manifest_output_truncated": True,
+            "output_byte_limit": _MAX_MANIFEST_OUTPUT_BYTES,
+            "omitted_records": omitted_records,
+            "dependency_details_omitted": True,
+        },
+        "sources": source_summary,
+        "file_coverage": payload.get("file_coverage", {}),
+        "interpretation_limits": payload.get("interpretation_limits", []),
+    }
+    encoded = json.dumps(fallback, indent=2, ensure_ascii=True, allow_nan=False)
+    if len(encoded.encode("utf-8")) <= _MAX_MANIFEST_OUTPUT_BYTES:
+        return encoded
+    emergency = {
+        "status": "partial",
+        "read_only": True,
+        "target": payload.get("target", {}),
+        "coverage": {
+            "manifest_output_truncated": True,
+            "output_byte_limit": _MAX_MANIFEST_OUTPUT_BYTES,
+            "omitted_records": omitted_records,
+            "dependency_details_omitted": True,
+        },
+    }
+    return json.dumps(emergency, ensure_ascii=True, allow_nan=False)
 
 
 def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
@@ -263,7 +368,7 @@ def _safe_cloud_mappings(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     mappings: list[dict[str, Any]] = []
-    for port in raw:
+    for port in raw[:_MAX_CLOUD_MAPPING_PORTS]:
         if not isinstance(port, dict):
             continue
         record: dict[str, Any] = {}
@@ -351,24 +456,32 @@ def _asset_api(gns3: Any, compute_id: str, kind: str) -> tuple[str, Callable[[],
     if kind == "docker_images":
         return (
             f"GET /v3/computes/{compute_id}/docker/images",
-            lambda: gns3.get_compute_docker_images(compute_id),
+            lambda: gns3.get_compute_docker_images(
+                compute_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+            ),
             ComputeDockerImageInfo,
         )
     if kind == "virtualbox_vms":
         return (
             f"GET /v3/computes/{compute_id}/virtualbox/vms",
-            lambda: gns3.get_compute_virtualbox_vms(compute_id),
+            lambda: gns3.get_compute_virtualbox_vms(
+                compute_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+            ),
             ComputeVirtualBoxVMInfo,
         )
     if kind == "vmware_vms":
         return (
             f"GET /v3/computes/{compute_id}/vmware/vms",
-            lambda: gns3.get_compute_vmware_vms(compute_id),
+            lambda: gns3.get_compute_vmware_vms(
+                compute_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+            ),
             ComputeVMwareVMInfo,
         )
     return (
         f"GET /v3/computes/{compute_id}/compute/network/interfaces",
-        lambda: gns3.get_compute_network_interfaces(compute_id),
+        lambda: gns3.get_compute_network_interfaces(
+            compute_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+        ),
         ComputeNetworkInterfaceInfo,
     )
 
@@ -401,13 +514,17 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
     projects_task = _collect(
         api="GET /v3/projects",
         scope="projects_visible_to_authenticated_user",
-        loader=lambda: bounded(gns3.get_projects),
+        loader=lambda: bounded(
+            lambda: gns3.get_projects(max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+        ),
         convert=lambda raw: _project_match(raw, project_id),
     )
     version_task = _collect(
         api="GET /v3/version",
         scope="controller_version",
-        loader=lambda: bounded(gns3.get_version),
+        loader=lambda: bounded(
+            lambda: gns3.get_version(max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+        ),
         convert=_safe_version,
     )
     projects, version = await asyncio.gather(projects_task, version_task)
@@ -439,31 +556,45 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
         "project_lock": _collect(
             api=f"GET /v3/projects/{project_id}/locked",
             scope=f"project:{project_id}",
-            loader=lambda: bounded(lambda: gns3.get_project_locked(project_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_project_locked(
+                    project_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+                )
+            ),
             convert=_strict_bool,
         ),
         "nodes": _collect(
             api=f"GET /v3/projects/{project_id}/nodes",
             scope=f"project:{project_id}",
-            loader=lambda: bounded(lambda: gns3.get_nodes(project_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_nodes(project_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+            ),
             convert=lambda raw: _bounded_records(raw, "node inventory", _MAX_NODES, _safe_node_record),
         ),
         "links": _collect(
             api=f"GET /v3/projects/{project_id}/links",
             scope=f"project:{project_id}",
-            loader=lambda: bounded(lambda: gns3.get_links(project_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_links(project_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+            ),
             convert=lambda raw: _bounded_records(raw, "link inventory", _MAX_LINKS, _safe_link_record),
         ),
         "drawings": _collect(
             api=f"GET /v3/projects/{project_id}/drawings",
             scope=f"project:{project_id}",
-            loader=lambda: bounded(lambda: gns3.get_drawings(project_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_drawings(project_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+            ),
             convert=lambda raw: _bounded_records(raw, "drawing inventory", _MAX_DRAWINGS, _safe_drawing_record),
         ),
         "snapshots": _collect(
             api=f"GET /v3/projects/{project_id}/snapshots",
             scope=f"project:{project_id}",
-            loader=lambda: bounded(lambda: gns3.get_snapshots(project_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_snapshots(
+                    project_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+                )
+            ),
             convert=lambda raw: _bounded_records(
                 raw, "snapshot inventory", _MAX_SNAPSHOTS, lambda item: _safe_snapshot_record(item, project_id)
             ),
@@ -493,7 +624,9 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
             await _collect(
                 api="GET /v3/templates",
                 scope="controller_templates_referenced_by_project",
-                loader=lambda: bounded(gns3.get_templates),
+                loader=lambda: bounded(
+                    lambda: gns3.get_templates(max_response_bytes=_MAX_JSON_RESPONSE_BYTES)
+                ),
                 convert=lambda raw: _bounded_records(raw, "template inventory", _MAX_TEMPLATES, _safe_template),
             )
         )
@@ -586,7 +719,11 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
         source = await _collect(
             api=f"GET /v3/images?image_type={image_type}",
             scope=f"controller_image_catalog:{image_type}",
-            loader=lambda image_type=image_type: bounded(lambda: gns3.get_images(image_type=image_type)),
+            loader=lambda image_type=image_type: bounded(
+                lambda: gns3.get_images(
+                    image_type=image_type, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+                )
+            ),
             convert=lambda raw: _bounded_records(
                 raw, "controller image inventory", _MAX_IMAGES_PER_TYPE, _safe_image
             ),
@@ -606,7 +743,11 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
         source = await _collect(
             api=f"GET /v3/computes/{compute_id}",
             scope=f"compute:{compute_id}",
-            loader=lambda: bounded(lambda: gns3.get_compute(compute_id)),
+            loader=lambda: bounded(
+                lambda: gns3.get_compute(
+                    compute_id, max_response_bytes=_MAX_JSON_RESPONSE_BYTES
+                )
+            ),
             convert=lambda raw: _convert_compute(raw, compute_id),
         )
         return compute_id, source
@@ -804,12 +945,27 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
                 "status": "unknown",
                 "evidence": "unknown",
                 "ports_mapping_count": len(mapping) if isinstance(mapping, list) else None,
+                "ports_mapping_truncated": isinstance(mapping, list)
+                and len(mapping) > _MAX_CLOUD_MAPPING_PORTS,
                 "configuration_source": "template" if isinstance(mapping, list) else "unknown",
                 "node_level_mapping": "not_observed_by_this_join",
                 "udp_peer_reachability": "not_checked",
                 "interface_references": _safe_cloud_mappings(mapping),
             }
-            if isinstance(mapping, list) and interface_source and interface_source.get("status") in {"observed", "partial"}:
+            if isinstance(mapping, list) and len(mapping) > _MAX_CLOUD_MAPPING_PORTS:
+                cloud_result.update(
+                    status="mapping_truncated_not_fully_checked",
+                    evidence="observed",
+                    udp_port_count=None,
+                    udp_port_count_evidence="unknown_mapping_truncated",
+                )
+                if interface_source is not None:
+                    cloud_result["inventory_status"] = interface_source.get("status")
+            elif (
+                isinstance(mapping, list)
+                and interface_source
+                and interface_source.get("status") in {"observed", "partial"}
+            ):
                 raw_interfaces = _record_items(interface_source)
                 udp_count = sum(1 for port in mapping if isinstance(port, dict) and port.get("type") == "udp")
                 try:
@@ -929,6 +1085,11 @@ async def project_manifest_impl(app: "IAppContext", *, project_id: str) -> str:
     ]
     if any(source.get("status") != "observed" for source in image_sources.values()):
         partial_sources.append("images")
+    if any(
+        node.get("cloud_mapping", {}).get("ports_mapping_truncated") is True
+        for node in node_details
+    ):
+        partial_sources.append("cloud_template_mapping_truncated")
     for compute_id, compute_source in compute_sources.items():
         if compute_source.get("status") != "observed":
             partial_sources.append(f"compute:{compute_id}")
