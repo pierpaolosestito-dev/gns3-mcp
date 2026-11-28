@@ -128,7 +128,7 @@ class ConfigureSSHRequest(BaseModel):
     )
     force_recreate: bool = Field(
         default=False,
-        description="Drop existing session and recreate"
+        description="Explicitly replace an existing session, including one bound to a different target/configuration"
     )
     session_timeout: int = Field(
         default=14400,

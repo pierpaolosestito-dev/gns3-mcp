@@ -65,6 +65,12 @@ def _known_session_conflict(response: httpx.Response) -> dict | None:
             "error_code": error_code,
             "details": "A command/configuration job is active for this node. Poll its job status before retrying.",
         }
+    if error_code == "SSH_SESSION_CONFIG_MISMATCH":
+        return {
+            "error": "SSH session configuration mismatch",
+            "error_code": error_code,
+            "details": "This node name is already bound to different SSH settings. Set force=true to replace it.",
+        }
     return None
 
 
@@ -350,7 +356,7 @@ async def configure_ssh_impl(
         node_name: Node identifier
         device_dict: Netmiko device configuration dict
         persist: Deprecated compatibility flag; accepted but ignored by the proxy
-        force: Force recreation even if session exists (v0.1.6)
+        force: Explicitly recreate a session whose target/account/settings differ, or force a fresh connection
         proxy: Proxy to route through - "host" (default) or proxy_id from registry (v0.26.0)
         session_timeout: Session timeout in seconds (default: 4 hours = 14400) (v0.27.0)
 

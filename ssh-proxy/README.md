@@ -185,6 +185,8 @@ For `/ssh/read_buffer` with `mode="diff"`, an unfiltered truncated response adva
 
 Netmiko health checks, connection lifecycle operations, command execution, and configuration execution are serialized per node. A session accepts at most one active command/configuration job: overlapping command/configuration requests and reconfiguration during a job return HTTP 409 with `error_code="SSH_SESSION_BUSY"`; they are rejected rather than queued. Cleanup preserves a busy session and lists it in the `busy` response field. If an active job task is interrupted, its status is marked failed with an explicit uncertain device-side outcome; inspect it before retrying. Independent nodes remain concurrent.
 
+An existing node session is reused only when the complete typed `SSHDeviceConfig` and `session_timeout` match. The proxy retains a process-keyed HMAC-SHA-256 digest for this comparison, not a serialized credential/configuration copy. A mismatch returns HTTP 409 with `error_code="SSH_SESSION_CONFIG_MISMATCH"`; pass `force_recreate=true` only when intentionally replacing the existing target/account/settings. The conflict response does not expose which fields differ. A force request is still rejected while a command/configuration job is active.
+
 ### TFTP Management (v0.3.0+)
 - **POST /tftp** - List, delete, or inspect UDP service status. Request bodies are capped at 8 KiB.
 - **PUT /tftp/file?filename=...&overwrite=false** - Upload a raw `application/octet-stream` body. Safe ASCII basename only; default maximum 16 MiB. Existing files return 409 unless `overwrite=true` is explicit.
@@ -339,12 +341,12 @@ Sessions use a 4-hour idle timeout by default (`session_timeout` accepts 60-8640
   - New connection automatically created
   - Idle sessions are not evicted in the background yet
 
-- **Manual Override**: Use `force_recreate: true` to force new session creation
+- **Manual Override**: Use `force_recreate: true` to force new session creation or replace a different target/configuration
   ```json
   {
     "node_name": "R1",
     "device": {...},
-    "force_recreate": true  // Forces new session even if one exists
+    "force_recreate": true  // Explicitly replaces the existing session
   }
   ```
 

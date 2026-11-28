@@ -9,9 +9,13 @@ Handles connection lifecycle, error detection, and adaptive async execution.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import re
 import regex
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -50,6 +54,12 @@ class SSHSessionBusyError(RuntimeError):
     """Raised when a session already has a Netmiko operation in flight."""
 
     error_code = "SSH_SESSION_BUSY"
+
+
+class SSHSessionConfigMismatchError(RuntimeError):
+    """Raised when a node name is already bound to a different SSH target/config."""
+
+    error_code = "SSH_SESSION_CONFIG_MISMATCH"
 
 
 class SSHRegexFilterError(ValueError):
@@ -200,6 +210,26 @@ class SSHSessionManager:
         self._target_lock_users: Dict[str, int] = {}
         self._target_lock_guard = asyncio.Lock()
         self._active_jobs: Dict[str, asyncio.Task] = {}
+        self._session_config_fingerprints: Dict[str, str] = {}
+        self._session_fingerprint_key = secrets.token_bytes(32)
+
+    def _session_config_fingerprint(
+        self,
+        device_config: SSHDeviceConfig,
+        session_timeout: int,
+    ) -> str:
+        """Return a process-keyed digest without retaining a serialized secret copy."""
+        canonical_config = json.dumps(
+            {
+                "schema": "ssh-session-config-v1",
+                "device": device_config.model_dump(mode="json"),
+                "session_timeout": session_timeout,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hmac.new(self._session_fingerprint_key, canonical_config, hashlib.sha256).hexdigest()
 
     async def _run_netmiko_blocking(
         self,
@@ -378,8 +408,19 @@ class SSHSessionManager:
         Returns:
             (session_id, error) - error is None if successful
         """
+        requested_fingerprint = self._session_config_fingerprint(device_config, session_timeout)
+
         # Check existing session (v0.1.6: health check + TTL)
         if node_name in self.sessions:
+            existing_fingerprint = self._session_config_fingerprints.get(node_name)
+            same_configuration = (
+                existing_fingerprint is not None
+                and hmac.compare_digest(existing_fingerprint, requested_fingerprint)
+            )
+            if not same_configuration and not force_recreate:
+                raise SSHSessionConfigMismatchError(
+                    "This node name is already bound to a different SSH configuration; explicit recreation is required."
+                )
             if force_recreate:
                 logger.info(f"Force recreate requested for {node_name}")
                 await self._disconnect_session_locked(node_name)
@@ -450,6 +491,7 @@ class SSHSessionManager:
             for value in (device_config.username, device_config.password, device_config.secret)
             if value
         )
+        self._session_config_fingerprints[node_name] = requested_fingerprint
 
         logger.info(f"Session created: {node_name} ({session_id})")
         return session_id, None
@@ -467,6 +509,7 @@ class SSHSessionManager:
         """Disconnect a session while the caller holds its per-target operation lock."""
         if node_name not in self.sessions:
             self._redaction_secrets.pop(node_name, None)
+            self._session_config_fingerprints.pop(node_name, None)
             return False
 
         # Close Netmiko connection
@@ -480,6 +523,7 @@ class SSHSessionManager:
                 self.connections.pop(node_name, None)
                 self.sessions.pop(node_name, None)
                 self._redaction_secrets.pop(node_name, None)
+                self._session_config_fingerprints.pop(node_name, None)
                 raise
             del self.connections[node_name]
             logger.info(f"SSH connection closed: {node_name}")
@@ -487,6 +531,7 @@ class SSHSessionManager:
         # Remove session
         del self.sessions[node_name]
         self._redaction_secrets.pop(node_name, None)
+        self._session_config_fingerprints.pop(node_name, None)
         logger.info(f"Session removed: {node_name}")
         return True
 

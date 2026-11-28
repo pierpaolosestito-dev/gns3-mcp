@@ -3416,7 +3416,7 @@ async def ssh(
         "Ordered SSH operations: configure, command, read, job_status, or disconnect. "
         "Maximum 32 operations and 256 KiB text; 300-second wall-clock deadline and 512 KiB aggregate output cap. "
         "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and truncated diff reads expose whether the cursor advanced. "
-        "The proxy serializes Netmiko work and allows one active command/config job per session; overlaps return SSH_SESSION_BUSY. "
+        "The proxy serializes Netmiko work, allows one active command/config job per session, and requires force to replace a different SSH target/config; conflicts are returned explicitly. "
         "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
     ],
 ) -> str:
@@ -3450,6 +3450,7 @@ async def ssh(
     Supported operation types:
     - "configure": Configure SSH session (equivalent to old ssh_configure). This operation requires
       guest credentials as ordinary tool arguments; this MCP has no secure guest-secret input path.
+      A different existing target/account/configuration requires force=True; busy jobs block replacement.
     - "command": Execute command (equivalent to old ssh_command) on a configured guest session
     - "read": Read/filter the buffered output; by default uses the proxy mapped to the node
     - "job_status": Poll a pending job by node_name and job_id; output is omitted unless include_output=true
@@ -3923,7 +3924,7 @@ TOOL_REGISTRY = {
         "categories": ["ssh", "device-access"],
         "capabilities": ["batch", "mutating"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); overlapping session jobs return SSH_SESSION_BUSY; stops on failure or pending job without rollback",
+        "description": "Execute serialized SSH operations (configure, command, read, job_status, disconnect); busy or mismatched sessions return explicit conflicts; stops on failure or pending job without rollback",
         "actions": ["batch"],
     },
     "proxy_ping": {

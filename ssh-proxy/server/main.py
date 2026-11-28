@@ -70,7 +70,12 @@ from .ssh_limits import (
     MAX_NODE_NAME_CHARS,
     MAX_SSH_REQUEST_BODY_BYTES,
 )
-from .session_manager import SSHRegexFilterError, SSHSessionBusyError, SSHSessionManager
+from .session_manager import (
+    SSHRegexFilterError,
+    SSHSessionBusyError,
+    SSHSessionConfigMismatchError,
+    SSHSessionManager,
+)
 from .docker_discovery import DockerProxyDiscovery
 from .widget_manager import WidgetManager
 from .tftp_storage import (
@@ -361,10 +366,10 @@ async def get_proxy_mode():
 @app.post("/ssh/configure", response_model=ConfigureSSHResponse)
 async def configure_ssh(request: ConfigureSSHRequest):
     """
-    Create or recreate SSH session
+    Create or reuse an SSH session bound to an exact connection configuration.
 
-    If session exists for node_name, it will be dropped and recreated.
-    This handles IP address changes when project changes.
+    A different target/account/settings for an existing node requires force_recreate.
+    Reconfiguration is rejected while a command/configuration job is active.
 
     This endpoint accepts guest credentials in an ordinary request body. It does not
     provide protected secret input; do not put passwords in chat, console commands,
@@ -376,6 +381,7 @@ async def configure_ssh(request: ConfigureSSHRequest):
 
     Raises:
         HTTPException 400: SSH connection failed (with redacted error)
+        HTTPException 409: Session is busy or bound to a different configuration
     """
     try:
         session_id, error = await session_manager.create_session(
@@ -406,6 +412,15 @@ async def configure_ssh(request: ConfigureSSHRequest):
             version=app.version
         )
 
+    except SSHSessionConfigMismatchError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "SSH session configuration mismatch",
+                "error_code": e.error_code,
+                "details": "This node name has an active session for different SSH settings. Set force_recreate=true to replace it.",
+            },
+        ) from None
     except SSHSessionBusyError as e:
         raise HTTPException(
             status_code=409,
