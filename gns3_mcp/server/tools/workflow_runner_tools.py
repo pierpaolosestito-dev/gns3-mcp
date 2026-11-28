@@ -18,6 +18,7 @@ from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from console_operation_locks import console_operation
 from tools.console_tools import read_console_impl, send_and_wait_console_impl
 from workflow_catalog import (
+    ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
@@ -31,6 +32,8 @@ _IOS_INTERFACE = "GigabitEthernet0/0"
 _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
 _ROUTEROS_IPV4_WORKFLOW_ID = ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID
 _ROUTEROS_INTERFACE = "ether1"
+_ALPINE_IPV4_WORKFLOW_ID = ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID
+_ALPINE_INTERFACE = "eth0"
 _WORKFLOW_PLAN_KEY = secrets.token_bytes(32)
 _WORKFLOW_DEADLINE_SECONDS = 240.0
 _READ_TIMEOUT_SECONDS = 10.0
@@ -113,6 +116,7 @@ def _safe_attestations(value: object, workflow_id: str) -> dict[str, str] | None
     expected_platform_interface = {
         _IOS_IPV4_WORKFLOW_ID: ("cisco_ios", _IOS_INTERFACE),
         _ROUTEROS_IPV4_WORKFLOW_ID: ("mikrotik_routeros", _ROUTEROS_INTERFACE),
+        _ALPINE_IPV4_WORKFLOW_ID: ("linux_alpine_openrc", _ALPINE_INTERFACE),
     }.get(workflow_id)
     if expected_platform_interface is None:
         return None
@@ -740,7 +744,12 @@ async def workflow_run_impl(
     if definition is None:
         return _json({"status": "unknown_workflow", "message": "Workflow ID is not registered."})
     if (
-        workflow_id not in {_IOS_IPV4_WORKFLOW_ID, _ROUTEROS_IPV4_WORKFLOW_ID}
+        workflow_id
+        not in {
+            _IOS_IPV4_WORKFLOW_ID,
+            _ROUTEROS_IPV4_WORKFLOW_ID,
+            _ALPINE_IPV4_WORKFLOW_ID,
+        }
         or definition.execution_state is not WorkflowExecutionState.EXECUTABLE
     ):
         return _json(
@@ -856,6 +865,23 @@ async def workflow_run_impl(
         from tools.workflow_runner_routeros import workflow_run_routeros_locked_impl
 
         return await workflow_run_routeros_locked_impl(
+            app=app,
+            workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            address=address,
+            prefix=prefix,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _ALPINE_IPV4_WORKFLOW_ID:
+        from tools.workflow_runner_alpine import workflow_run_alpine_locked_impl
+
+        return await workflow_run_alpine_locked_impl(
             app=app,
             workflow_id=workflow_id,
             project_id=project_id,

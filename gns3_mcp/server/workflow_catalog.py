@@ -134,6 +134,7 @@ class WorkflowExecutionState(str, Enum):
 
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
+ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
 
 
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
@@ -239,6 +240,7 @@ class WorkflowDefinition(_StrictFrozenModel):
         executable_workflow_ids = {
             IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
+            ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
         }
         if (
             self.execution_state is WorkflowExecutionState.EXECUTABLE
@@ -388,12 +390,12 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
-        workflow_id="gns3.guest.management_ipv4.configure.linux_alpine_openrc",
+        workflow_id=ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
         version="1.0.0",
         platform=WorkflowPlatform.LINUX_ALPINE_OPENRC,
         transport=WorkflowTransport.CONSOLE,
         title="Configure Alpine management IPv4",
-        summary="Configure and inspect a static IPv4 address on an Alpine guest using its OpenRC-era network setup.",
+        summary="Configure and inspect one static IPv4 address on a narrowly supported Alpine/OpenRC eth0 baseline.",
         parameter_model=WorkflowParameterModelId.MANAGEMENT_IPV4,
         parameters=_IPV4_PARAMETERS,
         prerequisites=(
@@ -414,11 +416,13 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         ),
         source_prompts=(WorkflowPromptSource.NODE_SETUP,),
         limitations=(
-            "The prompt assumes eth0, root access, /etc/network/interfaces, and a compatible networking service.",
-            "Rewriting /etc/network/interfaces is persistent guest-file modification and requires a separate preview in a future runner.",
+            "The runner requires exact Alpine release attestation, root, eth0, ifupdown-ng, setup-interfaces, and the networking OpenRC service.",
+            "Only a canonical loopback plus eth0 DHCP interfaces file or the exact desired static configuration is supported; custom stanzas, other interfaces, gateways, and alternative network managers block execution.",
+            "Applying the workflow persistently replaces /etc/network/interfaces and restarts networking after an exact preview and confirmation.",
             "No default gateway or route is configured by this workflow.",
-            "The prompt reads interface output but defines no machine-checkable success predicate.",
+            "The read-back verifies the persistent file, boot runlevel membership, and eth0 IPv4 address; it does not prove link reachability.",
         ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
         workflow_id=ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,

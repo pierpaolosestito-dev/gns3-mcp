@@ -1813,7 +1813,7 @@ async def workflow_run(
     ],
     prerequisite_attestations: Annotated[
         dict[str, str],
-        "Attest the exact platform, guest release, and management interface required by the workflow; IOS uses GigabitEthernet0/0 and RouterOS uses ether1",
+        "Attest exact platform, guest release, and management interface; IOS uses GigabitEthernet0/0, RouterOS uses ether1, and Alpine/OpenRC uses eth0",
     ],
     confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
     expected_plan_sha256: Annotated[
@@ -1821,7 +1821,7 @@ async def workflow_run(
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview or run a mapped IOS/RouterOS guest workflow with exact-target checks and redacted evidence."""
+    """Preview or run a mapped IOS, RouterOS, or restricted Alpine guest workflow with redacted evidence."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await workflow_run_impl(
         app,
