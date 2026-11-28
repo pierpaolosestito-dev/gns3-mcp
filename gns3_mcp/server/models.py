@@ -65,20 +65,26 @@ class ProjectInfo(BaseModel):
 
 
 class SnapshotInfo(BaseModel):
-    """GNS3 Project Snapshot information"""
+    """Allowlisted GNS3 project snapshot metadata (v3.1 API shape)."""
 
     snapshot_id: str
     name: str
-    created_at: str
     project_id: str
+    filename: str | None = None
+    description: str | None = None
+    created_at: int
+    created: str | None = None
 
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
                 "snapshot_id": "a1b2c3d4-e5f6-7890-1234-567890abcdef",
                 "name": "Before Config Change",
-                "created_at": "2025-10-25T14:30:00.000Z",
-                "project_id": "proj-123",
+                "project_id": "a1b2c3d4-e5f6-7890-1234-567890abc123",
+                "filename": "Before Config Change.gns3snapshot",
+                "description": "Before changing routing",
+                "created_at": 1761402600,
+                "created": "2025-10-25T14:30:00.000Z",
             }
         }
     )

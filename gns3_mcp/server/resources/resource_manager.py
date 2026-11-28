@@ -36,6 +36,8 @@ class ResourceManager(IResourceManager):
     ROUTES: List[Tuple[str, str]] = [
         ("projects://", "list_projects"),
         ("projects://{project_id}", "get_project"),
+        ("projects://{project_id}/snapshots/", "list_snapshots"),
+        ("projects://{project_id}/snapshots/{snapshot_id}", "get_snapshot"),
         ("projects://{project_id}/readme", "get_project_readme"),
         ("projects://{project_id}/topology_report", "get_topology_report"),
         ("projects://{project_id}/sessions/console/", "list_console_sessions"),
@@ -167,6 +169,18 @@ class ResourceManager(IResourceManager):
 
         return await get_project_impl(self.app, project_id)
 
+    async def list_snapshots(self, project_id: str) -> str:
+        """List allowlisted snapshots for a project."""
+        from .project_resources import list_snapshots_impl
+
+        return await list_snapshots_impl(self.app, project_id)
+
+    async def get_snapshot(self, project_id: str, snapshot_id: str) -> str:
+        """Read one snapshot by exact ID from the project inventory."""
+        from .project_resources import get_snapshot_impl
+
+        return await get_snapshot_impl(self.app, project_id, snapshot_id)
+
     async def list_nodes(self, project_id: str) -> str:
         """List nodes in project"""
         from .project_resources import list_nodes_impl
@@ -196,17 +210,6 @@ class ResourceManager(IResourceManager):
         from .project_resources import list_drawings_impl
 
         return await list_drawings_impl(self.app, project_id)
-
-    # REMOVED v0.29.0 - Snapshot functionality removed (planned for future reimplementation)
-    # async def list_snapshots(self, project_id: str) -> str:
-    #     """List snapshots in project"""
-    #     from .project_resources import list_snapshots_impl
-    #     return await list_snapshots_impl(self.app, project_id)
-    #
-    # async def get_snapshot(self, project_id: str, snapshot_id: str) -> str:
-    #     """Get snapshot details"""
-    #     from .project_resources import get_snapshot_impl
-    #     return await get_snapshot_impl(self.app, project_id, snapshot_id)
 
     async def get_project_readme(self, project_id: str) -> str:
         """Get project README/notes"""

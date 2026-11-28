@@ -11,12 +11,23 @@ import logging
 from datetime import datetime
 from typing import Any, BinaryIO, Dict, List
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 from interfaces import IGns3Client
 from mutation_policy import guard_controller_mutation
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_snapshot_uuid(value: str, field: str) -> str:
+    try:
+        normalized = str(UUID(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{field} must be a canonical UUID") from exc
+    if normalized != value:
+        raise ValueError(f"{field} must be a canonical UUID")
+    return normalized
 
 
 def timeout_message(exc: httpx.TimeoutException, request: httpx.Request) -> str:
@@ -305,11 +316,44 @@ class GNS3Client(IGns3Client):
         Returns:
             List of snapshot data dictionaries
         """
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
         response = await self.client.get(
             f"{self.base_url}/v3/projects/{project_id}/snapshots", headers=self._headers()
         )
         response.raise_for_status()
-        return response.json()
+        snapshots = response.json()
+        if not isinstance(snapshots, list) or any(not isinstance(item, dict) for item in snapshots):
+            raise ValueError("GNS3 snapshot list response has an invalid shape")
+        return snapshots
+
+    @guard_controller_mutation
+    async def create_snapshot(self, project_id: str, name: str) -> Dict[str, Any]:
+        """POST /v3/projects/{project_id}/snapshots; GNS3 performs this synchronously."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{project_id}/snapshots",
+            headers=self._headers(),
+            json={"name": name},
+            timeout=180.0,
+        )
+        response.raise_for_status()
+        if not response.content:
+            return {}
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 snapshot create response has an invalid shape")
+        return payload
+
+    @guard_controller_mutation
+    async def delete_snapshot(self, project_id: str, snapshot_id: str) -> None:
+        """DELETE /v3/projects/{project_id}/snapshots/{snapshot_id}."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        snapshot_id = _canonical_snapshot_uuid(snapshot_id, "snapshot_id")
+        response = await self.client.delete(
+            f"{self.base_url}/v3/projects/{project_id}/snapshots/{snapshot_id}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
 
     async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/nodes - list all nodes in project"""

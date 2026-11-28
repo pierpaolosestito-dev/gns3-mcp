@@ -87,6 +87,16 @@ class IGns3Client(ABC):
         """GET /v3/projects/{id}/snapshots - list all snapshots for a project"""
         pass
 
+    @abstractmethod
+    async def create_snapshot(self, project_id: str, name: str) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/snapshots - create a project snapshot"""
+        pass
+
+    @abstractmethod
+    async def delete_snapshot(self, project_id: str, snapshot_id: str) -> None:
+        """DELETE /v3/projects/{id}/snapshots/{snapshot_id}"""
+        pass
+
     # Node operations
     @abstractmethod
     async def get_nodes(self, project_id: str) -> List[Dict[str, Any]]:
@@ -720,6 +730,16 @@ class IResourceManager(ABC):
     @abstractmethod
     async def get_project(self, project_id: str) -> str:
         """Get project details"""
+        pass
+
+    @abstractmethod
+    async def list_snapshots(self, project_id: str) -> str:
+        """List snapshot metadata for one project."""
+        pass
+
+    @abstractmethod
+    async def get_snapshot(self, project_id: str, snapshot_id: str) -> str:
+        """Read one snapshot from the project's snapshot inventory."""
         pass
 
     @abstractmethod

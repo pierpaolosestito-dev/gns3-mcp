@@ -71,6 +71,7 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
+from tools.snapshot_tools import snapshot_impl
 from tools.workflow_catalog_tools import workflow_catalog_impl
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.docker_image_tools import (
@@ -264,8 +265,28 @@ async def resource_drawings(ctx: Context, project_id: str) -> str:
     return await app.resource_manager.list_drawings(project_id)
 
 
-# REMOVED v0.29.0 - Snapshot resources removed (planned for future reimplementation)
-# Snapshot functionality requires additional work to properly handle GNS3 v3 API snapshot operations
+@mcp.resource(
+    "projects://{project_id}/snapshots/",
+    name="Project snapshots",
+    title="GNS3 project snapshots",
+    description="List bounded, allowlisted snapshot metadata for one exact project UUID",
+    mime_type="application/json",
+)
+async def resource_project_snapshots(ctx: Context, project_id: str) -> str:
+    app: AppContext = ctx.request_context.lifespan_context
+    return await app.resource_manager.list_snapshots(project_id)
+
+
+@mcp.resource(
+    "projects://{project_id}/snapshots/{snapshot_id}",
+    name="Project snapshot details",
+    title="GNS3 project snapshot details",
+    description="Resolve exact snapshot metadata from the project's snapshot list; GNS3 has no item GET endpoint",
+    mime_type="application/json",
+)
+async def resource_project_snapshot(ctx: Context, project_id: str, snapshot_id: str) -> str:
+    app: AppContext = ctx.request_context.lifespan_context
+    return await app.resource_manager.get_snapshot(project_id, snapshot_id)
 
 
 @mcp.resource(
@@ -1716,6 +1737,32 @@ async def lab_inventory(
     """Aggregate project, topology, template, image, and compute inventories without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+
+
+@mcp.tool(
+    name="snapshot",
+    tags={"project", "snapshot", "inventory", "mutating", "requires-confirmation"},
+)
+async def snapshot(
+    ctx: Context,
+    action: Annotated[Literal["list", "get", "create", "delete"], "List/get snapshots or preview and confirm create/delete"],
+    project_id: Annotated[str, "Exact canonical project UUID; required for every snapshot operation"],
+    snapshot_id: Annotated[str | None, "Exact canonical snapshot UUID; required for get/delete"] = None,
+    name: Annotated[str | None, "Safe ASCII snapshot name; required for create"] = None,
+    confirm: Annotated[bool, "Repeat a reviewed create/delete preview with true to apply"] = False,
+    expected_plan_sha256: Annotated[str | None, "Exact process-local plan fingerprint returned by the preview"] = None,
+) -> str:
+    """List/read snapshot metadata, or preview and confirm snapshot creation/deletion."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await snapshot_impl(
+        app,
+        action=action,
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+        name=name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
 
 
 @mcp.tool(
@@ -3891,6 +3938,16 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
+    },
+    "snapshot": {
+        "categories": ["project", "snapshot", "inventory"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "resources": [
+            "projects://{project_id}/snapshots/",
+            "projects://{project_id}/snapshots/{snapshot_id}",
+        ],
+        "description": "List/read snapshot metadata; create/delete only after exact plan confirmation",
+        "actions": ["list", "get", "create", "delete"],
     },
     "lab_plan": {
         "categories": ["lab", "plan", "declarative", "lifecycle"],
