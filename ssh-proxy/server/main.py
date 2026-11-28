@@ -83,7 +83,7 @@ from .session_manager import (
 )
 from .docker_discovery import DockerProxyDiscovery
 from .controller_config import load_controller_settings
-from .widget_manager import WidgetManager
+from .widget_manager import WidgetAuthorizationError, WidgetManager, WidgetOperationError
 from .tftp_storage import (
     MAX_TFTP_FILE_BYTES,
     MAX_TFTP_FILES,
@@ -185,8 +185,8 @@ async def lifespan(app: FastAPI):
     # isolated helper snapshot; this API process never accesses Docker Engine.
     proxy_discovery = DockerProxyDiscovery()
 
-    # Traffic widgets scan /proc for host ubridge processes and mutate GNS3
-    # drawings during startup/shutdown. Keep this feature disabled by default.
+    # Traffic widgets scan /proc for host ubridge processes and can mutate GNS3
+    # drawings. Keep this feature disabled by default.
     widget_manager = None
     if _env_flag("WIDGET_MANAGER_ENABLED", False):
         controller = load_controller_settings()
@@ -234,7 +234,7 @@ async def lifespan(app: FastAPI):
         # use, so a timed-out Netmiko worker keeps its connection and state.
         await session_manager.cleanup_sessions(keep_nodes=[], clean_all=True)
 
-    # Shutdown widget manager first (deletes widgets from GNS3)
+    # Shutdown preserves controller drawings and persists local widget state.
     if widget_manager:
         try:
             await widget_manager.shutdown()
@@ -1760,8 +1760,9 @@ async def manage_widgets(request: WidgetRequest):
             return WidgetResponse(
                 success=True,
                 action="create",
-                widget=widget,
-                message=f"Created widget for link {request.link_id}"
+                widget=widget_manager.public_widget(widget),
+                message=f"Created widget for link {request.link_id}",
+                warning=widget_manager.persistence_warning,
             )
 
         elif request.action == "update":
@@ -1782,8 +1783,9 @@ async def manage_widgets(request: WidgetRequest):
             return WidgetResponse(
                 success=True,
                 action="update",
-                widget=widget,
-                message=f"Updated widget {request.widget_id}"
+                widget=widget_manager.public_widget(widget),
+                message=f"Updated widget {request.widget_id}",
+                warning=widget_manager.persistence_warning,
             )
 
         elif request.action == "delete":
@@ -1798,8 +1800,9 @@ async def manage_widgets(request: WidgetRequest):
             return WidgetResponse(
                 success=True,
                 action="delete",
-                widget=widget,
-                message=f"Deleted widget {request.widget_id}"
+                widget=widget_manager.public_widget(widget),
+                message=f"Deleted widget {request.widget_id}",
+                warning=widget_manager.persistence_warning,
             )
 
         elif request.action == "list":
@@ -1808,7 +1811,7 @@ async def manage_widgets(request: WidgetRequest):
             return WidgetResponse(
                 success=True,
                 action="list",
-                widgets=widgets,
+                widgets=[widget_manager.public_widget(widget) for widget in widgets],
                 message=f"Found {len(widgets)} widgets"
             )
 
@@ -1818,7 +1821,8 @@ async def manage_widgets(request: WidgetRequest):
             return WidgetResponse(
                 success=True,
                 action="refresh",
-                message=f"Refreshed {count} widgets"
+                message=f"Refreshed {count} widgets",
+                warning=widget_manager.persistence_warning,
             )
 
         else:
@@ -1827,6 +1831,15 @@ async def manage_widgets(request: WidgetRequest):
                 detail=f"Unknown action: {request.action}"
             )
 
+    except WidgetAuthorizationError:
+        raise HTTPException(status_code=403, detail="Project is outside the configured widget scope")
+    except WidgetOperationError as e:
+        return WidgetResponse(
+            success=False,
+            action=request.action,
+            error=str(e),
+            warning=widget_manager.persistence_warning,
+        )
     except ValueError as e:
         return WidgetResponse(
             success=False,
@@ -1836,11 +1849,14 @@ async def manage_widgets(request: WidgetRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"[WIDGET] Error in {request.action}: {e}")
+        logger.error(
+            "[WIDGET] Operation %s failed (%s)", request.action, type(e).__name__
+        )
         return WidgetResponse(
             success=False,
             action=request.action,
-            error=str(e)
+            error="Widget operation failed; inspect proxy logs.",
+            warning=widget_manager.persistence_warning,
         )
 
 
@@ -1863,7 +1879,7 @@ async def get_widgets():
     return WidgetResponse(
         success=True,
         action="list",
-        widgets=widgets,
+        widgets=[widget_manager.public_widget(widget) for widget in widgets],
         message=f"Found {len(widgets)} widgets"
     )
 
@@ -1882,16 +1898,18 @@ async def get_widget(widget_id: str):
             detail="Widget manager not initialized"
         )
 
-    widgets = widget_manager.list_widgets()
-    widget = next((w for w in widgets if w.widget_id == widget_id), None)
+    try:
+        widget = widget_manager.get_widget(widget_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Widget ID is invalid") from None
 
     if not widget:
         raise HTTPException(
             status_code=404,
-            detail=f"Widget {widget_id} not found"
+            detail="Widget not found"
         )
 
-    return widget
+    return widget_manager.public_widget(widget)
 
 
 @app.get("/api/bridges")
@@ -1936,11 +1954,15 @@ async def get_topology(project_id: str):
     try:
         topology = await widget_manager.get_topology(project_id)
         return topology
+    except WidgetAuthorizationError:
+        raise HTTPException(status_code=403, detail="Project is outside the configured widget scope")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Project ID is invalid")
     except Exception as e:
-        logger.error(f"[TOPOLOGY] Error getting topology: {e}")
+        logger.error("[TOPOLOGY] Request failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to get topology: {e}"
+            detail="Failed to get topology"
         )
 
 
@@ -1965,11 +1987,13 @@ async def get_projects():
             "projects": projects,
             "count": len(projects)
         }
+    except WidgetAuthorizationError:
+        raise HTTPException(status_code=403, detail="Project is outside the configured widget scope")
     except Exception as e:
-        logger.error(f"[PROJECTS] Error listing projects: {e}")
+        logger.error("[PROJECTS] Request failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to list projects: {e}"
+            detail="Failed to list projects"
         )
 
 

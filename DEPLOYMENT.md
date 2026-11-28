@@ -64,7 +64,9 @@ docker compose --profile proxy-discovery up -d
 
 The helper has no network listener, but its Docker socket still grants broad Docker Engine authority if compromised. Prefer the static `PROXY_STATIC_REGISTRY` when possible.
 
-Traffic widgets are disabled by default. The optional `docker-compose.widgets.yml` override grants host PID visibility and enables drawing mutations:
+Traffic widgets are disabled by default. The optional `docker-compose.widgets.yml` override grants host PID visibility and enables drawing mutations. Before enabling them, set `WIDGET_ALLOWED_PROJECT_IDS` to a comma-separated list of exact project UUIDs and `WIDGET_OWNERSHIP_KEY` to a stable random secret of at least 32 UTF-8 bytes; keep that key unchanged across restarts. Startup fails closed if either setting is missing or invalid. The widget API filters project/topology/bridge data to this list. GNS3-managed drawings carry an authenticated ownership marker; legacy or edited drawings without a valid marker are left untouched. Create intents are persisted before drawing POSTs so timeouts can be reconciled and unresolved creates cannot be blindly repeated. Corrupt state fails startup closed, state write failures are reported, and shutdown preserves drawings and state.
+
+Use a dedicated GNS3 account with only the required audit/drawing privileges on the permitted projects where the controller's access model allows it: `Project.Audit`, `Node.Audit`, `Link.Audit`, `Drawing.Audit`, `Drawing.Allocate` (create/delete), and `Drawing.Modify` (update). The proxy allowlist limits its own routes but does not narrow the controller account's privileges if that account is broader.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.widgets.yml up -d

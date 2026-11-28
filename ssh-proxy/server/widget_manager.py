@@ -9,7 +9,7 @@ Features:
 - Traffic monitoring: Queries ubridge via TCP for IN/OUT packet/byte counters
 - SVG generation: Creates mini bar charts with RX/TX rates
 - State persistence: Saves widget state to JSON file
-- Graceful lifecycle: Cleans up widgets on shutdown
+- Graceful lifecycle: Preserves managed drawings and state on shutdown
 
 v0.4.1: Fixed bridge discovery to use ubridge TCP hypervisor instead of Linux bridges.
 GNS3 uses ubridge for networking, not Linux bridges. Each node has its own ubridge
@@ -36,12 +36,17 @@ v0.5.0: Dynamic icon sizes for accurate topology rendering:
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
 import re
+import stat
+import tempfile
 import uuid
+from functools import wraps
 from datetime import datetime
 from typing import Any
 
@@ -54,6 +59,7 @@ from .models import (
     TrafficDelta,
     TrafficStats,
     WidgetInfo,
+    WidgetPublicInfo,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +69,66 @@ WIDGET_WIDTH = 100
 WIDGET_HEIGHT = 60
 UPDATE_INTERVAL = 15  # seconds
 STATE_FILE = "/var/lib/gns3-ssh-proxy/widgets.json"
+MAX_WIDGET_PROJECTS = 64
+MAX_WIDGET_STATE_BYTES = 4 * 1024 * 1024
 UBRIDGE_DISCOVERY_CACHE_TTL = 60  # seconds - how often to refresh ubridge port discovery
+
+
+class WidgetAuthorizationError(ValueError):
+    """Raised when a widget request falls outside the configured project scope."""
+
+
+class WidgetOperationError(RuntimeError):
+    """Raised for fixed, non-sensitive widget operation conflicts/outcomes."""
+
+
+def _serialize_widget_mutations(method):
+    """Serialize API writes with recovery and the periodic updater."""
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        async with self._mutation_lock:
+            return await method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _canonical_uuid(value: str, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a canonical UUID")
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError(f"{field_name} must be a canonical UUID") from None
+    normalized = str(parsed)
+    if value.lower() != normalized:
+        raise ValueError(f"{field_name} must be a canonical UUID")
+    return normalized
+
+
+def _load_allowed_project_ids() -> frozenset[str]:
+    raw = os.getenv("WIDGET_ALLOWED_PROJECT_IDS", "")
+    if not raw.strip():
+        raise RuntimeError("WIDGET_ALLOWED_PROJECT_IDS is required when widgets are enabled")
+    values = [item.strip() for item in raw.split(",")]
+    if not values or len(values) > MAX_WIDGET_PROJECTS or any(not item for item in values):
+        raise RuntimeError("WIDGET_ALLOWED_PROJECT_IDS must contain 1-64 project UUIDs")
+    try:
+        canonical = [_canonical_uuid(item, "project_id") for item in values]
+    except ValueError:
+        raise RuntimeError("WIDGET_ALLOWED_PROJECT_IDS contains an invalid project UUID") from None
+    if len(set(canonical)) != len(canonical):
+        raise RuntimeError("WIDGET_ALLOWED_PROJECT_IDS contains duplicate project UUIDs")
+    return frozenset(canonical)
+
+
+def _load_ownership_key() -> bytes:
+    value = os.getenv("WIDGET_OWNERSHIP_KEY", "")
+    encoded = value.encode("utf-8")
+    if len(encoded) < 32 or b"\n" in encoded or b"\r" in encoded:
+        raise RuntimeError(
+            "WIDGET_OWNERSHIP_KEY must be a stable secret of at least 32 UTF-8 bytes"
+        )
+    return encoded
 
 
 def _get_icon_size(symbol: str | None) -> int:
@@ -87,14 +152,21 @@ class WidgetManager:
         proxy_id: str = "main",
     ):
         self.controller = controller
+        if not isinstance(proxy_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", proxy_id):
+            raise RuntimeError("PROXY_ID must contain 1-64 ASCII letters, digits, '.', '_' or '-' ")
         self.proxy_id = proxy_id
+        self.allowed_project_ids = _load_allowed_project_ids()
+        self._ownership_key = _load_ownership_key()
 
         # State
         self.widgets: dict[str, WidgetInfo] = {}
+        self.pending_creates: dict[str, WidgetInfo] = {}
+        self._state_persistence_ok = True
         self.jwt_token: str | None = None
         self._update_task: asyncio.Task | None = None
         self._running = False
         self._http_client: httpx.AsyncClient | None = None
+        self._mutation_lock = asyncio.Lock()
 
         # ubridge discovery cache
         self._ubridge_cache: dict[int, list[str]] = {}  # port -> list of bridge names
@@ -116,14 +188,21 @@ class WidgetManager:
             follow_redirects=False,
         )
 
-        # Authenticate with GNS3
-        await self._authenticate()
+        try:
+            # Authenticate with GNS3
+            await self._authenticate()
 
-        # Load saved state
-        self._load_state()
+            # Load saved state; corrupt/unreadable state fails startup closed.
+            self._load_state()
 
-        # Verify existing widgets (remove stale, recover orphans)
-        await self._verify_widgets()
+            # Reconcile only records whose project scope is explicitly authorized.
+            await self._verify_widgets()
+        except BaseException:
+            self._running = False
+            if self._http_client is not None:
+                await self._http_client.aclose()
+                self._http_client = None
+            raise
 
         # Start update loop
         self._running = True
@@ -131,7 +210,7 @@ class WidgetManager:
         logger.info(f"Widget manager initialized with {len(self.widgets)} widgets")
 
     async def shutdown(self) -> None:
-        """Shutdown widget manager: stop updates, delete widgets, save state"""
+        """Stop background updates and preserve managed drawings/state."""
         logger.info("Shutting down widget manager...")
         self._running = False
 
@@ -143,31 +222,135 @@ class WidgetManager:
             except asyncio.CancelledError:
                 pass
 
-        # Delete all widgets from GNS3
-        for widget_id in list(self.widgets.keys()):
-            try:
-                await self._delete_drawing(
-                    self.widgets[widget_id].project_id,
-                    self.widgets[widget_id].drawing_id
-                )
-                logger.info(f"Deleted widget {widget_id}")
-            except Exception as e:
-                logger.warning(f"Failed to delete widget {widget_id}: {e}")
-
-        # Clear state
-        self.widgets.clear()
-        self._save_state()
+        # Drawings are persistent project data. Process shutdown is not consent
+        # to remove them; only an explicit, verified delete may do so.
+        try:
+            async with self._mutation_lock:
+                if not self._save_state():
+                    logger.warning("Failed to persist widget state during shutdown")
+        except Exception:
+            logger.warning("Failed to persist widget state during shutdown")
 
         # Close HTTP client
         if self._http_client:
             await self._http_client.aclose()
+            self._http_client = None
 
         logger.info("Widget manager shutdown complete")
+
+    def _require_allowed_project(self, project_id: str) -> str:
+        canonical = _canonical_uuid(project_id, "project_id")
+        if canonical not in self.allowed_project_ids:
+            raise WidgetAuthorizationError("Project is outside the configured widget scope")
+        return canonical
+
+    def _ownership_marker(self, widget_id: str, project_id: str, link_id: str) -> str:
+        widget_id = _canonical_uuid(widget_id, "widget_id")
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
+        payload = "\0".join(("gns3-traffic-widget-v2", self.proxy_id, widget_id, project_id, link_id))
+        signature = hmac.new(self._ownership_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"gns3-traffic-widget:v2:{self.proxy_id}:{widget_id}:{project_id}:{link_id}:{signature}"
+
+    def _pending_create_key(self, project_id: str, link_id: str) -> str:
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
+        return f"{project_id}:{link_id}"
+
+    def _mark_svg_owned(
+        self, svg: str, widget_id: str, project_id: str, link_id: str
+    ) -> str:
+        marker = self._ownership_marker(widget_id, project_id, link_id)
+        descriptions = (
+            f"<desc>gns3-traffic-widget:proxy={self.proxy_id}:timeseries</desc>",
+            f"<desc>gns3-traffic-widget:proxy={self.proxy_id}</desc>",
+        )
+        for description in descriptions:
+            if description in svg:
+                return svg.replace(description, f"<desc>{marker}</desc>", 1)
+        raise RuntimeError("Generated widget SVG did not contain its ownership marker")
+
+    def _drawing_is_owned(self, drawing: dict[str, Any], widget: WidgetInfo) -> bool:
+        svg = drawing.get("svg")
+        if not isinstance(svg, str):
+            return False
+        return self._verified_marker_ids(svg, widget.project_id, widget.link_id) == [
+            widget.widget_id
+        ]
+
+    def _verified_marker_ids(
+        self, svg: str, project_id: str, link_id: str
+    ) -> list[str]:
+        """Return widget IDs from valid ownership markers for this project/link."""
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
+        widget_ids: list[str] = []
+        for description in re.findall(r"<desc>([^<]{1,512})</desc>", svg):
+            fields = description.split(":")
+            if len(fields) != 7 or fields[:2] != ["gns3-traffic-widget", "v2"]:
+                continue
+            _, _, marker_proxy, raw_widget_id, raw_project_id, raw_link_id, _ = fields
+            if marker_proxy != self.proxy_id:
+                continue
+            try:
+                widget_id = _canonical_uuid(raw_widget_id, "widget_id")
+                marker_project_id = _canonical_uuid(raw_project_id, "project_id")
+                marker_link_id = _canonical_uuid(raw_link_id, "link_id")
+                expected = self._ownership_marker(
+                    widget_id, marker_project_id, marker_link_id
+                )
+            except (ValueError, WidgetAuthorizationError):
+                continue
+            if marker_project_id != project_id or marker_link_id != link_id:
+                continue
+            if hmac.compare_digest(description, expected):
+                widget_ids.append(widget_id)
+        return widget_ids
+
+    async def _get_owned_drawing(self, widget: WidgetInfo) -> dict[str, Any]:
+        if widget.ownership_version != 2:
+            raise WidgetAuthorizationError("Legacy widget state does not prove ownership")
+        drawing = await self._get_drawing(widget.project_id, widget.drawing_id)
+        if not self._drawing_is_owned(drawing, widget):
+            raise WidgetAuthorizationError("Drawing ownership could not be verified")
+        return drawing
+
+    @staticmethod
+    def _is_not_found(error: Exception) -> bool:
+        return (
+            isinstance(error, httpx.HTTPStatusError)
+            and error.response.status_code == 404
+        )
+
+    @staticmethod
+    def public_widget(widget: WidgetInfo) -> WidgetPublicInfo:
+        return WidgetPublicInfo(
+            widget_id=widget.widget_id,
+            link_id=widget.link_id,
+            project_id=widget.project_id,
+            x=widget.x,
+            y=widget.y,
+            angle=widget.angle,
+            inverse=widget.inverse,
+            chart_type=widget.chart_type,
+            created_at=widget.created_at,
+            last_update=widget.last_update,
+        )
+
+    @property
+    def persistence_warning(self) -> str | None:
+        if self._state_persistence_ok:
+            return None
+        return (
+            "The controller operation may have completed, but local widget state was not "
+            "persisted. Inspect GNS3 before retrying or restarting the proxy."
+        )
 
     # =========================================================================
     # Widget CRUD Operations
     # =========================================================================
 
+    @_serialize_widget_mutations
     async def create_widget(
         self,
         link_id: str,
@@ -178,10 +361,34 @@ class WidgetManager:
         chart_type: str = "bar",
     ) -> WidgetInfo:
         """Create a traffic widget for a link"""
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
+        pending_key = self._pending_create_key(project_id, link_id)
+        if chart_type not in ("bar", "timeseries"):
+            raise ValueError("chart_type must be 'bar' or 'timeseries'")
+
+        if pending_key in self.pending_creates:
+            raise WidgetOperationError(
+                "A prior widget create is unresolved for this link; inspect GNS3 before retrying."
+            )
+
         # Check if widget already exists for this link
         for widget in self.widgets.values():
-            if widget.link_id == link_id:
+            if widget.project_id == project_id and widget.link_id == link_id:
                 raise ValueError(f"Widget already exists for link {link_id}")
+
+        # Detect signed drawings left by an uncertain create or failed state
+        # write. Never silently duplicate or adopt a drawing without its record.
+        existing_drawings = await self._list_drawings(project_id)
+        if any(
+            isinstance(drawing.get("svg"), str)
+            and self._verified_marker_ids(drawing["svg"], project_id, link_id)
+            for drawing in existing_drawings
+        ):
+            raise ValueError(
+                "A signed widget drawing already exists for this link without a "
+                "managed state record; inspect or remove it before creating another."
+            )
 
         # Discover bridge for this link (async, queries ubridge)
         bridge_info = await self._discover_bridge(link_id, project_id)
@@ -205,8 +412,30 @@ class WidgetManager:
         if inverse:
             stats = self._swap_stats(stats)
 
-        # Generate initial SVG (based on chart_type, with rotated arrow)
+        widget_id = str(uuid.uuid4())
+
+        widget = WidgetInfo(
+            ownership_version=2,
+            widget_id=widget_id,
+            link_id=link_id,
+            # Before the POST, widget_id is a private sentinel so the intent can
+            # be persisted. It is replaced with the controller drawing ID below.
+            drawing_id=widget_id,
+            bridge_name=bridge_name,
+            ubridge_port=ubridge_port,
+            proxy_id=self.proxy_id,
+            project_id=project_id,
+            x=x,
+            y=y,
+            angle=angle,
+            inverse=inverse,
+            chart_type=chart_type,
+            last_stats=stats,
+        )
+
+        # Generate initial SVG with an authenticated, stable ownership marker.
         svg = self._generate_svg(stats, None, inverse=inverse, chart_type=chart_type, angle=angle)
+        svg = self._mark_svg_owned(svg, widget_id, project_id, link_id)
 
         # Create drawing in GNS3
         drawing_data = {
@@ -217,45 +446,137 @@ class WidgetManager:
             "rotation": 0,
             "locked": False,
         }
-        drawing = await self._create_drawing(project_id, drawing_data)
 
-        # Create widget info with ubridge connection details
-        widget = WidgetInfo(
-            widget_id=str(uuid.uuid4()),
-            link_id=link_id,
-            drawing_id=drawing["drawing_id"],
-            bridge_name=bridge_name,
-            ubridge_port=ubridge_port,
-            proxy_id=self.proxy_id,
-            project_id=project_id,
-            x=x,
-            y=y,
-            angle=angle,  # Direction angle for arrow rotation
-            inverse=inverse,
-            chart_type=chart_type,
-            last_stats=stats,
-        )
+        # Persist enough signed identity/configuration to recover a successful
+        # POST after timeout or process restart. No drawing write happens if the
+        # local intent cannot be durably recorded.
+        self.pending_creates[pending_key] = widget
+        if not self._save_state():
+            self.pending_creates.pop(pending_key, None)
+            raise WidgetOperationError(
+                "Widget create intent could not be persisted; no drawing was created."
+            )
 
-        # Save to state
+        try:
+            drawing = await self._create_drawing(project_id, drawing_data)
+            drawing_id = _canonical_uuid(drawing.get("drawing_id"), "drawing_id")
+            if not self._drawing_is_owned(drawing, widget):
+                raise ValueError("Controller response did not preserve ownership marker")
+        except Exception as create_error:
+            # A timed out or malformed response can follow a successful POST.
+            # Reconcile its unique signed marker before permitting another create.
+            try:
+                matches = await self._find_widget_drawings(
+                    project_id, link_id, widget_id
+                )
+            except Exception:
+                raise WidgetOperationError(
+                    "Widget creation could not be reconciled; inspect the project "
+                    "before retrying."
+                ) from None
+            if len(matches) != 1:
+                if len(matches) > 1:
+                    raise WidgetOperationError(
+                        "Widget creation is ambiguous: multiple signed drawings exist; "
+                        "inspect the project before retrying."
+                    ) from None
+                if (
+                    isinstance(create_error, httpx.HTTPStatusError)
+                    and 400 <= create_error.response.status_code < 500
+                    and create_error.response.status_code not in {408, 425, 429}
+                ):
+                    self.pending_creates.pop(pending_key, None)
+                    if not self._save_state():
+                        self.pending_creates[pending_key] = widget
+                    raise WidgetOperationError(
+                        "Controller rejected widget creation "
+                        f"(HTTP {create_error.response.status_code}); no signed drawing was observed."
+                    ) from None
+                raise WidgetOperationError(
+                    "Widget creation could not be verified; inspect the project "
+                    "before retrying."
+                ) from None
+            drawing = matches[0]
+            drawing_id = _canonical_uuid(drawing.get("drawing_id"), "drawing_id")
+
+        widget.drawing_id = drawing_id
+
+        # Replace the pending intent with the fully reconciled managed record.
         self.widgets[widget.widget_id] = widget
+        self.pending_creates.pop(pending_key, None)
         self._save_state()
 
         logger.info(f"Created widget {widget.widget_id} for link {link_id} (bridge: {bridge_name}, port: {ubridge_port})")
         return widget
 
+    @_serialize_widget_mutations
     async def delete_widget(self, widget_id: str) -> WidgetInfo:
         """Delete a traffic widget"""
+        widget_id = _canonical_uuid(widget_id, "widget_id")
         if widget_id not in self.widgets:
             raise ValueError(f"Widget {widget_id} not found")
 
         widget = self.widgets[widget_id]
+        await self._get_owned_drawing(widget)
 
-        # Delete drawing from GNS3
-        await self._delete_drawing(widget.project_id, widget.drawing_id)
-
-        # Remove from state
+        # Retire and persist local intent before DELETE. If persistence is
+        # unavailable, do not perform a controller mutation that recovery could
+        # later reverse by recreating from stale state.
         del self.widgets[widget_id]
-        self._save_state()
+        if not self._save_state():
+            self.widgets[widget_id] = widget
+            raise WidgetOperationError(
+                "Widget state could not be persisted; drawing was not deleted."
+            )
+
+        try:
+            await self._get_owned_drawing(widget)
+        except Exception as ownership_error:
+            if self._is_not_found(ownership_error):
+                logger.info("Widget drawing was already absent during delete")
+                return widget
+            if not isinstance(ownership_error, WidgetAuthorizationError):
+                # DELETE has not been sent, so an unknown ownership read must
+                # not retire a still-managed record from the state file.
+                self.widgets[widget_id] = widget
+                if not self._save_state():
+                    raise WidgetOperationError(
+                        "Widget ownership could not be reverified; drawing was left untouched "
+                        "and local state could not be restored."
+                    ) from None
+                raise WidgetOperationError(
+                    "Widget ownership could not be reverified; drawing was left untouched."
+                ) from None
+            raise WidgetOperationError(
+                "Widget drawing ownership changed; drawing was left untouched."
+            ) from None
+
+        try:
+            await self._delete_drawing(widget.project_id, widget.drawing_id)
+        except Exception:
+            # Resolve timeout/HTTP errors without retrying the destructive call.
+            try:
+                drawing = await self._get_drawing(widget.project_id, widget.drawing_id)
+            except Exception as read_error:
+                if not self._is_not_found(read_error):
+                    raise WidgetOperationError(
+                        "Widget deletion outcome is uncertain; inspect GNS3 before retrying."
+                    ) from None
+                # A 404 confirms the delete (or an already absent drawing).
+            else:
+                if not self._drawing_is_owned(drawing, widget):
+                    raise WidgetOperationError(
+                        "Widget drawing changed ownership during deletion; it was left untouched."
+                    ) from None
+                self.widgets[widget_id] = widget
+                if not self._save_state():
+                    raise WidgetOperationError(
+                        "Widget drawing remains, but local state could not be restored; "
+                        "inspect GNS3 before retrying."
+                    ) from None
+                raise WidgetOperationError(
+                    "Widget deletion failed; the owned drawing remains."
+                ) from None
 
         logger.info(f"Deleted widget {widget_id}")
         return widget
@@ -264,6 +585,12 @@ class WidgetManager:
         """List all widgets"""
         return list(self.widgets.values())
 
+    def get_widget(self, widget_id: str) -> WidgetInfo | None:
+        """Get a widget by canonical UUID, rejecting malformed identifiers."""
+        widget_id = _canonical_uuid(widget_id, "widget_id")
+        return self.widgets.get(widget_id)
+
+    @_serialize_widget_mutations
     async def update_widget(
         self,
         widget_id: str,
@@ -277,64 +604,63 @@ class WidgetManager:
         Changes take effect on next update cycle (15 seconds).
         Position changes are applied immediately.
         """
+        widget_id = _canonical_uuid(widget_id, "widget_id")
         if widget_id not in self.widgets:
             raise ValueError(f"Widget {widget_id} not found")
 
         widget = self.widgets[widget_id]
+        self._require_allowed_project(widget.project_id)
+        await self._get_owned_drawing(widget)
+        updated = widget.model_copy(deep=True)
         changed = False
 
         # Update parameters if provided
-        if inverse is not None and inverse != widget.inverse:
-            widget.inverse = inverse
+        if inverse is not None and inverse != updated.inverse:
+            updated.inverse = inverse
             # Clear history when changing direction (data would be confusing)
-            widget.history = []
+            updated.history = []
             changed = True
 
-        if chart_type is not None and chart_type != widget.chart_type:
+        if chart_type is not None and chart_type != updated.chart_type:
             if chart_type not in ("bar", "timeseries"):
-                raise ValueError(f"Invalid chart_type: {chart_type}. Must be 'bar' or 'timeseries'")
-            widget.chart_type = chart_type
+                raise ValueError("chart_type must be 'bar' or 'timeseries'")
+            updated.chart_type = chart_type
             changed = True
 
         # Update position if provided
         position_changed = False
-        if x is not None and x != widget.x:
-            widget.x = x
+        if x is not None and x != updated.x:
+            updated.x = x
             position_changed = True
-        if y is not None and y != widget.y:
-            widget.y = y
+        if y is not None and y != updated.y:
+            updated.y = y
             position_changed = True
 
-        # Apply position change to GNS3 drawing immediately
+        drawing_data: dict[str, Any] = {}
         if position_changed:
-            await self._update_drawing(
-                widget.project_id,
-                widget.drawing_id,
-                {"x": widget.x, "y": widget.y}
-            )
+            drawing_data.update({"x": updated.x, "y": updated.y})
             changed = True
 
-        # Regenerate SVG if chart settings changed (applies new arrow direction)
-        if inverse is not None or chart_type is not None:
+        if updated.inverse != widget.inverse or updated.chart_type != widget.chart_type:
             svg = self._generate_svg(
-                widget.last_stats,
-                widget.last_delta,
-                inverse=widget.inverse,
-                chart_type=widget.chart_type,
-                history=widget.history,
-                angle=widget.angle,
+                updated.last_stats,
+                updated.last_delta,
+                inverse=updated.inverse,
+                chart_type=updated.chart_type,
+                history=updated.history,
+                angle=updated.angle,
             )
-            await self._update_drawing(
-                widget.project_id,
-                widget.drawing_id,
-                {"svg": svg}
+            drawing_data["svg"] = self._mark_svg_owned(
+                svg, updated.widget_id, updated.project_id, updated.link_id
             )
 
         if changed:
+            await self._update_drawing(widget.project_id, widget.drawing_id, drawing_data)
+            self.widgets[widget_id] = updated
             self._save_state()
             logger.info(f"Updated widget {widget_id}")
 
-        return widget
+        return updated
 
     async def refresh_widgets(self) -> int:
         """Force immediate refresh of all widgets"""
@@ -502,7 +828,13 @@ class WidgetManager:
         bridge_candidates = []
         for node_ref in nodes[:2]:
             node_id = node_ref.get("node_id")
+            try:
+                node_id = _canonical_uuid(node_id, "node_id")
+            except ValueError:
+                continue
             adapter = node_ref.get("adapter_number", 0)
+            if not isinstance(adapter, int) or isinstance(adapter, bool) or not 0 <= adapter <= 65535:
+                continue
             bridge_candidates.extend([
                 f"QEMU-{node_id}-{adapter}",
                 f"{node_id}-{adapter}",
@@ -516,7 +848,7 @@ class WidgetManager:
         for candidate in bridge_candidates:
             for port, bridges in self._ubridge_cache.items():
                 for bridge_name in bridges:
-                    if candidate in bridge_name or bridge_name == candidate:
+                    if bridge_name == candidate:
                         logger.debug(
                             f"Found bridge {bridge_name} on port {port} for link {link_id}"
                         )
@@ -526,25 +858,42 @@ class WidgetManager:
         return None
 
     async def list_bridges(self) -> list[BridgeInfo]:
-        """List all available ubridge bridges with their stats."""
+        """List bridges only when their node belongs to an allowed project."""
         bridges = []
+        allowed_node_ids: set[str] = set()
+        for project_id in sorted(self.allowed_project_ids):
+            try:
+                for node in await self._get_project_nodes(project_id):
+                    try:
+                        node_id = _canonical_uuid(node.get("node_id"), "node_id")
+                    except ValueError:
+                        continue
+                    allowed_node_ids.add(node_id)
+            except Exception:
+                # Incomplete authorization evidence must not broaden results.
+                continue
 
         # Refresh cache
         await self._refresh_ubridge_cache()
 
         for port, bridge_names in self._ubridge_cache.items():
             for bridge_name in bridge_names:
-                # Get stats for this bridge
-                stats = await self._ubridge_get_stats(port, bridge_name)
-
                 # Try to extract node_id and adapter from bridge name
-                node_id = None
-                adapter = None
-                # Pattern: "QEMU-<uuid>-<adapter>" or "<uuid>-<adapter>"
-                match = re.match(r"(?:QEMU-)?([a-f0-9-]+)-(\d+)$", bridge_name)
-                if match:
-                    node_id = match.group(1)
-                    adapter = int(match.group(2))
+                match = re.fullmatch(
+                    r"(?:QEMU-)?([0-9a-fA-F-]{36})-(\d{1,5})", bridge_name
+                )
+                if not match:
+                    continue
+                try:
+                    node_id = _canonical_uuid(match.group(1), "node_id")
+                except ValueError:
+                    continue
+                if node_id not in allowed_node_ids:
+                    continue
+                adapter = int(match.group(2))
+
+                # Do not query or return counters for bridges outside project scope.
+                stats = await self._ubridge_get_stats(port, bridge_name)
 
                 # Check if widget exists for this bridge
                 has_widget = any(
@@ -553,7 +902,6 @@ class WidgetManager:
 
                 bridges.append(BridgeInfo(
                     name=bridge_name,
-                    ubridge_port=port,
                     node_id=node_id,
                     adapter=adapter,
                     stats=stats,
@@ -568,6 +916,8 @@ class WidgetManager:
         link_id: str,
     ) -> dict[str, Any]:
         """Get link details from GNS3 API."""
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
         url = f"{self.controller.base_url}/v3/projects/{project_id}/links/{link_id}"
         assert self._http_client is not None
         response = await self._http_client.get(
@@ -575,7 +925,13 @@ class WidgetManager:
             headers=self._get_headers(),
         )
         response.raise_for_status()
-        return response.json()
+        link = response.json()
+        if not isinstance(link, dict):
+            raise ValueError("Controller returned an invalid link record")
+        returned_id = link.get("link_id")
+        if returned_id is not None and _canonical_uuid(returned_id, "link_id") != link_id:
+            raise ValueError("Controller returned a different link identifier")
+        return link
 
     # =========================================================================
     # Traffic Statistics
@@ -846,7 +1202,7 @@ class WidgetManager:
                 await asyncio.sleep(UPDATE_INTERVAL)
                 if self._running:
                     await self._update_all_widgets()
-                    # Verify widgets every 6 cycles (~30s) to clean up orphans
+                    # Verify widgets every 6 cycles (~90s) to reconcile orphans
                     verify_counter += 1
                     if verify_counter >= 6:
                         verify_counter = 0
@@ -856,11 +1212,38 @@ class WidgetManager:
             except Exception as e:
                 logger.error(f"Error in update loop: {e}")
 
+    @_serialize_widget_mutations
     async def _update_all_widgets(self) -> int:
         """Update SVG for all widgets with current traffic data"""
         updated = 0
+        state_changed = False
         for widget in list(self.widgets.values()):
             try:
+                try:
+                    await self._get_owned_drawing(widget)
+                except WidgetAuthorizationError:
+                    # The local record no longer proves ownership. Leave the
+                    # controller object untouched and stop managing it.
+                    self.widgets.pop(widget.widget_id, None)
+                    state_changed = True
+                    continue
+                except Exception as drawing_error:
+                    if not self._is_not_found(drawing_error):
+                        raise
+                    try:
+                        await self._get_link(widget.project_id, widget.link_id)
+                    except Exception as link_error:
+                        if self._is_not_found(link_error):
+                            self.widgets.pop(widget.widget_id, None)
+                            state_changed = True
+                            continue
+                        raise
+                    new_drawing_id = await self._recreate_widget_drawing(widget)
+                    if not new_drawing_id:
+                        continue
+                    widget.drawing_id = new_drawing_id
+                    state_changed = True
+
                 # Read current stats via ubridge TCP
                 stats = await self._ubridge_get_stats(
                     widget.ubridge_port, widget.bridge_name
@@ -890,21 +1273,17 @@ class WidgetManager:
                 )
 
                 # Update drawing in GNS3
-                try:
-                    await self._update_drawing(
-                        widget.project_id,
-                        widget.drawing_id,
-                        {"svg": svg}
-                    )
-                except Exception as update_err:
-                    # Drawing might have been deleted - try to recreate
-                    logger.warning(f"Update failed for widget {widget.widget_id}, recreating: {update_err}")
-                    new_drawing_id = await self._recreate_widget_drawing(widget)
-                    if new_drawing_id:
-                        widget.drawing_id = new_drawing_id
-                        logger.info(f"Recreated drawing for widget {widget.widget_id}")
-                    else:
-                        raise update_err
+                svg = self._mark_svg_owned(
+                    svg, widget.widget_id, widget.project_id, widget.link_id
+                )
+                # Stats collection can take time; ownership must be read again
+                # immediately before the background drawing mutation.
+                await self._get_owned_drawing(widget)
+                await self._update_drawing(
+                    widget.project_id,
+                    widget.drawing_id,
+                    {"svg": svg}
+                )
 
                 # Update widget state
                 widget.last_stats = stats
@@ -916,8 +1295,10 @@ class WidgetManager:
                 logger.warning(f"Failed to update widget {widget.widget_id}: {e}")
 
         if updated > 0:
-            self._save_state()
             logger.debug(f"Updated {updated} widgets")
+
+        if updated > 0 or state_changed:
+            self._save_state()
 
         return updated
 
@@ -925,111 +1306,319 @@ class WidgetManager:
     # State Persistence
     # =========================================================================
 
+    def _read_state_file(self) -> dict[str, Any]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(STATE_FILE, flags)
+        except FileNotFoundError:
+            return {"version": "3.0", "widgets": {}, "pending_creates": {}}
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_WIDGET_STATE_BYTES:
+                raise ValueError("Widget state file is not a bounded regular file")
+            with os.fdopen(descriptor, "rb") as state_file:
+                descriptor = -1
+                raw_data = state_file.read(MAX_WIDGET_STATE_BYTES + 1)
+            if len(raw_data) > MAX_WIDGET_STATE_BYTES:
+                raise ValueError("Widget state file exceeds its size limit")
+            data = json.loads(raw_data.decode("utf-8"))
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if (
+            not isinstance(data, dict)
+            or data.get("version") not in {"1.0", "2.0", "3.0"}
+            or not isinstance(data.get("widgets"), dict)
+            or not isinstance(data.get("pending_creates", {}), dict)
+            or len(data["widgets"]) + len(data.get("pending_creates", {})) > 4096
+        ):
+            raise ValueError("Widget state file schema is invalid")
+        data.setdefault("pending_creates", {})
+        return data
+
     def _load_state(self) -> None:
         """Load widget state from JSON file"""
         try:
-            if os.path.exists(STATE_FILE):
-                with open(STATE_FILE, "r") as f:
-                    data = json.load(f)
+            data = self._read_state_file()
+            for state_key, widget_data in data["widgets"].items():
+                if not isinstance(widget_data, dict):
+                    continue
+                if widget_data.get("proxy_id") != self.proxy_id:
+                    continue
+                try:
+                    project_id = self._require_allowed_project(widget_data.get("project_id"))
+                    widget_id = _canonical_uuid(widget_data.get("widget_id"), "widget_id")
+                    link_id = _canonical_uuid(widget_data.get("link_id"), "link_id")
+                    drawing_id = _canonical_uuid(widget_data.get("drawing_id"), "drawing_id")
+                    if state_key != widget_id:
+                        continue
+                    widget = WidgetInfo.model_validate(widget_data)
+                    if (widget.project_id, widget.widget_id, widget.link_id, widget.drawing_id) != (
+                        project_id, widget_id, link_id, drawing_id
+                    ):
+                        continue
+                    self.widgets[widget_id] = widget
+                except Exception:
+                    continue
+            for state_key, pending_data in data["pending_creates"].items():
+                if not isinstance(pending_data, dict):
+                    raise ValueError("Pending widget state is invalid")
+                if pending_data.get("proxy_id") != self.proxy_id:
+                    continue
+                project_id = _canonical_uuid(
+                    pending_data.get("project_id"), "project_id"
+                )
+                widget_id = _canonical_uuid(pending_data.get("widget_id"), "widget_id")
+                link_id = _canonical_uuid(pending_data.get("link_id"), "link_id")
+                if project_id not in self.allowed_project_ids:
+                    continue
+                if state_key != self._pending_create_key(project_id, link_id):
+                    raise ValueError("Pending widget key does not match its target")
+                pending_widget = WidgetInfo.model_validate(pending_data)
+                if (
+                    pending_widget.proxy_id != self.proxy_id
+                    or pending_widget.project_id != project_id
+                    or pending_widget.widget_id != widget_id
+                    or pending_widget.link_id != link_id
+                    or pending_widget.drawing_id != widget_id
+                    or pending_widget.ownership_version != 2
+                ):
+                    raise ValueError("Pending widget state is inconsistent")
+                self.pending_creates[state_key] = pending_widget
+            logger.info(
+                "Loaded %s scoped widget records and %s pending creates from state file",
+                len(self.widgets),
+                len(self.pending_creates),
+            )
+        except Exception:
+            # Invalid or symlinked state is never used to authorize controller writes.
+            logger.error("Widget state file is invalid; refusing to start widget manager")
+            raise RuntimeError(
+                "Widget state is invalid; refusing to enable widget mutations"
+            ) from None
 
-                if data.get("version") != "1.0":
-                    logger.warning(f"Unknown state file version: {data.get('version')}")
-                    return
-
-                for widget_data in data.get("widgets", {}).values():
-                    # Only load widgets owned by this proxy
-                    if widget_data.get("proxy_id") == self.proxy_id:
-                        widget = WidgetInfo(**widget_data)
-                        self.widgets[widget.widget_id] = widget
-
-                logger.info(f"Loaded {len(self.widgets)} widgets from state file")
-        except Exception as e:
-            logger.warning(f"Failed to load state: {e}")
-
-    def _save_state(self) -> None:
+    def _save_state(self) -> bool:
         """Save widget state to JSON file"""
+        temporary_path: str | None = None
         try:
-            # Read existing state (may have widgets from other proxies)
-            existing_data: dict[str, Any] = {"version": "1.0", "widgets": {}}
-            if os.path.exists(STATE_FILE):
-                with open(STATE_FILE, "r") as f:
-                    existing_data = json.load(f)
-
-            # Update with our widgets
-            widgets_dict = existing_data.get("widgets", {})
-
-            # Remove our old widgets
+            existing_data = self._read_state_file()
+            widgets_dict = existing_data["widgets"]
+            # Replace only this proxy's records in its authorized project scope;
+            # records for other proxies or projects remain byte-for-byte data.
             widgets_dict = {
-                k: v for k, v in widgets_dict.items()
-                if v.get("proxy_id") != self.proxy_id
+                key: value
+                for key, value in widgets_dict.items()
+                if not (
+                    isinstance(value, dict)
+                    and value.get("proxy_id") == self.proxy_id
+                    and value.get("project_id") in self.allowed_project_ids
+                )
             }
-
-            # Add current widgets
+            pending_dict = {
+                key: value
+                for key, value in existing_data["pending_creates"].items()
+                if not (
+                    isinstance(value, dict)
+                    and value.get("proxy_id") == self.proxy_id
+                    and value.get("project_id") in self.allowed_project_ids
+                )
+            }
             for widget_id, widget in self.widgets.items():
+                self._require_allowed_project(widget.project_id)
+                if widget.proxy_id != self.proxy_id or widget.widget_id != widget_id:
+                    raise ValueError("Widget state ownership is inconsistent")
                 widgets_dict[widget_id] = widget.model_dump(mode="json")
 
-            # Write back
+            for state_key, widget in self.pending_creates.items():
+                self._require_allowed_project(widget.project_id)
+                if (
+                    widget.proxy_id != self.proxy_id
+                    or widget.ownership_version != 2
+                    or widget.drawing_id != widget.widget_id
+                    or state_key != self._pending_create_key(widget.project_id, widget.link_id)
+                ):
+                    raise ValueError("Pending widget state is inconsistent")
+                pending_dict[state_key] = widget.model_dump(mode="json")
+
+            if len(widgets_dict) + len(pending_dict) > 4096:
+                raise ValueError("Widget state exceeds its record limit")
+
             data = {
-                "version": "1.0",
+                "version": "3.0",
                 "widgets": widgets_dict,
+                "pending_creates": pending_dict,
             }
+            serialized = json.dumps(data, indent=2, ensure_ascii=True).encode("utf-8")
+            if len(serialized) > MAX_WIDGET_STATE_BYTES:
+                raise ValueError("Widget state exceeds configured file limit")
 
-            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            with open(STATE_FILE, "w") as f:
-                json.dump(data, f, indent=2, default=str)
+            directory = os.path.dirname(STATE_FILE)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            temporary_path = os.path.join(
+                directory, f".widgets-{uuid.uuid4().hex}.tmp"
+            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(temporary_path, flags, 0o600)
+            with os.fdopen(descriptor, "wb") as state_file:
+                state_file.write(serialized)
+                state_file.flush()
+                os.fsync(state_file.fileno())
+            os.replace(temporary_path, STATE_FILE)
+            temporary_path = None
+            if hasattr(os, "O_DIRECTORY"):
+                directory_descriptor = os.open(
+                    directory, os.O_RDONLY | os.O_DIRECTORY
+                )
+                try:
+                    os.fsync(directory_descriptor)
+                finally:
+                    os.close(directory_descriptor)
+            self._state_persistence_ok = True
+            return True
+        except Exception:
+            logger.warning("Failed to save widget state")
+            self._state_persistence_ok = False
+            return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
 
-        except Exception as e:
-            logger.warning(f"Failed to save state: {e}")
-
+    @_serialize_widget_mutations
     async def _verify_widgets(self) -> None:
-        """Verify widgets: remove orphans (deleted links), recreate missing drawings"""
+        """Reconcile scoped records without treating unknown errors as absence."""
         recreated = 0
-        to_remove = []
+        pending_resolved = 0
+        to_remove: list[str] = []
 
-        for widget_id, widget in self.widgets.items():
-            # First check if the link still exists
+        for state_key, pending in list(self.pending_creates.items()):
+            try:
+                matches = await self._find_widget_drawings(
+                    pending.project_id, pending.link_id, pending.widget_id
+                )
+            except Exception as error:
+                logger.warning(
+                    "Pending widget create state is unknown (%s)", type(error).__name__
+                )
+                continue
+            if len(matches) != 1:
+                if len(matches) > 1:
+                    logger.warning("Pending widget create has multiple signed drawings")
+                continue
+            current = self.widgets.get(pending.widget_id)
+            if current is not None:
+                if (
+                    current.ownership_version != 2
+                    or current.proxy_id != self.proxy_id
+                    or current.project_id != pending.project_id
+                    or current.link_id != pending.link_id
+                ):
+                    logger.warning("Pending widget create conflicts with managed state")
+                    continue
+                current.drawing_id = matches[0]["drawing_id"]
+            else:
+                if any(
+                    item.project_id == pending.project_id
+                    and item.link_id == pending.link_id
+                    for item in self.widgets.values()
+                ):
+                    logger.warning("Pending widget create conflicts with managed state")
+                    continue
+                pending.drawing_id = matches[0]["drawing_id"]
+                self.widgets[pending.widget_id] = pending
+            del self.pending_creates[state_key]
+            pending_resolved += 1
+
+        for widget_id, widget in list(self.widgets.items()):
+            if widget.ownership_version != 2:
+                # Pre-H1h state has no authenticated marker; leave controller
+                # drawings untouched and never recreate a missing legacy one.
+                to_remove.append(widget_id)
+                continue
             try:
                 await self._get_link(widget.project_id, widget.link_id)
-            except Exception:
-                # Link was deleted - remove the widget
-                logger.warning(f"Widget {widget_id} link {widget.link_id} no longer exists, removing widget")
-                to_remove.append(widget_id)
-                # Also delete the drawing if it exists
+            except Exception as link_error:
+                if not self._is_not_found(link_error):
+                    logger.warning("Widget link state is unknown; preserving local record")
+                    continue
+
+                # The link is absent. Delete only the exact drawing whose
+                # authenticated marker proves this proxy/widget owns it.
+                try:
+                    drawing = await self._get_drawing(widget.project_id, widget.drawing_id)
+                except Exception as drawing_error:
+                    if self._is_not_found(drawing_error):
+                        to_remove.append(widget_id)
+                    else:
+                        logger.warning("Orphan drawing state is unknown; preserving local record")
+                    continue
+
+                if not self._drawing_is_owned(drawing, widget):
+                    # Legacy, edited, or foreign drawings are never adopted or
+                    # removed based on a stale local widget record.
+                    to_remove.append(widget_id)
+                    continue
                 try:
                     await self._delete_drawing(widget.project_id, widget.drawing_id)
-                except Exception:
-                    pass  # Drawing may already be gone
+                except Exception as delete_error:
+                    if not self._is_not_found(delete_error):
+                        logger.warning("Owned orphan drawing could not be removed; preserving state")
+                        continue
+                to_remove.append(widget_id)
                 continue
 
-            # Link exists - check if drawing still exists
             try:
-                await self._get_drawing(widget.project_id, widget.drawing_id)
-            except Exception:
-                # Drawing not found - try to recreate it
-                logger.warning(f"Widget {widget_id} drawing not found, recreating...")
-                try:
-                    new_drawing_id = await self._recreate_widget_drawing(widget)
-                    if new_drawing_id:
-                        widget.drawing_id = new_drawing_id
-                        recreated += 1
-                        logger.info(f"Recreated drawing for widget {widget_id}")
-                    else:
-                        to_remove.append(widget_id)
-                except Exception as e:
-                    logger.warning(f"Failed to recreate widget {widget_id}: {e}")
+                drawing = await self._get_drawing(widget.project_id, widget.drawing_id)
+            except Exception as drawing_error:
+                if not self._is_not_found(drawing_error):
+                    logger.warning("Widget drawing state is unknown; preserving local record")
+                    continue
+                new_drawing_id = await self._recreate_widget_drawing(widget)
+                if new_drawing_id:
+                    widget.drawing_id = new_drawing_id
+                    recreated += 1
+                else:
+                    # A failed create/reconcile is uncertain; retain the old
+                    # record so a later pass can inspect it again.
+                    continue
+            else:
+                if not self._drawing_is_owned(drawing, widget):
                     to_remove.append(widget_id)
 
         for widget_id in to_remove:
             if widget_id in self.widgets:
                 del self.widgets[widget_id]
-                logger.warning(f"Removed stale widget {widget_id}")
+                logger.warning("Stopped managing a widget without verified ownership")
 
-        if recreated > 0 or to_remove:
+        if recreated > 0 or to_remove or pending_resolved > 0:
             self._save_state()
 
     async def _recreate_widget_drawing(self, widget: WidgetInfo) -> str | None:
         """Recreate a missing drawing for a widget. Returns new drawing_id or None."""
         try:
+            self._require_allowed_project(widget.project_id)
+            if widget.ownership_version != 2:
+                return None
+            pending_key = self._pending_create_key(widget.project_id, widget.link_id)
+            existing = await self._find_widget_drawings(
+                widget.project_id, widget.link_id, widget.widget_id
+            )
+            if len(existing) == 1:
+                if pending_key in self.pending_creates:
+                    widget.drawing_id = existing[0]["drawing_id"]
+                    self.pending_creates.pop(pending_key, None)
+                    self._save_state()
+                return existing[0]["drawing_id"]
+            if len(existing) > 1:
+                logger.warning("Multiple signed drawings exist for a widget; recovery stopped")
+                return None
+            # An unresolved create intent blocks another POST, including after a
+            # restart or a delayed controller read-after-write.
+            if pending_key in self.pending_creates:
+                return None
+
             # Get current stats to generate SVG
             stats = await self._ubridge_get_stats(widget.ubridge_port, widget.bridge_name)
 
@@ -1044,6 +1633,9 @@ class WidgetManager:
                 history=widget.history,
                 angle=widget.angle,
             )
+            svg = self._mark_svg_owned(
+                svg, widget.widget_id, widget.project_id, widget.link_id
+            )
 
             # Create new drawing in GNS3
             drawing_data = {
@@ -1054,11 +1646,56 @@ class WidgetManager:
                 "rotation": 0,
                 "locked": False,
             }
-            drawing = await self._create_drawing(widget.project_id, drawing_data)
-            return drawing["drawing_id"]
+            pending = widget.model_copy(deep=True)
+            pending.drawing_id = pending.widget_id
+            self.pending_creates[pending_key] = pending
+            if not self._save_state():
+                self.pending_creates.pop(pending_key, None)
+                return None
+
+            # Recheck immediately before the POST to reduce duplicate recovery
+            # if another controller action recreated this marker meanwhile.
+            existing = await self._find_widget_drawings(
+                widget.project_id, widget.link_id, widget.widget_id
+            )
+            if len(existing) == 1:
+                widget.drawing_id = existing[0]["drawing_id"]
+                self.pending_creates.pop(pending_key, None)
+                self._save_state()
+                return existing[0]["drawing_id"]
+            if len(existing) > 1:
+                logger.warning("Multiple signed drawings exist for a widget; recovery stopped")
+                return None
+
+            try:
+                drawing = await self._create_drawing(widget.project_id, drawing_data)
+                drawing_id = _canonical_uuid(drawing.get("drawing_id"), "drawing_id")
+                if self._drawing_is_owned(drawing, widget):
+                    widget.drawing_id = drawing_id
+                    self.pending_creates.pop(pending_key, None)
+                    self._save_state()
+                    return drawing_id
+            except Exception:
+                pass
+
+            # A timeout or malformed response can follow a successful create.
+            # Adopt only one drawing with the exact authenticated widget marker.
+            matches = await self._find_widget_drawings(
+                widget.project_id, widget.link_id, widget.widget_id
+            )
+            if len(matches) == 1:
+                widget.drawing_id = matches[0]["drawing_id"]
+                self.pending_creates.pop(pending_key, None)
+                self._save_state()
+                return matches[0]["drawing_id"]
+            if len(matches) > 1:
+                logger.warning("Widget recreation is ambiguous; local state was preserved")
+            else:
+                logger.warning("Widget recreation could not be verified; local state was preserved")
+            return None
 
         except Exception as e:
-            logger.warning(f"Failed to recreate drawing: {e}")
+            logger.warning("Failed to recreate drawing (%s)", type(e).__name__)
             return None
 
     # =========================================================================
@@ -1097,6 +1734,7 @@ class WidgetManager:
         drawing_data: dict[str, Any],
     ) -> dict[str, Any]:
         """Create a drawing in GNS3"""
+        project_id = self._require_allowed_project(project_id)
         url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings"
         assert self._http_client is not None
         response = await self._http_client.post(
@@ -1114,6 +1752,8 @@ class WidgetManager:
         drawing_data: dict[str, Any],
     ) -> dict[str, Any]:
         """Update a drawing in GNS3"""
+        project_id = self._require_allowed_project(project_id)
+        drawing_id = _canonical_uuid(drawing_id, "drawing_id")
         url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.put(
@@ -1126,6 +1766,8 @@ class WidgetManager:
 
     async def _delete_drawing(self, project_id: str, drawing_id: str) -> None:
         """Delete a drawing from GNS3"""
+        project_id = self._require_allowed_project(project_id)
+        drawing_id = _canonical_uuid(drawing_id, "drawing_id")
         url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.delete(
@@ -1140,6 +1782,8 @@ class WidgetManager:
         drawing_id: str,
     ) -> dict[str, Any]:
         """Get a drawing from GNS3"""
+        project_id = self._require_allowed_project(project_id)
+        drawing_id = _canonical_uuid(drawing_id, "drawing_id")
         url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
         assert self._http_client is not None
         response = await self._http_client.get(
@@ -1147,7 +1791,55 @@ class WidgetManager:
             headers=self._get_headers(),
         )
         response.raise_for_status()
-        return response.json()
+        drawing = response.json()
+        if not isinstance(drawing, dict):
+            raise ValueError("Controller returned an invalid drawing record")
+        returned_id = drawing.get("drawing_id")
+        if returned_id is not None and _canonical_uuid(returned_id, "drawing_id") != drawing_id:
+            raise ValueError("Controller returned a different drawing identifier")
+        return drawing
+
+    async def _get_project_nodes(self, project_id: str) -> list[dict[str, Any]]:
+        project_id = self._require_allowed_project(project_id)
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/nodes"
+        assert self._http_client is not None
+        response = await self._http_client.get(url, headers=self._get_headers())
+        response.raise_for_status()
+        nodes = response.json()
+        if not isinstance(nodes, list):
+            raise ValueError("Controller returned an invalid node inventory")
+        return [node for node in nodes if isinstance(node, dict)]
+
+    async def _list_drawings(self, project_id: str) -> list[dict[str, Any]]:
+        project_id = self._require_allowed_project(project_id)
+        url = f"{self.controller.base_url}/v3/projects/{project_id}/drawings"
+        assert self._http_client is not None
+        response = await self._http_client.get(url, headers=self._get_headers())
+        response.raise_for_status()
+        drawings = response.json()
+        if not isinstance(drawings, list):
+            raise ValueError("Controller returned an invalid drawing inventory")
+        return [drawing for drawing in drawings if isinstance(drawing, dict)]
+
+    async def _find_widget_drawings(
+        self, project_id: str, link_id: str, widget_id: str
+    ) -> list[dict[str, Any]]:
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
+        widget_id = _canonical_uuid(widget_id, "widget_id")
+        matches: list[dict[str, Any]] = []
+        for drawing in await self._list_drawings(project_id):
+            svg = drawing.get("svg")
+            if not isinstance(svg, str):
+                continue
+            if self._verified_marker_ids(svg, project_id, link_id) != [widget_id]:
+                continue
+            try:
+                drawing_id = _canonical_uuid(drawing.get("drawing_id"), "drawing_id")
+            except ValueError:
+                continue
+            matches.append({**drawing, "drawing_id": drawing_id})
+        return matches
 
     async def _get_link_midpoint(
         self,
@@ -1155,15 +1847,10 @@ class WidgetManager:
         link_id: str,
     ) -> dict[str, int]:
         """Get the midpoint position of a link for widget placement"""
+        project_id = self._require_allowed_project(project_id)
+        link_id = _canonical_uuid(link_id, "link_id")
         # Get link details
-        url = f"{self.controller.base_url}/v3/projects/{project_id}/links/{link_id}"
-        assert self._http_client is not None
-        response = await self._http_client.get(
-            url,
-            headers=self._get_headers(),
-        )
-        response.raise_for_status()
-        link = response.json()
+        link = await self._get_link(project_id, link_id)
 
         # Get node positions for both endpoints
         nodes = link.get("nodes", [])
@@ -1172,8 +1859,9 @@ class WidgetManager:
 
         centers = []
         for node_ref in nodes[:2]:
-            node_id = node_ref.get("node_id")
+            node_id = _canonical_uuid(node_ref.get("node_id"), "node_id")
             node_url = f"{self.controller.base_url}/v3/projects/{project_id}/nodes/{node_id}"
+            assert self._http_client is not None
             node_response = await self._http_client.get(
                 node_url,
                 headers=self._get_headers(),
@@ -1199,6 +1887,7 @@ class WidgetManager:
 
     async def get_topology(self, project_id: str) -> TopologyInfo:
         """Get project topology for web UI"""
+        project_id = self._require_allowed_project(project_id)
         assert self._http_client is not None
 
         # Get project info
@@ -1209,19 +1898,38 @@ class WidgetManager:
         )
         project_response.raise_for_status()
         project = project_response.json()
+        if not isinstance(project, dict):
+            raise ValueError("Controller returned an invalid project record")
+        returned_project_id = project.get("project_id")
+        if returned_project_id is not None and self._require_allowed_project(returned_project_id) != project_id:
+            raise ValueError("Controller returned a different project identifier")
 
-        # Get nodes
-        nodes_url = f"{self.controller.base_url}/v3/projects/{project_id}/nodes"
-        nodes_response = await self._http_client.get(
-            nodes_url,
-            headers=self._get_headers(),
-        )
-        nodes_response.raise_for_status()
-        nodes = nodes_response.json()
-
-        # Add icon_size to each node for frontend rendering
-        for node in nodes:
-            node["icon_size"] = _get_icon_size(node.get("symbol"))
+        # Return only fields needed by the UI; controller properties may contain
+        # credentials, startup configuration, environment values, and paths.
+        source_nodes = await self._get_project_nodes(project_id)
+        nodes: list[dict[str, Any]] = []
+        allowed_node_ids: set[str] = set()
+        for node in source_nodes:
+            try:
+                node_id = _canonical_uuid(node.get("node_id"), "node_id")
+            except ValueError:
+                continue
+            name = node.get("name")
+            x = node.get("x", 0)
+            y = node.get("y", 0)
+            if not isinstance(name, str):
+                continue
+            x = x if isinstance(x, int) and not isinstance(x, bool) else 0
+            y = y if isinstance(y, int) and not isinstance(y, bool) else 0
+            symbol = node.get("symbol")
+            nodes.append({
+                "node_id": node_id,
+                "name": name[:256],
+                "x": x,
+                "y": y,
+                "icon_size": _get_icon_size(symbol if isinstance(symbol, str) else None),
+            })
+            allowed_node_ids.add(node_id)
 
         # Get links
         links_url = f"{self.controller.base_url}/v3/projects/{project_id}/links"
@@ -1230,14 +1938,54 @@ class WidgetManager:
             headers=self._get_headers(),
         )
         links_response.raise_for_status()
-        links = links_response.json()
+        source_links = links_response.json()
+        if not isinstance(source_links, list):
+            raise ValueError("Controller returned an invalid link inventory")
+        links: list[dict[str, Any]] = []
+        for link in source_links:
+            if not isinstance(link, dict):
+                continue
+            try:
+                link_id = _canonical_uuid(link.get("link_id"), "link_id")
+            except ValueError:
+                continue
+            endpoints = link.get("nodes")
+            if not isinstance(endpoints, list) or len(endpoints) != 2:
+                continue
+            safe_endpoints: list[dict[str, Any]] = []
+            valid = True
+            for endpoint in endpoints:
+                if not isinstance(endpoint, dict):
+                    valid = False
+                    break
+                try:
+                    node_id = _canonical_uuid(endpoint.get("node_id"), "node_id")
+                except ValueError:
+                    valid = False
+                    break
+                if node_id not in allowed_node_ids:
+                    valid = False
+                    break
+                safe_endpoint: dict[str, Any] = {"node_id": node_id}
+                for field_name in ("adapter_number", "port_number"):
+                    value = endpoint.get(field_name)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        safe_endpoint[field_name] = value
+                linksafe = safe_endpoint
+                safe_endpoints.append(linksafe)
+            if valid:
+                links.append({"link_id": link_id, "nodes": safe_endpoints})
 
         # Get widgets for this project
-        widgets = [w for w in self.widgets.values() if w.project_id == project_id]
+        widgets = [
+            self.public_widget(w)
+            for w in self.widgets.values()
+            if w.project_id == project_id
+        ]
 
         return TopologyInfo(
             project_id=project_id,
-            project_name=project.get("name", "Unknown"),
+            project_name=(project.get("name")[:256] if isinstance(project.get("name"), str) else "Unknown"),
             nodes=nodes,
             links=links,
             widgets=widgets,
@@ -1252,4 +2000,22 @@ class WidgetManager:
             headers=self._get_headers(),
         )
         response.raise_for_status()
-        return response.json()
+        projects = response.json()
+        if not isinstance(projects, list):
+            raise ValueError("Controller returned an invalid project inventory")
+        safe_projects: list[dict[str, Any]] = []
+        for project in projects:
+            if not isinstance(project, dict):
+                continue
+            try:
+                project_id = self._require_allowed_project(project.get("project_id"))
+            except (ValueError, WidgetAuthorizationError):
+                continue
+            name = project.get("name")
+            status_value = project.get("status")
+            safe_projects.append({
+                "project_id": project_id,
+                "name": name[:256] if isinstance(name, str) else "Unknown",
+                "status": status_value if status_value in {"opened", "closed"} else "unknown",
+            })
+        return safe_projects

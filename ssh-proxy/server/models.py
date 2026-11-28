@@ -666,6 +666,10 @@ class TrafficDelta(BaseModel):
 
 class WidgetInfo(BaseModel):
     """Traffic widget state and metadata"""
+    ownership_version: int = Field(
+        default=0,
+        description="Authenticated drawing ownership marker version; zero is legacy/unverified"
+    )
     widget_id: str = Field(..., description="Unique widget identifier (UUID)")
     link_id: str = Field(..., description="GNS3 link ID this widget monitors")
     drawing_id: str = Field(..., description="GNS3 drawing ID for the widget")
@@ -715,6 +719,20 @@ class WidgetInfo(BaseModel):
     )
 
 
+class WidgetPublicInfo(BaseModel):
+    """Widget fields needed by clients without exposing host internals."""
+    widget_id: str
+    link_id: str
+    project_id: str
+    x: int
+    y: int
+    angle: float
+    inverse: bool
+    chart_type: str
+    created_at: datetime
+    last_update: datetime
+
+
 class WidgetRequest(BaseModel):
     """Request to create/manage traffic widgets"""
     action: Literal["create", "update", "delete", "list", "refresh"] = Field(
@@ -756,17 +774,21 @@ class WidgetResponse(BaseModel):
     """Response from widget operations"""
     success: bool = Field(..., description="Whether operation succeeded")
     action: str = Field(..., description="Action that was performed")
-    widget: Optional[WidgetInfo] = Field(
+    widget: Optional[WidgetPublicInfo] = Field(
         default=None,
         description="Widget info (for create/delete single)"
     )
-    widgets: Optional[List[WidgetInfo]] = Field(
+    widgets: Optional[List[WidgetPublicInfo]] = Field(
         default=None,
         description="List of widgets (for list action)"
     )
     message: Optional[str] = Field(
         default=None,
         description="Human-readable result message"
+    )
+    warning: Optional[str] = Field(
+        default=None,
+        description="Non-sensitive warning about persistence or partial outcomes"
     )
     error: Optional[str] = Field(
         default=None,
@@ -775,9 +797,8 @@ class WidgetResponse(BaseModel):
 
 
 class BridgeInfo(BaseModel):
-    """ubridge interface information"""
+    """Public bridge information scoped to nodes in allowed projects."""
     name: str = Field(..., description="Bridge name (e.g. QEMU-xxx-0)")
-    ubridge_port: int = Field(default=0, description="ubridge TCP hypervisor port")
     node_id: Optional[str] = Field(
         default=None,
         description="GNS3 node ID extracted from bridge name"
@@ -809,7 +830,7 @@ class TopologyInfo(BaseModel):
         default=[],
         description="List of links with endpoints"
     )
-    widgets: List[WidgetInfo] = Field(
+    widgets: List[WidgetPublicInfo] = Field(
         default=[],
         description="Active traffic widgets"
     )

@@ -210,11 +210,13 @@ The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actio
   - Automatic discovery is off by default; use the optional `proxy-discovery` Compose profile to start the isolated helper
   - Reports TFTP/Nginx process status as unknown because they are separate services
 
-Traffic widgets are disabled by default. They scan the host `/proc` namespace for `ubridge` processes and create/update/delete GNS3 drawings. To opt in with Compose, use the separate `docker-compose.widgets.yml` override, which grants host PID visibility and enables the manager:
+Traffic widgets are disabled by default. They scan the host `/proc` namespace for `ubridge` processes and create/update/delete GNS3 drawings. To opt in with Compose, first configure `WIDGET_ALLOWED_PROJECT_IDS` as a non-empty comma-separated allowlist of canonical project UUIDs and `WIDGET_OWNERSHIP_KEY` as a stable random secret of at least 32 UTF-8 bytes. Keep the ownership key unchanged across restarts; rotating it makes existing drawings unverifiable and they will be left untouched for manual cleanup. Startup fails closed without valid values. Then use the separate `docker-compose.widgets.yml` override, which grants host PID visibility and enables the manager:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.widgets.yml up -d
 ```
+
+The widget API filters project lists, topology, and bridge statistics to the configured project UUIDs. Drawing updates/deletes require a matching authenticated marker tied to proxy, widget, project, and link. Startup never adopts or removes unverified/legacy drawings, and shutdown preserves drawings and state. Create writes a local pending intent before its controller POST and reconciles an uncertain response by the signed marker; an unresolved intent blocks another create on that link, including after restart, until the project is inspected. Corrupt or unreadable state prevents widget startup. State write failures are surfaced in widget responses. API failure/timeout is treated as unknown, not as proof that an object is missing. Use a dedicated GNS3 account limited to the allowed projects with `Project.Audit`, `Node.Audit`, `Link.Audit`, `Drawing.Audit`, `Drawing.Allocate` for create/delete, and `Drawing.Modify` for update where GNS3 permissions support that scope. The proxy allowlist does not reduce the controller account's own privileges.
 
 Enable this only on a trusted deployment. Setting `WIDGET_MANAGER_ENABLED=true` without the override does not grant host process visibility.
 
