@@ -3576,9 +3576,9 @@ async def tftp(
 async def http_client(
     ctx: Context,
     action: Annotated[str, "Action: 'get' (HTTP GET request), 'status' (check reachability)"],
-    url: Annotated[str, "Target URL (http:// or https://)"],
-    timeout: Annotated[int, "Request timeout in seconds"] = 10,
-    verify_ssl: Annotated[bool, "Verify SSL certificates"] = False,
+    url: Annotated[str, "http/https URL using a literal IP inside HTTP_EGRESS_ALLOWED_CIDRS and an allowed scheme port"],
+    timeout: Annotated[int, "Request timeout in seconds; server maximum is configurable and capped"] = 10,
+    verify_ssl: Annotated[bool, "Verify the upstream certificate by default; disable only for an explicitly trusted lab device"] = True,
     headers: Annotated[dict | None, "Optional custom HTTP headers"] = None,
 ) -> str:
     """HTTP/HTTPS client for lab device web interfaces (CRUD-style)
@@ -3592,12 +3592,18 @@ async def http_client(
         - get: Send HTTP GET request to device and return response
         - status: Check if device web interface is reachable (HEAD request)
 
-    The target URL is caller-selected, so the request's side effects cannot be
-    classified reliably. GNS3_MCP_MUTATION_POLICY=read_only blocks both actions.
+    The target URL is caller-selected within the proxy's configured egress policy,
+    but request side effects cannot be classified reliably. The read-only mutation
+    policy blocks both actions.
 
-    SSL Certificate Handling:
-        - verify_ssl=False (default): Ignore self-signed certificates
-        - verify_ssl=True: Verify SSL certificates (may fail for lab devices)
+    Egress policy:
+        - Only literal IP addresses inside HTTP_EGRESS_ALLOWED_CIDRS are accepted.
+        - HTTP and HTTPS ports are configured separately on the proxy.
+        - DNS hostnames, redirects, environment proxies, loopback, link-local,
+          multicast, unspecified, and reserved addresses are rejected.
+        - TLS verification defaults to true. Disable it only for a known lab
+          device with a self-signed certificate.
+        - Timeout, request headers, response headers, and response bytes are bounded.
 
     Reverse Proxy Alternative:
         Instead of using this tool, you can also access device web UIs through the
@@ -3623,7 +3629,7 @@ async def http_client(
         }
 
         # Check device HTTPS API reachability
-        >>> http_client(action="status", url="https://10.1.1.2:443", verify_ssl=False)
+        >>> http_client(action="status", url="https://10.1.1.2:443")
         {
           "success": true,
           "action": "status",
@@ -3927,7 +3933,7 @@ TOOL_REGISTRY = {
         "categories": ["http", "https", "web"],
         "capabilities": ["potentially-mutating", "unclassified-target"],
         "resources": [],
-        "description": "HTTP/HTTPS requests to caller-selected targets; request effects are unclassified, so read-only policy blocks this tool",
+        "description": "HTTP/HTTPS GET/HEAD to literal IP targets inside configured egress CIDRs and scheme ports; TLS verified by default, redirects off, response bounded; read-only policy blocks this tool",
         "actions": ["get", "status"],
     },
     "notification": {

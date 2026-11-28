@@ -739,6 +739,18 @@ docker-compose up -d
 | `MCP_API_KEY` | Yes | - | Key clients send in the `MCP_API_KEY` header; container exits without it |
 | `SSH_PROXY_API_KEY` | Yes for Docker Compose / when using SSH proxy | - | Shared secret matching `PROXY_API_KEY` on each proxy; MCP sends HTTP Basic auth as user `proxy` |
 | `SSH_PROXY_ALLOWED_HOSTS` | No | configured proxy host only | Comma-separated additional hostnames allowed for registry-discovered lab proxies; MCP never sends the proxy key to other hosts |
+| `HTTP_EGRESS_ALLOWED_CIDRS` | No | empty (deny all HTTP destinations) | Comma-separated IP networks allowed for HTTP client/device proxy; loopback, link-local, multicast, unspecified and reserved addresses remain blocked |
+| `HTTP_EGRESS_HTTP_PORTS` | No | `80` | Comma-separated ports allowed for HTTP destinations |
+| `HTTP_EGRESS_HTTPS_PORTS` | No | `443` | Comma-separated ports allowed for HTTPS destinations |
+| `HTTP_EGRESS_MAX_TIMEOUT_SECONDS` | No | `30` | Maximum per-request HTTP timeout (hard cap 120 seconds) |
+| `HTTP_EGRESS_MAX_CLIENT_RESPONSE_BYTES` | No | `262144` | Maximum decoded response body returned by `http_client` (hard cap 4 MiB) |
+| `HTTP_EGRESS_MAX_REQUEST_HEADERS` | No | `32` | Maximum custom request headers accepted by `http_client` (hard cap 64) |
+| `HTTP_EGRESS_MAX_REQUEST_HEADER_BYTES` | No | `8192` | Maximum combined custom request-header bytes (hard cap 32 KiB) |
+| `HTTP_EGRESS_MAX_RESPONSE_HEADER_BYTES` | No | `8192` | Maximum selected upstream response-header bytes returned (hard cap 32 KiB) |
+| `HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES` | No | `1048576` | Maximum request body for device reverse proxy (hard cap 16 MiB) |
+| `HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES` | No | `16777216` | Maximum total raw response body for device reverse proxy (hard cap 64 MiB) |
+| `HTTP_EGRESS_MAX_WEBSOCKET_MESSAGE_BYTES` | No | `262144` | Maximum WebSocket message size (hard cap 1 MiB) |
+| `HTTP_EGRESS_MAX_WEBSOCKET_SECONDS` | No | `3600` | Maximum WebSocket session duration (hard cap 24 hours) |
 | `HTTP_PORT` | No | `8000` | MCP server port |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `GNS3_MCP_UPDATE_CHECK` | No | `true` | `false`: `gns3_connection check` does not look up newer releases on PyPI |
@@ -758,6 +770,8 @@ Set `GNS3_MCP_MUTATION_POLICY=read_only` to run the MCP with writes disabled. Pr
 TFTP HTTP file operations accept safe single-component ASCII basenames only. Uploads and downloads stream through the authenticated proxy; one file is capped at 16 MiB by default, storage at 256 MiB and 512 entries. Replacing a file requires `overwrite=True`; delete names one exact file. `TFTP_UDP_ENABLED` defaults to `false`. If enabled, the legacy UDP daemon is jailed to the dedicated TFTP directory and runs as the `tftp` user with read-only filesystem permissions. TFTP has no client authentication, so only enable it behind a host firewall that limits access to trusted lab networks. Device-to-proxy UDP uploads are disabled; use the authenticated MCP upload tool.
 
 The SSH proxy requires `SSH_PROXY_API_KEY` in the MCP environment and the same value as `PROXY_API_KEY` on each proxy container. The proxy accepts HTTP Basic credentials (username `proxy`); MCP tools attach them automatically. `/health` is the only unauthenticated HTTP route. Registry-discovered proxy URLs are trusted only when their hostname matches `SSH_PROXY_URL` or an explicit `SSH_PROXY_ALLOWED_HOSTS` entry. Basic authentication does not encrypt the key in transit, so keep proxy traffic on a trusted network or terminate verified TLS before remote access.
+
+HTTP egress is denied until `HTTP_EGRESS_ALLOWED_CIDRS` explicitly lists the lab networks it may reach. Both `http_client` and device reverse-proxy requests require literal IPs and scheme-specific allowlisted ports; DNS names, loopback, link-local, multicast, unspecified, and reserved addresses are rejected. The HTTP client verifies TLS by default, does not follow redirects or environment proxies, and returns at most its configured body limit. The device reverse proxy at `/http-proxy/{ip}:{port}/...` now passes through a bounded FastAPI relay: request and total raw response bytes, response headers, and execution time are capped. Redirects to the same device are rebased through the proxy path; other targets are suppressed. Cookies are scoped to that device's proxy path. WebSockets remain supported with TLS verification for `wss`, per-message and total-duration limits, and proxy credentials are not forwarded to the device. Set separate HTTP/HTTPS port lists when a device UI uses a nonstandard port. `verify_ssl=false` applies only to an explicit `http_client` request for a known device with a self-signed certificate. The reverse proxy uses port 8022; registry management forwarding at the exact `/http-proxy` path remains tracked separately in H2a.
 
 ### Multiple GNS3 Controllers
 

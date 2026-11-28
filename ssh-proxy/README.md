@@ -16,9 +16,9 @@ FastAPI service for SSH automation using Netmiko with TFTP server, HTTP reverse 
   - UDP TFTP is disabled by default; when enabled, it runs in a chroot as `tftp` and serves read-only
   - TFTP has no client authentication; restrict enabled UDP access with the host firewall
 - **HTTP/HTTPS Reverse Proxy** (v0.3.0+):
-  - Access device web UIs through single port (8023)
-  - URL format: `http://proxy:8023/http-proxy/<device_ip>:<port>/`
-  - Self-signed SSL certificates for HTTPS devices
+  - Access device web UIs through the Nginx listener (8022)
+  - URL format: `http://proxy:8022/http-proxy/<device_ip>:<port>/`
+  - HTTPS upstream certificates are verified; devices need a certificate trusted by the proxy
   - No SSH tunnel needed for external web UI access
   - Dynamic device registration via REST API
 - **HTTP Client Tool** (v0.3.0+):
@@ -51,7 +51,7 @@ MCP Server (main.py)          SSH Proxy (Multi-Service)    Network Devices
     | HTTP API (port 8022)         | FastAPI + Supervisor        |
     |----------------------------->| - SSH automation (8022)     |
     |                              | - TFTP server (69/udp, opt-in)|
-    |                              | - HTTP proxy (8023)         |
+    |                              | - HTTP proxy (8022)         |
     |                              |                             |
     |                              | SSH connections (Netmiko)   |
     |                              |---------------------------->|
@@ -67,9 +67,8 @@ Storage:
   - TFTP: dedicated host directory `/opt/gns3-ssh-proxy/tftp` (not world-writable)
 
 Ports:
-  - 8022/tcp: FastAPI REST API
+  - 8022/tcp: Nginx listener for FastAPI and device reverse proxy
   - 69/udp: TFTP server when `TFTP_UDP_ENABLED=true` (read-only)
-  - 8023/tcp: HTTP/HTTPS reverse proxy (nginx)
 ```
 
 ## Quick Start
@@ -135,9 +134,8 @@ docker run -d \
   chistokhinsv/gns3-ssh-proxy:latest
 
 # Exposed ports:
-#   8022/tcp - FastAPI REST API
+#   8022/tcp - Nginx (FastAPI REST API and device reverse proxy)
 #   69/udp   - TFTP server only when TFTP_UDP_ENABLED=true (read-only)
-#   8023/tcp - HTTP/HTTPS reverse proxy (nginx)
 ```
 
 ### 3. Verify
@@ -157,7 +155,7 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/proxy/registry
 curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/tftp -H "Content-Type: application/json" -d '{"action":"status"}'
 
 # Test HTTP reverse proxy (v0.3.0+)
-curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:80/
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:80/
 ```
 
 ## API Endpoints
@@ -190,13 +188,11 @@ curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:8
   - `action: "status"` - Check device reachability (HEAD request)
   - Supports custom headers and SSL verification options
 
-### HTTP Reverse Proxy Management (v0.3.0+)
-- **POST /http-proxy** - Manage HTTP/HTTPS reverse proxy
-  - `action: "register"` - Register device for reverse proxy access
-  - `action: "unregister"` - Remove device from proxy
-  - `action: "list"` - List all registered devices
-  - `action: "reload"` - Reload nginx configuration
-- **Access device web UIs**: `http://proxy:8023/http-proxy/<device_ip>:<port>/`
+### HTTP Reverse Proxy Management
+
+The legacy FastAPI handler has `POST /http-proxy` register/list/unregister actions, but Nginx does not forward that exact path. It is therefore not available through the public 8022 listener and remains under H2a. The device relay path itself does not use the in-memory registry; FastAPI validates every target against the HTTP egress policy.
+
+- **Access device web UIs**: `http://proxy:8022/http-proxy/<device_ip>:<port>/`
 
 ### Proxy Discovery (v0.2.0+)
 - **GET /proxy/registry** - Get registry of all discovered lab proxies
@@ -271,6 +267,8 @@ The TFTP protocol has no client authentication. `TFTP_UDP_ENABLED` defaults to `
 
 ### HTTP Client Usage (v0.3.0+)
 
+HTTP egress is denied until `HTTP_EGRESS_ALLOWED_CIDRS` explicitly includes the lab network. Supply a literal IP address (DNS names are rejected) and a port in `HTTP_EGRESS_HTTP_PORTS` or `HTTP_EGRESS_HTTPS_PORTS`. Loopback, link-local, multicast, unspecified, and reserved IPs are always denied. TLS verification is enabled by default; set `verify_ssl` to `false` only for a known device with a self-signed certificate. Redirects and environment-configured outbound proxies are not followed by `http_client`. The decoded GET response body defaults to a 256 KiB cap; timeout and custom headers are bounded.
+
 ```bash
 # Get device web interface
 curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
@@ -278,8 +276,7 @@ curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
   -d '{
     "action": "get",
     "url": "http://10.1.1.1",
-    "timeout": 10,
-    "verify_ssl": false
+    "timeout": 10
   }'
 
 # Check device HTTPS API reachability
@@ -306,32 +303,15 @@ curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-client \
 ### HTTP Reverse Proxy Usage (v0.3.0+)
 
 ```bash
-# Register device for reverse proxy access
-curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
-  -H "Content-Type: application/json" \
-  -d '{
-    "action": "register",
-    "device_name": "R1-WebUI",
-    "device_ip": "10.1.1.1",
-    "device_port": 443
-  }'
-
-# List registered devices
-curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
-  -H "Content-Type: application/json" \
-  -d '{"action": "list"}'
-
-# Access device web UI through reverse proxy
-curl --user "proxy:${PROXY_API_KEY}" http://localhost:8023/http-proxy/10.1.1.1:443/
+# Access device web UI through reverse proxy (the URL port selects HTTPS here)
+curl --user "proxy:${PROXY_API_KEY}" http://localhost:8022/http-proxy/10.1.1.1:443/
 
 # Or open in browser (replace localhost with GNS3 host IP if accessing remotely)
-# http://192.168.1.20:8023/http-proxy/10.1.1.1:443/
+# http://192.168.1.20:8022/http-proxy/10.1.1.1:443/
 
-# Unregister device
-curl --user "proxy:${PROXY_API_KEY}" -X POST http://localhost:8022/http-proxy \
-  -H "Content-Type: application/json" \
-  -d '{"action": "unregister", "device_name": "R1-WebUI"}'
 ```
+
+Device reverse-proxy requests pass through a bounded FastAPI relay. Destinations must be literal IPs in `HTTP_EGRESS_ALLOWED_CIDRS` and use a scheme-specific allowed port. Request and total raw response bodies, response headers, and execution time have hard caps (defaults: 1 MiB request and 16 MiB response; hard caps: 16 MiB and 64 MiB). Same-device redirects are rebased through the proxy path, external redirects are suppressed, and cookies are scoped per device. WebSockets are supported with TLS verification for `wss`, a 1 MiB hard message limit and a configured duration cap; proxy Basic credentials are not forwarded to the device. The exact `/http-proxy` registry-management path is not forwarded by Nginx yet and remains tracked by H2a.
 
 ## Session Management (v0.1.6)
 
@@ -415,6 +395,10 @@ See `.env.example` for configuration options:
 - `MAX_BUFFER_SIZE`: Buffer size limit (default: 10MB)
 - `TRIM_BUFFER_SIZE`: Buffer trim size (default: 5MB)
 - `MAX_HISTORY_JOBS`: Max jobs per session (default: 1000)
+- `HTTP_EGRESS_ALLOWED_CIDRS`: Allowed lab networks for HTTP client and device proxy (empty denies all)
+- `HTTP_EGRESS_HTTP_PORTS` / `HTTP_EGRESS_HTTPS_PORTS`: Allowed destination ports by scheme (defaults: 80 / 443)
+- `HTTP_EGRESS_MAX_PROXY_REQUEST_BYTES` / `HTTP_EGRESS_MAX_PROXY_RESPONSE_BYTES`: Reverse-proxy body caps (defaults: 1 MiB / 16 MiB; hard caps: 16 MiB / 64 MiB)
+- `HTTP_EGRESS_MAX_WEBSOCKET_MESSAGE_BYTES` / `HTTP_EGRESS_MAX_WEBSOCKET_SECONDS`: WebSocket message/session bounds (defaults: 256 KiB / 1 hour)
 
 ## Diagnostic Tools (v0.2.1+)
 

@@ -32,7 +32,7 @@ async def http_client_impl(
     action: Literal["get", "status"],
     url: str,
     timeout: int = 10,
-    verify_ssl: bool = False,
+    verify_ssl: bool = True,
     headers: dict | None = None,
 ) -> str:
     """
@@ -50,9 +50,9 @@ async def http_client_impl(
         JSON response from SSH proxy HTTP client endpoint
     """
     try:
-        # The caller chooses an arbitrary URL and GET semantics are not guaranteed
-        # to be read-only by the target service, so deny in read-only mode.
-        ensure_mutations_allowed("HTTP request to an arbitrary target URL")
+        # GET semantics are not guaranteed to be read-only by a target service.
+        # The proxy enforces the destination allowlist; read-only mode still denies it.
+        ensure_mutations_allowed("HTTP request to a caller-selected target")
 
         # Prepare request
         request_data = {"action": action, "url": url, "timeout": timeout, "verify_ssl": verify_ssl}
@@ -61,23 +61,29 @@ async def http_client_impl(
             request_data["headers"] = headers
 
         # Make request to SSH proxy
-        async with httpx.AsyncClient(timeout=30.0, auth=SSH_PROXY_AUTH) as client:
+        async with httpx.AsyncClient(
+            timeout=30.0,
+            auth=SSH_PROXY_AUTH,
+            trust_env=False,
+        ) as client:
             response = await client.post(f"{SSH_PROXY_URL}/http-client", json=request_data)
             response.raise_for_status()
             return json.dumps(response.json(), indent=2)
 
     except httpx.HTTPStatusError as e:
-        error_detail = e.response.text
-        logger.error(f"[HTTP-CLIENT] HTTP error {e.response.status_code}: {error_detail}")
+        logger.warning("[HTTP-CLIENT] Proxy rejected request with HTTP %s", e.response.status_code)
         return json.dumps(
             {
                 "success": False,
                 "action": action,
-                "error": f"HTTP {e.response.status_code}: {error_detail}",
+                "error": f"HTTP proxy rejected the request (HTTP {e.response.status_code})",
             },
             indent=2,
         )
 
     except Exception as e:
-        logger.error(f"[HTTP-CLIENT] Error in {action}: {e}")
-        return json.dumps({"success": False, "action": action, "error": str(e)}, indent=2)
+        logger.warning("[HTTP-CLIENT] Proxy call failed (%s)", type(e).__name__)
+        return json.dumps(
+            {"success": False, "action": action, "error": "HTTP proxy request failed"},
+            indent=2,
+        )

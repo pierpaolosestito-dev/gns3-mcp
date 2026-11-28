@@ -381,11 +381,13 @@ class TFTPResponse(BaseModel):
 
 class HTTPClientRequest(BaseModel):
     """Request for HTTP client operations"""
-    action: str = Field(..., description="Action: get, status")
-    url: str = Field(..., description="Target URL (http:// or https://)")
-    timeout: int = Field(default=10, description="Request timeout in seconds")
-    verify_ssl: bool = Field(default=False, description="Verify SSL certificates")
-    headers: Optional[dict] = Field(default=None, description="Custom HTTP headers")
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["get", "status"] = Field(..., description="Action: get, status")
+    url: str = Field(..., description="HTTP(S) URL to an allowed literal IP address")
+    timeout: int = Field(default=10, ge=1, le=120, description="Request timeout in seconds")
+    verify_ssl: bool = Field(default=True, description="Verify SSL certificates")
+    headers: Optional[Dict[str, str]] = Field(default=None, description="Custom HTTP headers")
 
 
 class HTTPClientResponse(BaseModel):
@@ -395,6 +397,7 @@ class HTTPClientResponse(BaseModel):
     status_code: Optional[int] = None
     content: Optional[str] = None
     headers: Optional[dict] = None
+    response_bytes: Optional[int] = None
     reachable: Optional[bool] = None  # For status action
     error: Optional[str] = None
 

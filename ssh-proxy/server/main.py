@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse
 from starlette.background import BackgroundTask
@@ -77,6 +77,12 @@ from .tftp_storage import (
     stat_tftp_entry,
     validate_tftp_filename,
 )
+from .http_egress import (
+    HTTP_EGRESS_POLICY,
+    HTTPEgressDenied,
+    HTTPRequestLimitError,
+)
+from .http_proxy_relay import HTTP_PROXY_METHODS, relay_http_request, relay_websocket
 
 # ============================================================================
 # Logging Configuration
@@ -1202,60 +1208,149 @@ async def http_client(request: HTTPClientRequest):
         }
     """
     try:
-        if request.action == "get":
-            async with httpx.AsyncClient(verify=request.verify_ssl, timeout=request.timeout) as client:
-                response = await client.get(request.url, headers=request.headers or {})
+        target = HTTP_EGRESS_POLICY.validate_url(request.url)
+        if request.timeout > HTTP_EGRESS_POLICY.max_timeout_seconds:
+            raise HTTPRequestLimitError("Request timeout exceeds the configured limit")
+        headers = HTTP_EGRESS_POLICY.validate_headers(request.headers)
+    except HTTPEgressDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except HTTPRequestLimitError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                return HTTPClientResponse(
-                    success=True,
-                    action="get",
-                    status_code=response.status_code,
-                    content=response.text,
-                    headers=dict(response.headers)
-                )
+    method = "GET" if request.action == "get" else "HEAD"
+    safe_response_headers: dict[str, str] = {}
+    safe_header_names = {
+        "cache-control",
+        "content-length",
+        "content-type",
+        "date",
+        "etag",
+        "last-modified",
+    }
+    response_header_bytes = 0
+    response_bytes = 0
+    response_limit = HTTP_EGRESS_POLICY.max_client_response_bytes
 
-        elif request.action == "status":
-            try:
-                async with httpx.AsyncClient(verify=request.verify_ssl, timeout=request.timeout) as client:
-                    response = await client.head(request.url, headers=request.headers or {})
-                    reachable = 200 <= response.status_code < 500  # 4xx counts as reachable
+    try:
+        timeout = httpx.Timeout(request.timeout)
+        limits = httpx.Limits(max_connections=1, max_keepalive_connections=0)
+        async with asyncio.timeout(request.timeout):
+            async with httpx.AsyncClient(
+                verify=request.verify_ssl,
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+                limits=limits,
+            ) as client:
+                async with client.stream(method, request.url, headers=headers) as response:
+                    for name, value in response.headers.items():
+                        if name.lower() not in safe_header_names:
+                            continue
+                        field_bytes = len(name.encode("utf-8")) + len(value.encode("utf-8"))
+                        if response_header_bytes + field_bytes > HTTP_EGRESS_POLICY.max_response_header_bytes:
+                            break
+                        safe_response_headers[name] = value
+                        response_header_bytes += field_bytes
 
+                    if request.action == "status":
+                        return HTTPClientResponse(
+                            success=True,
+                            action="status",
+                            reachable=200 <= response.status_code < 500,
+                            status_code=response.status_code,
+                        )
+
+                    content_length = response.headers.get("content-length")
+                    if content_length and content_length.isascii() and content_length.isdigit():
+                        if int(content_length, 10) > response_limit:
+                            return HTTPClientResponse(
+                                success=False,
+                                action="get",
+                                status_code=response.status_code,
+                                headers=safe_response_headers,
+                                response_bytes=0,
+                                error=f"Response exceeds the configured {response_limit}-byte limit",
+                            )
+
+                    chunks: list[bytes] = []
+                    async for chunk in response.aiter_bytes():
+                        if len(chunk) > response_limit - response_bytes:
+                            return HTTPClientResponse(
+                                success=False,
+                                action="get",
+                                status_code=response.status_code,
+                                headers=safe_response_headers,
+                                response_bytes=response_bytes,
+                                error=f"Response exceeds the configured {response_limit}-byte limit",
+                            )
+                        response_bytes += len(chunk)
+                        chunks.append(chunk)
+
+                    body = b"".join(chunks)
+                    try:
+                        content = body.decode(response.encoding or "utf-8", errors="replace")
+                    except LookupError:
+                        content = body.decode("utf-8", errors="replace")
                     return HTTPClientResponse(
                         success=True,
-                        action="status",
-                        reachable=reachable,
-                        status_code=response.status_code
+                        action="get",
+                        status_code=response.status_code,
+                        content=content,
+                        headers=safe_response_headers,
+                        response_bytes=response_bytes,
                     )
-            except Exception:
-                return HTTPClientResponse(
-                    success=True,
-                    action="status",
-                    reachable=False
-                )
-
-        else:
-            raise HTTPException(status_code=400, detail=f"Unknown action: {request.action}")
-
-    except HTTPException:
-        raise
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
+        logger.warning("[HTTP-CLIENT] Upstream request exceeded its timeout")
         return HTTPClientResponse(
             success=False,
             action=request.action,
-            error=f"Request timed out after {request.timeout}s"
+            error=f"Request timed out after at most {request.timeout}s",
         )
-    except Exception as e:
-        logger.error(f"[HTTP-CLIENT] Error in {request.action}: {e}")
+    except httpx.RequestError as exc:
+        logger.warning("[HTTP-CLIENT] Upstream request failed (%s)", type(exc).__name__)
+        if request.action == "status":
+            return HTTPClientResponse(success=True, action="status", reachable=False)
         return HTTPClientResponse(
             success=False,
             action=request.action,
-            error=str(e)
+            error="Upstream request failed; target details were omitted",
+        )
+    except Exception as exc:
+        logger.error("[HTTP-CLIENT] Unexpected failure (%s)", type(exc).__name__)
+        return HTTPClientResponse(
+            success=False,
+            action=request.action,
+            error="HTTP client failed; target details were omitted",
         )
 
 
 # ============================================================================
 # HTTP Reverse Proxy (v0.3.0)
 # ============================================================================
+
+
+@app.api_route("/http-proxy/{host_port}", methods=HTTP_PROXY_METHODS)
+async def http_proxy_relay_root(request: Request, host_port: str):
+    """Relay a device HTTP request through the bounded egress gateway."""
+    return await relay_http_request(request, host_port)
+
+
+@app.api_route("/http-proxy/{host_port}/{path:path}", methods=HTTP_PROXY_METHODS)
+async def http_proxy_relay_path(request: Request, host_port: str, path: str):
+    """Relay a device HTTP request while preserving its path and query."""
+    return await relay_http_request(request, host_port)
+
+
+@app.websocket("/http-proxy/{host_port}")
+async def http_proxy_websocket_root(websocket: WebSocket, host_port: str):
+    """Relay a bounded device WebSocket after checking proxy auth and Origin."""
+    await relay_websocket(websocket, host_port)
+
+
+@app.websocket("/http-proxy/{host_port}/{path:path}")
+async def http_proxy_websocket_path(websocket: WebSocket, host_port: str, path: str):
+    """Relay a bounded device WebSocket while preserving its path and query."""
+    await relay_websocket(websocket, host_port)
 
 # Simple in-memory device registry (would be persistent in production)
 http_proxy_devices: dict = {}
@@ -1265,8 +1360,8 @@ async def http_proxy_management(request: HTTPProxyRequest):
     """
     Manage HTTP/HTTPS reverse proxy (CRUD-style with action parameter)
 
-    Nginx reverse proxy exposes device web UIs through SSH proxy port 8023.
-    Access devices at: http://proxy-host:8023/http-proxy/{device_ip}:{port}/path
+    Nginx reverse proxy exposes device web UIs through port 8022.
+    Access devices at: http://proxy-host:8022/http-proxy/{device_ip}:{port}/path
 
     Actions:
         - register: Register device for proxying
@@ -1295,7 +1390,7 @@ async def http_proxy_management(request: HTTPProxyRequest):
         # Unregister device
         POST /http-proxy {"action": "unregister", "device_name": "Router1"}
 
-        # Then access: http://192.168.1.20:8023/http-proxy/10.1.1.1:443/
+        # Then access: http://192.168.1.20:8022/http-proxy/10.1.1.1:443/
     """
     try:
         if request.action == "register":
@@ -1307,7 +1402,7 @@ async def http_proxy_management(request: HTTPProxyRequest):
 
             # Get proxy host from environment or use localhost
             proxy_host = os.getenv("CONTROLLER_HOST", "localhost")
-            proxy_url = f"http://{proxy_host}:8023/http-proxy/{request.device_ip}:{request.device_port}/"
+            proxy_url = f"http://{proxy_host}:8022/http-proxy/{request.device_ip}:{request.device_port}/"
 
             http_proxy_devices[request.device_name] = {
                 "device_name": request.device_name,
