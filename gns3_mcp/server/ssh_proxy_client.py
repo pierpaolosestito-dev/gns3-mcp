@@ -1,10 +1,81 @@
 """Authentication for MCP requests to SSH proxy instances."""
 
+import json
 import os
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+_MAX_BOUNDED_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key in SSH proxy response")
+        result[key] = value
+    return result
+
+
+def _reject_nonstandard_json_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+async def request_bounded_json(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int,
+    params: dict[str, Any] | None = None,
+    json_body: Any = None,
+) -> tuple[int, Any]:
+    """Stream one trusted proxy JSON response under an identity-byte cap."""
+    if (
+        method not in {"GET", "POST"}
+        or type(max_bytes) is not int
+        or not 1 <= max_bytes <= _MAX_BOUNDED_PROXY_RESPONSE_BYTES
+    ):
+        raise ValueError("Invalid bounded SSH proxy request settings")
+    request_headers = {"Accept-Encoding": "identity"}
+    async with client.stream(
+        method,
+        url,
+        params=params,
+        json=json_body,
+        headers=request_headers,
+    ) as response:
+        if response.status_code != 200:
+            return response.status_code, None
+        encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+        if encoding not in {"", "identity"}:
+            raise ValueError("SSH proxy returned a compressed bounded response")
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except ValueError as exc:
+                raise ValueError("SSH proxy returned an invalid Content-Length") from exc
+            if declared_length < 0 or declared_length > max_bytes:
+                raise ValueError("SSH proxy response exceeded its configured byte limit")
+
+        body = bytearray()
+        async for chunk in response.aiter_bytes(
+            chunk_size=min(64 * 1024, max_bytes - len(body) + 1)
+        ):
+            if len(body) + len(chunk) > max_bytes:
+                raise ValueError("SSH proxy response exceeded its configured byte limit")
+            body.extend(chunk)
+    text = bytes(body).decode("utf-8", errors="strict")
+    payload = json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_nonstandard_json_constant,
+    )
+    return 200, payload
 
 
 def _configured_proxy_url() -> str:

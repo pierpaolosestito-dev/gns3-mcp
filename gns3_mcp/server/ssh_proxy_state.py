@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import json
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -14,7 +13,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from ssh_proxy_client import SSH_PROXY_AUTH, create_ssh_proxy_client
+from ssh_proxy_client import SSH_PROXY_AUTH, create_ssh_proxy_client, request_bounded_json
 
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
@@ -38,15 +37,6 @@ def _canonical_uuid(value: Any) -> str | None:
     except (ValueError, TypeError, AttributeError):
         return None
     return normalized if normalized == value else None
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key in proxy response")
-        result[key] = value
-    return result
 
 
 def ssh_mapping_key(project_id: str | None, node_name: str) -> tuple[str, str] | None:
@@ -221,15 +211,13 @@ async def _read_bounded_json(
     max_bytes: int,
     params: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
-    async with client.stream("GET", url, params=params) as response:
-        if response.status_code != 200:
-            return response.status_code, None
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            if len(body) + len(chunk) > max_bytes:
-                raise ValueError("proxy inventory response exceeds its size limit")
-            body.extend(chunk)
-    return 200, json.loads(body, object_pairs_hook=_reject_duplicate_json_keys)
+    return await request_bounded_json(
+        client,
+        "GET",
+        url,
+        max_bytes=max_bytes,
+        params=params,
+    )
 
 
 def _validate_session_record(session: Any) -> dict[str, Any] | None:
