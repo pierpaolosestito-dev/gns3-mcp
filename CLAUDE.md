@@ -703,6 +703,8 @@ MCP resources use semantic URI schemes for different resource types:
 
 **Catalog resources:**
 - `images://` - Bounded controller image catalog; does not prove presence on a specific compute
+- `appliances://` - Bounded local appliance summaries; never refreshes the registry
+- `appliances://{appliance_id}` - Exact bounded schema-filtered definition; download URLs removed
 
 **Project-centric resources:**
 - `projects://` - List all projects

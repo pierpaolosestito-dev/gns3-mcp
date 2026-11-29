@@ -36,6 +36,8 @@ class ResourceManager(IResourceManager):
     ROUTES: List[Tuple[str, str]] = [
         ("projects://", "list_projects"),
         ("images://", "list_images"),
+        ("appliances://", "list_appliances"),
+        ("appliances://{appliance_id}", "get_appliance_definition"),
         ("projects://{project_id}/stats", "get_project_stats"),
         ("projects://{project_id}/manifest", "get_project_manifest"),
         ("projects://{project_id}", "get_project"),
@@ -171,6 +173,18 @@ class ResourceManager(IResourceManager):
         from tools.image_tools import list_images_impl
 
         return await list_images_impl(self.app.gns3)
+
+    async def list_appliances(self) -> str:
+        """Read bounded local appliance summaries without registry updates."""
+        from tools.appliance_tools import list_appliances_resource_impl
+
+        return await list_appliances_resource_impl(self.app.gns3)
+
+    async def get_appliance_definition(self, appliance_id: str) -> str:
+        """Read one bounded local appliance definition by exact UUID."""
+        from tools.appliance_tools import get_appliance_resource_impl
+
+        return await get_appliance_resource_impl(self.app.gns3, appliance_id)
 
     async def get_project_stats(self, project_id: str) -> str:
         """Read bounded native statistics for one exact project UUID."""

@@ -2181,25 +2181,31 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
-    async def get_appliances(self) -> List[Dict[str, Any]]:
-        """GET /v3/appliances?update=false - list locally known appliance definitions."""
-        response = await self.client.get(
+    async def get_appliances(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/appliances?update=false with a bounded local catalog response."""
+        if max_response_bytes is None:
+            max_response_bytes = _MAX_BOUNDED_JSON_RESPONSE_BYTES
+        return await self._get_json(
             f"{self.base_url}/v3/appliances",
             headers=self._headers(),
-            params={"update": False},
+            params={"update": "false"},
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
-    async def get_appliance(self, appliance_id: str) -> Dict[str, Any]:
-        """GET /v3/appliances/{appliance_id} - get one appliance definition."""
+    async def get_appliance(
+        self, appliance_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/appliances/{appliance_id} with a bounded definition response."""
+        if max_response_bytes is None:
+            max_response_bytes = _MAX_BOUNDED_JSON_RESPONSE_BYTES
         encoded_appliance_id = quote(appliance_id, safe="")
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/appliances/{encoded_appliance_id}",
             headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def install_appliance(

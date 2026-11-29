@@ -3,6 +3,7 @@
 import json
 import re
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 from error_utils import create_error_response
 from models import (
@@ -10,9 +11,225 @@ from models import (
     ImageCompatibilityResult,
     ImageInstallResult,
 )
+from tools.lab_inventory_tools import _safe_appliance
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
+
+
+_MAX_APPLIANCE_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_APPLIANCE_RECORDS = 20_000
+_MAX_APPLIANCE_OUTPUT_BYTES = 4 * 1024 * 1024
+_APPLIANCE_DETAIL_FIELDS = frozenset(
+    {
+        "appliance_id", "registry_version", "builtin", "name", "category", "description",
+        "vendor_name", "vendor_url", "vendor_logo_url", "documentation_url", "product_name",
+        "product_url", "status", "availability", "maintainer", "maintainer_email", "usage",
+        "symbol", "netmiko_device_type", "first_port_name", "port_name_format", "port_segment_size",
+        "custom_adapters", "linked_clone", "tags", "images", "versions", "settings", "docker",
+        "iou", "dynamips", "qemu", "installation_instructions", "default_username", "default_password",
+        "filename", "version", "md5sum", "filesize", "compression", "checksum", "checksum_type",
+        "compression_target", "kernel_image", "initrd", "image", "bios_image", "hda_disk_image",
+        "hdb_disk_image", "hdc_disk_image", "hdd_disk_image", "cdrom_image", "cdrom2_image",
+        "idlepc", "default", "inherit_default_properties", "template_type", "template_properties",
+        "adapter_number", "port_name", "adapter_type", "mac_address", "default_name_format",
+        "start_command", "environment", "console_type", "console_http_port", "console_http_path",
+        "console_resolution", "extra_hosts", "extra_volumes", "extra_configs", "ethernet_adapters",
+        "serial_adapters", "ram", "nvram", "startup_config", "chassis", "platform", "wic0", "wic1",
+        "wic2", "slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "midplane", "npe",
+        "adapters", "cpus", "hda_disk_interface", "hdb_disk_interface", "hdc_disk_interface",
+        "cdrom_interface", "cdrom2_interface", "hdd_disk_interface", "arch", "boot_priority",
+        "kernel_command_line", "kvm", "options", "cpu_throttling", "tpm", "uefi", "on_close",
+        "process_priority",
+    }
+)
+
+
+def _bounded_appliance_json(payload: dict[str, Any]) -> str | None:
+    encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    chunks: list[str] = []
+    size = 0
+    for chunk in encoder.iterencode(payload):
+        size += len(chunk.encode("utf-8"))
+        if size > _MAX_APPLIANCE_OUTPUT_BYTES:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
+
+
+def _project_appliance_detail(value: Any) -> tuple[Any, int, int]:
+    """Keep schema-known appliance fields while counting omitted fields and download URLs."""
+    if isinstance(value, dict):
+        projected: dict[str, Any] = {}
+        omitted = 0
+        removed_urls = 0
+        for key, child in value.items():
+            if not isinstance(key, str):
+                omitted += 1
+            elif key.casefold() in {"download_url", "direct_download_url"}:
+                removed_urls += 1
+            elif key not in _APPLIANCE_DETAIL_FIELDS:
+                omitted += 1
+            else:
+                projected[key], child_omitted, child_urls = _project_appliance_detail(child)
+                omitted += child_omitted
+                removed_urls += child_urls
+        return projected, omitted, removed_urls
+    if isinstance(value, list):
+        projected = []
+        omitted = 0
+        removed_urls = 0
+        for child in value:
+            safe_child, child_omitted, child_urls = _project_appliance_detail(child)
+            projected.append(safe_child)
+            omitted += child_omitted
+            removed_urls += child_urls
+        return projected, omitted, removed_urls
+    if value is None or isinstance(value, str | bool | int | float):
+        return value, 0, 0
+    return None, 1, 0
+
+
+def _appliance_resource_error(action: str, exc: Exception) -> str:
+    return create_error_response(
+        error=f"Failed to read GNS3 appliance {action}",
+        error_code=ErrorCode.GNS3_API_ERROR.value,
+        details=f"Controller appliance {action} failed ({type(exc).__name__}); raw response details are omitted.",
+        suggested_action=(
+            "Check the GNS3 connection, Appliance.Audit privilege, and local appliance catalog. "
+            "The read never requests registry updates or appliance downloads."
+        ),
+        context={"scope": "local_controller_appliance_definitions", "action": action},
+    )
+
+
+async def list_appliances_resource_impl(gns3: "IGns3Client") -> str:
+    """Read the local appliance catalog without triggering a registry update."""
+    try:
+        appliances: Any = await gns3.get_appliances(
+            max_response_bytes=_MAX_APPLIANCE_RESPONSE_BYTES
+        )
+        if not isinstance(appliances, list) or any(not isinstance(item, dict) for item in appliances):
+            raise ValueError("GNS3 appliance catalog response must be an array of objects")
+        total_count = len(appliances)
+        summaries = [_safe_appliance(item) for item in appliances[:_MAX_APPLIANCE_RECORDS]]
+
+        def payload_for(returned_count: int) -> dict[str, Any]:
+            omitted_count = total_count - returned_count
+            return {
+                "status": "partial" if omitted_count else "available",
+                "read_only": True,
+                "scope": "local_controller_appliance_definitions",
+                "registry_update_requested": False,
+                "count": total_count,
+                "returned_count": returned_count,
+                "omitted_count": omitted_count,
+                "truncated": omitted_count > 0,
+                "record_limit_reached": total_count > _MAX_APPLIANCE_RECORDS,
+                "output_limit_reached": returned_count < len(summaries),
+                "record_limit": _MAX_APPLIANCE_RECORDS,
+                "output_byte_limit": _MAX_APPLIANCE_OUTPUT_BYTES,
+                "appliances": summaries[:returned_count],
+            }
+
+        complete = _bounded_appliance_json(payload_for(len(summaries)))
+        if complete is not None:
+            return complete
+
+        low, high = 0, len(summaries)
+        best = _bounded_appliance_json(payload_for(0))
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = _bounded_appliance_json(payload_for(middle))
+            if candidate is None:
+                high = middle - 1
+            else:
+                best = candidate
+                low = middle + 1
+        if best is None:
+            raise ValueError("Appliance catalog summary exceeded its output budget")
+        return best
+    except Exception as exc:
+        return _appliance_resource_error("catalog read", exc)
+
+
+async def get_appliance_resource_impl(
+    gns3: "IGns3Client", appliance_id: str
+) -> str:
+    """Read one exact local appliance definition with schema and URL projection."""
+    if not isinstance(appliance_id, str):
+        return create_error_response(
+            error="Invalid appliance ID",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="appliance_id must be a UUID returned by the appliance catalog.",
+            suggested_action="Copy appliance_id from appliances:// and use that exact UUID.",
+            context={"scope": "local_controller_appliance_definitions"},
+        )
+    try:
+        canonical_id = str(UUID(appliance_id))
+    except (ValueError, TypeError, AttributeError):
+        return create_error_response(
+            error="Invalid appliance ID",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="appliance_id must be a canonical UUID returned by the appliance catalog.",
+            suggested_action="Copy appliance_id from appliances:// and use its exact UUID.",
+            context={"scope": "local_controller_appliance_definitions"},
+        )
+    if canonical_id.casefold() != appliance_id.casefold():
+        return create_error_response(
+            error="Invalid appliance ID",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="appliance_id must be a canonical UUID returned by the appliance catalog.",
+            suggested_action="Copy appliance_id from appliances:// and use its exact UUID.",
+            context={"scope": "local_controller_appliance_definitions"},
+        )
+
+    try:
+        appliance: Any = await gns3.get_appliance(
+            canonical_id, max_response_bytes=_MAX_APPLIANCE_RESPONSE_BYTES
+        )
+        if not isinstance(appliance, dict):
+            raise ValueError("GNS3 appliance detail response must be a JSON object")
+        response_id = appliance.get("appliance_id")
+        if not isinstance(response_id, str) or str(UUID(response_id)) != canonical_id:
+            raise ValueError("GNS3 appliance detail response ID did not match the requested UUID")
+        detail, omitted_fields, removed_urls = _project_appliance_detail(appliance)
+        payload = {
+            "status": "partial" if omitted_fields or removed_urls else "available",
+            "read_only": True,
+            "scope": "local_controller_appliance_definition",
+            "registry_update_requested": False,
+            "appliance_id": canonical_id,
+            "details_included": True,
+            "omitted_schema_field_count": omitted_fields,
+            "download_urls_removed": removed_urls > 0,
+            "output_byte_limit": _MAX_APPLIANCE_OUTPUT_BYTES,
+            "appliance": detail,
+        }
+        serialized = _bounded_appliance_json(payload)
+        if serialized is not None:
+            return serialized
+
+        summary = _safe_appliance(appliance)
+        fallback = {
+            "status": "partial",
+            "read_only": True,
+            "scope": "local_controller_appliance_definition",
+            "registry_update_requested": False,
+            "appliance_id": canonical_id,
+            "details_included": False,
+            "reason": "The allowlisted definition exceeded the resource output byte limit.",
+            "omitted_schema_field_count": omitted_fields,
+            "download_urls_removed": removed_urls > 0,
+            "output_byte_limit": _MAX_APPLIANCE_OUTPUT_BYTES,
+            "appliance": summary,
+        }
+        serialized_fallback = _bounded_appliance_json(fallback)
+        if serialized_fallback is None:
+            raise ValueError("Appliance summary exceeded its output budget")
+        return serialized_fallback
+    except Exception as exc:
+        return _appliance_resource_error("definition read", exc)
 
 
 def _error(message: str, details: str, error_code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:

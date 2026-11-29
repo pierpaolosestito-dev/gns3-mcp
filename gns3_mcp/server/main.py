@@ -64,7 +64,12 @@ from ssh_proxy_state import cleanup_ssh_sessions_for_project
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from tools.appliance_tools import appliance_impl, install_image_templates_impl
+from tools.appliance_tools import (
+    appliance_impl,
+    get_appliance_resource_impl,
+    install_image_templates_impl,
+    list_appliances_resource_impl,
+)
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
@@ -252,6 +257,28 @@ async def resource_projects() -> str:
 )
 async def resource_images() -> str:
     return await get_app().resource_manager.list_images()
+
+
+@mcp.resource(
+    "appliances://",
+    name="Local appliance catalog",
+    title="GNS3 local appliance definitions",
+    description="Bounded local appliance summaries; registry updates and image downloads are disabled",
+    mime_type="application/json",
+)
+async def resource_appliances() -> str:
+    return await get_app().resource_manager.list_appliances()
+
+
+@mcp.resource(
+    "appliances://{appliance_id}",
+    name="Local appliance definition",
+    title="GNS3 local appliance definition",
+    description="Read one exact bounded appliance definition with download URLs removed",
+    mime_type="application/json",
+)
+async def resource_appliance(appliance_id: str) -> str:
+    return await get_app().resource_manager.get_appliance_definition(appliance_id)
 
 
 @mcp.resource(
@@ -5323,7 +5350,7 @@ TOOL_REGISTRY = {
     "appliance": {
         "categories": ["appliance", "template", "inventory"],
         "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
-        "resources": [],
+        "resources": ["appliances://", "appliances://{appliance_id}"],
         "description": "Search or read local appliance definitions, then preview and confirm template installation",
         "actions": ["list", "get", "install"],
     },
@@ -5755,6 +5782,8 @@ async def search_tools(
     **Resource Mapping:**
     - **projects://**: project, project_metadata, project_lock, query_resource
     - **images://**: image_inventory, query_resource
+    - **appliances://**: appliance, query_resource
+    - **appliances://{appliance_id}**: appliance, query_resource
     - **projects://{project_id}/stats**: project_stats, query_resource
     - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource

@@ -591,13 +591,17 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_appliances(self) -> List[Dict[str, Any]]:
-        """GET /v3/appliances?update=false - list locally known appliance definitions"""
+    async def get_appliances(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/appliances?update=false with a bounded local catalog response."""
         pass
 
     @abstractmethod
-    async def get_appliance(self, appliance_id: str) -> Dict[str, Any]:
-        """GET /v3/appliances/{appliance_id} - get one appliance definition"""
+    async def get_appliance(
+        self, appliance_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/appliances/{appliance_id} with a bounded definition response."""
         pass
 
     @abstractmethod
@@ -1178,6 +1182,31 @@ class IResourceManager(ABC):
     @abstractmethod
     async def list_projects(self) -> str:
         """List all GNS3 projects with their statuses and IDs"""
+        pass
+
+    @abstractmethod
+    async def list_images(self) -> str:
+        """Read the bounded controller-wide image catalog."""
+        pass
+
+    @abstractmethod
+    async def list_appliances(self) -> str:
+        """Read bounded local appliance summaries without registry updates."""
+        pass
+
+    @abstractmethod
+    async def get_appliance_definition(self, appliance_id: str) -> str:
+        """Read one bounded local appliance definition by exact UUID."""
+        pass
+
+    @abstractmethod
+    async def get_project_stats(self, project_id: str) -> str:
+        """Read native statistics for one exact project UUID."""
+        pass
+
+    @abstractmethod
+    async def get_project_manifest(self, project_id: str) -> str:
+        """Read the bounded dependency manifest for one exact project UUID."""
         pass
 
     @abstractmethod
