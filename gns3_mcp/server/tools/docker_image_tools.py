@@ -15,6 +15,13 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 from error_utils import create_error_response
 from image_upload_tools import resolve_allowed_upload_file
 from models import ComputeDockerImageInfo, ErrorCode
+from tools.compute_inventory_common import (
+    COMPUTE_INVENTORY_DEADLINE_SECONDS,
+    COMPUTE_INVENTORY_RECORD_LIMIT,
+    COMPUTE_INVENTORY_REQUEST_TIMEOUT_SECONDS,
+    COMPUTE_INVENTORY_RESPONSE_BYTES,
+    bounded_compute_inventory_json,
+)
 
 if TYPE_CHECKING:
     from docker_pull_tracker import DockerPullTracker
@@ -324,26 +331,47 @@ async def docker_image_inventory_impl(gns3: "IGns3Client", compute_id: str) -> s
         )
 
     try:
-        raw_images: Any = await gns3.get_compute_docker_images(compute_id)
+        return await asyncio.wait_for(
+            _read_docker_image_inventory(gns3, compute_id),
+            timeout=COMPUTE_INVENTORY_DEADLINE_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        return _error(
+            "Failed to list Docker images on the selected compute",
+            "The aggregate read deadline expired; inspect the compute before retrying.",
+        )
+
+
+async def _read_docker_image_inventory(gns3: "IGns3Client", compute_id: str) -> str:
+    try:
+        raw_images: Any = await asyncio.wait_for(
+            gns3.get_compute_docker_images(
+                compute_id, max_response_bytes=COMPUTE_INVENTORY_RESPONSE_BYTES
+            ),
+            timeout=COMPUTE_INVENTORY_REQUEST_TIMEOUT_SECONDS,
+        )
         if not isinstance(raw_images, list):
             raise ValueError("GNS3 Docker image inventory response must be a JSON array")
-        images = [ComputeDockerImageInfo.model_validate(item) for item in raw_images]
-        return json.dumps(
+        total_count = len(raw_images)
+        images = [
+            ComputeDockerImageInfo.model_validate(item).model_dump(mode="json", exclude_none=False)
+            for item in raw_images[:COMPUTE_INVENTORY_RECORD_LIMIT]
+        ]
+        return bounded_compute_inventory_json(
             {
                 "scope": "compute_docker_image_inventory",
                 "compute_id": compute_id,
-                "count": len(images),
-                "images": [item.model_dump(mode="json", exclude_none=False) for item in images],
                 "metadata_note": "size is reported in bytes; created is returned as reported by GNS3.",
                 "mutated": False,
             },
-            indent=2,
-            ensure_ascii=False,
+            "images",
+            images,
+            total_count,
         )
     except Exception as exc:
         return _error(
             "Failed to list Docker images on the selected compute",
-            str(exc),
+            f"The bounded inventory read failed ({type(exc).__name__}); raw response details are omitted.",
         )
 
 

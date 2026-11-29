@@ -1225,6 +1225,26 @@ class IResourceManager(ABC):
         pass
 
     @abstractmethod
+    async def get_compute_docker_images(self, compute_id: str) -> str:
+        """Read bounded Docker image inventory for one exact compute ID."""
+        pass
+
+    @abstractmethod
+    async def get_compute_virtualbox_vms(self, compute_id: str) -> str:
+        """Read bounded VirtualBox VM inventory for one exact compute ID."""
+        pass
+
+    @abstractmethod
+    async def get_compute_vmware_vms(self, compute_id: str) -> str:
+        """Read bounded VMware VM inventory for one exact compute ID."""
+        pass
+
+    @abstractmethod
+    async def get_compute_network_interfaces(self, compute_id: str) -> str:
+        """Read safe, bounded host-interface inventory for one exact compute ID."""
+        pass
+
+    @abstractmethod
     async def get_project_stats(self, project_id: str) -> str:
         """Read native statistics for one exact project UUID."""
         pass

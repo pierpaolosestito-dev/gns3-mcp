@@ -160,10 +160,10 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; bounded resource views at `computes://` and `computes://{compute_id}` |
 | `resource_pool_inventory` | Read-only pool list or exact pool membership; resource URIs at `pools://` and `pools://{pool_id}` |
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
-| `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
+| `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine; resource URI at `gns3vm://` |
 | `gns3vm_settings_update` | Preview and confirm a superadmin-only full-state GNS3 VM settings update |
-| `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
+| `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |
 | `lab_report` | Bounded, redacted operational JSON report with topology, snapshot IDs, prerequisite evidence, and explicit coverage limits |
@@ -174,7 +174,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; currently Cisco IOS, RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. Prerequisite attestations are operator claims; Alpine SSH does not provision accounts or verify remote login |
 | `lab_preflight` | Read-only template/compute/asset preflight for up to 32 candidate nodes, with optional bounded asset/resource overrides; compare a template across explicit compute targets |
 | `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied ports and conflicts across proposed links without creating links |
-| `docker_image_inventory` | Read-only Docker image list on an explicit compute |
+| `docker_image_inventory` | Read-only bounded Docker image list on an explicit compute; resource at `computes://{compute_id}/docker/images` |
 | `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
 | `docker_image_pull_status` | Compare inventory with a local pre-pull snapshot; notifications are advisory and completion is not causally verified |
 | `docker_image_load` | Preview Docker archive tags/collisions, then stream with explicit replace consent |
@@ -225,6 +225,8 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 `query_resource("pools://")` lists bounded pool IDs and names; `query_resource("pools://<pool_id>")` reads one exact pool and its project members. Both use `Pool.Audit`. Each upstream JSON body is capped at 2 MiB, the combined detail read has a 45 second deadline, and MCP output is capped at 4 MiB. The list returns at most 500 pools and the detail at most 1,000 members; output truncation is reported with total, returned, and omitted counts. These resources do not expose ACLs, compute placement, or project topology.
 
 `query_resource("gns3vm://")` returns the same bounded, read-only controller GNS3 VM inventory as `gns3vm_inventory`. Source responses are capped at 64 KiB for settings, 128 KiB for engines, and 512 KiB per engine VM list; reads share a 90-second deadline, with at most 8 engines and 2,000 VMs per engine. Output is capped at 4 MiB and returns a deterministic prefix with explicit partial counts if necessary.
+
+Per-compute resources require an explicit compute ID from `compute_inventory(action="list")`: `computes://<compute_id>/docker/images`, `/virtualbox/vms`, `/vmware/vms`, and `/network/interfaces`. The upstream lists are unpaginated. Each inventory GET uses an 8 MiB body cap, compute detail checks use 1 MiB, requests time out after 20 seconds within one 45-second deadline, records are limited to 20,000 and serialized MCP output to 4 MiB. Truncation returns a deterministic prefix with total, returned, and omitted counts. Interface results omit IP addresses, MAC addresses, and netmasks; Docker and VM errors omit raw upstream details. GNS3 v3.1.0a7's Docker image response schema guarantees the `image` reference; optional daemon metadata is retained only if the controller returns it.
 
 ### Project README updates
 

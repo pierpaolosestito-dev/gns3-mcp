@@ -304,6 +304,50 @@ async def resource_compute(compute_id: str) -> str:
 
 
 @mcp.resource(
+    "computes://{compute_id}/docker/images",
+    name="Compute Docker images",
+    title="Docker images on a GNS3 compute",
+    description="Bounded read-only Docker image inventory for one explicit compute ID",
+    mime_type="application/json",
+)
+async def resource_compute_docker_images(compute_id: str) -> str:
+    return await get_app().resource_manager.get_compute_docker_images(compute_id)
+
+
+@mcp.resource(
+    "computes://{compute_id}/virtualbox/vms",
+    name="Compute VirtualBox VMs",
+    title="VirtualBox VMs on a GNS3 compute",
+    description="Bounded read-only VirtualBox VM inventory for one explicit compute ID",
+    mime_type="application/json",
+)
+async def resource_compute_virtualbox_vms(compute_id: str) -> str:
+    return await get_app().resource_manager.get_compute_virtualbox_vms(compute_id)
+
+
+@mcp.resource(
+    "computes://{compute_id}/vmware/vms",
+    name="Compute VMware VMs",
+    title="VMware VMs on a GNS3 compute",
+    description="Bounded read-only VMware VM inventory for one explicit compute ID",
+    mime_type="application/json",
+)
+async def resource_compute_vmware_vms(compute_id: str) -> str:
+    return await get_app().resource_manager.get_compute_vmware_vms(compute_id)
+
+
+@mcp.resource(
+    "computes://{compute_id}/network/interfaces",
+    name="Compute network interfaces",
+    title="Safe host interfaces on a GNS3 compute",
+    description="Bounded interface names and safe link metadata; IP, MAC, and netmask are omitted",
+    mime_type="application/json",
+)
+async def resource_compute_network_interfaces(compute_id: str) -> str:
+    return await get_app().resource_manager.get_compute_network_interfaces(compute_id)
+
+
+@mcp.resource(
     "pools://",
     name="Resource pool catalog",
     title="GNS3 resource pools",
@@ -5366,8 +5410,8 @@ TOOL_REGISTRY = {
     },
     "docker_image_inventory": {
         "categories": ["docker", "image", "compute", "inventory"],
-        "capabilities": ["read-only"],
-        "resources": [],
+        "capabilities": ["read-only", "bounded", "partial-results"],
+        "resources": ["computes://{compute_id}/docker/images"],
         "description": "List Docker images installed on one explicit GNS3 compute",
         "actions": ["list"],
     },
@@ -5474,8 +5518,11 @@ TOOL_REGISTRY = {
     },
     "compute_vm_inventory": {
         "categories": ["compute", "virtualbox", "vmware", "inventory"],
-        "capabilities": ["read-only"],
-        "resources": [],
+        "capabilities": ["read-only", "bounded", "partial-results"],
+        "resources": [
+            "computes://{compute_id}/virtualbox/vms",
+            "computes://{compute_id}/vmware/vms",
+        ],
         "description": "List VirtualBox or VMware VMs on one explicit GNS3 compute",
         "actions": ["list"],
     },
@@ -5516,8 +5563,8 @@ TOOL_REGISTRY = {
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],
-        "capabilities": ["read-only"],
-        "resources": [],
+        "capabilities": ["read-only", "bounded", "partial-results", "redacted"],
+        "resources": ["computes://{compute_id}/network/interfaces"],
         "description": "List safe host-interface properties from one explicit GNS3 compute",
         "actions": ["list"],
     },
@@ -5841,6 +5888,10 @@ async def search_tools(
     - **appliances://{appliance_id}**: appliance, query_resource
     - **computes://**: compute_inventory, query_resource
     - **computes://{compute_id}**: compute_inventory, query_resource
+    - **computes://{compute_id}/docker/images**: docker_image_inventory, query_resource
+    - **computes://{compute_id}/virtualbox/vms**: compute_vm_inventory, query_resource
+    - **computes://{compute_id}/vmware/vms**: compute_vm_inventory, query_resource
+    - **computes://{compute_id}/network/interfaces**: compute_network_interface_inventory, query_resource
     - **pools://**: resource_pool_inventory, query_resource
     - **pools://{pool_id}**: resource_pool_inventory, query_resource
     - **gns3vm://**: gns3vm_inventory, query_resource

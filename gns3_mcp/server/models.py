@@ -680,19 +680,26 @@ class ResourcePoolMemberInfo(BaseModel):
 class ComputeDockerImageInfo(BaseModel):
     """Docker image reference and daemon metadata reported by one compute."""
 
-    image: str
-    id: str | None = None
+    image: str = Field(min_length=1, max_length=1024)
+    id: str | None = Field(default=None, max_length=256)
     size: int | None = Field(default=None, ge=0)
     created: int | str | None = None
 
     model_config = ConfigDict(extra="forbid")
 
+    @field_validator("created")
+    @classmethod
+    def validate_created_length(cls, value: int | str | None) -> int | str | None:
+        if isinstance(value, str) and len(value) > 128:
+            raise ValueError("Docker image creation timestamp exceeds the configured bound")
+        return value
+
 
 class ComputeVirtualBoxVMInfo(BaseModel):
     """VirtualBox VM record returned by one GNS3 compute."""
 
-    vmname: str
-    ram: int
+    vmname: str = Field(min_length=1, max_length=512)
+    ram: int = Field(ge=0)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -700,8 +707,8 @@ class ComputeVirtualBoxVMInfo(BaseModel):
 class ComputeVMwareVMInfo(BaseModel):
     """VMware VM record returned by one GNS3 compute."""
 
-    vmname: str
-    vmx_path: str
+    vmname: str = Field(min_length=1, max_length=512)
+    vmx_path: str = Field(min_length=1, max_length=4096)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -709,18 +716,25 @@ class ComputeVMwareVMInfo(BaseModel):
 class ComputeNetworkInterfaceInfo(BaseModel):
     """Non-sensitive host-interface properties reported by one GNS3 compute."""
 
-    name: str
-    type: str | None = None
+    name: str = Field(min_length=1, max_length=512)
+    type: str | None = Field(default=None, max_length=128)
     special: bool | None = None
     is_bridge: bool | None = None
     status: Literal["up", "down"] | None = None
     speed: int | None = Field(default=None, ge=0)
     mtu: int | None = Field(default=None, ge=0)
-    flags: List[str] | None = None
+    flags: List[str] | None = Field(default=None, max_length=64)
 
     # The compute API also reports host IP, MAC and netmask data. Ignore them so
     # this inventory cannot expose those values through model serialization.
     model_config = ConfigDict(extra="ignore")
+
+    @field_validator("flags")
+    @classmethod
+    def validate_interface_flags(cls, value: List[str] | None) -> List[str] | None:
+        if value is not None and any(not isinstance(flag, str) or len(flag) > 128 for flag in value):
+            raise ValueError("compute interface flags exceed the configured bounds")
+        return value
 
 
 class ImageCompatibilityMatch(BaseModel):

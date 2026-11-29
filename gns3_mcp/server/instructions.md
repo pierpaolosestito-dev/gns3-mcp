@@ -61,10 +61,10 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
 | `resource_pool_inventory` | Read-only pool list or exact project memberships in one resource pool |
 | `resource_pool_manage` | Preview/confirm resource pool creation, rename, deletion, or project membership changes |
-| `compute_vm_inventory` | Read-only VirtualBox/VMware VM list on an explicit compute |
+| `compute_vm_inventory` | Read-only bounded VirtualBox/VMware VM list on an explicit compute; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine |
 | `gns3vm_settings_update` | Preview and confirm a superadmin-only GNS3 VM settings update |
-| `compute_network_interface_inventory` | Read-only safe host-interface list on an explicit compute |
+| `compute_network_interface_inventory` | Read-only bounded safe host-interface list on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
 | `lab_inventory` | Read-only aggregate snapshot; optional project ID and explicit compute ID add project topology and per-compute asset inventories |
 | `project_manifest` | Read-only redacted manifest for an exact project UUID; joins observed template and compute dependencies and reports coverage gaps |
 | `lab_report` | Read-only bounded JSON report for an exact project UUID; topology, snapshot IDs, dependency evidence, redactions, and coverage limits |
@@ -74,7 +74,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `workflow_run` | Preview and confirm a mapped server-owned guest workflow; currently Cisco IOS, RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement |
 | `lab_preflight` | Read-only per-node check using exact template ID and explicit compute ID; checks supported assets and reports unknown requirements |
 | `lab_link_preflight` | Read-only exact project/node/port check; detects current occupancy and conflicts across proposed links |
-| `docker_image_inventory` | Read-only Docker image list on an explicit compute ID |
+| `docker_image_inventory` | Read-only bounded Docker image list on an explicit compute ID; resource at `computes://{compute_id}/docker/images` |
 | `docker_image_pull` | Preview and submit a confirmed Docker image pull on an explicit compute |
 | `docker_image_pull_status` | Compare inventory with a local pre-pull snapshot; notifications are advisory |
 | `docker_image_load` | Preview and stream an allowed local `docker save` archive to a compute |
@@ -404,7 +404,7 @@ Before an event enters the MCP buffer, every nested field named `variables` is r
 
 ## Resources (`query_resource`)
 
-`images://`, `appliances://`, `appliances://<appliance_id>`, `computes://`, `computes://<compute_id>`, `pools://`, `pools://<pool_id>`, `gns3vm://`, `projects://`, `projects://<id>`, `projects://<id>/stats`, `projects://<id>/manifest`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
+`images://`, `appliances://`, `appliances://<appliance_id>`, `computes://`, `computes://<compute_id>`, `computes://<compute_id>/docker/images`, `computes://<compute_id>/virtualbox/vms`, `computes://<compute_id>/vmware/vms`, `computes://<compute_id>/network/interfaces`, `pools://`, `pools://<pool_id>`, `gns3vm://`, `projects://`, `projects://<id>`, `projects://<id>/stats`, `projects://<id>/manifest`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
 
 Project detail resources return allowlisted metadata. They omit the server filesystem path, creator, supplier logo path, and project variable values; variable output contains only counts and explicitly reports that values are redacted. `project(action="list", format="json")` and the `ProjectInfo` responses from open/create also omit server `path` and `filename`. The explicit project-delete preview retains `path` for review of the destructive target.
 
@@ -413,6 +413,8 @@ Snapshot resources return bounded allowlisted metadata for the exact project. Th
 Pool resources at `pools://` and `pools://<pool_id>` expose the same allowlisted read-only inventory as `resource_pool_inventory`: pool IDs/names and project membership names/IDs only. Each upstream response is capped at 2 MiB, a detail read has one 45-second deadline, output is capped at 4 MiB and list/detail rows are limited to 500/1,000 with explicit partial counts. GNS3 requires `Pool.Audit`; ACLs, compute placement and topology are not included.
 
 The `gns3vm://` resource reuses the same read-only reader as `gns3vm_inventory`. Settings, engine list and each engine VM list have 64 KiB, 128 KiB and 512 KiB source caps; inventory is limited to 8 engines and 2,000 VM names per engine, with four concurrent reads, 20 seconds per request and 90 seconds total. MCP JSON output is capped at 4 MiB; truncation preserves deterministic order and reports `partial`, `returned_count` and `omitted_count`. Settings and engine metadata are allowlisted, and engine descriptions contain plain text only.
+
+Per-compute resources are `computes://<compute_id>/docker/images`, `/virtualbox/vms`, `/vmware/vms`, and `/network/interfaces`; choose the exact ID from `compute_inventory(action="list")`. The upstream arrays are not paginated. The readers stream each JSON body with an 8 MiB cap and compute detail with a 1 MiB cap, apply a 20-second request timeout inside a 45-second deadline, keep at most 20,000 records, and cap serialized JSON at 4 MiB. A shortened inventory returns a deterministic prefix with `status=partial`, total, returned, and omitted counts. The interface projection allowlists name/type/special/bridge/status/speed/MTU/flags and omits IP, MAC, and netmask. Docker and VM error messages do not include raw upstream response text. GNS3 v3.1.0a7's Docker image response schema guarantees only the `image` reference; optional daemon metadata is retained only if returned. VirtualBox RAM remains in the raw unit reported by GNS3; VMware paths are compute-side paths. The controller GET routes have no explicit `has_privilege` dependency in this GNS3 version; normal API authentication still applies.
 
 ## Connection
 

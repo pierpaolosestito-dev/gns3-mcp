@@ -39,6 +39,10 @@ class ResourceManager(IResourceManager):
         ("appliances://", "list_appliances"),
         ("appliances://{appliance_id}", "get_appliance_definition"),
         ("computes://", "list_computes"),
+        ("computes://{compute_id}/docker/images", "get_compute_docker_images"),
+        ("computes://{compute_id}/virtualbox/vms", "get_compute_virtualbox_vms"),
+        ("computes://{compute_id}/vmware/vms", "get_compute_vmware_vms"),
+        ("computes://{compute_id}/network/interfaces", "get_compute_network_interfaces"),
         ("computes://{compute_id}", "get_compute_details"),
         ("pools://", "list_resource_pools"),
         ("pools://{pool_id}", "get_resource_pool_details"),
@@ -222,6 +226,30 @@ class ResourceManager(IResourceManager):
         from tools.compute_tools import get_compute_resource_impl
 
         return await get_compute_resource_impl(self.app.gns3, compute_id)
+
+    async def get_compute_docker_images(self, compute_id: str) -> str:
+        """Read bounded Docker image inventory for one exact compute ID."""
+        from tools.docker_image_tools import docker_image_inventory_impl
+
+        return await docker_image_inventory_impl(self.app.gns3, compute_id)
+
+    async def get_compute_virtualbox_vms(self, compute_id: str) -> str:
+        """Read bounded VirtualBox VM inventory for one exact compute ID."""
+        from tools.compute_vm_tools import compute_vm_inventory_impl
+
+        return await compute_vm_inventory_impl(self.app.gns3, compute_id, "virtualbox")
+
+    async def get_compute_vmware_vms(self, compute_id: str) -> str:
+        """Read bounded VMware VM inventory for one exact compute ID."""
+        from tools.compute_vm_tools import compute_vm_inventory_impl
+
+        return await compute_vm_inventory_impl(self.app.gns3, compute_id, "vmware")
+
+    async def get_compute_network_interfaces(self, compute_id: str) -> str:
+        """Read safe, bounded host-interface inventory for one exact compute ID."""
+        from tools.compute_network_tools import compute_network_interface_inventory_impl
+
+        return await compute_network_interface_inventory_impl(self.app.gns3, compute_id=compute_id)
 
     async def get_project_stats(self, project_id: str) -> str:
         """Read bounded native statistics for one exact project UUID."""

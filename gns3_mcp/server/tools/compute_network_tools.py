@@ -1,5 +1,6 @@
 """Read-only host network interface inventory for an explicit compute."""
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -7,6 +8,14 @@ from pydantic import ValidationError
 
 from error_utils import create_error_response
 from models import ComputeNetworkInterfaceInfo, ErrorCode
+from tools.compute_inventory_common import (
+    COMPUTE_DETAIL_RESPONSE_BYTES,
+    COMPUTE_INVENTORY_DEADLINE_SECONDS,
+    COMPUTE_INVENTORY_RECORD_LIMIT,
+    COMPUTE_INVENTORY_REQUEST_TIMEOUT_SECONDS,
+    COMPUTE_INVENTORY_RESPONSE_BYTES,
+    bounded_compute_inventory_json,
+)
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -27,9 +36,12 @@ def _compute_summary(raw: Any, compute_id: str) -> dict[str, Any]:
     connected = raw.get("connected")
     if connected not in (True, False, None):
         raise ValueError("GNS3 compute connected status must be boolean or null")
+    name = raw.get("name")
+    if name is not None and (not isinstance(name, str) or len(name) > 255):
+        raise ValueError("GNS3 compute name exceeds the configured bound")
     return {
         "compute_id": compute_id,
-        "name": raw.get("name") if isinstance(raw.get("name"), str) else None,
+        "name": name,
         "connected": connected,
         "state": "connected" if connected is True else "disconnected" if connected is False else "unknown",
     }
@@ -51,8 +63,26 @@ async def compute_network_interface_inventory_impl(
             ErrorCode.INVALID_PARAMETER,
         )
     compute_id = compute_id.strip()
+
     try:
-        compute = _compute_summary(await gns3.get_compute(compute_id), compute_id)
+        return await asyncio.wait_for(
+            _read_compute_network_interfaces(gns3, compute_id),
+            timeout=COMPUTE_INVENTORY_DEADLINE_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        return _error(
+            "Unable to read compute network interfaces",
+            "The aggregate read deadline expired; inspect the compute before retrying.",
+        )
+
+
+async def _read_compute_network_interfaces(gns3: "IGns3Client", compute_id: str) -> str:
+    try:
+        raw_compute = await asyncio.wait_for(
+            gns3.get_compute(compute_id, max_response_bytes=COMPUTE_DETAIL_RESPONSE_BYTES),
+            timeout=COMPUTE_INVENTORY_REQUEST_TIMEOUT_SECONDS,
+        )
+        compute = _compute_summary(raw_compute, compute_id)
         if compute["connected"] is False:
             return json.dumps(
                 {
@@ -64,13 +94,19 @@ async def compute_network_interface_inventory_impl(
                 indent=2,
                 ensure_ascii=False,
             )
-        raw_interfaces: Any = await gns3.get_compute_network_interfaces(compute_id)
+        raw_interfaces: Any = await asyncio.wait_for(
+            gns3.get_compute_network_interfaces(
+                compute_id, max_response_bytes=COMPUTE_INVENTORY_RESPONSE_BYTES
+            ),
+            timeout=COMPUTE_INVENTORY_REQUEST_TIMEOUT_SECONDS,
+        )
         if not isinstance(raw_interfaces, list):
             raise ValueError("GNS3 compute network interface response must be a JSON array")
+        total_count = len(raw_interfaces)
         try:
             interfaces = [
                 ComputeNetworkInterfaceInfo.model_validate(item).model_dump(mode="json", exclude_none=False)
-                for item in raw_interfaces
+                for item in raw_interfaces[:COMPUTE_INVENTORY_RECORD_LIMIT]
             ]
         except ValidationError as exc:
             # Pydantic's default string includes the entire invalid input, which
@@ -83,12 +119,9 @@ async def compute_network_interface_inventory_impl(
                 "GNS3 returned an invalid compute network interface record",
                 json.dumps(safe_errors, ensure_ascii=False),
             )
-        return json.dumps(
+        return bounded_compute_inventory_json(
             {
-                "status": "ok",
                 "compute": compute,
-                "count": len(interfaces),
-                "interfaces": interfaces,
                 "inventory_note": (
                     "This is the interface list reported by the selected compute. IP addresses, MAC addresses, "
                     "and netmasks are intentionally omitted. is_bridge and link-state fields may be unknown on "
@@ -96,8 +129,12 @@ async def compute_network_interface_inventory_impl(
                     "available when a Cloud node starts."
                 ),
             },
-            indent=2,
-            ensure_ascii=False,
+            "interfaces",
+            interfaces,
+            total_count,
         )
     except Exception as exc:
-        return _error("Unable to read compute network interfaces", str(exc))
+        return _error(
+            "Unable to read compute network interfaces",
+            f"The bounded inventory read failed ({type(exc).__name__}); raw response details are omitted.",
+        )
