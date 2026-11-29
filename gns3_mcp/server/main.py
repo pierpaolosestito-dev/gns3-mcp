@@ -106,6 +106,7 @@ from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.marker_tools import (
     link_markers_create_impl,
+    link_markers_delete_impl,
     link_markers_inventory_impl,
     link_markers_update_impl,
 )
@@ -1999,16 +2000,16 @@ async def link(
 async def link_markers(
     ctx: Context,
     action: Annotated[
-        Literal["link", "project", "definitions", "create", "update"],
-        "Read marker records or preview and confirm private per-link marker creation or update",
+        Literal["link", "project", "definitions", "create", "update", "delete"],
+        "Read marker records or preview and confirm private per-link marker creation, update, or deletion",
     ],
     project_id: Annotated[str, "Canonical UUID of the project to inspect"],
     link_id: Annotated[
         str | None,
-        "Canonical link UUID required for link/create/update; omit for project or definitions",
+        "Canonical link UUID required for link/create/update/delete; omit for project or definitions",
     ] = None,
     marker_name: Annotated[
-        str | None, "For create/update, exact private marker name (1-32 safe ASCII characters)"
+        str | None, "For create/update/delete, exact private marker name (1-32 safe ASCII characters)"
     ] = None,
     bpf: Annotated[
         str | None,
@@ -2057,11 +2058,12 @@ async def link_markers(
     private marker name, BPF and observer-node UUID. Update accepts a partial
     patch of BPF, tag, direction, enabled, color and highlight; inherited markers
     must be changed through project definitions. Both mutations use preview,
-    exact `expected_plan_sha256` confirmation and a final re-read. GNS3 marker
-    routes have no `If-Match`; compute errors during update are swallowed by the
-    controller, so read-back proves controller state only. Changing BPF, tag or
-    direction may flush/reopen that marker's PCAP. The mutation policy must allow
-    writes.
+    exact `expected_plan_sha256` confirmation and a final re-read. Delete is
+    irreversible: GNS3 removes controller state and asks the compute to delete
+    the marker PCAP, but the controller may swallow compute errors, so read-back
+    cannot verify PCAP deletion. GNS3 marker routes have no `If-Match`; update
+    read-back proves controller state only. Changing BPF, tag or direction may
+    flush/reopen that marker's PCAP. The mutation policy must allow writes.
     """
     app: IAppContext = ctx.request_context.lifespan_context
     if action == "create":
@@ -2114,6 +2116,31 @@ async def link_markers(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+    if action == "delete":
+        if not link_id or not marker_name:
+            raise ValueError("delete requires link_id and marker_name")
+        if any(
+            value is not None
+            for value in (
+                bpf,
+                capture_node_id,
+                tag,
+                color,
+                highlight_duration,
+                enabled,
+                direction,
+                data_link_type,
+            )
+        ):
+            raise ValueError("marker configuration fields are not accepted for action='delete'")
+        return await link_markers_delete_impl(
+            app.gns3,
+            project_id,
+            link_id,
+            marker_name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
     if any(
         value is not None
         for value in (
@@ -2128,7 +2155,7 @@ async def link_markers(
             data_link_type,
         )
     ) or confirm or expected_plan_sha256 is not None:
-        raise ValueError("marker mutation fields and confirmation are accepted only for action='create' or 'update'")
+        raise ValueError("marker mutation fields and confirmation are accepted only for action='create', 'update', or 'delete'")
     return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
 
 
@@ -4575,8 +4602,8 @@ TOOL_REGISTRY = {
         "categories": ["connection", "packet-inspection", "marker", "inventory", "management"],
         "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "Read bounded typed marker inventories or preview, confirm, create/update and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
-        "actions": ["link", "project", "definitions", "create", "update"],
+        "description": "Read bounded typed marker inventories or preview, confirm, create/update/delete and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
+        "actions": ["link", "project", "definitions", "create", "update", "delete"],
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],

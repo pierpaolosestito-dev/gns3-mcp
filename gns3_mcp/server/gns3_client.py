@@ -1163,6 +1163,36 @@ class GNS3Client(IGns3Client):
         return TrafficMarkerSnapshot.model_validate(payload).model_dump(exclude_none=True)
 
     @guard_controller_mutation
+    async def delete_link_marker(
+        self,
+        project_id: str,
+        link_id: str,
+        marker_name: str,
+    ) -> None:
+        """Delete one exact private marker; close the no-content response without retries."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if (
+            not isinstance(marker_name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,38}", marker_name) is None
+        ):
+            raise ValueError("marker_name is outside the supported safe format")
+        if marker_name.casefold().startswith("global"):
+            raise ValueError("project-inherited markers must be changed via marker definitions")
+
+        await self._ensure_authenticated()
+        async with self.client.stream(
+            "DELETE",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+            f"{quote(link_id, safe='')}/markers/{quote(marker_name, safe='')}",
+            headers=self._headers(),
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        ) as response:
+            if response.status_code != 204:
+                response.raise_for_status()
+                raise ValueError("GNS3 marker deletion returned an unexpected status")
+
+    @guard_controller_mutation
     async def update_link_with_etag(
         self,
         project_id: str,

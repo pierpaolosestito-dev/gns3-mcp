@@ -32,6 +32,7 @@ _MARKER_OUTPUT_MAX_BYTES = 2 * 1024 * 1024
 _READ_TIMEOUT_SECONDS = 20.0
 _CREATE_PLAN_KEY = secrets.token_bytes(32)
 _UPDATE_PLAN_KEY = secrets.token_bytes(32)
+_DELETE_PLAN_KEY = secrets.token_bytes(32)
 _CREATE_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_NODES_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_LINK_MAX_BYTES = 512 * 1024
@@ -47,6 +48,12 @@ _UPDATE_RESPONSE_MAX_BYTES = 512 * 1024
 _UPDATE_OUTPUT_MAX_BYTES = 64 * 1024
 _UPDATE_DISPATCH_TIMEOUT_SECONDS = 62.0
 _UPDATE_OPERATION_TIMEOUT_SECONDS = 120.0
+_DELETE_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
+_DELETE_LINK_MAX_BYTES = 512 * 1024
+_DELETE_MARKERS_MAX_BYTES = 2 * 1024 * 1024
+_DELETE_OUTPUT_MAX_BYTES = 64 * 1024
+_DELETE_DISPATCH_TIMEOUT_SECONDS = 62.0
+_DELETE_OPERATION_TIMEOUT_SECONDS = 120.0
 _MARKER_CAPABLE_TYPES = frozenset(
     {"vpcs", "qemu", "docker", "iou", "dynamips", "cloud", "ethernet_switch"}
 )
@@ -1235,6 +1242,407 @@ async def link_markers_update_impl(
     if request_cancelled is not None:
         raise request_cancelled
     return _marker_update_outcome(
+        plan=fresh,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+def _delete_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(_DELETE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+async def _read_marker_delete_snapshot(
+    gns3: Any,
+    project_id: str,
+    link_id: str,
+    marker_name: str,
+) -> dict[str, Any]:
+    projects = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=_DELETE_PROJECTS_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    if not isinstance(projects, list) or len(projects) > 10_000:
+        raise ValueError("project inventory is invalid or exceeds its record bound")
+    project_records: dict[str, dict[str, Any]] = {}
+    for raw in projects:
+        if not isinstance(raw, dict):
+            raise ValueError("project inventory contains an invalid record")
+        current_id = _canonical_uuid(raw.get("project_id"), "project_id")
+        if current_id in project_records:
+            raise ValueError("project inventory contains duplicate IDs")
+        status = raw.get("status")
+        if not isinstance(status, str) or not 1 <= len(status) <= 64:
+            raise ValueError("project inventory contains an invalid status")
+        project_records[current_id] = {"project_id": current_id, "status": status.casefold()}
+    project = project_records.get(project_id)
+    if project is None:
+        raise ValueError("project is missing from the controller inventory")
+    locked = await asyncio.wait_for(
+        gns3.get_project_locked(project_id), timeout=_READ_TIMEOUT_SECONDS
+    )
+    if type(locked) is not bool:
+        raise ValueError("project lock state is unknown")
+    project = {**project, "locked": locked}
+
+    raw_link, etag = await asyncio.wait_for(
+        gns3.get_link_with_etag(project_id, link_id, max_response_bytes=_DELETE_LINK_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    detail, _markers_field_present = _link_detail_snapshot(raw_link, project_id, link_id)
+    raw_markers = await asyncio.wait_for(
+        gns3.get_link_markers(
+            project_id, link_id, max_response_bytes=_DELETE_MARKERS_MAX_BYTES
+        ),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    markers = _parse_link_markers(raw_markers)
+    marker = next((item for item in markers if item["marker_name"] == marker_name), None)
+    if marker is None:
+        raise ValueError("the exact marker is missing from the link inventory")
+    endpoint_ids = sorted(
+        _canonical_uuid(endpoint.node_id, "node_id") for endpoint in detail.nodes or []
+    )
+    capture_node_id = marker.get("capture_node_id")
+    if capture_node_id is not None:
+        capture_node_id = _canonical_uuid(capture_node_id, "capture_node_id")
+
+    return {
+        "server": _safe_server_identity(gns3),
+        "project": project,
+        "link": {
+            "detail": detail.model_dump(exclude_none=True),
+            "etag": etag if isinstance(etag, str) and len(etag) <= 512 else None,
+        },
+        "endpoint_node_ids": endpoint_ids,
+        "marker_name": marker_name,
+        "marker_before": marker,
+        "capture_node_id": capture_node_id,
+        "side_effects": [
+            "Irreversible: GNS3 removes this marker from controller state and asks the capture-node compute to delete its PCAP file.",
+            "The controller may swallow compute-side deletion errors; marker read-back cannot verify that the PCAP file was removed.",
+            "The marker route has no If-Match; another GNS3 client can change state after the final re-read.",
+        ],
+    }
+
+
+def _marker_delete_blockers(plan: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if plan["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if plan["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    marker = plan["marker_before"]
+    if marker.get("inherited_from") is not None:
+        blockers.append("marker_is_inherited_use_project_definition")
+    if plan["marker_name"].casefold().startswith("global"):
+        blockers.append("reserved_global_marker_name")
+    capture_node_id = plan["capture_node_id"]
+    if capture_node_id is None or capture_node_id not in plan["endpoint_node_ids"]:
+        blockers.append("marker_capture_node_is_missing_or_not_a_link_endpoint")
+    return blockers
+
+
+def _marker_delete_plan_result(
+    plan: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    link = plan["link"]["detail"]
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "delete",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": link["link_id"],
+                "marker_name": plan["marker_name"],
+            },
+            "server": plan["server"],
+            "project": plan["project"],
+            "link": {
+                "link_id": link["link_id"],
+                "link_type": link.get("link_type"),
+                "endpoint_node_ids": plan["endpoint_node_ids"],
+            },
+            "marker_before": plan["marker_before"],
+            "side_effects": plan["side_effects"],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review the irreversible controller/PCAP deletion effects, then confirm with this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+        },
+        max_bytes=_DELETE_OUTPUT_MAX_BYTES,
+    )
+
+
+def _marker_delete_outcome(
+    *,
+    plan: dict[str, Any],
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: list[dict[str, Any]] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    marker = next(
+        (item for item in observed or [] if item["marker_name"] == plan["marker_name"]),
+        None,
+    )
+    absent = observed is not None and marker is None
+    unchanged = marker is not None and marker == plan["marker_before"]
+    if controller_acknowledged and absent:
+        status = "acknowledged"
+        message = (
+            "GNS3 acknowledged the deletion and bounded controller read-back shows the marker absent. "
+            "The API cannot verify whether the compute deleted the marker PCAP."
+        )
+    elif (
+        not controller_acknowledged
+        and response_status is not None
+        and 400 <= response_status < 500
+        and unchanged
+    ):
+        status = "failed"
+        message = "GNS3 rejected the deletion and read-back shows the marker unchanged; no retry was sent."
+    else:
+        status = "uncertain"
+        message = (
+            "Marker deletion may be partial; inspect controller state and compute-side PCAP cleanup "
+            "before any retry."
+        )
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "delete",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": plan["link"]["detail"]["link_id"],
+                "marker_name": plan["marker_name"],
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "controller_marker_absent": absent,
+            "marker_observed": marker,
+            "pcap_deletion_verified": False,
+            "pcap_path_returned": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "No automatic retry was sent. Verify compute-side PCAP cleanup separately if required."
+                if status == "acknowledged"
+                else "Inspect exact controller and compute state before any retry."
+                if status == "uncertain"
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_DELETE_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_delete_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    link_id: str,
+    marker_name: str,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm once, and reconcile one irreversible private marker deletion."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        link_uuid = _canonical_uuid(link_id, "link_id")
+        marker_name = _marker_name(marker_name)
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_delete_arguments")
+
+    try:
+        plan = await asyncio.wait_for(
+            _read_marker_delete_snapshot(gns3, project_uuid, link_uuid, marker_name),
+            timeout=_DELETE_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _marker_delete_blockers(plan)
+        fingerprint = _delete_fingerprint(plan)
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_delete_preflight_deadline")
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_delete_preflight_failed",
+                "http_status": status_code,
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_DELETE_OUTPUT_MAX_BYTES,
+        )
+    if blockers:
+        return _marker_delete_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No marker delete was sent because project or marker preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _marker_delete_plan_result(
+            plan,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the irreversible marker and PCAP deletion effects before confirming.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _marker_delete_plan_result(
+            plan,
+            fingerprint,
+            status="confirmation_required",
+            message="No marker was deleted; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _marker_delete_plan_result(
+            plan,
+            fingerprint,
+            status="plan_changed",
+            message="Project, link or marker state changed; no DELETE was sent.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_marker_delete_snapshot(gns3, project_uuid, link_uuid, marker_name),
+            timeout=_DELETE_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _marker_delete_blockers(fresh)
+        fresh_fingerprint = _delete_fingerprint(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _marker_delete_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No marker was deleted because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _marker_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="No marker was deleted because project or marker preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _marker_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="Project, link or marker state changed during the final recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("delete private per-link traffic marker")
+    except MutationPolicyError:
+        return _marker_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The process mutation policy blocked marker delete before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _marker_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The configured mutation policy is invalid; no marker was deleted.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        await asyncio.wait_for(
+            gns3.delete_link_marker(project_uuid, link_uuid, marker_name),
+            timeout=_DELETE_DISPATCH_TIMEOUT_SECONDS,
+        )
+        response_status = 204
+        controller_acknowledged = True
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            gns3.get_link_markers(
+                project_uuid,
+                link_uuid,
+                max_response_bytes=_DELETE_MARKERS_MAX_BYTES,
+            ),
+            timeout=_READ_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        raw_observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_READ_TIMEOUT_SECONDS + 1
+        )
+        observed = _parse_link_markers(raw_observed)
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(asyncio.shield(readback_task), timeout=_READ_TIMEOUT_SECONDS + 1)
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _marker_delete_outcome(
+            plan=fresh,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _marker_delete_outcome(
         plan=fresh,
         fingerprint=fresh_fingerprint,
         controller_acknowledged=controller_acknowledged,
