@@ -55,6 +55,7 @@ class WorkflowParameterType(str, Enum):
     OSPF_PROCESS_ID = "ospf_process_id"
     OSPF_AREA_ID = "ospf_area_id"
     IOS_INTERFACE_NAME = "ios_interface_name"
+    INTERFACE_ADMIN_STATE = "interface_admin_state"
     HOSTNAME = "hostname"
     DNS_DOMAIN = "dns_domain"
 
@@ -64,6 +65,7 @@ class WorkflowParameterModelId(str, Enum):
     MANAGEMENT_IPV4 = "management_ipv4"
     IOS_STATIC_IPV4_ROUTE = "ios_static_ipv4_route"
     IOS_INTERFACE_IPV4 = "ios_interface_ipv4"
+    IOS_INTERFACE_ADMIN_STATE = "ios_interface_admin_state"
     IOS_OSPF_INTERFACE = "ios_ospf_interface"
     CISCO_IOS_SSH = "cisco_ios_ssh"
 
@@ -88,6 +90,12 @@ _PARAMETER_MODEL_FIELDS: Mapping[
             ("ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
             ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
         ),
+        WorkflowParameterModelId.IOS_INTERFACE_ADMIN_STATE: (
+            ("interface_name", WorkflowParameterType.IOS_INTERFACE_NAME),
+            ("expected_ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
+            ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
+            ("desired_admin_state", WorkflowParameterType.INTERFACE_ADMIN_STATE),
+        ),
         WorkflowParameterModelId.IOS_OSPF_INTERFACE: (
             ("process_id", WorkflowParameterType.OSPF_PROCESS_ID),
             ("area_id", WorkflowParameterType.OSPF_AREA_ID),
@@ -110,6 +118,8 @@ class WorkflowOperation(str, Enum):
     VERIFY_STATIC_IPV4_ROUTE = "verify_static_ipv4_route"
     CONFIGURE_INTERFACE_IPV4 = "configure_interface_ipv4"
     VERIFY_INTERFACE_IPV4 = "verify_interface_ipv4"
+    CONFIGURE_INTERFACE_ADMIN_STATE = "configure_interface_admin_state"
+    VERIFY_INTERFACE_ADMIN_STATE = "verify_interface_admin_state"
     CONFIGURE_OSPF_INTERFACE = "configure_ospf_interface"
     VERIFY_OSPF_INTERFACE = "verify_ospf_interface"
     CONFIGURE_MANAGEMENT_IPV4 = "configure_management_ipv4"
@@ -131,6 +141,7 @@ class WorkflowEffect(str, Enum):
     OBSERVE_GUEST_STATE = "observe_guest_state"
     CONFIGURE_NETWORK = "configure_network"
     CONFIGURE_INTERFACE_ADDRESS = "configure_interface_address"
+    CHANGE_INTERFACE_ADMIN_STATE = "change_interface_admin_state"
     CONFIGURE_STATIC_ROUTE = "configure_static_route"
     CONFIGURE_OSPF = "configure_ospf"
     PERSIST_NETWORK = "persist_network"
@@ -171,6 +182,7 @@ class WorkflowExecutionState(str, Enum):
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
 IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID = "gns3.guest.routing.static_ipv4.configure.cisco_ios"
 IOS_INTERFACE_IPV4_WORKFLOW_ID = "gns3.guest.interface_ipv4.configure.cisco_ios"
+IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID = "gns3.guest.interface_admin_state.configure.cisco_ios"
 IOS_OSPF_INTERFACE_WORKFLOW_ID = "gns3.guest.routing.ospf_interface.configure.cisco_ios"
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
@@ -184,6 +196,8 @@ _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyTyp
         WorkflowOperation.VERIFY_STATIC_IPV4_ROUTE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_INTERFACE_IPV4: WorkflowEffect.CONFIGURE_INTERFACE_ADDRESS,
         WorkflowOperation.VERIFY_INTERFACE_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.CONFIGURE_INTERFACE_ADMIN_STATE: WorkflowEffect.CHANGE_INTERFACE_ADMIN_STATE,
+        WorkflowOperation.VERIFY_INTERFACE_ADMIN_STATE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_OSPF_INTERFACE: WorkflowEffect.CONFIGURE_OSPF,
         WorkflowOperation.VERIFY_OSPF_INTERFACE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
@@ -475,6 +489,64 @@ class IOSInterfaceIPv4Parameters(_StrictWorkflowParameters):
         return self
 
 
+class IOSInterfaceAdminStateParameters(_StrictWorkflowParameters):
+    interface_name: StrictStr = Field(
+        min_length=5,
+        max_length=48,
+        json_schema_extra={"format": "ios-interface"},
+    )
+    expected_ipv4_address: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+    prefix_length: StrictInt = Field(ge=30, le=30)
+    desired_admin_state: StrictStr = Field(min_length=2, max_length=3)
+
+    @field_validator("interface_name")
+    @classmethod
+    def validate_data_interface_name(cls, value: str) -> str:
+        if re.fullmatch(
+            r"(?:GigabitEthernet|FastEthernet|Ethernet|TenGigabitEthernet)"
+            r"\d+(?:/\d+){0,2}",
+            value,
+            flags=re.IGNORECASE,
+        ) is None:
+            raise ValueError("interface_name must be a supported physical IOS interface name")
+        if value.casefold() == "gigabitethernet0/0":
+            raise ValueError("the management interface cannot be changed by this workflow")
+        return value
+
+    @field_validator("expected_ipv4_address")
+    @classmethod
+    def validate_expected_ipv4_address(cls, value: str) -> str:
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("expected_ipv4_address must be a canonical IPv4 address") from exc
+        if str(address) != value:
+            raise ValueError("expected_ipv4_address must use canonical dotted-decimal notation")
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+        ):
+            raise ValueError("expected_ipv4_address must be a unicast lab address")
+        network = ipaddress.IPv4Network(f"{address}/30", strict=False)
+        if address == network.network_address or address == network.broadcast_address:
+            raise ValueError("expected_ipv4_address must be a usable /30 host address")
+        return value
+
+    @field_validator("desired_admin_state")
+    @classmethod
+    def validate_desired_admin_state(cls, value: str) -> str:
+        if value not in {"up", "down"}:
+            raise ValueError("desired_admin_state must be exactly 'up' or 'down'")
+        return value
+
+
 class IOSOSPFInterfaceParameters(_StrictWorkflowParameters):
     process_id: StrictInt = Field(ge=1, le=65535)
     area_id: StrictInt = Field(ge=0, le=4294967295)
@@ -570,6 +642,7 @@ _PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParamet
             WorkflowParameterModelId.MANAGEMENT_IPV4: ManagementIPv4Parameters,
             WorkflowParameterModelId.IOS_STATIC_IPV4_ROUTE: IOSStaticIPv4RouteParameters,
             WorkflowParameterModelId.IOS_INTERFACE_IPV4: IOSInterfaceIPv4Parameters,
+            WorkflowParameterModelId.IOS_INTERFACE_ADMIN_STATE: IOSInterfaceAdminStateParameters,
             WorkflowParameterModelId.IOS_OSPF_INTERFACE: IOSOSPFInterfaceParameters,
             WorkflowParameterModelId.CISCO_IOS_SSH: CiscoIOSSSHParameters,
         }
@@ -647,6 +720,33 @@ _IOS_INTERFACE_IPV4_PARAMETERS = (
     ),
 )
 
+_IOS_INTERFACE_ADMIN_STATE_PARAMETERS = (
+    WorkflowParameterDefinition(
+        name="interface_name",
+        value_type=WorkflowParameterType.IOS_INTERFACE_NAME,
+        format="ios-interface",
+        description="Exact physical interface name observed in GNS3 and the IOS guest.",
+    ),
+    WorkflowParameterDefinition(
+        name="expected_ipv4_address",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="Expected transit /30 host address already configured on the selected interface.",
+    ),
+    WorkflowParameterDefinition(
+        name="prefix_length",
+        value_type=WorkflowParameterType.PREFIX_LENGTH,
+        minimum=30,
+        maximum=30,
+        description="Transit link prefix; this workflow requires /30 to bind to the generated link plan.",
+    ),
+    WorkflowParameterDefinition(
+        name="desired_admin_state",
+        value_type=WorkflowParameterType.INTERFACE_ADMIN_STATE,
+        description="Desired administrative state: exactly 'up' or 'down'.",
+    ),
+)
+
 _IOS_OSPF_INTERFACE_PARAMETERS = (
     WorkflowParameterDefinition(
         name="process_id",
@@ -692,6 +792,48 @@ _IOS_OSPF_INTERFACE_PARAMETERS = (
 _EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
 
 WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
+    WorkflowDefinition(
+        workflow_id=IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_IOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Set one Cisco IOS data interface administrative state",
+        summary=(
+            "Preview, confirm, and verify the administrative state of one exact mapped data interface "
+            "without changing its IPv4 or routing configuration."
+        ),
+        parameter_model=WorkflowParameterModelId.IOS_INTERFACE_ADMIN_STATE,
+        parameters=_IOS_INTERFACE_ADMIN_STATE_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.GNS3_GUEST_INTERFACE_MATCHED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.VERIFY_INTERFACE_ADMIN_STATE),
+            _step(WorkflowOperation.CONFIGURE_INTERFACE_ADMIN_STATE),
+            _step(WorkflowOperation.VERIFY_INTERFACE_ADMIN_STATE),
+        ),
+        source_prompts=(WorkflowPromptSource.LAB_SETUP,),
+        limitations=(
+            "Only IOS 15.x on supported GNS3 node types with exact release/template/port evidence is eligible.",
+            (
+                "The interface must be one exact GNS3 Ethernet and guest interface with the planned "
+                "transit IPv4 /30; GigabitEthernet0/0 is excluded as the management interface."
+            ),
+            "The only mutation is `shutdown` or `no shutdown` on that exact interface.",
+            (
+                "Administrative state and line protocol are reported separately; setting the interface up "
+                "does not prove link, neighbor, or end-to-end reachability."
+            ),
+            "The runner changes running configuration only and never saves startup configuration.",
+        ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
+    ),
     WorkflowDefinition(
         workflow_id=IOS_OSPF_INTERFACE_WORKFLOW_ID,
         version="1.0.0",
@@ -1160,8 +1302,8 @@ PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingP
                 WorkflowPlatform.CISCO_IOS,
                 "Cisco IOS",
                 (
-                    "Static-route and data-interface IPv4 runners support Cisco IOS 15.x after "
-                    "show-version family/release match; the OSPF runner supports one explicitly mapped interface. "
+                    "Static-route, data-interface IPv4/admin-state, and OSPF runners support Cisco IOS 15.x "
+                    "after show-version family/release match; interface operations require exact mapping. "
                     "Other IOS/IOS-XE workflows retain their declared prerequisites."
                 ),
                 (
@@ -1273,6 +1415,7 @@ def validate_workflow_attestations(
     elif workflow_id in {
         IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
         IOS_INTERFACE_IPV4_WORKFLOW_ID,
+        IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
         IOS_OSPF_INTERFACE_WORKFLOW_ID,
     }:
         if set(value) != {"platform_variant", "guest_release"}:

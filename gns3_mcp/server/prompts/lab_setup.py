@@ -634,14 +634,21 @@ def render_lab_setup_prompt(
             "guest, checks the observed release and existing subnet overlap, and blocks if any "
             "evidence differs. Preview and confirm each address separately. If the template, release, "
             "or interface is not verified, leave the endpoint unconfigured. Then run the executable "
-            "workflow `gns3.guest.routing.ospf_interface.configure.cisco_ios` once per link endpoint "
+            "workflow `gns3.guest.interface_admin_state.configure.cisco_ios` once per endpoint with "
+            "that link's exact interface_name, expected_ipv4_address, prefix_length=30, and "
+            'desired_admin_state="up". Preview and confirm each admin-state change separately; '
+            "read-back reports admin state and line protocol separately. Only after each endpoint "
+            "intended to participate in OSPF is administratively up, run "
+            "`gns3.guest.routing.ospf_interface.configure.cisco_ios` once per participating link endpoint "
             "using process_id=1, that link's area_id, the endpoint node's planned router_id, the exact "
             "observed interface_name, that endpoint's expected_ipv4_address, and prefix_length=30. "
             "Attest platform_variant=cisco_ios and the exact guest_release; the runner independently "
             "checks `show version`. Preview and confirm every interface separately. The runner changes "
-            "only local OSPF process/interface configuration, never enables interfaces or saves startup "
-            "configuration, and reports neighbor state as separate evidence. An admin-down interface "
-            "cannot form an adjacency; the separate IOS interface admin-state runner is still queued."
+            "only local OSPF process/interface configuration; it does not enable interfaces or save "
+            "startup configuration, and reports "
+            "neighbor state as separate evidence. Setting admin state up does not guarantee line protocol, "
+            "neighbor, or reachability. If an endpoint should remain disabled, use "
+            "desired_admin_state=down and do not claim its OSPF adjacency is available."
             "\n\nExample shape for each endpoint (fill only from this plan and observed inventory):\n"
             "```python\n"
             'workflow_run(workflow_id="gns3.guest.routing.ospf_interface.configure.cisco_ios", '
@@ -893,7 +900,9 @@ request with the identical `section`, `confirm=True`, and the returned
 1. **Configure routing**: Check `workflow_catalog` for an executable workflow that matches each exact guest.
    Cisco IOS 15.x supports one previewed IPv4 address on a non-management Ethernet interface only
    when its name exactly matches both the GNS3 port and IOS interface inventory. The runner does not
-   enable the interface or save startup configuration. It also supports one static IPv4 route per
+   enable the interface or save startup configuration. The separate interface admin-state workflow
+   can set one exact mapped transit interface up or down; it reports line protocol separately and
+   does not change IPv4 or OSPF. It also supports one static IPv4 route per
    call with a directly connected next hop. It also supports one planned interface-level OSPFv2
    assignment per IOS 15.x interface; use the generated router ID/area/address and exact matched
    interface. OSPF does not enable interfaces or guarantee adjacency. BGP remains catalog-only.

@@ -22,6 +22,7 @@ from workflow_catalog import (
     ALPINE_SSH_SERVICE_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
     IOS_INTERFACE_IPV4_WORKFLOW_ID,
+    IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
     IOS_OSPF_INTERFACE_WORKFLOW_ID,
     IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
@@ -34,6 +35,7 @@ from workflow_catalog import (
 
 _IOS_IPV4_WORKFLOW_ID = IOS_MANAGEMENT_IPV4_WORKFLOW_ID
 _IOS_INTERFACE_IPV4_WORKFLOW_ID = IOS_INTERFACE_IPV4_WORKFLOW_ID
+_IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID = IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID
 _IOS_OSPF_INTERFACE_WORKFLOW_ID = IOS_OSPF_INTERFACE_WORKFLOW_ID
 _IOS_STATIC_ROUTE_WORKFLOW_ID = IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID
 _IOS_INTERFACE = "GigabitEthernet0/0"
@@ -737,6 +739,7 @@ async def workflow_run_impl(
         not in {
             _IOS_IPV4_WORKFLOW_ID,
             _IOS_INTERFACE_IPV4_WORKFLOW_ID,
+            _IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
             _IOS_OSPF_INTERFACE_WORKFLOW_ID,
             _IOS_STATIC_ROUTE_WORKFLOW_ID,
             _ROUTEROS_IPV4_WORKFLOW_ID,
@@ -775,6 +778,9 @@ async def workflow_run_impl(
     if workflow_id in {_IOS_STATIC_ROUTE_WORKFLOW_ID, _IOS_OSPF_INTERFACE_WORKFLOW_ID}:
         address = None
         prefix = None
+    elif workflow_id == _IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID:
+        address = validated.expected_ipv4_address
+        prefix = validated.prefix_length
     elif workflow_id != _ALPINE_SSH_WORKFLOW_ID:
         address = validated.ipv4_address
         prefix = validated.prefix_length
@@ -787,6 +793,7 @@ async def workflow_run_impl(
             if workflow_id in {
                 _IOS_STATIC_ROUTE_WORKFLOW_ID,
                 _IOS_INTERFACE_IPV4_WORKFLOW_ID,
+                _IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
                 _IOS_OSPF_INTERFACE_WORKFLOW_ID,
             }
             else (
@@ -933,6 +940,23 @@ async def workflow_run_impl(
         from tools.workflow_runner_ios_ospf import workflow_run_ios_ospf_locked_impl
 
         return await workflow_run_ios_ospf_locked_impl(
+            app=app,
+            project_id=project_id,
+            node_id=node_id,
+            parameters=validated,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID:
+        from tools.workflow_runner_ios_interface_admin_state import (
+            workflow_run_ios_interface_admin_state_locked_impl,
+        )
+
+        return await workflow_run_ios_interface_admin_state_locked_impl(
             app=app,
             project_id=project_id,
             node_id=node_id,

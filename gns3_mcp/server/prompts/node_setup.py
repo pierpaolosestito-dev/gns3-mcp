@@ -267,7 +267,8 @@ def render_node_setup_prompt(
     workflow = f"""# Complete Node Setup: {node_name}
 
 This workflow guides you through setting up **{node_name}** from scratch. For supported management
-IPv4, Cisco IOS 15.x data-interface/static-route, or Alpine SSH operations, use the registered `workflow_run`
+IPv4, Cisco IOS 15.x data-interface/admin-state/static-route, or Alpine SSH operations,
+use the registered `workflow_run`
 preview/confirmation flow; do not replay those server-owned commands through `console`.
 
 ## Guest Credential Boundary
@@ -390,11 +391,14 @@ Then add the non-secret connection note with the README append flow from Step 4.
 1. **Configure routed interfaces and routes**: inspect `workflow_catalog`; use `workflow_run` only for
    an exact executable mapping. The IOS interface runner adds one primary IPv4 to a non-management
    Ethernet interface only when its exact name matches a GNS3 port and the guest inventory; it does
-   not enable the interface or save startup configuration. The static route runner adds one
+   not enable the interface or save startup configuration. The IOS interface admin-state runner
+   changes only `shutdown`/`no shutdown` on one exact mapped interface with the planned /30 address;
+   it reports administrative state separately from line protocol and does not change IP or OSPF.
+   It does not prove the link is up or reachable. The static route runner adds one
    non-default route with a connected next hop. The IOS OSPF runner adds one interface-level
    assignment only for an inventory-matched interface with its planned /30 address, area, and
    router ID. It checks the active router ID and reports neighbors separately; it does not enable
-   the interface, reset OSPF, prove adjacency, or save startup configuration. Use it only with
+   reset OSPF, prove adjacency, or save startup configuration. Use it only with
    values from the verified OSPF plan; BGP remains catalog-only. Do not invent commands or use
    generic console/SSH as a substitute.
 2. **Back up before major changes**: save the device config and keep non-secret architecture/addressing notes in the README (there is no snapshot tool)
