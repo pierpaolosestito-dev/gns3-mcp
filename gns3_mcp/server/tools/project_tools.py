@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from error_utils import create_error_response, project_not_found_error
-from models import ErrorCode, ProjectInfo
+from models import ErrorCode, ProjectInfo, is_safe_project_name
 from tools.node_tools import _http_error_detail
 
 if TYPE_CHECKING:
@@ -351,6 +351,16 @@ async def create_project_impl(
     Returns:
         Tuple of (JSON preview/result, project_id if the created project is open)
     """
+    if not is_safe_project_name(name):
+        return (
+            create_error_response(
+                error="Project name is not a safe filename component",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                suggested_action="Use 1-128 letters, digits, spaces, dots, underscores or hyphens; start and end with a letter or digit",
+            ),
+            "",
+        )
+
     try:
         # Check current state before previewing or applying the plan.
         projects = await gns3.get_projects()

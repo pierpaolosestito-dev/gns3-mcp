@@ -11,6 +11,7 @@ import secrets
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from models import is_safe_project_name
 from mutation_policy import MutationPolicyError
 from tools.snapshot_tools import _ACTIVE_NODE_TYPES, _ALWAYS_RUNNING_NODE_TYPES
 
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
 
 _PLAN_KEY = secrets.token_bytes(32)
 _DUPLICATE_LOCK = asyncio.Lock()
-_WINDOWS_DEVICE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$", re.IGNORECASE)
 _MAX_STATE_BYTES = 16 * 1024 * 1024
 
 
@@ -33,19 +33,6 @@ def _fingerprint(plan: dict[str, Any]) -> str:
         plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")
     return hmac.new(_PLAN_KEY, canonical, hashlib.sha256).hexdigest()
-
-
-def _valid_name(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and 1 <= len(value) <= 128
-        and value[0].isalnum()
-        and value[-1].isalnum()
-        and all(char.isalnum() or char in " ._-" for char in value)
-        and value not in {".", ".."}
-        and not value.endswith((".", " "))
-        and _WINDOWS_DEVICE.fullmatch(value) is None
-    )
 
 
 def _blocked(reason: str) -> str:
@@ -277,7 +264,7 @@ async def project_duplicate_impl(
         return _blocked("source_project_id_must_be_a_uuid")
     if normalized_id != project_id:
         return _blocked("source_project_id_must_be_canonical")
-    if not _valid_name(name):
+    if not is_safe_project_name(name):
         return _blocked("destination_name_must_be_a_safe_project_name")
     if type(reset_mac_addresses) is not bool:
         return _blocked("reset_mac_addresses_must_be_boolean")

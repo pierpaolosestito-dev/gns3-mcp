@@ -42,6 +42,7 @@ from fastmcp import Context, FastMCP
 from interfaces import IAppContext
 from models import (
     ErrorResponse,
+    ProjectMetadataChanges,
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
@@ -111,6 +112,7 @@ from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
 from tools.project_manifest_tools import project_manifest_impl
+from tools.project_metadata_tools import project_metadata_impl
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
@@ -1219,6 +1221,42 @@ async def project_stats(
     """
     app: AppContext = ctx.request_context.lifespan_context
     return await project_stats_impl(app.gns3, project_id)
+
+
+@mcp.tool(
+    name="project_metadata",
+    tags={"project", "metadata", "plan", "mutates-state"},
+)
+async def project_metadata(
+    ctx: Context,
+    action: Annotated[Literal["get", "update"], "Read metadata or preview/apply a metadata update"],
+    project_id: Annotated[str, "Canonical UUID of the exact GNS3 project to inspect or update"],
+    changes: Annotated[
+        ProjectMetadataChanges | None,
+        "For update: non-empty allowlisted fields; project names must be safe; excludes variables, supplier and paths",
+    ] = None,
+    confirm: Annotated[bool, "For update: apply only after reviewing the latest preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact process-local fingerprint returned by the latest update preview"
+    ] = None,
+) -> str:
+    """Read redacted project metadata or conditionally update safe metadata fields.
+
+    Updates require an exact preview fingerprint and the current project ETag. They are
+    blocked if project variable values are present or their state cannot be inspected,
+    because GNS3 broadcasts the full project representation on metadata changes. A name
+    change also preflights project-name uniqueness and the .gns3 file rename, then verifies
+    the resulting filename state without returning server paths.
+    """
+    app: AppContext = ctx.request_context.lifespan_context
+    return await project_metadata_impl(
+        app.gns3,
+        action,
+        project_id,
+        changes,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
 
 
 @mcp.tool(
@@ -3986,6 +4024,13 @@ TOOL_REGISTRY = {
         "description": "Read native project object counts for an exact open project; closed projects return unavailable rather than misleading zero counts",
         "actions": ["get"],
     },
+    "project_metadata": {
+        "categories": ["project", "metadata", "management"],
+        "capabilities": ["read-only", "conditional-write", "plan", "mutating"],
+        "resources": ["projects://{project_id}"],
+        "description": "Read allowlisted project metadata or preview and ETag-conditionally update safe fields; blocks variable broadcasts and preflights/verifies .gns3 file renames",
+        "actions": ["get", "update"],
+    },
     "node": {
         "categories": ["node", "topology"],
         "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan", "mutating"],
@@ -4332,7 +4377,7 @@ async def search_tools(
     - **idempotent**: Multiple executions produce same result
 
     **Resource Mapping:**
-    - **projects://**: project, project_stats, query_resource
+    - **projects://**: project, project_stats, project_metadata, query_resource
     - **projects://{project_id}/topology_report**: query_resource
     - **nodes://{project_id}/**: node, query_resource
     - **links://{project_id}/**: link, query_resource

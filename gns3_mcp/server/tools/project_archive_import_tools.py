@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 
 from error_utils import create_error_response
 from interfaces import IGns3Client
-from models import ErrorCode
+from models import ErrorCode, is_safe_project_name
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.project_archive_tools import (
     _ArchiveFailure,
@@ -63,8 +63,9 @@ def _project_name(value: Any) -> str:
         or value != value.strip()
         or not 1 <= len(value) <= 128
         or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value)
+        or not is_safe_project_name(value)
     ):
-        raise ValueError("name must contain 1 to 128 safe, non-whitespace characters")
+        raise ValueError("name must be a safe single filename component of 1 to 128 characters")
     return value
 
 

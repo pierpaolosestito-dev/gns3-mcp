@@ -16,12 +16,19 @@ from uuid import UUID
 
 import httpx
 from interfaces import IGns3Client
-from models import ProjectStats
+from models import (
+    ProjectMetadata,
+    ProjectMetadataChanges,
+    ProjectMetadataSnapshot,
+    ProjectStats,
+    is_safe_project_name,
+)
 from mutation_policy import guard_controller_mutation
 
 logger = logging.getLogger(__name__)
 
 _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 
 
 class GNS3ResponseTooLargeError(ValueError):
@@ -275,6 +282,127 @@ class GNS3Client(IGns3Client):
                 body.extend(chunk)
         return json.loads(body)
 
+    async def _request_bounded_json_with_etag(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Dict[str, str],
+        max_response_bytes: int,
+        json_body: Dict[str, Any] | None = None,
+    ) -> tuple[Any, str | None]:
+        """Stream a small JSON response and preserve its ETag without buffering it unbounded."""
+        if (
+            type(max_response_bytes) is not int
+            or not 1 <= max_response_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES
+        ):
+            raise ValueError("max_response_bytes is outside the supported range")
+        body = bytearray()
+        request_headers = dict(headers)
+        request_headers["Accept-Encoding"] = "identity"
+        request_kwargs: Dict[str, Any] = {"headers": request_headers}
+        if json_body is not None:
+            request_kwargs["json"] = json_body
+        async with self.client.stream(method, url, **request_kwargs) as response:
+            response.raise_for_status()
+            content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 returned a compressed response to a bounded identity request")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError:
+                    declared_length = -1
+                if declared_length > max_response_bytes:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 JSON response exceeded the configured byte limit"
+                    )
+            etag = response.headers.get("ETag")
+            if (
+                not isinstance(etag, str)
+                or not etag
+                or len(etag) > 512
+                or "\r" in etag
+                or "\n" in etag
+            ):
+                etag = None
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > max_response_bytes:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 JSON response exceeded the configured byte limit"
+                    )
+                body.extend(chunk)
+        return json.loads(body), etag
+
+    @staticmethod
+    def _project_metadata_snapshot(
+        payload: Any, project_id: str, etag: str | None
+    ) -> ProjectMetadataSnapshot:
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 project metadata response must be a JSON object")
+        fields = (
+            "project_id",
+            "name",
+            "status",
+            "auto_start",
+            "auto_close",
+            "auto_open",
+            "scene_height",
+            "scene_width",
+            "zoom",
+            "show_layers",
+            "snap_to_grid",
+            "show_grid",
+            "grid_size",
+            "drawing_grid_size",
+            "show_interface_labels",
+        )
+        supplier = payload.get("supplier")
+        if supplier is not None and not isinstance(supplier, dict):
+            raise ValueError("GNS3 project metadata supplier field has an invalid shape")
+        metadata_payload = {key: payload[key] for key in fields if key in payload}
+        metadata_payload["supplier_configured"] = bool(supplier)
+        metadata = ProjectMetadata.model_validate(
+            metadata_payload
+        )
+        if metadata.project_id != project_id:
+            raise ValueError("GNS3 project metadata response ID did not match the requested project")
+
+        variable_count: int | None = None
+        configured_count: int | None = None
+        variable_state = "unknown"
+        if "variables" in payload and payload["variables"] is None:
+            variable_count = 0
+            configured_count = 0
+            variable_state = "empty"
+        elif isinstance(payload.get("variables"), list):
+            variables = payload["variables"]
+            if len(variables) <= 10_000 and all(
+                isinstance(item, dict)
+                and (item.get("value") is None or isinstance(item.get("value"), str))
+                for item in variables
+            ):
+                variable_count = len(variables)
+                configured_count = sum(item.get("value") is not None for item in variables)
+                variable_state = "values_present" if configured_count else "empty"
+
+        filename = payload.get("filename")
+        filename_matches_name = (
+            filename == f"{metadata.name}.gns3"
+            if isinstance(filename, str)
+            else None
+        )
+
+        return ProjectMetadataSnapshot(
+            metadata=metadata,
+            etag=etag,
+            variables_state=variable_state,
+            variable_count=variable_count,
+            configured_variable_count=configured_count,
+            project_filename_matches_name=filename_matches_name,
+        )
+
     def _extract_error(self, exception: Exception) -> str:
         """Extract detailed error message from exception
 
@@ -318,6 +446,69 @@ class GNS3Client(IGns3Client):
         if not isinstance(response, dict):
             raise ValueError("GNS3 project stats response must be a JSON object")
         return ProjectStats.model_validate(response)
+
+    async def get_project_metadata(self, project_id: str) -> ProjectMetadataSnapshot:
+        """GET allowlisted project metadata and a private ETag/variables safety summary."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
+        payload, etag = await self._request_bounded_json_with_etag(
+            "GET",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=_PROJECT_METADATA_RESPONSE_MAX_BYTES,
+        )
+        return self._project_metadata_snapshot(payload, project_id, etag)
+
+    async def project_topology_file_exists(
+        self, project_id: str, project_name: str
+    ) -> bool:
+        """Check the presence of a safe project .gns3 file without consuming it."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if not is_safe_project_name(project_name):
+            raise ValueError("project_name must be a safe project name")
+        await self._ensure_authenticated()
+        file_name = quote(f"{project_name}.gns3", safe="")
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/files/{file_name}"
+        )
+        async with self.client.stream("GET", url, headers=self._headers()) as response:
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("Unexpected status while checking project file")
+            return True
+
+    @guard_controller_mutation
+    async def update_project_metadata(
+        self,
+        project_id: str,
+        changes: ProjectMetadataChanges,
+        *,
+        if_match: str,
+    ) -> ProjectMetadataSnapshot:
+        """PUT a typed partial project update; an exact ETag is mandatory."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if (
+            not isinstance(if_match, str)
+            or not if_match.strip()
+            or len(if_match) > 512
+            or "\r" in if_match
+            or "\n" in if_match
+        ):
+            raise ValueError("if_match must be a nonempty safe ETag from GET project metadata")
+        if not isinstance(changes, ProjectMetadataChanges):
+            raise ValueError("changes must be a validated ProjectMetadataChanges instance")
+        await self._ensure_authenticated()
+        payload, etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}",
+            headers=self._headers(if_match=if_match),
+            max_response_bytes=_PROJECT_METADATA_RESPONSE_MAX_BYTES,
+            json_body=changes.model_dump(exclude_unset=True),
+        )
+        return self._project_metadata_snapshot(payload, project_id, etag)
 
     async def export_project_archive(
         self,

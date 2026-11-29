@@ -9,7 +9,7 @@ v0.49.0: Initial interface definitions for architecture refactoring
 from abc import ABC, abstractmethod
 from typing import Any, BinaryIO, Dict, List
 
-from models import ProjectStats
+from models import ProjectMetadataChanges, ProjectMetadataSnapshot, ProjectStats
 
 
 class IGns3Client(ABC):
@@ -49,6 +49,29 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_project_stats(self, project_id: str) -> ProjectStats:
         """GET /v3/projects/{project_id}/stats with a bounded, validated response."""
+        pass
+
+    @abstractmethod
+    async def get_project_metadata(self, project_id: str) -> ProjectMetadataSnapshot:
+        """GET allowlisted metadata and the private ETag required for a later update."""
+        pass
+
+    @abstractmethod
+    async def project_topology_file_exists(
+        self, project_id: str, project_name: str
+    ) -> bool:
+        """Check one safe candidate .gns3 basename without reading its contents."""
+        pass
+
+    @abstractmethod
+    async def update_project_metadata(
+        self,
+        project_id: str,
+        changes: ProjectMetadataChanges,
+        *,
+        if_match: str,
+    ) -> ProjectMetadataSnapshot:
+        """PUT a partial metadata update using a mandatory If-Match ETag."""
         pass
 
     @abstractmethod

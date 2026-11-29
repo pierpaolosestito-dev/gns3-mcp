@@ -3,13 +3,32 @@
 Type-safe data models for all GNS3 entities and operations.
 """
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Project Models
+
+_WINDOWS_RESERVED_PROJECT_NAME = re.compile(
+    r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$", re.IGNORECASE
+)
+
+
+def is_safe_project_name(value: Any) -> bool:
+    """Return whether a project name is a portable, single filename component."""
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 128
+        and value[0].isalnum()
+        and value[-1].isalnum()
+        and all(char.isalnum() or char in " ._-" for char in value)
+        and value not in {".", ".."}
+        and not value.endswith((".", " "))
+        and _WINDOWS_RESERVED_PROJECT_NAME.fullmatch(value) is None
+    )
 
 
 class ProjectSummary(BaseModel):
@@ -70,6 +89,77 @@ class ProjectStats(BaseModel):
     drawings: int = Field(strict=True, ge=0, le=2_147_483_647)
     snapshots: int = Field(strict=True, ge=0, le=2_147_483_647)
     markers: int = Field(strict=True, ge=0, le=2_147_483_647)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ProjectMetadata(BaseModel):
+    """Allowlisted project metadata safe for normal MCP reads and update previews."""
+
+    project_id: str = Field(strict=True, min_length=36, max_length=36)
+    name: str = Field(strict=True, min_length=1, max_length=512)
+    status: Literal["opened", "closed"]
+    auto_start: bool = Field(strict=True)
+    auto_close: bool = Field(strict=True)
+    auto_open: bool = Field(strict=True)
+    supplier_configured: bool = Field(strict=True)
+    scene_height: int = Field(strict=True, ge=0, le=1_000_000)
+    scene_width: int = Field(strict=True, ge=0, le=1_000_000)
+    zoom: int = Field(strict=True, ge=1, le=1_000_000)
+    show_layers: bool = Field(strict=True)
+    snap_to_grid: bool = Field(strict=True)
+    show_grid: bool = Field(strict=True)
+    grid_size: int = Field(strict=True, ge=0, le=1_000_000)
+    drawing_grid_size: int = Field(strict=True, ge=0, le=1_000_000)
+    show_interface_labels: bool = Field(strict=True)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ProjectMetadataChanges(BaseModel):
+    """Partial, strict project update that excludes paths, supplier and variables."""
+
+    name: str | None = Field(default=None, strict=True, min_length=1, max_length=128)
+    auto_start: bool | None = Field(default=None, strict=True)
+    auto_close: bool | None = Field(default=None, strict=True)
+    auto_open: bool | None = Field(default=None, strict=True)
+    scene_height: int | None = Field(default=None, strict=True, ge=0, le=1_000_000)
+    scene_width: int | None = Field(default=None, strict=True, ge=0, le=1_000_000)
+    zoom: int | None = Field(default=None, strict=True, ge=1, le=1_000_000)
+    show_layers: bool | None = Field(default=None, strict=True)
+    snap_to_grid: bool | None = Field(default=None, strict=True)
+    show_grid: bool | None = Field(default=None, strict=True)
+    grid_size: int | None = Field(default=None, strict=True, ge=0, le=1_000_000)
+    drawing_grid_size: int | None = Field(default=None, strict=True, ge=0, le=1_000_000)
+    show_interface_labels: bool | None = Field(default=None, strict=True)
+
+    @field_validator("name")
+    @classmethod
+    def validate_safe_project_name(cls, value: str | None) -> str | None:
+        if value is not None and not is_safe_project_name(value):
+            raise ValueError("name must be a safe project name without path separators")
+        return value
+
+    @model_validator(mode="after")
+    def require_nonempty_nonnull_changes(self) -> "ProjectMetadataChanges":
+        if not self.model_fields_set:
+            raise ValueError("At least one project metadata field must be supplied")
+        if any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("Project metadata fields cannot be cleared with null")
+        return self
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ProjectMetadataSnapshot(BaseModel):
+    """Typed project metadata plus private concurrency and variables-safety state."""
+
+    metadata: ProjectMetadata
+    etag: str | None = Field(default=None, exclude=True)
+    variables_state: Literal["empty", "values_present", "unknown"]
+    variable_count: int | None = Field(default=None, ge=0, le=10_000)
+    configured_variable_count: int | None = Field(default=None, ge=0, le=10_000)
+    project_filename_matches_name: bool | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
