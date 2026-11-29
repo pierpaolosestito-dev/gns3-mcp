@@ -21,6 +21,7 @@ from workflow_catalog import (
     ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
     ALPINE_SSH_SERVICE_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
+    IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
     get_workflow_definition,
@@ -30,6 +31,7 @@ from workflow_catalog import (
 
 
 _IOS_IPV4_WORKFLOW_ID = IOS_MANAGEMENT_IPV4_WORKFLOW_ID
+_IOS_STATIC_ROUTE_WORKFLOW_ID = IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID
 _IOS_INTERFACE = "GigabitEthernet0/0"
 _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
 _ROUTEROS_IPV4_WORKFLOW_ID = ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID
@@ -332,6 +334,13 @@ async def _target_snapshot(
         "project_locked": False,
         "node_id": node_id,
         "node_name": node_name,
+        "template_id": node.get("template_id")
+        if _valid_uuid(node.get("template_id"))
+        else None,
+        "node_type": node.get("node_type")
+        if isinstance(node.get("node_type"), str)
+        and len(node["node_type"]) <= 32
+        else None,
         "node_status": "started",
         "console_type": "telnet",
         "console_port": console_port,
@@ -715,6 +724,7 @@ async def workflow_run_impl(
         workflow_id
         not in {
             _IOS_IPV4_WORKFLOW_ID,
+            _IOS_STATIC_ROUTE_WORKFLOW_ID,
             _ROUTEROS_IPV4_WORKFLOW_ID,
             _ALPINE_IPV4_WORKFLOW_ID,
             _ALPINE_SSH_WORKFLOW_ID,
@@ -748,21 +758,30 @@ async def workflow_run_impl(
         return _json({"status": "invalid_parameters", "message": "Parameters do not match the registered workflow schema."})
     address: str | None = None
     prefix: int | None = None
-    if workflow_id != _ALPINE_SSH_WORKFLOW_ID:
+    if workflow_id == _IOS_STATIC_ROUTE_WORKFLOW_ID:
+        address = None
+        prefix = None
+    elif workflow_id != _ALPINE_SSH_WORKFLOW_ID:
         address = validated.ipv4_address
         prefix = validated.prefix_length
         if prefix < 1 or prefix > 32:
             return _json({"status": "invalid_parameters", "message": "prefix_length must be between 1 and 32."})
     attestations = validate_workflow_attestations(prerequisite_attestations, workflow_id)
     if attestations is None:
+        attestation_message = (
+            "Attest platform_variant=cisco_ios and the exact guest_release shown by the guest."
+            if workflow_id == _IOS_STATIC_ROUTE_WORKFLOW_ID
+            else (
+                "For Alpine SSH, attest the exact platform and guest release, plus "
+                "package_repository_reachable=true and ssh_account_provisioned=true."
+            )
+            if workflow_id == _ALPINE_SSH_WORKFLOW_ID
+            else "Confirm the exact platform, guest release, and supported management interface for this workflow."
+        )
         return _json(
             {
                 "status": "invalid_attestations",
-                "message": (
-                    "For Alpine SSH, attest the exact platform and guest release, plus package_repository_reachable=true and ssh_account_provisioned=true."
-                    if workflow_id == _ALPINE_SSH_WORKFLOW_ID
-                    else "Confirm the exact platform, guest release, and supported management interface for this workflow."
-                ),
+                "message": attestation_message,
             }
         )
 
@@ -850,6 +869,24 @@ async def workflow_run_impl(
             workflow_id=workflow_id,
             project_id=project_id,
             node_id=node_id,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _IOS_STATIC_ROUTE_WORKFLOW_ID:
+        from tools.workflow_runner_ios_static_route import (
+            workflow_run_ios_static_route_locked_impl,
+        )
+
+        return await workflow_run_ios_static_route_locked_impl(
+            app=app,
+            workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            parameters=validated,
             attestations=attestations,
             definition=definition,
             confirm=confirm,

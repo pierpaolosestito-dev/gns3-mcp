@@ -50,6 +50,7 @@ class WorkflowTransport(str, Enum):
 
 class WorkflowParameterType(str, Enum):
     IPV4_ADDRESS = "ipv4_address"
+    IPV4_NETWORK = "ipv4_network"
     PREFIX_LENGTH = "prefix_length"
     HOSTNAME = "hostname"
     DNS_DOMAIN = "dns_domain"
@@ -58,6 +59,7 @@ class WorkflowParameterType(str, Enum):
 class WorkflowParameterModelId(str, Enum):
     EMPTY = "empty"
     MANAGEMENT_IPV4 = "management_ipv4"
+    IOS_STATIC_IPV4_ROUTE = "ios_static_ipv4_route"
     CISCO_IOS_SSH = "cisco_ios_ssh"
 
 
@@ -71,6 +73,11 @@ _PARAMETER_MODEL_FIELDS: Mapping[
             ("ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
             ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
         ),
+        WorkflowParameterModelId.IOS_STATIC_IPV4_ROUTE: (
+            ("destination_network", WorkflowParameterType.IPV4_NETWORK),
+            ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
+            ("next_hop_ipv4", WorkflowParameterType.IPV4_ADDRESS),
+        ),
         WorkflowParameterModelId.CISCO_IOS_SSH: (
             ("hostname", WorkflowParameterType.HOSTNAME),
             ("domain_name", WorkflowParameterType.DNS_DOMAIN),
@@ -81,6 +88,8 @@ _PARAMETER_MODEL_FIELDS: Mapping[
 
 class WorkflowOperation(str, Enum):
     WAIT_FOR_NORMAL_PROMPT = "wait_for_normal_prompt"
+    CONFIGURE_STATIC_IPV4_ROUTE = "configure_static_ipv4_route"
+    VERIFY_STATIC_IPV4_ROUTE = "verify_static_ipv4_route"
     CONFIGURE_MANAGEMENT_IPV4 = "configure_management_ipv4"
     VERIFY_MANAGEMENT_IPV4 = "verify_management_ipv4"
     PERSIST_NETWORK_CONFIGURATION = "persist_network_configuration"
@@ -99,6 +108,7 @@ class WorkflowOperation(str, Enum):
 class WorkflowEffect(str, Enum):
     OBSERVE_GUEST_STATE = "observe_guest_state"
     CONFIGURE_NETWORK = "configure_network"
+    CONFIGURE_STATIC_ROUTE = "configure_static_route"
     PERSIST_NETWORK = "persist_network"
     CONFIGURE_DEVICE_IDENTITY = "configure_device_identity"
     RESTART_SERVICE = "restart_service"
@@ -123,6 +133,7 @@ class WorkflowPrerequisite(str, Enum):
 
 class WorkflowPromptSource(str, Enum):
     NODE_SETUP = "node_setup.py"
+    LAB_SETUP = "lab_setup.py"
     SSH_SETUP = "ssh_setup.py"
 
 
@@ -133,6 +144,7 @@ class WorkflowExecutionState(str, Enum):
 
 
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
+IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID = "gns3.guest.routing.static_ipv4.configure.cisco_ios"
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
 ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_openrc"
@@ -141,6 +153,8 @@ ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_ope
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
     {
         WorkflowOperation.WAIT_FOR_NORMAL_PROMPT: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.CONFIGURE_STATIC_IPV4_ROUTE: WorkflowEffect.CONFIGURE_STATIC_ROUTE,
+        WorkflowOperation.VERIFY_STATIC_IPV4_ROUTE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
         WorkflowOperation.VERIFY_MANAGEMENT_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.PERSIST_NETWORK_CONFIGURATION: WorkflowEffect.PERSIST_NETWORK,
@@ -170,7 +184,11 @@ class WorkflowParameterDefinition(_StrictFrozenModel):
     @model_validator(mode="after")
     def validate_bounds(self) -> WorkflowParameterDefinition:
         expected_format = (
-            "ipv4" if self.value_type is WorkflowParameterType.IPV4_ADDRESS else None
+            "ipv4"
+            if self.value_type is WorkflowParameterType.IPV4_ADDRESS
+            else "ipv4-network"
+            if self.value_type is WorkflowParameterType.IPV4_NETWORK
+            else None
         )
         if self.format != expected_format:
             raise ValueError("parameter format does not match its registered value type")
@@ -240,6 +258,7 @@ class WorkflowDefinition(_StrictFrozenModel):
         # after a conditional mutation in the ordered workflow.
         executable_workflow_ids = {
             IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
+            IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
             ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_SSH_SERVICE_WORKFLOW_ID,
@@ -297,6 +316,64 @@ class ManagementIPv4Parameters(_StrictWorkflowParameters):
         return value
 
 
+class IOSStaticIPv4RouteParameters(_StrictWorkflowParameters):
+    destination_network: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4-network"},
+    )
+    prefix_length: StrictInt = Field(ge=1, le=32)
+    next_hop_ipv4: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+
+    @field_validator("destination_network")
+    @classmethod
+    def validate_network_base(cls, value: str) -> str:
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("destination_network must be a canonical IPv4 network address") from exc
+        if str(address) != value:
+            raise ValueError("destination_network must use canonical dotted-decimal notation")
+        return value
+
+    @field_validator("next_hop_ipv4")
+    @classmethod
+    def validate_next_hop(cls, value: str) -> str:
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("next_hop_ipv4 must be a valid IPv4 address") from exc
+        if str(address) != value:
+            raise ValueError("next_hop_ipv4 must use canonical dotted-decimal notation")
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+        ):
+            raise ValueError("next_hop_ipv4 must be a unicast lab address")
+        return value
+
+    @model_validator(mode="after")
+    def validate_network_and_next_hop(self) -> IOSStaticIPv4RouteParameters:
+        try:
+            network = ipaddress.IPv4Network(
+                f"{self.destination_network}/{self.prefix_length}", strict=True
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "destination_network must be aligned to prefix_length 1 through 32"
+            ) from exc
+        if ipaddress.IPv4Address(self.next_hop_ipv4) in network:
+            raise ValueError("next_hop_ipv4 cannot be inside the destination network")
+        return self
+
+
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
@@ -327,6 +404,7 @@ _PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParamet
         {
             WorkflowParameterModelId.EMPTY: EmptyWorkflowParameters,
             WorkflowParameterModelId.MANAGEMENT_IPV4: ManagementIPv4Parameters,
+            WorkflowParameterModelId.IOS_STATIC_IPV4_ROUTE: IOSStaticIPv4RouteParameters,
             WorkflowParameterModelId.CISCO_IOS_SSH: CiscoIOSSSHParameters,
         }
     )
@@ -356,9 +434,69 @@ _IPV4_PARAMETERS = (
     ),
 )
 
+_IOS_STATIC_ROUTE_PARAMETERS = (
+    WorkflowParameterDefinition(
+        name="destination_network",
+        value_type=WorkflowParameterType.IPV4_NETWORK,
+        format="ipv4-network",
+        description="Canonical network address; default routes are not supported.",
+    ),
+    WorkflowParameterDefinition(
+        name="prefix_length",
+        value_type=WorkflowParameterType.PREFIX_LENGTH,
+        minimum=1,
+        maximum=32,
+        description="Destination IPv4 prefix length from 1 through 32.",
+    ),
+    WorkflowParameterDefinition(
+        name="next_hop_ipv4",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="One directly connected unicast IPv4 next hop.",
+    ),
+)
+
 _EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
 
 WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
+    WorkflowDefinition(
+        workflow_id=IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_IOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure one Cisco IOS static IPv4 route",
+        summary="Preview, confirm, and verify one non-default IOS static route with one directly connected next hop.",
+        parameter_model=WorkflowParameterModelId.IOS_STATIC_IPV4_ROUTE,
+        parameters=_IOS_STATIC_ROUTE_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.VERIFY_STATIC_IPV4_ROUTE),
+            _step(WorkflowOperation.CONFIGURE_STATIC_IPV4_ROUTE),
+            _step(WorkflowOperation.VERIFY_STATIC_IPV4_ROUTE),
+        ),
+        source_prompts=(WorkflowPromptSource.LAB_SETUP,),
+        limitations=(
+            "Only Cisco IOS 15.x releases positively identified by show version are supported initially.",
+            (
+                "The runner adds one global IPv4 route with one next hop; default routes, VRFs, "
+                "distance, tracking, ECMP, and route removal are out of scope."
+            ),
+            "The next hop must be reachable through an observed connected route before configuration.",
+            (
+                "An exact existing route is already_satisfied only when its active route-table "
+                "read-back matches; same-prefix alternatives block changes."
+            ),
+            "The workflow changes running configuration only and never saves startup configuration.",
+        ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
+    ),
     WorkflowDefinition(
         workflow_id=IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
         version="1.0.0",
@@ -696,8 +834,14 @@ PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingP
             _platform_profile(
                 WorkflowPlatform.CISCO_IOS,
                 "Cisco IOS",
-                "Platform family known from prompts; exact IOS/IOS-XE release is not declared.",
-                ("Interface names and SSH capabilities vary by platform/model/release.",),
+                (
+                    "Static-route runner supports Cisco IOS 15.x after show-version family/release "
+                    "match; other IOS/IOS-XE workflows retain their declared prerequisites."
+                ),
+                (
+                    "Interface names and management/SSH capabilities vary by platform/model/release.",
+                    "Routing changes never accept caller-provided CLI and are scoped to the exact confirmed node.",
+                ),
             ),
             _platform_profile(
                 WorkflowPlatform.CISCO_NXOS,
@@ -799,6 +943,10 @@ def validate_workflow_attestations(
         ):
             return None
         expected_platform, expected_interface = "linux_alpine_openrc", None
+    elif workflow_id == IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID:
+        if set(value) != {"platform_variant", "guest_release"}:
+            return None
+        expected_platform, expected_interface = "cisco_ios", None
     else:
         if set(value) != {
             "platform_variant",

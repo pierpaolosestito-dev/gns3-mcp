@@ -1942,3 +1942,46 @@ Introdotto `resources/resource_boundary.py`, condiviso da `ResourceManager.get_r
 I wrapper nativi preservano i 41 decorator, i relativi URI e MIME; `wraps` conserva la signature per l'introspezione FastMCP. Gli errori del diagramma `image/svg+xml` sono documenti SVG minimi validi. `ResourceManager` non riflette URI o eccezioni nelle risposte; `query_resource` valida `format` (`table` o `json`), elimina logging con URI/dettagli raw e applica il limite all'output. La descrizione stale di 34 resource e aggiornata a 41. I1b conferma la compatibilita: `format` accetta `table|json`, ma conserva il formato nativo del reader, senza conversioni generiche.
 
 README, server instructions e backlog aggiornati. Verifiche statiche superate: AST parity 41/41 decorator-route-wrapper con MIME identici, source assertions su caps/errori/redazione, `python -m compileall -q gns3_mcp/server`, 205 righe Python aggiunte <=120 caratteri e `git diff --check`. Nessun test automatico, import runtime o controller/proxy/guest live.
+
+## E1c-a - Audit dei workflow di routing
+
+L'audit del catalogo e dei runner ha confermato che non esistono workflow eseguibili di rotta statica, OSPF o BGP: i modelli tipizzati attuali coprono IPv4 management e SSH, i quattro ID eseguibili sono allowlistati esplicitamente nel dispatcher e non viene accettata CLI arbitraria. `lab_setup` prepara topologia/IP per OSPF e BGP, ma lascia la configurazione a console/SSH manuale; `node_setup` richiede accesso sicuro e non richiama runner routing.
+
+Il target snapshot dei runner controlla project e node UUID esatti, progetto aperto e non locked, nodo started, Telnet e console; non lega il target al template GNS3 o a una release guest osservata. Le attestazioni IOS di piattaforma/release sono validate come formato e valore atteso ma restano dichiarazioni dell'operatore. Il primo runner deve leggere `show version`, confrontare famiglia e release con l'attestazione e legare project/node/template al piano HMAC.
+
+Cisco documenta `ip route <prefix> <mask> <next-hop>` e offre un primo scope limitato: una rotta IPv4 non-default, un next-hop, nessuna distance/track/VRF, sola running-config e read-back sia della riga sia della rotta attiva. Reti conflittuali, next-hop irraggiungibile, parser ambiguo o esito dispatch incerto devono bloccare o risultare uncertain senza retry; nessuna `write memory`.
+
+OSPF richiede interfacce guest e aree/processo coerenti con i link; la documentazione Cisco raccomanda configurazione per interfaccia e verifica delle adiacenze. BGP richiede AS/peer e policy esplicita sui prefissi, oltre al controllo di sessioni e rotte presenti; abilitarlo senza filtro puo cambiare annunci e forwarding. RouterOS usa menu/comandi distinti e la configurazione BGP v7 varia per release, inclusa la definizione degli instance da v7.20. Questi target non sono scartati: restano `catalog_only` fino a una matrice target/release, prerequisiti e parser read-back dimostrabili.
+
+Riferimenti primari consultati:
+
+- Cisco IOS 15M&T, IP Routing: https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/iproute_pi/configuration/15-mt/iri-15-mt-book.pdf
+- Cisco IOS XE, Basic IP Routing / static routes: https://www.cisco.com/c/en/us/td/docs/routers/ios-xe/ip-routing/b-ip-routing/m_iri-iprouting.html
+- Cisco IOS, Configuring OSPF: https://www.cisco.com/c/en/us/td/docs/ios/config/17-x/ip-routing/b-ip-routing/m_iro-cfg-0.html
+- Cisco IOS, Configuring a Basic BGP Network: https://www.cisco.com/c/en/us/td/docs/ios/config/17-x/ip-routing/b-ip-routing/m_irg-basic-net-0.html
+- MikroTik RouterOS, IP Routing: https://help.mikrotik.com/docs/spaces/ROS/pages/328084/IP%20Routing
+- MikroTik RouterOS, OSPF: https://help.mikrotik.com/docs/spaces/ROS/pages/9863229/OSPF
+- MikroTik RouterOS, BGP: https://help.mikrotik.com/docs/spaces/ROS/pages/328220/BGP
+- MikroTik RouterOS v7 upgrade notes: https://help.mikrotik.com/docs/spaces/ROS/pages/115736772/Upgrading%20to%20v7
+
+## E1c1 - Workflow Cisco IOS static IPv4 route
+
+Aggiunto `IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID` al catalogo con model Pydantic strict per rete canonica/prefix/next-hop, operazioni semantiche registrate e runner server-owned. Il runner accetta inizialmente Cisco IOS 15.x solo se `show version` riporta una singola release `Cisco IOS Software` che coincide esattamente con l'attestazione; il target lega project/node UUID, stato console, `template_id` canonico e `node_type` Dynamips/IOU/QEMU al piano HMAC.
+
+Il preflight bounded legge versione, configurazione `ip route`, entry di route per la destinazione e route del next-hop. Cisco documenta `ip route prefix mask next-hop`; il read-back destinazione usa `show ip route <network> <mask> longer-prefixes`, poi il parser seleziona il prefisso esatto anche se il comando mostra prefissi piu specifici. Il next-hop deve risultare nella rete di una route connected. Un route same-prefix differente, route dinamica gia attiva, parser/output sconosciuto o next-hop non connected blocca il workflow. Parametri escludono default route, VRF, distance, tracking, ECMP, route removal e CLI caller-provided.
+
+Preview mostra route e comandi server-owned con `plan_sha256`; la conferma richiede lo stesso hash, ripete il preflight, ricontrolla target e mutation policy prima del dispatch e legge di nuovo running-config, route attiva e next-hop connected. Evidence lega workflow/versione/nodo, command ID, fingerprint HMAC degli output e condizioni di read-back; output guest raw non restituito. Timeout/esito non chiaro dopo dispatch e `uncertain` senza retry; il runner non rimuove la route e non esegue `write memory`, percio un esito incerto puo lasciare una modifica nella running configuration e richiede ispezione prima di riprovare.
+
+Aggiornati catalogo/dispatcher, profile IOS, `workflow_run` help/registry, `node_setup`, `lab_setup`, README, instructions e backlog. Verifiche statiche: `python -m compileall -q gns3_mcp/server`, `git diff --check`, AST parse dei sei file Python modificati, source assertions su ID/schema/operazioni/allowlist/dispatcher/attestazioni/preflight/HMAC/read-back/policy/no CLI caller/no persistenza, nuove righe Python <=120 caratteri. Nessun test, import/runtime, controller GNS3 o router guest live; i parser CLI restano fail-closed e richiedono conferma su output della specifica immagine IOS dell'operatore.
+
+Fonti primarie: [Cisco IOS 15M&T IP Routing](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/iproute_pi/configuration/15-mt/iri-15-mt-book.pdf) per la sintassi `ip route`; [Cisco IOS IP Routing Protocol-Independent Command Reference](https://www.cisco.com/c/en/us/td/docs/ios/iproute_pi/command/reference/iri_book.pdf) per la sintassi `show ip route`, il filtro `longer-prefixes` e i campi `Known via`/`Routing Descriptor Blocks`.
+
+## E1c2 - Audit pre-codice Cisco IOS OSPF
+
+Il comando interface-level `ip ospf <process-id> area <area-id>` e i comandi `show ip ospf neighbor` / `show ip ospf interface` sono documentati nella famiglia IOS 15. L'implementazione futura deve legare le interfacce ai link del progetto e verificare il target/release, la configurazione preesistente e gli effetti sulle adiacenze e sulle rotte; la sola presenza del comando nella documentazione non prova che ogni immagine IOS ospitata da GNS3 abbia output/parser compatibili.
+
+L'audit del codice ha mostrato che `generate_ospf_links` costruisce full-mesh nell'area backbone, ring nelle altre aree e un link verso `ABR0-1` per ogni area aggiuntiva. `generate_ospf_ips`, invece, assegna solo indirizzi Loopback0 /32 e non assegna indirizzi ai link di transito, nonostante il commento locale preveda di aggiungerli. Il prompt non produce una mappatura verificata fra endpoint logici, porte GNS3 e interfacce viste dal guest; il catalogo non contiene un runner typed per IPv4 su interfacce dati. Perciò il runner OSPF dipende da un workflow bounded di indirizzamento IPv4 su interfaccia e da un piano topologico che assegni porte e subnet deterministiche. Le adiacenze vanno restituite come stato osservato e non date per riuscite solo perche la configurazione locale e stata applicata.
+
+Decisione di backlog: E1c2 audit chiusa; E1c2a introduce il runner d'interfaccia, E1c2b ripara il mapping/addressing dei link, E1c2c rivaluta un runner IOS 15.x OSPF single-area. Nessuna console guest o controller GNS3 live usata nell'audit.
+
+Fonti primarie: [Cisco IOS 15M&T OSPF configuration](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/iproute_ospf/configuration/15-mt/iro-15-mt-book.pdf), [Cisco IOS OSPF command reference](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/iproute_ospf/command/iro-cr-book.pdf), [Cisco IOS XE interface-specific OSPF guidance](https://www.cisco.com/c/en/us/td/docs/routers/ios-xe/ip-routing/b-ip-routing/m_iro-cfg-0.html).

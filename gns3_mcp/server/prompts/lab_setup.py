@@ -765,9 +765,14 @@ request with the identical `section`, `confirm=True`, and the returned
     workflow += """
 ## Next Steps
 
-1. **Configure routing**: Use SSH or console to configure routing protocols
+1. **Configure routing**: Check `workflow_catalog` for an executable workflow that matches each exact guest.
+   Cisco IOS 15.x supports one previewed static IPv4 route per `workflow_run` call, with a directly
+   connected next hop. OSPF and BGP remain catalog-only. Do not send guessed routing CLI through
+   generic console or SSH tools.
 2. **Test connectivity**: Verify reachability between nodes
-3. **Save configs**: Save device configurations (e.g. `write memory`) and note them with `project_docs`
+3. **Review persistence**: The static-route workflow changes running configuration only. Save device
+   configuration through a separately reviewed platform-specific process, then note the result with
+   `project_docs`.
 4. **Document**: Add labels and drawings to clarify topology
 
 ## Troubleshooting
