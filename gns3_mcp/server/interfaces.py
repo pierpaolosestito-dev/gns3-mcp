@@ -647,6 +647,25 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_resource_pools(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/pools - list controller resource pools"""
+        pass
+
+    @abstractmethod
+    async def get_resource_pool(
+        self, resource_pool_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/pools/{resource_pool_id} - read one resource pool"""
+        pass
+
+    @abstractmethod
+    async def get_pool_resources(
+        self, resource_pool_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/pools/{resource_pool_id}/resources - list project members"""
+        pass
+
+    @abstractmethod
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

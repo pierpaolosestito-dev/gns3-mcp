@@ -1675,3 +1675,11 @@ Non e stata aggiunta una migrazione nodo fra compute. GNS3 v3.1.0a7 esclude `com
 File aggiornati: `lab_preflight_tools.py`, `node_tools.py`, `lab_plan_tools.py`, `main.py`, README, instructions e `backlog.md`. Verifica statica: `python -m compileall -q gns3_mcp/server` e `git diff --check` passano. Nessun test, import runtime o controller/compute/guest live.
 
 Fonti GNS3 v3.1.0a7: [controller node routes](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/nodes.py), [NodeUpdate/Node schemas](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/nodes.py), [controller node image sync](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/node.py).
+
+## F4a - Inventario dei pool di risorse e dei progetti associati (2026-11-29, verifica statica)
+
+`resource_pool_inventory(action="list")` legge UUID e nome dei pool con `GET /v3/pools`; `action="get", resource_pool_id=...` legge il pool esatto e i suoi progetti tramite `GET /v3/pools/{resource_pool_id}` e `/resources`. Il server applica `Pool.Audit`. Le risposte MCP sono allowlistate ai soli ID, tipo risorsa e nomi; UUID malformati e tipi risorsa non previsti vengono rifiutati. Ogni corpo HTTP e limitato a 2 MiB; l'output tronca esplicitamente oltre 500 pool o 1000 membri per pool.
+
+Questa funzione non gestisce ACE, non modifica membership e non rilegge topologia o compute. La duplicazione progetto esistente mantiene le pool membership; `POST /v3/projects` non offre assegnazione iniziale al pool, che richiederebbe una seconda mutazione. README, instructions, tool discovery e `TOOL_REGISTRY` aggiornati. Verifica statica: `python -m compileall -q gns3_mcp/server` e `git diff --check`; nessun test, import runtime o controller live.
+
+Fonte upstream: [route e privilegi pool v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/pools.py) e [schemi pool/resource](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/pools.py).

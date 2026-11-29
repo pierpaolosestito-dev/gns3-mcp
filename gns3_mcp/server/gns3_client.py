@@ -2188,6 +2188,36 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
+    async def get_resource_pools(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/pools - list controller resource pools."""
+        return await self._get_json(
+            f"{self.base_url}/v3/pools",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_resource_pool(
+        self, resource_pool_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/pools/{resource_pool_id} - read one resource pool."""
+        encoded_pool_id = quote(resource_pool_id, safe="")
+        return await self._get_json(
+            f"{self.base_url}/v3/pools/{encoded_pool_id}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_pool_resources(
+        self, resource_pool_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/pools/{resource_pool_id}/resources - list its project members."""
+        encoded_pool_id = quote(resource_pool_id, safe="")
+        return await self._get_json(
+            f"{self.base_url}/v3/pools/{encoded_pool_id}/resources",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

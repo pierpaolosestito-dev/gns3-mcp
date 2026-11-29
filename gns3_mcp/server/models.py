@@ -572,6 +572,25 @@ class ComputeInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ResourcePoolInfo(BaseModel):
+    """Safe identifying fields returned for one controller resource pool."""
+
+    resource_pool_id: str
+    name: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ResourcePoolMemberInfo(BaseModel):
+    """Safe identifying fields for a project attached to a resource pool."""
+
+    resource_id: str
+    resource_type: Literal["project"]
+    name: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class ComputeDockerImageInfo(BaseModel):
     """Docker image reference and daemon metadata reported by one compute."""
 

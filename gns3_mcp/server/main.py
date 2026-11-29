@@ -68,6 +68,7 @@ from tools.appliance_tools import appliance_impl, install_image_templates_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
+from tools.resource_pool_tools import resource_pool_inventory_impl
 from tools.console_tools import (
     console_batch_impl,
 )
@@ -2535,6 +2536,31 @@ async def compute_inventory(
         action=action,
         compute_id=compute_id,
         name=name,
+    )
+
+
+@mcp.tool(
+    name="resource_pool_inventory",
+    tags={"resource-pool", "project", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def resource_pool_inventory(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get"],
+        "List resource pools or inspect one exact pool and its project memberships",
+    ],
+    resource_pool_id: Annotated[
+        str | None,
+        "For action='get', a canonical pool UUID returned by action='list'",
+    ] = None,
+) -> str:
+    """Read controller resource pools and project memberships without changing them."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await resource_pool_inventory_impl(
+        app.gns3,
+        action=action,
+        resource_pool_id=resource_pool_id,
     )
 
 
@@ -5147,6 +5173,13 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "List VirtualBox or VMware VMs on one explicit GNS3 compute",
         "actions": ["list"],
+    },
+    "resource_pool_inventory": {
+        "categories": ["resource-pool", "project", "inventory"],
+        "capabilities": ["read-only", "bounded"],
+        "resources": [],
+        "description": "List controller resource pools or read exact project memberships for one pool",
+        "actions": ["list", "get"],
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],
