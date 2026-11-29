@@ -39,7 +39,7 @@ async def query_resource(
 ) -> str:
     """Universal resource query tool - access any GNS3 MCP resource.
 
-    Provides read-only access to all 25+ GNS3 MCP resources through URI interface.
+    Provides read-only access to all 29 GNS3 MCP resources through URI interface.
     Resources include projects, nodes, links, sessions, templates, and diagrams.
 
     For Claude Code users: Resources (gns3://{uri}) are preferred over this tool.
@@ -51,8 +51,12 @@ async def query_resource(
             Projects:
               projects://                           List all projects
               projects://{id}                       Allowlisted project details (paths and variable values redacted)
+              projects://{project_id}/stats         Native counts for one open project; unavailable when closed
+              projects://{project_id}/manifest      Bounded, redacted dependency inventory and source coverage
               projects://{id}/readme                Project documentation
               projects://{id}/topology_report       Unified topology overview
+              projects://{id}/snapshots/            Snapshot list for one project
+              projects://{id}/snapshots/{snapshot_id} Exact snapshot metadata from the project list
               projects://{id}/sessions/console/     Console sessions in project
               projects://{id}/sessions/ssh/         SSH sessions in project
 
@@ -85,12 +89,11 @@ async def query_resource(
               proxies://project/{project_id}        Project-specific proxies
               proxies://{proxy_id}                  Specific proxy details
 
-        format: Output format:
-            - "table" (default): Human-readable text tables (no borders, "simple" style)
-            - "json": Structured JSON for programmatic access
+        format: Compatibility parameter retained for existing clients; the selected resource's native
+            output is returned unchanged.
 
     Returns:
-        Resource data in requested format, or error message
+        Resource data in its native format, or an error message
 
     Examples:
         # List all projects
@@ -102,7 +105,7 @@ async def query_resource(
         # Get SSH session for node
         query_resource("sessions://ssh/Router1")
 
-        # Export as JSON
+        # Request the legacy JSON format option (the resource's native output is returned)
         query_resource("templates://", format="json")
 
         # Get topology report (v0.40.0 unified view)

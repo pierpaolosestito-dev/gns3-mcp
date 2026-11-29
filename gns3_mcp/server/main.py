@@ -244,6 +244,30 @@ async def resource_projects() -> str:
 
 
 @mcp.resource(
+    "projects://{project_id}/stats",
+    name="Project statistics",
+    title="GNS3 project statistics",
+    description="Bounded native counts for one exact project UUID; unavailable when the project is closed",
+    mime_type="application/json",
+)
+async def resource_project_stats(ctx: Context, project_id: str) -> str:
+    app: AppContext = ctx.request_context.lifespan_context
+    return await app.resource_manager.get_project_stats(project_id)
+
+
+@mcp.resource(
+    "projects://{project_id}/manifest",
+    name="Project dependency manifest",
+    title="GNS3 project dependency manifest",
+    description="Redacted, bounded read-only inventory of one exact project's observable dependencies and coverage",
+    mime_type="application/json",
+)
+async def resource_project_manifest(ctx: Context, project_id: str) -> str:
+    app: AppContext = ctx.request_context.lifespan_context
+    return await app.resource_manager.get_project_manifest(project_id)
+
+
+@mcp.resource(
     "projects://{project_id}",
     name="Project details",  # human-readable name
     title="GNS3 project details",  # human-readable name
@@ -5082,7 +5106,7 @@ async def query_resource(
     ctx: Context,
     uri: Annotated[str, "Resource URI to query (see tool description for supported patterns)"],
     format: Annotated[
-        str, "Output format: 'table' (default, human-readable) or 'json' (structured)"
+        str, "Compatibility option; the selected resource returns its native output unchanged"
     ] = "table",
 ) -> str:
     """Universal resource query tool - access any GNS3 MCP resource.
@@ -5117,7 +5141,7 @@ TOOL_REGISTRY = {
     "project_stats": {
         "categories": ["project", "statistics", "inventory"],
         "capabilities": ["read-only", "bounded", "project-state-aware"],
-        "resources": ["projects://{project_id}"],
+        "resources": ["projects://{project_id}/stats"],
         "description": "Read native project object counts for an exact open project; closed projects return unavailable rather than misleading zero counts",
         "actions": ["get"],
     },
@@ -5407,28 +5431,33 @@ TOOL_REGISTRY = {
     "lab_inventory": {
         "categories": ["lab", "project", "compute", "image", "template", "inventory"],
         "capabilities": ["read-only"],
-        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
     },
     "project_manifest": {
         "categories": ["project", "lab", "dependency", "manifest", "inventory"],
         "capabilities": ["read-only", "evidence", "partial-coverage"],
-        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "resources": [
+            "projects://{project_id}/manifest",
+            "projects://{project_id}",
+            "nodes://{project_id}/",
+            "links://{project_id}/",
+        ],
         "description": "Build a redacted read-only dependency manifest with exact project, template, compute and image evidence; generic project files remain unenumerable",
         "actions": ["manifest"],
     },
     "lab_report": {
         "categories": ["lab", "project", "report", "audit"],
         "capabilities": ["read-only", "bounded", "redacted", "partial-coverage"],
-        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Build a bounded operational JSON report from the project manifest, with topology, snapshot references, prerequisite evidence, and explicit coverage limits",
         "actions": ["report"],
     },
     "lab_report_export": {
         "categories": ["lab", "project", "report", "export"],
         "capabilities": ["bounded", "redacted", "mutating", "requires-confirmation", "no-overwrite"],
-        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Preview and confirm a bounded operational report export to one new JSON file under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS",
         "actions": ["preview", "confirm"],
     },
@@ -5493,7 +5522,7 @@ TOOL_REGISTRY = {
     "lab_link_preflight": {
         "categories": ["lab", "project", "link", "network", "preflight"],
         "capabilities": ["read-only"],
-        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Resolve explicit link endpoint ports and simulate existing/requested occupancy without modifying the project",
         "actions": ["check"],
     },
@@ -5612,7 +5641,7 @@ TOOL_REGISTRY = {
     "project_docs": {
         "categories": ["docs", "project", "documentation"],
         "capabilities": ["plan", "mutating", "requires-confirmation"],
-        "resources": ["projects://{id}/readme"],
+        "resources": ["projects://{project_id}/readme"],
         "description": "Read a project README or preview, confirm and verify a redacted README update/append",
         "actions": ["get", "update", "append"],
     },
@@ -5713,7 +5742,9 @@ async def search_tools(
     inspect all descriptors and their current category, capability, action, and resource labels.
 
     **Resource Mapping:**
-    - **projects://**: project, project_stats, project_metadata, project_lock, query_resource
+    - **projects://**: project, project_metadata, project_lock, query_resource
+    - **projects://{project_id}/stats**: project_stats, query_resource
+    - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource
     - **nodes://{project_id}/**: node, query_resource
     - **links://{project_id}/**: link, query_resource

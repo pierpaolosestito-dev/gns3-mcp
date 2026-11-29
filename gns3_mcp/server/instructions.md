@@ -398,7 +398,7 @@ Before an event enters the MCP buffer, every nested field named `variables` is r
 
 ## Resources (`query_resource`)
 
-`projects://`, `projects://<id>`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
+`projects://`, `projects://<id>`, `projects://<id>/stats`, `projects://<id>/manifest`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
 
 Project detail resources return allowlisted metadata. They omit the server filesystem path, creator, supplier logo path, and project variable values; variable output contains only counts and explicitly reports that values are redacted. `project(action="list", format="json")` and the `ProjectInfo` responses from open/create also omit server `path` and `filename`. The explicit project-delete preview retains `path` for review of the destructive target.
 
