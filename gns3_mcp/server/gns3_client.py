@@ -2218,6 +2218,39 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
+    @guard_controller_mutation
+    async def create_resource_pool(self, name: str) -> Dict[str, Any]:
+        """POST /v3/pools - create one resource pool."""
+        response = await self.client.post(
+            f"{self.base_url}/v3/pools",
+            headers=self._headers(),
+            json={"name": name},
+        )
+        response.raise_for_status()
+        if response.status_code != 201:
+            raise ValueError("GNS3 create resource pool endpoint returned an unexpected status")
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 create resource pool response must be a JSON object")
+        return data
+
+    @guard_controller_mutation
+    async def update_resource_pool(self, resource_pool_id: str, name: str) -> Dict[str, Any]:
+        """PUT /v3/pools/{resource_pool_id} - rename one resource pool."""
+        encoded_pool_id = quote(resource_pool_id, safe="")
+        response = await self.client.put(
+            f"{self.base_url}/v3/pools/{encoded_pool_id}",
+            headers=self._headers(),
+            json={"name": name},
+        )
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("GNS3 update resource pool endpoint returned an unexpected status")
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 update resource pool response must be a JSON object")
+        return data
+
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

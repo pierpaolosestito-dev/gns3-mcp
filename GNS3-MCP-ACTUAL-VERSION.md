@@ -1683,3 +1683,13 @@ Fonti GNS3 v3.1.0a7: [controller node routes](https://github.com/GNS3/gns3-serve
 Questa funzione non gestisce ACE, non modifica membership e non rilegge topologia o compute. La duplicazione progetto esistente mantiene le pool membership; `POST /v3/projects` non offre assegnazione iniziale al pool, che richiederebbe una seconda mutazione. README, instructions, tool discovery e `TOOL_REGISTRY` aggiornati. Verifica statica: `python -m compileall -q gns3_mcp/server` e `git diff --check`; nessun test, import runtime o controller live.
 
 Fonte upstream: [route e privilegi pool v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/pools.py) e [schemi pool/resource](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/pools.py).
+
+## F4b1 - Creazione e rename pool con preview/conferma (2026-11-29, verifica statica)
+
+`resource_pool_manage(action="create"|"rename", name=..., resource_pool_id=...)` accetta solo il campo `name` consentito dagli schemi upstream. Il create richiede `Pool.Allocate` e la route risponde 201; il rename usa PUT sul UUID esatto e richiede `Pool.Modify`. Un nome già usato è rifiutato con confronto case-sensitive; per rename il MCP fa il controllo, perché la route upstream non lo esegue. Un rename allo stesso nome è un no-op.
+
+La preview fingerprinta controller, operazione, UUID target, nome prima/dopo e snapshot completo del pool inventario. Il confirm richiede il medesimo SHA-256, verifica mutation policy, ricostruisce lo snapshot completo e lo confronta prima di un solo POST/PUT. La route non offre If-Match; un client concorrente può ancora gareggiare fra ultimo controllo e scrittura. Dopo ogni dispatch il tool effettua un read-back; un timeout o una risposta malformata non genera retry e viene riportata come incerta/parziale. Le eccezioni post-dispatch omettono testo raw.
+
+Client, interface, tool, descriptor registry, README, instructions e backlog aggiornati. Verifica statica: `python -m compileall -q gns3_mcp/server`, AST/wiring assertions e `git diff --check`; nessun test, import runtime o controller live.
+
+Fonti GNS3 v3.1.0a7: [route pool](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/pools.py), [schema pool](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/pools.py), [repository pool e unicità del nome](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/db/repositories/pools.py).

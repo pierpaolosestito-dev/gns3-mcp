@@ -68,7 +68,7 @@ from tools.appliance_tools import appliance_impl, install_image_templates_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
-from tools.resource_pool_tools import resource_pool_inventory_impl
+from tools.resource_pool_tools import resource_pool_inventory_impl, resource_pool_manage_impl
 from tools.console_tools import (
     console_batch_impl,
 )
@@ -2561,6 +2561,37 @@ async def resource_pool_inventory(
         app.gns3,
         action=action,
         resource_pool_id=resource_pool_id,
+    )
+
+
+@mcp.tool(
+    name="resource_pool_manage",
+    tags={"resource-pool", "project", "admin", "modifies-state", "requires-confirmation"},
+    annotations={"read_only": False, "destructiveHint": False},
+)
+async def resource_pool_manage(
+    ctx: Context,
+    action: Annotated[Literal["create", "rename"], "Create a resource pool or rename one exact pool"],
+    name: Annotated[str, "New pool name, 1-255 characters; exact case-sensitive uniqueness is checked"],
+    resource_pool_id: Annotated[
+        str | None,
+        "For action='rename', the exact pool UUID from resource_pool_inventory(action='list')",
+    ] = None,
+    confirm: Annotated[bool, "Apply only after reviewing the preview and exact plan hash"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 from the latest preview; required with confirm=True",
+    ] = None,
+) -> str:
+    """Preview and confirm creation or renaming of one GNS3 resource pool."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await resource_pool_manage_impl(
+        app.gns3,
+        action=action,
+        name=name,
+        resource_pool_id=resource_pool_id,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
     )
 
 
@@ -5180,6 +5211,13 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "List controller resource pools or read exact project memberships for one pool",
         "actions": ["list", "get"],
+    },
+    "resource_pool_manage": {
+        "categories": ["resource-pool", "project", "admin"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "admin"],
+        "resources": [],
+        "description": "Preview and confirm creation or rename of one GNS3 resource pool",
+        "actions": ["create", "rename"],
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],
