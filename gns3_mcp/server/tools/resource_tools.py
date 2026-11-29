@@ -9,7 +9,6 @@ These tools are thin wrappers that delegate to resource implementations.
 
 import html
 import json
-import logging
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -20,17 +19,17 @@ server_dir = Path(__file__).parent.parent.resolve()
 if str(server_dir) not in sys.path:
     sys.path.insert(0, str(server_dir))
 
-from error_utils import create_error_response  # noqa: E402
-from models import ErrorCode  # noqa: E402
+from resources.resource_boundary import (
+    bound_resource_output,
+    is_valid_resource_uri,
+    resource_error_output,
+)  # noqa: E402
 
 # Interfaces imported only for type checking to avoid circular imports at runtime
 if TYPE_CHECKING:
     from interfaces import IResourceManager
 
     from gns3_mcp.server.main import AppContext
-
-logger = logging.getLogger(__name__)
-
 
 async def query_resource(
     resource_manager: "IResourceManager",
@@ -39,7 +38,7 @@ async def query_resource(
 ) -> str:
     """Universal resource query tool - access any GNS3 MCP resource.
 
-    Provides read-only access to all 34 GNS3 MCP resources through URI interface.
+    Provides read-only access to all 41 GNS3 MCP resources through URI interface.
     Resources include projects, nodes, links, sessions, templates, and diagrams.
 
     For Claude Code users: Resources (gns3://{uri}) are preferred over this tool.
@@ -125,26 +124,15 @@ async def query_resource(
     Note: For write operations, use specific tools like open_project(),
     configure_ssh_session(), set_node_properties(), etc. This tool is read-only.
     """
+    if not is_valid_resource_uri(uri):
+        return resource_error_output("invalid_resource_uri", "application/json")
+    if not isinstance(format, str) or format not in {"table", "json"}:
+        return resource_error_output("invalid_resource_format", "application/json")
     try:
-        # Delegate to resource manager
         result = await resource_manager.get_resource(uri)
-
-        # Resource implementations already return formatted output
-        # If format is JSON and result is table, this needs conversion
-        # However, most resources support both formats internally
-        # For now, return as-is and enhance later if needed
-        return result
-
-    except Exception as e:
-        logger.error(f"Resource query failed for URI '{uri}': {e}")
-        return create_error_response(
-            error="Resource query failed",
-            error_code=ErrorCode.INVALID_PARAMETER,
-            details=str(e),
-            suggested_action="Check URI syntax matches supported patterns. "
-            "Verify project_id exists for project-scoped resources. "
-            "Use 'projects://' to list available projects first.",
-        )
+        return bound_resource_output(result, "text/plain")
+    except Exception:
+        return resource_error_output("resource_query_failed", "application/json")
 
 
 async def list_projects(

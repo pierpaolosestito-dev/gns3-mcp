@@ -19,10 +19,12 @@ if lib_dir.exists():
 sys.path.insert(0, str(server_dir))
 
 import argparse
+import inspect
 import json
 import logging
 import os
 import secrets
+from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal
 
@@ -54,6 +56,11 @@ from models import (
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
+from resources.resource_boundary import (
+    bound_resource_output,
+    is_bounded_resource_argument,
+    resource_error_output,
+)
 from prompts import (
     render_lab_setup_prompt,
     render_node_setup_prompt,
@@ -231,6 +238,31 @@ logger = logging.getLogger(__name__)
 mcp = FastMCP("GNS3 Lab Controller", lifespan=app_lifespan, instructions=SERVER_INSTRUCTIONS)
 
 
+def _bounded_resource_result(mime_type: str):
+    """Apply common path-argument, error-redaction and output limits to an MCP resource."""
+
+    def decorate(function):
+        signature = inspect.signature(function)
+
+        @wraps(function)
+        async def wrapped(*args, **kwargs):
+            try:
+                bound = signature.bind(*args, **kwargs)
+                for name, value in bound.arguments.items():
+                    if name in {"ctx", "context"}:
+                        continue
+                    if not is_bounded_resource_argument(value):
+                        return resource_error_output("invalid_resource_argument", mime_type)
+                result = await function(*args, **kwargs)
+                return bound_resource_output(result, mime_type)
+            except Exception:
+                return resource_error_output("resource_read_failed", mime_type)
+
+        return wrapped
+
+    return decorate
+
+
 # ============================================================================
 # MCP Resources - Browsable State
 # ============================================================================
@@ -244,6 +276,7 @@ mcp = FastMCP("GNS3 Lab Controller", lifespan=app_lifespan, instructions=SERVER_
     description="List all GNS3 projects with their statuses and IDs",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_projects() -> str:
     """List all GNS3 projects with their statuses and IDs"""
     return await get_app().resource_manager.list_projects()
@@ -256,6 +289,7 @@ async def resource_projects() -> str:
     description="Bounded controller-indexed image metadata; does not prove an image exists on a specific compute",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_images() -> str:
     return await get_app().resource_manager.list_images()
 
@@ -267,6 +301,7 @@ async def resource_images() -> str:
     description="Bounded local appliance summaries; registry updates and image downloads are disabled",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_appliances() -> str:
     return await get_app().resource_manager.list_appliances()
 
@@ -278,6 +313,7 @@ async def resource_appliances() -> str:
     description="Read one exact bounded appliance definition with download URLs removed",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_appliance(appliance_id: str) -> str:
     return await get_app().resource_manager.get_appliance_definition(appliance_id)
 
@@ -289,6 +325,7 @@ async def resource_appliance(appliance_id: str) -> str:
     description="Bounded compute summaries; host details and capabilities are omitted from the list",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_computes() -> str:
     return await get_app().resource_manager.list_computes()
 
@@ -300,6 +337,7 @@ async def resource_computes() -> str:
     description="Read one exact compute and safe capabilities without connecting to the compute",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_compute(compute_id: str) -> str:
     return await get_app().resource_manager.get_compute_details(compute_id)
 
@@ -311,6 +349,7 @@ async def resource_compute(compute_id: str) -> str:
     description="Bounded read-only Docker image inventory for one explicit compute ID",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_compute_docker_images(compute_id: str) -> str:
     return await get_app().resource_manager.get_compute_docker_images(compute_id)
 
@@ -322,6 +361,7 @@ async def resource_compute_docker_images(compute_id: str) -> str:
     description="Bounded read-only VirtualBox VM inventory for one explicit compute ID",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_compute_virtualbox_vms(compute_id: str) -> str:
     return await get_app().resource_manager.get_compute_virtualbox_vms(compute_id)
 
@@ -333,6 +373,7 @@ async def resource_compute_virtualbox_vms(compute_id: str) -> str:
     description="Bounded read-only VMware VM inventory for one explicit compute ID",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_compute_vmware_vms(compute_id: str) -> str:
     return await get_app().resource_manager.get_compute_vmware_vms(compute_id)
 
@@ -344,6 +385,7 @@ async def resource_compute_vmware_vms(compute_id: str) -> str:
     description="Bounded interface names and safe link metadata; IP, MAC, and netmask are omitted",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_compute_network_interfaces(compute_id: str) -> str:
     return await get_app().resource_manager.get_compute_network_interfaces(compute_id)
 
@@ -355,6 +397,7 @@ async def resource_compute_network_interfaces(compute_id: str) -> str:
     description="Bounded read-only pool catalog; membership is available in the exact pool detail resource",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_pools() -> str:
     return await get_app().resource_manager.list_resource_pools()
 
@@ -366,6 +409,7 @@ async def resource_pools() -> str:
     description="Read one exact pool and its bounded project membership; no ACL or topology data",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_pool(pool_id: str) -> str:
     return await get_app().resource_manager.get_resource_pool_details(pool_id)
 
@@ -377,6 +421,7 @@ async def resource_pool(pool_id: str) -> str:
     description="Bounded read-only settings, engine metadata, and per-engine VM names",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_gns3vm_inventory() -> str:
     return await get_app().resource_manager.get_gns3vm_inventory()
 
@@ -388,6 +433,7 @@ async def resource_gns3vm_inventory() -> str:
     description="Bounded native counts for one exact project UUID; unavailable when the project is closed",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_project_stats(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_project_stats(project_id)
@@ -400,6 +446,7 @@ async def resource_project_stats(ctx: Context, project_id: str) -> str:
     description="Redacted, bounded read-only inventory of one exact project's observable dependencies and coverage",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_project_manifest(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_project_manifest(project_id)
@@ -412,6 +459,7 @@ async def resource_project_manifest(ctx: Context, project_id: str) -> str:
     description="Allowlisted project metadata; server paths and variable values are redacted",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_project(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_project(project_id)
@@ -424,6 +472,7 @@ async def resource_project(ctx: Context, project_id: str) -> str:
     description="List all nodes (devices) in a specific GNS3 project with status and basic info",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_nodes(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.list_nodes(project_id)
@@ -436,6 +485,7 @@ async def resource_nodes(ctx: Context, project_id: str) -> str:
     description="Detailed information about a specific node including status, coordinates, console settings, and properties",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_node(ctx: Context, project_id: str, node_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_node(project_id, node_id)
@@ -448,6 +498,7 @@ async def resource_node(ctx: Context, project_id: str, node_id: str) -> str:
     description="List all network links (connections) between nodes in a specific project",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_links(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.list_links(project_id)
@@ -460,6 +511,7 @@ async def resource_links(ctx: Context, project_id: str) -> str:
     description="List all available GNS3 device templates (routers, switches, Docker containers, VMs)",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_templates() -> str:
     """List all available GNS3 templates"""
     return await get_app().resource_manager.list_templates()
@@ -472,6 +524,7 @@ async def resource_templates() -> str:
     description="List all drawing objects (rectangles, ellipses, lines, text labels) in a specific project",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_drawings(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.list_drawings(project_id)
@@ -484,6 +537,7 @@ async def resource_drawings(ctx: Context, project_id: str) -> str:
     description="List bounded, allowlisted snapshot metadata for one exact project UUID",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_project_snapshots(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.list_snapshots(project_id)
@@ -496,6 +550,7 @@ async def resource_project_snapshots(ctx: Context, project_id: str) -> str:
     description="Resolve exact snapshot metadata from the project's snapshot list; GNS3 has no item GET endpoint",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_project_snapshot(ctx: Context, project_id: str, snapshot_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_snapshot(project_id, snapshot_id)
@@ -508,6 +563,7 @@ async def resource_project_snapshot(ctx: Context, project_id: str, snapshot_id: 
     description="Project documentation in markdown - non-secret IP schemes, architecture notes, troubleshooting guides; never store guest credentials",
     mime_type="text/markdown",
 )
+@_bounded_resource_result(mime_type="text/markdown")
 async def resource_project_readme(ctx: Context, project_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_project_readme(project_id)
@@ -520,6 +576,7 @@ async def resource_project_readme(ctx: Context, project_id: str) -> str:
     description="v0.40.0: Comprehensive topology report showing nodes, links, statistics in table format with JSON data. Single call replaces multiple queries.",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_topology_report(ctx: Context, project_id: str) -> str:
     """Get unified topology report"""
     app: AppContext = ctx.request_context.lifespan_context
@@ -533,6 +590,7 @@ async def resource_topology_report(ctx: Context, project_id: str) -> str:
     description="List all active console (telnet) sessions for nodes in a specific project",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_console_sessions(ctx: Context, project_id: str) -> str:
     """List console sessions for project nodes"""
     app: AppContext = ctx.request_context.lifespan_context
@@ -546,6 +604,7 @@ async def resource_console_sessions(ctx: Context, project_id: str) -> str:
     description="List all active SSH sessions for nodes in a specific project",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_ssh_sessions(ctx: Context, project_id: str) -> str:
     """List SSH sessions for project nodes"""
     app: AppContext = ctx.request_context.lifespan_context
@@ -560,6 +619,7 @@ async def resource_ssh_sessions(ctx: Context, project_id: str) -> str:
     description="Detailed information about a specific template including properties, default settings, and usage notes",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_template(ctx: Context, template_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_template(template_id)
@@ -572,6 +632,7 @@ async def resource_template(ctx: Context, template_id: str) -> str:
     description="Template-specific configuration hints and usage notes for this node instance",
     mime_type="text/markdown",
 )
+@_bounded_resource_result(mime_type="text/markdown")
 async def resource_node_template(ctx: Context, project_id: str, node_id: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_node_template_usage(project_id, node_id)
@@ -585,6 +646,7 @@ async def resource_node_template(ctx: Context, project_id: str, node_id: str) ->
     description="List all console sessions (optionally filtered by ?project_id=xxx query parameter)",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_console_sessions_all() -> str:
     return await get_app().resource_manager.list_console_sessions()
 
@@ -596,6 +658,7 @@ async def resource_console_sessions_all() -> str:
     description="List all SSH sessions (optionally filtered by ?project_id=xxx query parameter)",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_ssh_sessions_all() -> str:
     return await get_app().resource_manager.list_ssh_sessions()
 
@@ -608,6 +671,7 @@ async def resource_ssh_sessions_all() -> str:
     description="Console session state and buffer for a specific node - connection status and recent output",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_console_session(ctx: Context, node_name: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_console_session(node_name)
@@ -621,6 +685,7 @@ async def resource_console_session(ctx: Context, node_name: str) -> str:
     description="SSH session state for a specific node - connection status, device type, and proxy routing",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_ssh_session(ctx: Context, node_name: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_ssh_session(node_name)
@@ -633,6 +698,7 @@ async def resource_ssh_session(ctx: Context, node_name: str) -> str:
     description="Command history for a specific node's SSH session - chronological list of executed commands",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_ssh_history(ctx: Context, node_name: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_ssh_history(node_name)
@@ -645,6 +711,7 @@ async def resource_ssh_history(ctx: Context, node_name: str) -> str:
     description="Accumulated SSH output buffer for a specific node - recent command outputs and console text",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_ssh_buffer(ctx: Context, node_name: str) -> str:
     app: AppContext = ctx.request_context.lifespan_context
     return await app.resource_manager.get_ssh_buffer(node_name)
@@ -658,6 +725,7 @@ async def resource_ssh_buffer(ctx: Context, node_name: str) -> str:
     description="Health status and version of the main SSH proxy on GNS3 host (default proxy for ssh_configure)",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_proxy_status() -> str:
     """Get SSH proxy service status (main proxy on GNS3 host)
 
@@ -674,6 +742,7 @@ async def resource_proxy_status() -> str:
     description="All discovered SSH proxy containers in GNS3 lab projects - use proxy_id for routing through isolated networks",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_proxy_registry() -> str:
     """Discover lab SSH proxies via Docker API (v0.26.0 Multi-Proxy Support)
 
@@ -703,6 +772,7 @@ async def resource_proxy_registry() -> str:
     description="Aggregated list of ALL active SSH sessions from main proxy and lab proxies - global lab infrastructure view",
     mime_type="text/plain",
 )
+@_bounded_resource_result(mime_type="text/plain")
 async def resource_proxy_sessions() -> str:
     """List all SSH sessions across all proxies (v0.26.0 Multi-Proxy Aggregation)
 
@@ -726,6 +796,7 @@ async def resource_proxy_sessions() -> str:
     description="SSH proxy containers running in a specific GNS3 project - filtered view of proxy registry",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_project_proxies(ctx: Context, project_id: str) -> str:
     """List lab proxies for specific project (filtered view of registry)
 
@@ -743,6 +814,7 @@ async def resource_project_proxies(ctx: Context, project_id: str) -> str:
     description="Detailed information about a specific lab proxy - container details, network config, connection info",
     mime_type="application/json",
 )
+@_bounded_resource_result(mime_type="application/json")
 async def resource_proxy(ctx: Context, proxy_id: str) -> str:
     """Get detailed information about a specific lab proxy
 
@@ -761,6 +833,7 @@ async def resource_proxy(ctx: Context, proxy_id: str) -> str:
     description="Generated topology diagram as image - shows nodes, links, status indicators. Only access if agent can process visual information.",
     mime_type="image/svg+xml",
 )
+@_bounded_resource_result(mime_type="image/svg+xml")
 async def resource_topology_diagram(ctx: Context, project_id: str) -> str:
     """Generate topology diagram as SVG image (agent-friendly access)
 
@@ -781,18 +854,10 @@ async def resource_topology_diagram(ctx: Context, project_id: str) -> str:
     try:
         return await app.resource_manager.get_topology_diagram(project_id)
 
-    except TopologyDiagramError as exc:
-        error_response = ErrorResponse(
-            error="Failed to generate topology diagram",
-            details=exc.code,
-        )
-        return json.dumps(error_response.model_dump(), indent=2)
+    except TopologyDiagramError:
+        return resource_error_output("topology_diagram_failed", "image/svg+xml")
     except Exception:
-        error_response = ErrorResponse(
-            error="Failed to generate topology diagram",
-            details="The complete diagram could not be generated within the configured limits.",
-        )
-        return json.dumps(error_response.model_dump(), indent=2)
+        return resource_error_output("topology_diagram_failed", "image/svg+xml")
 
 
 # ============================================================================
@@ -5850,7 +5915,9 @@ TOOL_REGISTRY = {
         "categories": ["resource", "query", "claude-desktop"],
         "capabilities": ["read-only"],
         "resources": ["*"],
-        "description": "Universal resource query tool - access any GNS3 MCP resource by URI",
+        "description": (
+            "Access any GNS3 resource by URI; format=table|json preserves native output"
+        ),
         "actions": [],
     },
     "export_topology_diagram": {

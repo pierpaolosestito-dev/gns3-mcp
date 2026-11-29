@@ -10,6 +10,12 @@ import re
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from interfaces import IResourceManager
+from .resource_boundary import (
+    bound_resource_output,
+    is_bounded_resource_argument,
+    is_valid_resource_uri,
+    resource_error_output,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -101,6 +107,9 @@ class ResourceManager(IResourceManager):
         Returns:
             Tuple of (handler_name, parameters_dict) or (None, None) if no match
         """
+        if not is_valid_resource_uri(uri):
+            return None, None
+
         # Split URI into base and query string
         if "?" in uri:
             base_uri, query_string = uri.split("?", 1)
@@ -135,37 +144,27 @@ class ResourceManager(IResourceManager):
         Returns:
             JSON string with resource data or error
         """
-        handler_name, params = self.parse_uri(uri)
-
-        if not handler_name:
-            return json.dumps(
-                {
-                    "error": "Invalid resource URI",
-                    "uri": uri,
-                    "supported_patterns": [t for t, _ in self.ROUTES] + self.QUERY_FORMS,
-                },
-                indent=2,
-            )
-
-        # Call the appropriate handler method
-        handler_method = getattr(self, handler_name, None)
-        if not handler_method:
-            return json.dumps(
-                {"error": "Handler not implemented", "handler": handler_name, "uri": uri}, indent=2
-            )
-
         try:
-            return await handler_method(**params)
-        except Exception as e:
-            return json.dumps(
-                {
-                    "error": "Resource retrieval failed",
-                    "handler": handler_name,
-                    "uri": uri,
-                    "details": str(e),
-                },
-                indent=2,
-            )
+            handler_name, params = self.parse_uri(uri)
+            if not handler_name or params is None:
+                return json.dumps(
+                    {
+                        "error": "Invalid resource URI",
+                        "supported_patterns": [template for template, _ in self.ROUTES]
+                        + self.QUERY_FORMS,
+                    },
+                    indent=2,
+                )
+            if any(not is_bounded_resource_argument(value) for value in params.values()):
+                return resource_error_output("invalid_resource_argument", "application/json")
+
+            handler_method = getattr(self, handler_name, None)
+            if not handler_method:
+                return resource_error_output("resource_handler_unavailable", "application/json")
+            result = await handler_method(**params)
+            return bound_resource_output(result, "application/json")
+        except Exception:
+            return resource_error_output("resource_read_failed", "application/json")
 
     # ========================================================================
     # Project Resource Handlers
