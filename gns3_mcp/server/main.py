@@ -927,7 +927,8 @@ async def notification(
     """Subscribe to GNS3 server event notifications and read buffered events.
 
     GNS3 streams real-time events: node state changes, link updates, log messages, etc.
-    This tool subscribes to the stream in background and buffers events for on-demand reading.
+    This tool subscribes in background; nested project variables are redacted before MCP
+    buffering and output. The controller's broadcasts to other clients are unchanged.
 
     Actions:
         - subscribe: Start listening to notification stream (controller or project-level)

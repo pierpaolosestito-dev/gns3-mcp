@@ -21,6 +21,51 @@ MAX_BUFFER_SIZE = 5000
 TRIM_TO_SIZE = 3000
 
 
+def _variables_redaction_summary(value: Any) -> Dict[str, Any]:
+    """Replace project variables with a shape-only summary; never retain names or values."""
+    if value is None or value == []:
+        return {
+            "status": "empty",
+            "count": 0,
+            "configured_value_count": 0,
+            "values_redacted": True,
+        }
+    if isinstance(value, list):
+        entries_valid = all(isinstance(item, dict) for item in value)
+        value_fields_present = entries_valid and all("value" in item for item in value)
+        return {
+            "status": "redacted" if value_fields_present else "unknown",
+            "count": len(value),
+            "configured_value_count": (
+                sum(item.get("value") is not None for item in value)
+                if value_fields_present
+                else None
+            ),
+            "values_redacted": True,
+        }
+    return {
+        "status": "unknown",
+        "count": None,
+        "configured_value_count": None,
+        "values_redacted": True,
+    }
+
+
+def _redact_notification_variables(value: Any) -> Any:
+    """Recursively redact variables in any buffered notification payload."""
+    if isinstance(value, dict):
+        redacted: Dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and key.casefold() == "variables":
+                redacted[key] = _variables_redaction_summary(item)
+            else:
+                redacted[key] = _redact_notification_variables(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_notification_variables(item) for item in value]
+    return value
+
+
 class NotificationManager:
     """Manages GNS3 notification stream subscriptions and event buffering.
 
@@ -231,8 +276,16 @@ class NotificationManager:
                         try:
                             event = json.loads(line)
                         except json.JSONDecodeError:
-                            logger.warning(f"Skipping non-JSON line: {line[:100]}")
+                            # Do not echo raw notification bytes: a malformed line may
+                            # still contain credentials or project variable values.
+                            logger.warning("Skipping non-JSON notification line")
                             continue
+
+                        if not isinstance(event, dict):
+                            logger.warning("Skipping non-object notification payload")
+                            continue
+
+                        event = _redact_notification_variables(event)
 
                         # Add receive timestamp
                         event["_received_at"] = datetime.now().strftime("%H:%M:%S %d.%m.%Y")

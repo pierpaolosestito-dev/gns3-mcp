@@ -277,6 +277,8 @@ notification(action="read", filter_action="node.updated")    # modes: diff (defa
 
 Project events: `node.*`, `link.*`, `drawing.*`, `snapshot.restored`, `ping`. Controller events: `compute.*`, `project.*`, `template.*`, `log.error|warning|info`, `ping` (CPU/memory). One subscription at a time; buffer keeps 5000 events.
 
+Before an event enters the MCP buffer, every nested field named `variables` is replaced with a redacted count summary; variable names and values are not returned by `notification(read)` or notification-based helpers. Malformed JSON notification lines are not copied into logs. This redaction applies only to the MCP buffer/output: GNS3 v3.1.0a7 still sends full project payloads to its other connected clients, so it does not make upstream project updates safe when configured variable values are present.
+
 ## Resources (`query_resource`)
 
 `projects://`, `projects://<id>`, `projects://<id>/readme`, `projects://<id>/topology_report`, `projects://<id>/snapshots/`, `projects://<id>/snapshots/<snapshot_id>`, `nodes://<pid>/`, `nodes://<pid>/<nid>`, `nodes://<pid>/<nid>/template`, `links://<pid>/`, `drawings://<pid>/`, `templates://`, `templates://<tid>`, `sessions://console/`, `sessions://ssh/`, `sessions://ssh/<node>/history`, `sessions://ssh/<node>/buffer`, `proxies:///status`, `proxies://`, `diagrams://<pid>/topology`.
