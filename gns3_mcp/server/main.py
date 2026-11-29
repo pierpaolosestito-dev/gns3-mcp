@@ -2567,25 +2567,25 @@ async def resource_pool_inventory(
 @mcp.tool(
     name="resource_pool_manage",
     tags={"resource-pool", "project", "admin", "modifies-state", "requires-confirmation"},
-    annotations={"read_only": False, "destructiveHint": False},
+    annotations={"read_only": False, "destructiveHint": True},
 )
 async def resource_pool_manage(
     ctx: Context,
     action: Annotated[
-        Literal["create", "rename", "add_project"],
-        "Create or rename a resource pool, or add one exact existing project",
+        Literal["create", "rename", "add_project", "remove_project"],
+        "Create/rename a resource pool or add/remove one exact existing project",
     ],
     name: Annotated[
         str | None,
-        "Required for create/rename; omit for add_project",
+        "Required for create/rename; omit for membership actions",
     ] = None,
     resource_pool_id: Annotated[
         str | None,
-        "Required for rename/add_project: exact pool UUID from resource_pool_inventory(action='list')",
+        "Required for rename/add_project/remove_project: exact pool UUID from resource_pool_inventory(action='list')",
     ] = None,
     project_id: Annotated[
         str | None,
-        "For action='add_project', exact existing project UUID from the controller project inventory",
+        "For membership actions, exact existing project UUID from the controller project inventory",
     ] = None,
     confirm: Annotated[bool, "Apply only after reviewing the preview and exact plan hash"] = False,
     expected_plan_sha256: Annotated[
@@ -2593,7 +2593,7 @@ async def resource_pool_manage(
         "Exact plan_sha256 from the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview and confirm resource pool creation, rename or project membership addition."""
+    """Preview and confirm resource pool create/rename or project membership changes."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await resource_pool_manage_impl(
         app.gns3,
@@ -5227,8 +5227,8 @@ TOOL_REGISTRY = {
         "categories": ["resource-pool", "project", "admin"],
         "capabilities": ["plan", "mutating", "requires-confirmation", "admin"],
         "resources": [],
-        "description": "Preview and confirm resource pool creation/rename or adding one project",
-        "actions": ["create", "rename", "add_project"],
+        "description": "Preview and confirm resource pool create/rename or adding/removing one project",
+        "actions": ["create", "rename", "add_project", "remove_project"],
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],

@@ -681,6 +681,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def remove_project_from_resource_pool(self, resource_pool_id: str, project_id: str) -> None:
+        """DELETE /v3/pools/{resource_pool_id}/resources/{project_id} - remove one project"""
+        pass
+
+    @abstractmethod
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
