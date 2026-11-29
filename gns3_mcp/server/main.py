@@ -975,7 +975,7 @@ async def lab_setup(
     name="Node Setup Workflow",
     title="Complete node addition workflow",
     description=(
-        "Guided node setup with confirmed IOS 15.x static-route and IPv4 runners, "
+        "Guided node setup with confirmed IOS 15.x data-interface/static-route and IPv4 runners, "
         "restricted Alpine SSH enablement, and out-of-band guidance for catalog-only variants"
     ),
     tags={"workflow", "setup", "node", "automation", "guided"},
@@ -3193,7 +3193,9 @@ async def workflow_run(
     prerequisite_attestations: Annotated[
         dict[str, Any],
         "Attest platform/release/interface for management workflows. "
-        "IOS static route requires cisco_ios and exact IOS 15.x release checked against show version. "
+        "IOS static route and data-interface IPv4 require cisco_ios and the exact IOS 15.x release "
+        "checked against show version. "
+        "The data-interface runner also requires an exact Ethernet port/interface name match. "
         "Alpine SSH also requires package_repository_reachable=true and ssh_account_provisioned=true",
     ],
     confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
@@ -3202,7 +3204,7 @@ async def workflow_run(
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview or run mapped IOS routing/IPv4, RouterOS IPv4, and restricted Alpine workflows."""
+    """Preview or run mapped IOS interface/routing/IPv4, RouterOS IPv4, and restricted Alpine workflows."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await workflow_run_impl(
         app,
@@ -5727,7 +5729,8 @@ TOOL_REGISTRY = {
         "capabilities": ["plan", "execute", "mutating", "requires-confirmation", "evidence", "versioned-workflow"],
         "resources": [],
         "description": (
-            "Preview and apply mapped IOS static-route/IPv4, RouterOS IPv4, and restricted Alpine "
+            "Preview and apply mapped IOS data-interface/static-route/management IPv4, RouterOS IPv4, "
+            "and restricted Alpine "
             "workflows with exact target checks, bounded commands, and redacted evidence"
         ),
         "actions": ["preview", "confirm"],

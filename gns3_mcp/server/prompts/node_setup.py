@@ -267,7 +267,7 @@ def render_node_setup_prompt(
     workflow = f"""# Complete Node Setup: {node_name}
 
 This workflow guides you through setting up **{node_name}** from scratch. For supported management
-IPv4, Cisco IOS 15.x static IPv4 route, or Alpine SSH operations, use the registered `workflow_run`
+IPv4, Cisco IOS 15.x data-interface/static-route, or Alpine SSH operations, use the registered `workflow_run`
 preview/confirmation flow; do not replay those server-owned commands through `console`.
 
 ## Guest Credential Boundary
@@ -387,9 +387,12 @@ Then add the non-secret connection note with the README append flow from Step 4.
 
 ## Next Steps
 
-1. **Configure routing**: inspect `workflow_catalog`; use `workflow_run` only for an exact executable
-   mapping. The current IOS runner adds one non-default static IPv4 route with a connected next hop.
-   OSPF and BGP remain catalog-only; do not invent commands or use generic console/SSH as a substitute.
+1. **Configure routed interfaces and routes**: inspect `workflow_catalog`; use `workflow_run` only for
+   an exact executable mapping. The IOS interface runner adds one primary IPv4 to a non-management
+   Ethernet interface only when its exact name matches a GNS3 port and the guest inventory; it does
+   not enable the interface or save startup configuration. The static route runner adds one
+   non-default route with a connected next hop. OSPF and BGP remain catalog-only; do not invent
+   commands or use generic console/SSH as a substitute.
 2. **Back up before major changes**: save the device config and keep non-secret architecture/addressing notes in the README (there is no snapshot tool)
 3. **Update architecture notes** in the README with role and relationships
 4. **Review the lab**: `query_resource("projects://<project_id>/topology_report")`
@@ -414,7 +417,8 @@ Then add the non-secret connection note with the README append flow from Step 4.
 - This MCP prompt cannot safely pass credentials to the SSH proxy
 
 **IP not working:**
-- Review the `workflow_run` result and evidence for supported IOS IPv4/static-route, RouterOS IPv4, or Alpine workflows
+- Review the `workflow_run` result and evidence for supported IOS interface/management IPv4
+  or static-route, RouterOS IPv4, or Alpine workflows
 - Check correct interface name used
 - Confirm subnet doesn't conflict with existing network
 - Verify physical connections if connecting to other nodes

@@ -766,9 +766,11 @@ request with the identical `section`, `confirm=True`, and the returned
 ## Next Steps
 
 1. **Configure routing**: Check `workflow_catalog` for an executable workflow that matches each exact guest.
-   Cisco IOS 15.x supports one previewed static IPv4 route per `workflow_run` call, with a directly
-   connected next hop. OSPF and BGP remain catalog-only. Do not send guessed routing CLI through
-   generic console or SSH tools.
+   Cisco IOS 15.x supports one previewed IPv4 address on a non-management Ethernet interface only
+   when its name exactly matches both the GNS3 port and IOS interface inventory. The runner does not
+   enable the interface or save startup configuration. It also supports one static IPv4 route per
+   call with a directly connected next hop. OSPF and BGP remain catalog-only. Do not send guessed
+   routing CLI through generic console or SSH tools.
 2. **Test connectivity**: Verify reachability between nodes
 3. **Review persistence**: The static-route workflow changes running configuration only. Save device
    configuration through a separately reviewed platform-specific process, then note the result with

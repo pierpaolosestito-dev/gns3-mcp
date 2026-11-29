@@ -21,6 +21,7 @@ from workflow_catalog import (
     ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
     ALPINE_SSH_SERVICE_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
+    IOS_INTERFACE_IPV4_WORKFLOW_ID,
     IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
@@ -31,6 +32,7 @@ from workflow_catalog import (
 
 
 _IOS_IPV4_WORKFLOW_ID = IOS_MANAGEMENT_IPV4_WORKFLOW_ID
+_IOS_INTERFACE_IPV4_WORKFLOW_ID = IOS_INTERFACE_IPV4_WORKFLOW_ID
 _IOS_STATIC_ROUTE_WORKFLOW_ID = IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID
 _IOS_INTERFACE = "GigabitEthernet0/0"
 _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
@@ -44,6 +46,7 @@ _WORKFLOW_DEADLINE_SECONDS = 240.0
 _SSH_WORKFLOW_DEADLINE_SECONDS = 360.0
 _READ_TIMEOUT_SECONDS = 10.0
 _MAX_CONSOLE_OUTPUT_BYTES = 256 * 1024
+_MAX_WORKFLOW_INVENTORY_BYTES = 8 * 1024 * 1024
 _COMMAND_TIMEOUT_SECONDS = 8
 _PROMPT_WAIT_SECONDS = 5
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
@@ -280,7 +283,9 @@ async def _target_snapshot(
         return None, "controller_origin_invalid"
     origin, console_host = origin_and_host
     try:
-        projects = await _bounded(app.gns3.get_projects(), deadline)
+        projects = await _bounded(
+            app.gns3.get_projects(max_response_bytes=_MAX_WORKFLOW_INVENTORY_BYTES), deadline
+        )
         matches = [
             project
             for project in projects
@@ -298,7 +303,12 @@ async def _target_snapshot(
         if locked:
             return None, "project_locked"
 
-        nodes = await _bounded(app.gns3.get_nodes(project_id), deadline)
+        nodes = await _bounded(
+            app.gns3.get_nodes(
+                project_id, max_response_bytes=_MAX_WORKFLOW_INVENTORY_BYTES
+            ),
+            deadline,
+        )
     except asyncio.TimeoutError:
         return None, "target_read_timeout"
     except Exception:
@@ -724,6 +734,7 @@ async def workflow_run_impl(
         workflow_id
         not in {
             _IOS_IPV4_WORKFLOW_ID,
+            _IOS_INTERFACE_IPV4_WORKFLOW_ID,
             _IOS_STATIC_ROUTE_WORKFLOW_ID,
             _ROUTEROS_IPV4_WORKFLOW_ID,
             _ALPINE_IPV4_WORKFLOW_ID,
@@ -770,7 +781,7 @@ async def workflow_run_impl(
     if attestations is None:
         attestation_message = (
             "Attest platform_variant=cisco_ios and the exact guest_release shown by the guest."
-            if workflow_id == _IOS_STATIC_ROUTE_WORKFLOW_ID
+            if workflow_id in {_IOS_STATIC_ROUTE_WORKFLOW_ID, _IOS_INTERFACE_IPV4_WORKFLOW_ID}
             else (
                 "For Alpine SSH, attest the exact platform and guest release, plus "
                 "package_repository_reachable=true and ssh_account_provisioned=true."
@@ -884,6 +895,23 @@ async def workflow_run_impl(
         return await workflow_run_ios_static_route_locked_impl(
             app=app,
             workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            parameters=validated,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _IOS_INTERFACE_IPV4_WORKFLOW_ID:
+        from tools.workflow_runner_ios_interface_ipv4 import (
+            workflow_run_ios_interface_ipv4_locked_impl,
+        )
+
+        return await workflow_run_ios_interface_ipv4_locked_impl(
+            app=app,
             project_id=project_id,
             node_id=node_id,
             parameters=validated,
