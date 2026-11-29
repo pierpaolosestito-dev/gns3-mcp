@@ -16,6 +16,103 @@ from tools.node_tools import _http_error_detail
 if TYPE_CHECKING:
     from interfaces import IGns3Client
 
+_PROJECT_STATS_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
+_PROJECT_STATS_INVENTORY_MAX_RECORDS = 5_000
+
+
+async def _project_status_from_bounded_inventory(
+    gns3: "IGns3Client", project_id: str
+) -> str:
+    projects = await gns3.get_projects(
+        max_response_bytes=_PROJECT_STATS_INVENTORY_MAX_BYTES
+    )
+    if (
+        not isinstance(projects, list)
+        or len(projects) > _PROJECT_STATS_INVENTORY_MAX_RECORDS
+        or any(not isinstance(project, dict) for project in projects)
+    ):
+        raise ValueError("GNS3 project inventory is invalid or exceeds its bounds")
+    matches = [project for project in projects if project.get("project_id") == project_id]
+    if not matches:
+        return "not_found"
+    if len(matches) != 1:
+        raise ValueError("GNS3 project inventory contains duplicate project IDs")
+    status = matches[0].get("status")
+    return status if status in {"opened", "closed"} else "unknown"
+
+
+async def project_stats_impl(gns3: "IGns3Client", project_id: str) -> str:
+    """Return exact native project counts only while the project is observed open."""
+    try:
+        normalized_id = str(UUID(project_id))
+        if normalized_id != project_id:
+            raise ValueError("project_id must be a canonical UUID")
+    except (ValueError, TypeError, AttributeError):
+        return json.dumps(
+            {
+                "status": "invalid_target",
+                "project_id": project_id,
+                "reason": "project_id_must_be_a_canonical_uuid",
+            },
+            indent=2,
+        )
+
+    try:
+        initial_status = await _project_status_from_bounded_inventory(gns3, normalized_id)
+        if initial_status == "not_found":
+            return json.dumps(
+                {"status": "not_found", "project_id": normalized_id}, indent=2
+            )
+        if initial_status != "opened":
+            return json.dumps(
+                {
+                    "status": "unavailable",
+                    "project_id": normalized_id,
+                    "project_status": initial_status,
+                    "counts": None,
+                    "reason": (
+                        "project_closed_native_stats_are_in_memory_only"
+                        if initial_status == "closed"
+                        else "project_status_not_observed"
+                    ),
+                },
+                indent=2,
+            )
+
+        counts = await gns3.get_project_stats(normalized_id)
+        final_status = await _project_status_from_bounded_inventory(gns3, normalized_id)
+        if final_status != "opened":
+            return json.dumps(
+                {
+                    "status": "unavailable",
+                    "project_id": normalized_id,
+                    "project_status": final_status,
+                    "counts": None,
+                    "reason": "project_state_changed_or_became_unobservable_during_read",
+                },
+                indent=2,
+            )
+
+        return json.dumps(
+            {
+                "status": "available",
+                "project_id": normalized_id,
+                "project_status": "opened",
+                "counts": counts.model_dump(),
+                "observation": "project_open_before_and_after_stats_request; not an atomic snapshot",
+            },
+            indent=2,
+        )
+    except Exception as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "project_id": normalized_id,
+                "failure_category": type(exc).__name__,
+            },
+            indent=2,
+        )
+
 
 async def list_projects_impl(gns3: "IGns3Client", format: str = "table") -> str:
     """List all GNS3 projects with their status

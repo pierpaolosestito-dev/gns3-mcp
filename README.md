@@ -139,6 +139,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete`, `duplicate` (native copy; preview and exact fingerprint confirmation; source must be open, unlocked and stopped) |
+| `project_stats` | Read-only bounded native object counts for an exact open project; closed projects return unavailable instead of zero counts |
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; mutations require an exact preview hash, and restore uses a pre-restore checkpoint when safe |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact `expected_plan_sha256` confirmation; set property values are redacted) |
 | `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |

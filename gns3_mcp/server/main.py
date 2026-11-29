@@ -116,6 +116,7 @@ from tools.project_tools import (
     create_project_impl,
     delete_project_plan_impl,
     open_project_impl,
+    project_stats_impl,
 )
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
@@ -1199,6 +1200,25 @@ async def project(
                 invalidated_project_id=deleted_id,
             )
         return result
+
+
+@mcp.tool(
+    name="project_stats",
+    tags={"project", "statistics", "read-only"},
+    annotations={"read_only": True},
+)
+async def project_stats(
+    ctx: Context,
+    project_id: Annotated[str, "Canonical UUID of the exact GNS3 project to inspect"],
+) -> str:
+    """Return bounded native node/link/drawing/snapshot/marker counts for an open project.
+
+    Closed projects return unavailable because GNS3 v3.1.0a7 computes these counts from
+    in-memory objects and clears those objects on close. Project state is checked before
+    and after the stats request; GNS3 does not provide an atomic stats snapshot.
+    """
+    app: AppContext = ctx.request_context.lifespan_context
+    return await project_stats_impl(app.gns3, project_id)
 
 
 @mcp.tool(
@@ -3959,6 +3979,13 @@ TOOL_REGISTRY = {
         "description": "Manage projects by exact ID or unique name; create/delete/duplicate use plan confirmation, while duplicate leaves MCP selection unchanged",
         "actions": ["list", "open", "create", "close", "delete", "duplicate"],
     },
+    "project_stats": {
+        "categories": ["project", "statistics", "inventory"],
+        "capabilities": ["read-only", "bounded", "project-state-aware"],
+        "resources": ["projects://{project_id}"],
+        "description": "Read native project object counts for an exact open project; closed projects return unavailable rather than misleading zero counts",
+        "actions": ["get"],
+    },
     "node": {
         "categories": ["node", "topology"],
         "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan", "mutating"],
@@ -4278,7 +4305,7 @@ async def search_tools(
     Returns tool metadata including description, actions, and applicable resources.
 
     **Categories:**
-    - **project**: Project management (list, open, create, close, delete, duplicate)
+    - **project**: Project management and read-only native statistics
     - **node**: Node management (create, delete, configure)
     - **connection**: Network connections and GNS3 server
     - **console**: Console access to devices
@@ -4305,7 +4332,7 @@ async def search_tools(
     - **idempotent**: Multiple executions produce same result
 
     **Resource Mapping:**
-    - **projects://**: project, query_resource
+    - **projects://**: project, project_stats, query_resource
     - **projects://{project_id}/topology_report**: query_resource
     - **nodes://{project_id}/**: node, query_resource
     - **links://{project_id}/**: link, query_resource

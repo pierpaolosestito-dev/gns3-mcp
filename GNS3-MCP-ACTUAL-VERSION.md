@@ -1226,7 +1226,7 @@ La [Project implementation v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3
 
 `IGns3Client` e `GNS3Client` hanno gia `get_project_locked(project_id)`, usato dai preflight mutativi, dal manifest, dall'export, dalle snapshot e dal planner. Non sono presenti metodi typed per GET/PUT metadata o GET stats, ne tool standalone lock/unlock. `project(action="list")` restituisce il modello MCP `ProjectInfo`, che omette variables e lock ma, prima di C4b, conteneva path e filename. Anche `projects://{project_id}` e la variante dettagliata di `projects://` inoltravano raw i record e potevano esporre path e valori variables. C4b interviene su questi output ordinari; i preview espliciti di create/delete possono continuare a mostrare il path esatto per la revisione del target.
 
-La sequenza C4 fissata nel backlog ha completato la redazione delle risorse e dei normali output ProjectInfo (C4b); prosegue con conteggi bounded e guard closed (C4c), update metadata con If-Match obbligatorio nel client (C4d) e lock/unlock preview-confirm con inventory/recheck/readback (C4e). Un report di lock owner e scartato per contratto privo di owner/lease (C4e1); l'aggiornamento delle variables resta da valutare separatamente (C4f) per il broadcast non redatto. La revisione e stata fatta sul sorgente tag v3.1.0a7 e sul checkout MCP; nessun controller live e stato interrogato.
+La sequenza C4 fissata nel backlog ha completato la redazione delle risorse e dei normali output ProjectInfo (C4b) e l'esposizione di statistiche native con guard closed (C4c); prosegue con update metadata con If-Match obbligatorio nel client (C4d) e lock/unlock preview-confirm con inventory/recheck/readback (C4e). Un report di lock owner e scartato per contratto privo di owner/lease (C4e1); l'aggiornamento delle variables resta da valutare separatamente (C4f) per il broadcast non redatto. La revisione e stata fatta sul sorgente tag v3.1.0a7 e sul checkout MCP; nessun controller live e stato interrogato.
 
 ## C4b - Redazione dei dettagli progetto (2026-11-29)
 
@@ -1239,3 +1239,17 @@ La sequenza C4 fissata nel backlog ha completato la redazione delle risorse e de
 `ProjectInfo` non include piu `path` o `filename`, percio list JSON e risposte di open/create non li serializzano. Errori delle risorse di dettaglio riportano la categoria dell'eccezione e non il testo grezzo. Il preview `project(action="create")` puo riportare il percorso di destinazione fornito perche e parte del target da confermare; i preview espliciti di delete riportano il path server per consentire all'operatore di rivedere il target on-disk prima della conferma. Questi preview mutativi sono distinti dai dettagli/inventari ordinari e non rendono il path disponibile tramite le risorse di sola lettura.
 
 Verifica statica C4b: `python -m compileall -q gns3_mcp/server`, audit AST delle registrazioni e usi `ProjectInfo`, `git diff --check` e ricerca mirata dei campi path/variables sulle superfici coinvolte. Nessun test automatico, import runtime o controller live.
+
+## C4c - Statistiche native di progetto (2026-11-29)
+
+### Contratto GNS3 v3.1.0a7
+
+La route ufficiale [`GET /v3/projects/{project_id}/stats`](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/projects.py) richiede `Project.Audit` e restituisce lo schema [`ProjectStats`](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/projects.py): esattamente `nodes`, `links`, `drawings`, `snapshots` e `markers`, tutti interi. L'implementazione [`Project.stats()`](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/project.py) conta gli oggetti in memoria (`len` di nodes/links/drawings/snapshots e somma dei marker sui link). La chiusura chiama `reset()` che svuota questi oggetti: il controller puo quindi restituire cinque zeri per un progetto chiuso, che non descrivono la topologia persistita.
+
+### Client e tool MCP
+
+`ProjectStats` usa cinque interi strict, non negativi, capped a 2.147.483.647 e `extra="forbid"`. `GNS3Client.get_project_stats()` richiede UUID canonico, usa la route fissa e legge JSON in streaming con limite di 4 KiB. Il tool separato read-only `project_stats(project_id)` prima legge l'inventario bounded (8 MiB, 5.000 record), richiede lo stato `opened`, chiama stats e rilegge lo stato. Se il progetto e closed, scompare o lo stato non e osservabile, il tool restituisce `unavailable` senza conteggi. Errori di inventario/schema/API riportano solo la categoria dell'errore.
+
+La doppia osservazione riduce il rischio di presentare gli zeri restituiti dopo una chiusura concorrente, ma non e atomica: GNS3 non espone un ETag/If-Match per stats e un client puo cambiare il progetto fra le letture. `available` significa quindi solo che il progetto e stato osservato aperto prima e dopo la GET stats, non che i conteggi siano una fotografia transazionale.
+
+README, instructions, descrizione tool read-only e `TOOL_REGISTRY` documentano la funzione. Verifica statica C4c: `python -m compileall -q gns3_mcp/server`, parse AST, controllo dei cinque campi ProjectStats e presenza client/tool/registry, `git diff --check`. Nessun test automatico, import runtime o controller live.

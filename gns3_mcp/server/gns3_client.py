@@ -16,6 +16,7 @@ from uuid import UUID
 
 import httpx
 from interfaces import IGns3Client
+from models import ProjectStats
 from mutation_policy import guard_controller_mutation
 
 logger = logging.getLogger(__name__)
@@ -304,6 +305,19 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
+
+    async def get_project_stats(self, project_id: str) -> ProjectStats:
+        """GET bounded native counts for one canonical project UUID."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
+        response = await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/stats",
+            headers=self._headers(),
+            max_response_bytes=4 * 1024,
+        )
+        if not isinstance(response, dict):
+            raise ValueError("GNS3 project stats response must be a JSON object")
+        return ProjectStats.model_validate(response)
 
     async def export_project_archive(
         self,

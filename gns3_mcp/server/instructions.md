@@ -28,6 +28,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | Tool | Actions / operations |
 |---|---|
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete`, `duplicate` (native copy with preview/confirmation; source must be open, unlocked and stopped; duplicate stays closed) |
+| `project_stats` | Read-only bounded native counts for an exact canonical project UUID; only available while the project is observed open before and after the request, because closed-project native counts are in-memory zeros |
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete` and `set` (preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |

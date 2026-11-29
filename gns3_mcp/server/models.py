@@ -62,6 +62,18 @@ class ProjectInfo(BaseModel):
     )
 
 
+class ProjectStats(BaseModel):
+    """Strictly validated native GNS3 project object counts."""
+
+    nodes: int = Field(strict=True, ge=0, le=2_147_483_647)
+    links: int = Field(strict=True, ge=0, le=2_147_483_647)
+    drawings: int = Field(strict=True, ge=0, le=2_147_483_647)
+    snapshots: int = Field(strict=True, ge=0, le=2_147_483_647)
+    markers: int = Field(strict=True, ge=0, le=2_147_483_647)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
 class SnapshotInfo(BaseModel):
     """Allowlisted GNS3 project snapshot metadata (v3.1 API shape)."""
 

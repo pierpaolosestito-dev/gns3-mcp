@@ -9,6 +9,8 @@ v0.49.0: Initial interface definitions for architecture refactoring
 from abc import ABC, abstractmethod
 from typing import Any, BinaryIO, Dict, List
 
+from models import ProjectStats
+
 
 class IGns3Client(ABC):
     """Abstract interface for GNS3 v3 API client
@@ -42,6 +44,11 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_projects(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""
+        pass
+
+    @abstractmethod
+    async def get_project_stats(self, project_id: str) -> ProjectStats:
+        """GET /v3/projects/{project_id}/stats with a bounded, validated response."""
         pass
 
     @abstractmethod
