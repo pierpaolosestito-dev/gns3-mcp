@@ -244,6 +244,17 @@ async def resource_projects() -> str:
 
 
 @mcp.resource(
+    "images://",
+    name="Controller image catalog",
+    title="GNS3 controller image catalog",
+    description="Bounded controller-indexed image metadata; does not prove an image exists on a specific compute",
+    mime_type="application/json",
+)
+async def resource_images() -> str:
+    return await get_app().resource_manager.list_images()
+
+
+@mcp.resource(
     "projects://{project_id}/stats",
     name="Project statistics",
     title="GNS3 project statistics",
@@ -5281,7 +5292,7 @@ TOOL_REGISTRY = {
     "image_inventory": {
         "categories": ["image", "inventory"],
         "capabilities": ["read-only"],
-        "resources": [],
+        "resources": ["images://"],
         "description": "List controller-indexed images with optional type, availability, or exact filename filters",
         "actions": ["list"],
     },
@@ -5743,6 +5754,7 @@ async def search_tools(
 
     **Resource Mapping:**
     - **projects://**: project, project_metadata, project_lock, query_resource
+    - **images://**: image_inventory, query_resource
     - **projects://{project_id}/stats**: project_stats, query_resource
     - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource

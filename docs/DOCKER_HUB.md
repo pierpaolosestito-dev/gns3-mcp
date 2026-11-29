@@ -9,7 +9,7 @@ MCP (Model Context Protocol) server providing programmatic access to GNS3 networ
 ## Features
 
 - **12 CRUD-style MCP tools** for GNS3 lab management
-- **29 resources** for project, node, link, snapshot, session, proxy, and dependency inventory data
+- **30 resources** for image, project, node, link, snapshot, session, proxy, and dependency inventory data
 - **Console access** - Telnet to device consoles for configuration
 - **SSH access** - Execute commands on network devices (via companion ssh-proxy)
 - **Topology management** - Create, modify, and visualize network diagrams
@@ -133,6 +133,7 @@ For Claude Desktop use the `.mcpb` package from [GitHub Releases](https://github
 ## Resources
 
 Access GNS3 data via MCP resources:
+- `images://` - Bounded controller image catalog
 - `projects://` - All projects
 - `projects://{project_id}/stats` - Native counts for an open project
 - `projects://{project_id}/manifest` - Bounded dependency inventory and source coverage

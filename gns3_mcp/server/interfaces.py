@@ -505,7 +505,7 @@ class IGns3Client(ABC):
         *,
         max_response_bytes: int | None = None,
     ) -> List[Dict[str, Any]]:
-        """GET /v3/images - list controller image inventory"""
+        """GET /v3/images - controller inventory, bounded to 8 MiB by default."""
         pass
 
     @abstractmethod

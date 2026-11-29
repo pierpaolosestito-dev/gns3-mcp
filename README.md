@@ -11,7 +11,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **One-command setup**: `uvx gns3-mcp configure <agent>` for Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Cline, Kiro, OpenCode, Codex and Gemini CLI - or ask your agent to install it from the [install page](https://chistokhinsv.github.io/gns3-mcp)
 - **Claude plugin**: one install for Claude Code and Cowork - the server plus a skill with lab workflows
 - **Tools**: project, node and topology operations plus compute and Docker image inventory, image compatibility/upload, and appliance/template workflows
-- **29 Resources**: Read-only data including project stats/manifests, snapshots, nodes, links, templates, sessions, proxies, and topology reports
+- **30 Resources**: Read-only data including images, project stats/manifests, snapshots, nodes, links, templates, sessions, proxies, and topology reports
 - **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
 - **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
@@ -182,7 +182,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `docker_template_create` | Preview and create a Docker template after checking that its exact image is installed on the selected compute |
 | `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
 | `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
-| `image_inventory` | Read-only GNS3 image inventory; filter by type, availability, or exact filename |
+| `image_inventory` | Controller image inventory at `images://`; 8 MiB body, 20,000 records, 4 MiB JSON output, with explicit partial/truncation counts and optional filters |
 | `image_catalog_sync` | Preview a controller-wide image catalog dry-run, poll a bounded job page, and confirm one clean result |
 | `symbol_inventory` | Bounded metadata inventory for built-in and custom controller symbols; the API returns one unpaginated list |
 | `symbol_dimensions` | Read one exact inventoried symbol within byte/time limits and calculate GIF/PNG/JPEG/UTF-8 SVG dimensions locally |

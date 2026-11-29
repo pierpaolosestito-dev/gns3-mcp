@@ -1957,7 +1957,8 @@ class GNS3Client(IGns3Client):
         """GET /v3/images - list images indexed by the GNS3 controller.
 
         This API inventory is not scoped to an individual compute. The current
-        public Image schema does not include a compute_id.
+        public Image schema does not include a compute_id. Responses are bounded
+        to 8 MiB by default; callers may request a smaller limit.
         """
         params = {
             key: value
@@ -1968,6 +1969,8 @@ class GNS3Client(IGns3Client):
             }.items()
             if value is not None
         }
+        if max_response_bytes is None:
+            max_response_bytes = _MAX_BOUNDED_JSON_RESPONSE_BYTES
         return await self._get_json(
             f"{self.base_url}/v3/images",
             headers=self._headers(),

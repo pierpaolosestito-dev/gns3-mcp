@@ -35,6 +35,7 @@ class ResourceManager(IResourceManager):
     # Order matters where templates overlap: literal paths before {param} ones.
     ROUTES: List[Tuple[str, str]] = [
         ("projects://", "list_projects"),
+        ("images://", "list_images"),
         ("projects://{project_id}/stats", "get_project_stats"),
         ("projects://{project_id}/manifest", "get_project_manifest"),
         ("projects://{project_id}", "get_project"),
@@ -164,6 +165,12 @@ class ResourceManager(IResourceManager):
         from .project_resources import list_projects_impl
 
         return await list_projects_impl(self.app)
+
+    async def list_images(self) -> str:
+        """Read the bounded controller image catalog."""
+        from tools.image_tools import list_images_impl
+
+        return await list_images_impl(self.app.gns3)
 
     async def get_project_stats(self, project_id: str) -> str:
         """Read bounded native statistics for one exact project UUID."""
