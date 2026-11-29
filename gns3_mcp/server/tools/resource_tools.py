@@ -39,7 +39,7 @@ async def query_resource(
 ) -> str:
     """Universal resource query tool - access any GNS3 MCP resource.
 
-    Provides read-only access to all 32 GNS3 MCP resources through URI interface.
+    Provides read-only access to all 34 GNS3 MCP resources through URI interface.
     Resources include projects, nodes, links, sessions, templates, and diagrams.
 
     For Claude Code users: Resources (gns3://{uri}) are preferred over this tool.
@@ -66,6 +66,10 @@ async def query_resource(
             Appliances:
               appliances://                         Bounded local catalog; never updates registry
               appliances://{appliance_id}            Exact bounded definition; download URLs removed
+
+            Computes:
+              computes://                          Bounded controller-known compute summaries
+              computes://{compute_id}               Exact compute details and safe capabilities
 
             Nodes & Links:
               nodes://{project_id}/                 List nodes

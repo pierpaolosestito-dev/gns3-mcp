@@ -1200,6 +1200,16 @@ class IResourceManager(ABC):
         pass
 
     @abstractmethod
+    async def list_computes(self) -> str:
+        """Read bounded summaries for computes known to the controller."""
+        pass
+
+    @abstractmethod
+    async def get_compute_details(self, compute_id: str) -> str:
+        """Read one bounded controller-known compute and its safe capabilities."""
+        pass
+
+    @abstractmethod
     async def get_project_stats(self, project_id: str) -> str:
         """Read native statistics for one exact project UUID."""
         pass

@@ -2,12 +2,190 @@
 
 import json
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from error_utils import create_error_response
 from models import ComputeInfo, ErrorCode
+from tools.lab_inventory_tools import _safe_compute as _safe_lab_compute
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
+
+
+_MAX_COMPUTE_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_COMPUTE_RECORDS = 20_000
+_MAX_COMPUTE_OUTPUT_BYTES = 4 * 1024 * 1024
+_COMPUTE_SUMMARY_FIELDS = (
+    "compute_id",
+    "name",
+    "connected",
+    "state",
+    "cpu_usage_percent",
+    "memory_usage_percent",
+    "disk_usage_percent",
+    "has_last_error",
+)
+
+
+def _bounded_compute_json(payload: dict[str, Any]) -> str | None:
+    encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    chunks: list[str] = []
+    size = 0
+    for chunk in encoder.iterencode(payload):
+        size += len(chunk.encode("utf-8"))
+        if size > _MAX_COMPUTE_OUTPUT_BYTES:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
+
+
+def _compute_resource_error(action: str, exc: Exception) -> str:
+    return create_error_response(
+        error=f"Failed to read GNS3 compute {action}",
+        error_code=ErrorCode.GNS3_API_ERROR.value,
+        details=f"Controller compute {action} failed ({type(exc).__name__}); raw response details are omitted.",
+        suggested_action=(
+            "Check the GNS3 connection and the exact compute ID from the controller inventory. "
+            "This resource reads controller-known metadata and does not connect to a compute."
+        ),
+        context={"scope": "controller_known_computes", "action": action},
+    )
+
+
+async def list_computes_resource_impl(gns3: "IGns3Client") -> str:
+    """Read a bounded summary of computes known to the controller."""
+    try:
+        computes: Any = await gns3.get_computes(
+            max_response_bytes=_MAX_COMPUTE_RESPONSE_BYTES
+        )
+        if not isinstance(computes, list) or any(not isinstance(item, dict) for item in computes):
+            raise ValueError("GNS3 compute inventory response must be an array of objects")
+        total_count = len(computes)
+        summaries = []
+        for item in computes[:_MAX_COMPUTE_RECORDS]:
+            safe = _safe_lab_compute(item)
+            summaries.append({key: safe[key] for key in _COMPUTE_SUMMARY_FIELDS})
+
+        def payload_for(returned_count: int) -> dict[str, Any]:
+            omitted_count = total_count - returned_count
+            return {
+                "status": "partial" if omitted_count else "available",
+                "read_only": True,
+                "scope": "controller_known_computes",
+                "count": total_count,
+                "returned_count": returned_count,
+                "omitted_count": omitted_count,
+                "truncated": omitted_count > 0,
+                "record_limit_reached": total_count > _MAX_COMPUTE_RECORDS,
+                "output_limit_reached": returned_count < len(summaries),
+                "record_limit": _MAX_COMPUTE_RECORDS,
+                "output_byte_limit": _MAX_COMPUTE_OUTPUT_BYTES,
+                "capabilities_included": False,
+                "computes": summaries[:returned_count],
+            }
+
+        complete = _bounded_compute_json(payload_for(len(summaries)))
+        if complete is not None:
+            return complete
+
+        low, high = 0, len(summaries)
+        best = _bounded_compute_json(payload_for(0))
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = _bounded_compute_json(payload_for(middle))
+            if candidate is None:
+                high = middle - 1
+            else:
+                best = candidate
+                low = middle + 1
+        if best is None:
+            raise ValueError("Compute inventory summary exceeded its output budget")
+        return best
+    except Exception as exc:
+        return _compute_resource_error("inventory read", exc)
+
+
+async def get_compute_resource_impl(
+    gns3: "IGns3Client", compute_id: str
+) -> str:
+    """Read one exact controller-known compute and its safe capabilities."""
+    if (
+        not isinstance(compute_id, str)
+        or not compute_id
+        or len(compute_id) > 255
+        or compute_id != compute_id.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in compute_id)
+        or "/" in compute_id
+        or "\\" in compute_id
+    ):
+        return create_error_response(
+            error="Invalid compute ID",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details="compute_id must be an exact safe ID returned by computes://.",
+            suggested_action="Copy compute_id from computes:// without adding path separators or whitespace.",
+            context={"scope": "controller_known_computes"},
+        )
+
+    try:
+        compute: Any = await gns3.get_compute(
+            compute_id, max_response_bytes=_MAX_COMPUTE_RESPONSE_BYTES
+        )
+        if not isinstance(compute, dict):
+            raise ValueError("GNS3 compute detail response must be a JSON object")
+        response_id = compute.get("compute_id")
+        if not isinstance(response_id, str):
+            raise ValueError("GNS3 compute detail response has no compute_id string")
+        try:
+            ids_match = response_id == compute_id or (
+                str(UUID(response_id)) == str(UUID(compute_id))
+            )
+        except (ValueError, TypeError, AttributeError):
+            ids_match = response_id == compute_id
+        if not ids_match:
+            raise ValueError("GNS3 compute detail response ID did not match the requested ID")
+
+        safe = _safe_lab_compute(compute)
+        detail = {key: safe[key] for key in (*_COMPUTE_SUMMARY_FIELDS, "capabilities")}
+        payload = {
+            "status": "available",
+            "read_only": True,
+            "scope": "controller_known_compute",
+            "compute_id": response_id,
+            "details_included": True,
+            "capabilities_available": detail["capabilities"] is not None,
+            "capacity_units_note": (
+                "cpus is a core count; memory and disk_size retain the raw GNS3 values because "
+                "the API does not state their units."
+            ),
+            "omitted_fields": [
+                "host", "protocol", "port", "user", "password", "auto_connect", "last_error",
+                "capabilities.ubridge_tc",
+            ],
+            "output_byte_limit": _MAX_COMPUTE_OUTPUT_BYTES,
+            "compute": detail,
+        }
+        serialized = _bounded_compute_json(payload)
+        if serialized is not None:
+            return serialized
+
+        summary = {key: safe[key] for key in _COMPUTE_SUMMARY_FIELDS}
+        fallback = {
+            "status": "partial",
+            "read_only": True,
+            "scope": "controller_known_compute",
+            "compute_id": response_id,
+            "details_included": False,
+            "capabilities_available": detail["capabilities"] is not None,
+            "reason": "Allowlisted compute capabilities exceeded the resource output byte limit.",
+            "output_byte_limit": _MAX_COMPUTE_OUTPUT_BYTES,
+            "compute": summary,
+        }
+        serialized_fallback = _bounded_compute_json(fallback)
+        if serialized_fallback is None:
+            raise ValueError("Compute summary exceeded its output budget")
+        return serialized_fallback
+    except Exception as exc:
+        return _compute_resource_error("detail read", exc)
 
 
 def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
@@ -15,7 +193,7 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
         error=message,
         error_code=code.value,
         details=details,
-        suggested_action="Check the compute ID/name and the controller's Compute.Audit permission.",
+        suggested_action="Check the compute ID/name and the authenticated controller's access policy.",
     )
 
 

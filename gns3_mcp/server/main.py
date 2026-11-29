@@ -282,6 +282,28 @@ async def resource_appliance(appliance_id: str) -> str:
 
 
 @mcp.resource(
+    "computes://",
+    name="Controller compute catalog",
+    title="GNS3 controller-known computes",
+    description="Bounded compute summaries; host details and capabilities are omitted from the list",
+    mime_type="application/json",
+)
+async def resource_computes() -> str:
+    return await get_app().resource_manager.list_computes()
+
+
+@mcp.resource(
+    "computes://{compute_id}",
+    name="Controller compute details",
+    title="GNS3 controller-known compute details",
+    description="Read one exact compute and safe capabilities without connecting to the compute",
+    mime_type="application/json",
+)
+async def resource_compute(compute_id: str) -> str:
+    return await get_app().resource_manager.get_compute_details(compute_id)
+
+
+@mcp.resource(
     "projects://{project_id}/stats",
     name="Project statistics",
     title="GNS3 project statistics",
@@ -5427,7 +5449,7 @@ TOOL_REGISTRY = {
     "compute_inventory": {
         "categories": ["compute", "inventory"],
         "capabilities": ["read-only"],
-        "resources": [],
+        "resources": ["computes://", "computes://{compute_id}"],
         "description": "List controller-known computes or read one compute's runtime state and reported capabilities",
         "actions": ["list", "get"],
     },
@@ -5784,6 +5806,8 @@ async def search_tools(
     - **images://**: image_inventory, query_resource
     - **appliances://**: appliance, query_resource
     - **appliances://{appliance_id}**: appliance, query_resource
+    - **computes://**: compute_inventory, query_resource
+    - **computes://{compute_id}**: compute_inventory, query_resource
     - **projects://{project_id}/stats**: project_stats, query_resource
     - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource

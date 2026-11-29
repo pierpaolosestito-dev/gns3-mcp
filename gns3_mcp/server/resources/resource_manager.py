@@ -38,6 +38,8 @@ class ResourceManager(IResourceManager):
         ("images://", "list_images"),
         ("appliances://", "list_appliances"),
         ("appliances://{appliance_id}", "get_appliance_definition"),
+        ("computes://", "list_computes"),
+        ("computes://{compute_id}", "get_compute_details"),
         ("projects://{project_id}/stats", "get_project_stats"),
         ("projects://{project_id}/manifest", "get_project_manifest"),
         ("projects://{project_id}", "get_project"),
@@ -185,6 +187,18 @@ class ResourceManager(IResourceManager):
         from tools.appliance_tools import get_appliance_resource_impl
 
         return await get_appliance_resource_impl(self.app.gns3, appliance_id)
+
+    async def list_computes(self) -> str:
+        """Read bounded summaries for computes known to the controller."""
+        from tools.compute_tools import list_computes_resource_impl
+
+        return await list_computes_resource_impl(self.app.gns3)
+
+    async def get_compute_details(self, compute_id: str) -> str:
+        """Read one bounded controller-known compute and its safe capabilities."""
+        from tools.compute_tools import get_compute_resource_impl
+
+        return await get_compute_resource_impl(self.app.gns3, compute_id)
 
     async def get_project_stats(self, project_id: str) -> str:
         """Read bounded native statistics for one exact project UUID."""
