@@ -1445,3 +1445,29 @@ Verifiche D4d: compileall, parse AST, controlli statici su route/headers/status-
 Solo byte > 0 vengono pubblicati. D4c e D4e usano primitive comuni per creare staging nella directory destinazione, scrivere/flush/fsync e pubblicare con `os.link` senza overwrite. Il file viene sempre riportato come `partial=true` e `completeness_verified=false`; `truncated` è true per byte cap, deadline, errore upstream, o EOF mentre la cattura è ancora attiva/ignota. EOF pulito non prova completezza e un file non viene descritto come PCAP strutturalmente validato. Output: basename locale, bytes, hash, termine safe, stato capture post-stream e flags partial/truncated; nessun full path, URL, raw response o packet bytes.
 
 Verifiche D4e: compileall, parsing AST, asserzioni statiche su route/header/status/media/cap/deadline/cancel/hash, interface-client-tool-registry, policy/preview/recheck, stato before/after, staging/fsync/no-overwrite, metadata parziale e docs/config, più `git diff --check`. Nessun test automatico/import runtime/controller/compute live.
+
+## Addendum 2026-11-29 - Audit marker e inventario read-only D5b1
+
+Questo addendum descrive il codice sorgente corrente oltre al commit di baseline indicato all'inizio del documento. La versione del pacchetto resta 0.61.0; l'aggiunta D5b1 non viene presentata come release pacchettizzata.
+
+### Contratto upstream verificato (GNS3 v3.1.0a7)
+
+- `GET /v3/projects/{project_id}/links/{link_id}/markers` restituisce i marker del link e richiede `Link.Audit`.
+- `GET /v3/projects/{project_id}/markers` aggrega i marker del progetto in chiavi `{link_id}/{marker_name}` e richiede `Project.Audit`.
+- `GET /v3/projects/{project_id}/marker-definitions` restituisce le definizioni globali e i `link_ids` che ne hanno una copia ereditata; richiede `Project.Audit`.
+- CRUD marker per-link richiede `Link.Modify`; le route marker non accettano `If-Match`. Le definizioni globali usano `Project.Modify`: create le propaga a tutti i link, update sincronizza le copie ereditate, pause/resume agiscono sulle copie e delete le rimuove. Sono superfici mutative distinte dal generic link update MCP.
+- Il marker contiene BPF, tag, stato enabled, hints UI, capture node, direzione e data-link type. Un update BPF può rimuovere e ricreare il marker uBridge, perdendo la cattura precedente; il marker globale si chiama `global-{definition_name}` nei link.
+- Le notifiche `marker.match` non arrivano dal normale stream progetto: GNS3 offre un WebSocket separato `/notifications/markers/ws` con `Project.Audit`.
+- Il replay richiede che i marker del tag siano tutti in pausa. La route `range` non limita la timeline. La route `frames` filtra per timestamp e applica `limit` soltanto dopo `_merged_frames`, che legge e unisce le catture marker; i PCAP remoti vengono trasferiti integralmente al controller. Perciò il limite della risposta MCP non limiterebbe il carico upstream: il replay HTTP diretto è stato escluso dal backlog D5c per v3.1.0a7. D5e valuta separatamente una possibile analisi offline dei PCAP già esportati con limiti locali verificabili.
+
+Fonti primarie: [route projects.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/projects.py), [route links.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/links.py), [schema links.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/links.py), [controller link.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/link.py) e [controller marker_replay.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/marker_replay.py).
+
+### Implementazione D5b1 nel MCP
+
+`IGns3Client` e `GNS3Client` aggiungono tre GET espliciti e limitati a byte: marker per link, marker aggregati di progetto e definizioni progetto. Il client canonicalizza UUID, usa `_get_json` in streaming con `Accept-Encoding: identity` e rigetta shape non oggetto. `link_markers(action="link"|"project"|"definitions", project_id=..., link_id=...)` è un tool read-only separato; il dettaglio link esistente continua a esporre solo `markers_present`.
+
+`TrafficMarkerSnapshot`, `ProjectTrafficMarkerSnapshot` e `MarkerDefinitionSnapshot` sono modelli strict `extra="forbid"`. Il tool verifica nomi marker (incluso il prefisso upstream `global-`), UUID di link/nodo, corrispondenza tra chiave aggregata e payload, duplicati e limiti record. L'allowlist non include `capture_file_path`, URL, raw PCAP o campi futuri non analizzati. BPF è limitato a 4.096 caratteri; ogni JSON GNS3 e l'output MCP sono limitati a 2 MiB, il progetto a 5.000 marker aggregati, il singolo link a 128 marker e le definizioni a 256. Ogni GET ha timeout di 20 secondi e l'operazione un deadline totale di 25 secondi.
+
+Tutti gli input richiedono `project_id` UUID canonico; `action="link"` richiede anche `link_id` canonico. L'azione link usa solo la route esatta protetta da `Link.Audit`; le azioni project/definitions usano `Project.Audit`. Non viene eseguita una lettura extra dell'inventario progetti. Le route marker non offrono ETag e un altro client può modificare l'inventario durante la lettura; il risultato dichiara `snapshot_atomic=false`. I permessi 403 vengono ridotti a categorie sicure; non si riportano messaggi grezzi del controller.
+
+`README.md`, `gns3_mcp/server/instructions.md`, `TOOL_REGISTRY` e `backlog.md` documentano la nuova superficie. Verifiche D5b1: compilazione statica, parsing AST, controlli statici route/client/interface/tool/registry/modelli/limiti/redazione/docs e `git diff --check`; nessun test, import runtime o controller GNS3 live.

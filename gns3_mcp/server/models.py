@@ -927,6 +927,46 @@ class LinkAvailableFilter(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class TrafficMarkerSnapshot(BaseModel):
+    """Allowlisted and bounded marker fields returned by the GNS3 controller."""
+
+    bpf: str = Field(max_length=4096)
+    tag: int | None = None
+    enabled: bool = True
+    color: str | None = Field(default=None, max_length=64)
+    highlight_duration: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    capture_node_id: str | None = Field(default=None, max_length=36)
+    direction: Literal["tx", "rx", "both"] | None = None
+    data_link_type: str | None = Field(default=None, max_length=64)
+    inherited_from: str | None = Field(default=None, max_length=32)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ProjectTrafficMarkerSnapshot(TrafficMarkerSnapshot):
+    """Project-wide marker projection with exact link and optional capture node."""
+
+    link_id: str = Field(min_length=36, max_length=36)
+    node_id: str | None = Field(default=None, max_length=36)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class MarkerDefinitionSnapshot(BaseModel):
+    """Allowlisted project marker definition and inherited-link inventory."""
+
+    bpf: str = Field(max_length=4096)
+    tag: int | None = None
+    direction: Literal["tx", "rx", "both"] | None = None
+    color: str | None = Field(default=None, max_length=64)
+    highlight_duration: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    data_link_type: str | None = Field(default=None, max_length=64)
+    paused: bool = False
+    link_ids: List[str] = Field(max_length=5000)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
 # Drawing Models
 
 

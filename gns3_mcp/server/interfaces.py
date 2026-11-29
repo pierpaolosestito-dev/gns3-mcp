@@ -52,6 +52,20 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_project_markers(
+        self, project_id: str, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET bounded project-wide traffic-insight markers."""
+        pass
+
+    @abstractmethod
+    async def get_project_marker_definitions(
+        self, project_id: str, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET bounded project marker definitions and their bound link IDs."""
+        pass
+
+    @abstractmethod
     async def get_project_metadata(self, project_id: str) -> ProjectMetadataSnapshot:
         """GET allowlisted metadata and the private ETag required for a later update."""
         pass
@@ -278,6 +292,17 @@ class IGns3Client(ABC):
         max_response_bytes: int,
     ) -> List[Dict[str, Any]]:
         """GET bounded per-link filter capabilities."""
+        pass
+
+    @abstractmethod
+    async def get_link_markers(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """GET bounded traffic-insight markers for one exact link."""
         pass
 
     @abstractmethod

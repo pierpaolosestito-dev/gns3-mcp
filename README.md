@@ -147,6 +147,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `node` | `list`, `create`, `delete`, `set`, `reset_console`, `duplicate`, `isolate`, and `restore_connectivity` (mutations use preview and exact `expected_plan_sha256`; connectivity restore uses an opaque process-local `isolation_id`) |
 | `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |
 | `link` | `list`, `detail`, `filters`, `batch` (connect / disconnect), `update` (one conditional per-link branch), and `reset` (one non-conditional exact-link reset); mutations use exact plan confirmation |
+| `link_markers` | Bounded read-only marker inventory for one exact link, all markers in one project, or project marker definitions with inherited link IDs |
 | `link_capture` | Preview and confirm capture `start`/`stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture to a new allowlisted local file; read capture state through `link(action="detail")` |
 | `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
@@ -250,6 +251,9 @@ node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0,
 # Read one exact link and discover its available filters (both UUIDs must be canonical).
 link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+link_markers(action="link", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+link_markers(action="project", project_id="<canonical-project-uuid>")
+link_markers(action="definitions", project_id="<canonical-project-uuid>")
 # Preview a single conditional update, then repeat it with the exact preview hash.
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
@@ -293,6 +297,8 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 ```
 
 Link `detail` returns one bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `capture_file_name` is returned only when it is a bounded safe basename; unsafe values are redacted across detail, list, and `links://`. `filters` returns the per-link filter capabilities reported by GNS3. These reads require canonical UUIDs and `Link.Audit`. The existing list tool and `links://` resource also omit `capture_file_path`.
+
+`link_markers` is the separate bounded read surface for marker data: use `action="link"` for one link, `action="project"` for the project's marker aggregation, or `action="definitions"` for global marker definitions and their current link IDs. It requires a canonical `project_id`; `link_id` is required only for `action="link"`. Link markers require `Link.Audit`; project aggregation and definitions require `Project.Audit`. Responses are strict, capped at 2 MiB, and omit capture paths and PCAP contents. The per-link route requires the project to be open. Marker routes do not provide an ETag, so the result declares `snapshot_atomic=false` and may race another writer. `link(action="detail")` remains a link/capture detail view and returns only `markers_present`, not marker bodies. The controller's direct replay endpoints are not exposed: GNS3 v3.1.0a7 applies the `frames` response limit after scanning and merging marker captures, so it does not bound upstream work.
 
 `update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, a controller ETag, preview plus exact process-local HMAC confirmation, and a final recheck before one conditional PUT. Filter maps replace the complete current map (omitted filters are removed); style fields merge with the observed style. Every dispatched update gets bounded read-back; a 412 or uncertain result is never retried automatically. A repeated `window_drop` filter restarts its schedule even when its values are unchanged.
 

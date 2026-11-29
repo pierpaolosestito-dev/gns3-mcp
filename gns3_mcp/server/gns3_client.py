@@ -464,6 +464,42 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 project stats response must be a JSON object")
         return ProjectStats.model_validate(response)
 
+    async def get_project_markers(
+        self, project_id: str, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET bounded project-wide traffic-insight markers."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
+        payload = await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/markers",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(payload, dict) or any(
+            not isinstance(key, str) or not isinstance(value, dict)
+            for key, value in payload.items()
+        ):
+            raise ValueError("GNS3 project markers response must be an object of marker records")
+        return payload
+
+    async def get_project_marker_definitions(
+        self, project_id: str, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET bounded project-level marker definitions and their bound links."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
+        payload = await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/marker-definitions",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(payload, dict) or any(
+            not isinstance(key, str) or not isinstance(value, dict)
+            for key, value in payload.items()
+        ):
+            raise ValueError("GNS3 marker definitions response must be an object of definitions")
+        return payload
+
     async def get_project_metadata(self, project_id: str) -> ProjectMetadataSnapshot:
         """GET allowlisted project metadata and a private ETag/variables safety summary."""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
@@ -994,6 +1030,30 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ValueError("GNS3 available link filters response must be an array of objects")
+        return payload
+
+    async def get_link_markers(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """GET bounded marker records for one exact link UUID pair."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        await self._ensure_authenticated()
+        payload = await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+            f"{quote(link_id, safe='')}/markers",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(payload, dict) or any(
+            not isinstance(key, str) or not isinstance(value, dict)
+            for key, value in payload.items()
+        ):
+            raise ValueError("GNS3 link markers response must be an object of marker records")
         return payload
 
     @guard_controller_mutation

@@ -102,6 +102,7 @@ from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_capture_stream_tools import link_capture_stream_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
+from tools.marker_tools import link_markers_inventory_impl
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
@@ -1983,6 +1984,32 @@ async def link(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+
+
+@mcp.tool(
+    name="link_markers",
+    tags={"network", "packet-inspection", "read-only", "bounded"},
+)
+async def link_markers(
+    ctx: Context,
+    action: Annotated[
+        Literal["link", "project", "definitions"],
+        "Read marker records for one exact link, all markers in one project, or project-level marker definitions and their inherited links",
+    ],
+    project_id: Annotated[str, "Canonical UUID of the project to inspect"],
+    link_id: Annotated[
+        str | None,
+        "Canonical link UUID required for action='link'; omit for project or definitions",
+    ] = None,
+) -> str:
+    """Read the bounded GNS3 traffic-insight marker inventory.
+
+    `link(action="detail")` intentionally reports only whether marker data exists.
+    Use this tool for the separate marker payloads; marker capture file paths and
+    raw PCAP data are never returned.
+    """
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
 
 
 @mcp.tool(
@@ -4423,6 +4450,13 @@ TOOL_REGISTRY = {
         "resources": ["links://{project_id}/"],
         "description": "List or read links, discover per-link filter capabilities, conditionally update or preview/reset one exact link, or apply a reconciled ordered connect/disconnect batch",
         "actions": ["list", "detail", "filters", "batch", "update", "reset"],
+    },
+    "link_markers": {
+        "categories": ["connection", "packet-inspection", "marker", "inventory"],
+        "capabilities": ["read-only", "bounded", "typed", "project-inventory"],
+        "resources": ["links://{project_id}/"],
+        "description": "Read bounded typed traffic-insight markers for one exact link or a project, including global definitions and their bound link IDs; capture paths and PCAP bytes are omitted",
+        "actions": ["link", "project", "definitions"],
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],

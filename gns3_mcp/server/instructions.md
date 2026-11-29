@@ -44,6 +44,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
 | `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation |
+| `link_markers` | Bounded read-only marker inventory for one link, a project, or project marker definitions |
 | `link_capture` | Preview and confirm `start` / `stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture; state is read through link detail |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
@@ -212,6 +213,10 @@ node_wait(project_id="<project UUID>", node_id="<node UUID>", target_status="sta
 # Read one exact link and discover its available filters (both UUIDs must be canonical).
 link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+# Marker payloads are a separate read surface; definitions include inherited link IDs.
+link_markers(action="link", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+link_markers(action="project", project_id="<canonical-project-uuid>")
+link_markers(action="definitions", project_id="<canonical-project-uuid>")
 # Preview an update and then confirm with its exact returned fingerprint.
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
@@ -240,6 +245,8 @@ link(action="batch", connections=[{"action": "connect", "node_a": "R1",
 A batch first returns a process-local HMAC plan; no link changes happen until the exact `plan_sha256` is sent with `confirm=True`. It can target an explicit `project_id`, otherwise it uses the selected project. The plan simulates connect/disconnect operations in order, rereads project/nodes/links before each request, and verifies each result. A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive. GNS3 create/delete requests have no conditional fingerprint and no rollback; if a result is uncertain, inspect the topology before retrying.
 
 `detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
+
+`link_markers` reads strict, bounded marker records without capture paths or PCAP bytes. `action="link"` requires canonical project/link UUIDs, an open project, and `Link.Audit`; `action="project"` returns the project-wide marker aggregation and `action="definitions"` returns global marker definitions with current inherited link IDs; those actions require `Project.Audit`. The response and upstream JSON body are capped at 2 MiB. Marker routes provide no ETag; the result declares `snapshot_atomic=false`, and another client can change data around the read. `link(action="detail")` still reports only whether marker data exists. Controller replay is not exposed because v3.1.0a7 scans and merges capture files before applying the `frames` response limit.
 
 `update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, an observed ETag and a preview hash confirmed exactly before one conditional PUT. The MCP rechecks state immediately before sending, then performs a bounded read-back even when the PUT errors or times out. A filter map is a full replacement, so omitted filters are removed; style fields are merged with the observed style. Never retry an uncertain result without inspecting the exact link and requesting a new preview. Reapplying `window_drop` restarts its outage schedule even when the values are unchanged.
 
