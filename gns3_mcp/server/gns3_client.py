@@ -23,6 +23,9 @@ from models import (
     ProjectMetadataSnapshot,
     ProjectStats,
     TrafficMarkerCreateRequest,
+    TrafficMarkerDefinitionCreateRequest,
+    TrafficMarkerDefinitionMutationResponse,
+    TrafficMarkerDefinitionUpdateRequest,
     TrafficMarkerSnapshot,
     TrafficMarkerUpdateRequest,
     is_safe_project_name,
@@ -32,6 +35,8 @@ from mutation_policy import guard_controller_mutation
 logger = logging.getLogger(__name__)
 
 _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_SYMBOL_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
+_SYMBOL_RAW_TIMEOUT_SECONDS = 60.0
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
@@ -502,6 +507,193 @@ class GNS3Client(IGns3Client):
         ):
             raise ValueError("GNS3 marker definitions response must be an object of definitions")
         return payload
+
+    @guard_controller_mutation
+    async def create_project_marker_definition(
+        self,
+        project_id: str,
+        definition: TrafficMarkerDefinitionCreateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Create one project marker definition with one bounded, non-retried POST."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if not isinstance(definition, TrafficMarkerDefinitionCreateRequest):
+            raise ValueError("definition must be a validated TrafficMarkerDefinitionCreateRequest")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 512 * 1024:
+            raise ValueError("max_response_bytes is outside the supported definition response range")
+        body: Dict[str, Any] = {
+            "name": definition.definition_name,
+            "bpf": definition.bpf,
+            # The global route accepts both directions only; upstream normalizes it to None.
+            "direction": None,
+            "data_link_type": definition.data_link_type,
+        }
+        for field in ("tag", "color", "highlight_duration"):
+            value = getattr(definition, field)
+            if value is not None:
+                body[field] = value
+        try:
+            encoded_body = json.dumps(
+                body, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("marker definition request is not valid finite JSON") from exc
+        if len(encoded_body.encode("utf-8")) > 16 * 1024:
+            raise ValueError("marker definition request exceeds the 16 KiB body limit")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/marker-definitions",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            json_body=body,
+            expected_status=201,
+            timeout=httpx.Timeout(330.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 marker definition create response must be an object")
+        return TrafficMarkerDefinitionMutationResponse.model_validate(payload).model_dump(
+            exclude_none=True
+        )
+
+    @guard_controller_mutation
+    async def update_project_marker_definition(
+        self,
+        project_id: str,
+        definition_name: str,
+        changes: TrafficMarkerDefinitionUpdateRequest,
+        *,
+        current_bpf: str,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Update one project definition; v3.1.0a7 still requires BPF in the body."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if (
+            not isinstance(definition_name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", definition_name) is None
+            or definition_name.casefold().startswith("global")
+        ):
+            raise ValueError("definition_name is outside the supported safe format")
+        if not isinstance(changes, TrafficMarkerDefinitionUpdateRequest):
+            raise ValueError("changes must be a validated TrafficMarkerDefinitionUpdateRequest")
+        if (
+            not isinstance(current_bpf, str)
+            or not 1 <= len(current_bpf) <= 4096
+            or not current_bpf.strip()
+        ):
+            raise ValueError("current_bpf must be a non-empty bounded string from the observed definition")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 512 * 1024:
+            raise ValueError("max_response_bytes is outside the supported definition response range")
+
+        body: Dict[str, Any] = {"bpf": changes.bpf if changes.bpf is not None else current_bpf}
+        requested = changes.model_dump(mode="json", exclude_unset=True)
+        for field, value in requested.items():
+            if field == "bpf":
+                continue
+            if field == "direction":
+                body[field] = None if value in {None, "both"} else value
+            else:
+                body[field] = value
+        if set(body).difference(
+            {"bpf", "tag", "direction", "color", "highlight_duration", "data_link_type"}
+        ):
+            raise ValueError("project marker definition update contains an unsupported field")
+        try:
+            encoded_body = json.dumps(
+                body, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("marker definition update is not valid finite JSON") from exc
+        if len(encoded_body.encode("utf-8")) > 16 * 1024:
+            raise ValueError("marker definition update exceeds the 16 KiB body limit")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/marker-definitions/"
+            f"{quote(definition_name, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            json_body=body,
+            expected_status=200,
+            timeout=httpx.Timeout(330.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 marker definition update response must be an object")
+        return TrafficMarkerDefinitionMutationResponse.model_validate(payload).model_dump(
+            exclude_none=True
+        )
+
+    def _project_marker_definition_url(
+        self, project_id: str, definition_name: str
+    ) -> str:
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if (
+            not isinstance(definition_name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", definition_name) is None
+            or definition_name.casefold().startswith("global")
+        ):
+            raise ValueError("definition_name is outside the supported safe format")
+        return (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/marker-definitions/"
+            f"{quote(definition_name, safe='')}"
+        )
+
+    async def _project_marker_definition_no_content(
+        self,
+        method: str,
+        project_id: str,
+        definition_name: str,
+        *,
+        action: str | None = None,
+    ) -> None:
+        if not (
+            method == "POST" and action in {"pause", "resume"}
+            or method == "DELETE" and action is None
+        ):
+            raise ValueError("unsupported project marker definition route")
+        url = self._project_marker_definition_url(project_id, definition_name)
+        if action is not None:
+            url = f"{url}/{action}"
+        await self._ensure_authenticated()
+        async with self.client.stream(
+            method,
+            url,
+            headers=self._headers(),
+            timeout=httpx.Timeout(330.0, connect=10.0),
+        ) as response:
+            if response.status_code != 204:
+                response.raise_for_status()
+                raise ValueError("GNS3 marker definition action returned an unexpected status")
+
+    @guard_controller_mutation
+    async def pause_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """Pause all controller copies through the project definition route."""
+        await self._project_marker_definition_no_content(
+            "POST", project_id, definition_name, action="pause"
+        )
+
+    @guard_controller_mutation
+    async def resume_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """Resume all controller copies through the project definition route."""
+        await self._project_marker_definition_no_content(
+            "POST", project_id, definition_name, action="resume"
+        )
+
+    @guard_controller_mutation
+    async def delete_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """Delete one project definition and all controller marker copies."""
+        await self._project_marker_definition_no_content(
+            "DELETE", project_id, definition_name
+        )
 
     async def get_project_metadata(self, project_id: str) -> ProjectMetadataSnapshot:
         """GET allowlisted project metadata and a private ETag/variables safety summary."""
@@ -1836,18 +2028,31 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
 
     async def get_node_files(
-        self, project_id: str, node_id: str, recursive: bool = False
+        self,
+        project_id: str,
+        node_id: str,
+        recursive: bool = False,
+        *,
+        max_response_bytes: int = 4 * 1024 * 1024,
+        max_entries: int = 10_000,
     ) -> List[Dict[str, Any]]:
-        """GET /v3/projects/{id}/nodes/{node_id}/files - list node files."""
-        response = await self.client.get(
+        """GET node working-directory files with byte and entry caps."""
+        if max_response_bytes is None:
+            raise ValueError("node file inventory requires an explicit response byte limit")
+        if type(max_entries) is not int or not 1 <= max_entries <= 100_000:
+            raise ValueError("max_entries must be an integer from 1 to 100000")
+        result = await self._get_json(
             f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/{quote(node_id, safe='')}/files",
             headers=self._headers(),
             params={"recursive": str(recursive).lower()},
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        result = response.json()
         if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
             raise ValueError("GNS3 node file inventory response must be a JSON array of objects")
+        if len(result) > max_entries:
+            raise GNS3ResponseTooLargeError(
+                "GNS3 node file inventory exceeded the configured entry limit"
+            )
         return result
 
     async def get_image_compatibility_catalog(self) -> Dict[str, Any]:
@@ -2285,25 +2490,90 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
-    async def get_symbol_raw(self, symbol_id: str) -> bytes:
+    async def get_symbols(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/symbols - list built-in and custom controller symbols."""
+        return await self._get_json(
+            f"{self.base_url}/v3/symbols",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_symbol_raw(
+        self, symbol_id: str, *, max_bytes: int = 8 * 1024 * 1024
+    ) -> bytes:
         """GET /v3/symbols/{symbol_id}/raw - get raw symbol file (PNG/SVG)
 
         Args:
             symbol_id: Symbol filename (e.g., 'mikrotik.png')
+            max_bytes: Maximum identity-encoded response body size.
 
         Returns:
-            Raw bytes of the symbol file
+            Raw bytes of the symbol file, or raises if the response exceeds max_bytes.
         """
-        # URL-encode the symbol_id to handle paths like ':/symbols/...'
-        import urllib.parse
+        if (
+            not isinstance(symbol_id, str)
+            or not symbol_id
+            or len(symbol_id) > 2048
+            or any(ord(char) < 32 or ord(char) == 127 for char in symbol_id)
+        ):
+            raise ValueError("symbol_id must be a nonempty bounded symbol identifier")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= _MAX_SYMBOL_RAW_RESPONSE_BYTES:
+            raise ValueError(
+                f"max_bytes must be an integer from 1 to {_MAX_SYMBOL_RAW_RESPONSE_BYTES}"
+            )
 
-        encoded_symbol = urllib.parse.quote(symbol_id, safe="")
+        encoded_symbol = quote(symbol_id, safe="")
+        url = f"{self.base_url}/v3/symbols/{encoded_symbol}/raw"
+        request_headers = {**self._headers(), "Accept-Encoding": "identity"}
 
-        response = await self.client.get(
-            f"{self.base_url}/v3/symbols/{encoded_symbol}/raw", headers=self._headers()
+        async def read_bounded_body() -> bytes:
+            body = bytearray()
+            async with self.client.stream("GET", url, headers=request_headers) as response:
+                response.raise_for_status()
+                if response.status_code != 200:
+                    raise ValueError("GNS3 returned an unexpected status for the symbol file")
+                content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+                if content_encoding not in {"", "identity"}:
+                    raise ValueError("GNS3 returned a compressed response to a bounded symbol request")
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_length = int(content_length)
+                    except ValueError as exc:
+                        raise ValueError("GNS3 returned an invalid symbol Content-Length") from exc
+                    if declared_length < 0 or declared_length > max_bytes:
+                        raise ValueError("GNS3 symbol file exceeded the configured byte limit")
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(body) + len(chunk) > max_bytes:
+                        raise ValueError("GNS3 symbol file exceeded the configured byte limit")
+                    body.extend(chunk)
+            return bytes(body)
+
+        return await asyncio.wait_for(
+            read_bounded_body(), timeout=_SYMBOL_RAW_TIMEOUT_SECONDS
+        )
+
+    @guard_controller_mutation
+    async def delete_symbol(self, symbol_id: str) -> None:
+        """DELETE /v3/symbols/{symbol_id} - delete one exact custom symbol."""
+        if (
+            not isinstance(symbol_id, str)
+            or not symbol_id
+            or len(symbol_id) > 2048
+            or any(ord(char) < 32 or ord(char) == 127 for char in symbol_id)
+            or symbol_id.startswith(":/")
+        ):
+            raise ValueError("symbol_id must be an exact custom symbol identifier")
+        await self._ensure_authenticated()
+        encoded_symbol = quote(symbol_id, safe="")
+        response = await self.client.delete(
+            f"{self.base_url}/v3/symbols/{encoded_symbol}", headers=self._headers()
         )
         response.raise_for_status()
-        return response.content
+        if response.status_code != 204:
+            raise ValueError("GNS3 returned an unexpected status for symbol deletion")
 
     # Project Files API
 

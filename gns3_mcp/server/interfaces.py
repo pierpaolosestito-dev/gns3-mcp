@@ -14,6 +14,8 @@ from models import (
     ProjectMetadataSnapshot,
     ProjectStats,
     TrafficMarkerCreateRequest,
+    TrafficMarkerDefinitionCreateRequest,
+    TrafficMarkerDefinitionUpdateRequest,
     TrafficMarkerUpdateRequest,
 )
 
@@ -69,6 +71,51 @@ class IGns3Client(ABC):
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:
         """GET bounded project marker definitions and their bound link IDs."""
+        pass
+
+    @abstractmethod
+    async def create_project_marker_definition(
+        self,
+        project_id: str,
+        definition: TrafficMarkerDefinitionCreateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """POST one typed project marker definition; the controller fans it out to links."""
+        pass
+
+    @abstractmethod
+    async def update_project_marker_definition(
+        self,
+        project_id: str,
+        definition_name: str,
+        changes: TrafficMarkerDefinitionUpdateRequest,
+        *,
+        current_bpf: str,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """PUT one project definition while satisfying the upstream-required BPF body field."""
+        pass
+
+    @abstractmethod
+    async def pause_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """POST the global pause route and require the native 204 response."""
+        pass
+
+    @abstractmethod
+    async def resume_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """POST the global resume route and require the native 204 response."""
+        pass
+
+    @abstractmethod
+    async def delete_project_marker_definition(
+        self, project_id: str, definition_name: str
+    ) -> None:
+        """DELETE one global definition and require the native 204 response."""
         pass
 
     @abstractmethod
@@ -487,9 +534,15 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def get_node_files(
-        self, project_id: str, node_id: str, recursive: bool = False
+        self,
+        project_id: str,
+        node_id: str,
+        recursive: bool = False,
+        *,
+        max_response_bytes: int = 4 * 1024 * 1024,
+        max_entries: int = 10_000,
     ) -> List[Dict[str, Any]]:
-        """GET /v3/projects/{id}/nodes/{node_id}/files - list node working-directory files"""
+        """GET node working-directory files with local response and record limits."""
         pass
 
     @abstractmethod
@@ -754,15 +807,30 @@ class IGns3Client(ABC):
 
     # Symbol operations
     @abstractmethod
-    async def get_symbol_raw(self, symbol_id: str) -> bytes:
+    async def get_symbols(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/symbols - list built-in and custom controller symbols."""
+        pass
+
+    @abstractmethod
+    async def get_symbol_raw(
+        self, symbol_id: str, *, max_bytes: int = 8 * 1024 * 1024
+    ) -> bytes:
         """GET /v3/symbols/{symbol_id}/raw - get raw symbol file (PNG/SVG)
 
         Args:
             symbol_id: Symbol filename
+            max_bytes: Maximum identity-encoded response body size.
 
         Returns:
-            Raw bytes of the symbol file
+            Raw bytes of the symbol file, or raises if the response exceeds max_bytes.
         """
+        pass
+
+    @abstractmethod
+    async def delete_symbol(self, symbol_id: str) -> None:
+        """DELETE /v3/symbols/{symbol_id} - delete one custom controller symbol."""
         pass
 
     @abstractmethod

@@ -69,10 +69,13 @@ from .ssh_limits import (
     MAX_HISTORY_SEARCH_CHARS,
     MAX_NODE_NAME_CHARS,
     MAX_SSH_REQUEST_BODY_BYTES,
+    MAX_SFTP_UPLOAD_BYTES,
+    MAX_ACTIVE_SFTP_UPLOADS,
     SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
 )
 from .session_manager import (
     SSHActiveJobLimitError,
+    SSHFileTransferError,
     SSHRegexFilterError,
     SSHSessionBusyError,
     SSHSessionConfigMismatchError,
@@ -267,9 +270,16 @@ app = FastAPI(
 class SSHRequestBodyLimitMiddleware:
     """Bound full and chunked request bodies before Pydantic parses SSH inputs."""
 
-    def __init__(self, app, max_bytes: int = MAX_SSH_REQUEST_BODY_BYTES):
+    def __init__(
+        self,
+        app,
+        max_bytes: int = MAX_SSH_REQUEST_BODY_BYTES,
+        upload_max_bytes: int = MAX_SFTP_UPLOAD_BYTES,
+    ):
         self.app = app
         self.max_bytes = max_bytes
+        self.upload_max_bytes = upload_max_bytes
+        self.upload_semaphore = asyncio.Semaphore(MAX_ACTIVE_SFTP_UPLOADS)
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -281,31 +291,82 @@ class SSHRequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = dict(scope.get("headers", []))
-        raw_length = headers.get(b"content-length", b"")
-        if raw_length.isdigit() and int(raw_length) > self.max_bytes:
+        is_sftp_upload = path == "/ssh/file-upload"
+        body_limit = self.upload_max_bytes if is_sftp_upload else self.max_bytes
+
+        content_lengths = [
+            value for key, value in scope.get("headers", [])
+            if key.lower() == b"content-length"
+        ]
+        if is_sftp_upload and len(content_lengths) > 1:
+            response = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length."})
+            await response(scope, receive, send)
+            return
+        raw_length = content_lengths[0] if content_lengths else b""
+        if is_sftp_upload and raw_length and not raw_length.isdigit():
+            response = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length."})
+            await response(scope, receive, send)
+            return
+        if raw_length.isdigit() and (
+            len(raw_length) > 20 or int(raw_length) > body_limit
+        ):
             response = JSONResponse(
                 status_code=413,
-                content={"detail": "SSH request body exceeds the 1 MiB limit."},
+                content={"detail": "Request body exceeds the configured SSH request limit."},
             )
             await response(scope, receive, send)
             return
 
         received_bytes = 0
+        upload_deadline = asyncio.get_running_loop().time() + 60.0
 
         async def limited_receive():
             nonlocal received_bytes
-            message = await receive()
+            if is_sftp_upload:
+                remaining = upload_deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                message = await asyncio.wait_for(receive(), timeout=remaining)
+            else:
+                message = await receive()
             if message.get("type") == "http.request":
                 received_bytes += len(message.get("body", b""))
-                if received_bytes > self.max_bytes:
+                if received_bytes > body_limit:
                     raise HTTPException(
                         status_code=413,
-                        detail="SSH request body exceeds the 1 MiB limit.",
+                        detail="Request body exceeds the configured SSH request limit.",
                     )
             return message
 
-        await self.app(scope, limited_receive, send)
+        async def run_application():
+            try:
+                await self.app(scope, limited_receive, send)
+            except asyncio.TimeoutError:
+                response = JSONResponse(
+                    status_code=408,
+                    content={"detail": "SSH file upload request body timed out."},
+                )
+                await response(scope, receive, send)
+
+        if is_sftp_upload:
+            try:
+                await asyncio.wait_for(
+                    self.upload_semaphore.acquire(),
+                    timeout=max(0.001, upload_deadline - asyncio.get_running_loop().time()),
+                )
+            except asyncio.TimeoutError:
+                response = JSONResponse(
+                    status_code=503,
+                    content={"detail": "SSH file upload capacity is busy."},
+                )
+                await response(scope, receive, send)
+                return
+            try:
+                await run_application()
+            finally:
+                self.upload_semaphore.release()
+        else:
+            await run_application()
 
 
 app.add_middleware(SSHRequestBodyLimitMiddleware)
@@ -956,6 +1017,129 @@ async def get_status(
                 details="The proxy could not read the requested session status.",
             ).model_dump()
         )
+
+
+@app.post("/ssh/file-upload")
+async def upload_file_via_sftp(request: Request):
+    """Upload one bounded, new basename into an exact Linux SSH session's SFTP directory."""
+    def required_header(name: str, maximum_chars: int) -> str:
+        values = request.headers.getlist(name)
+        if len(values) != 1:
+            raise HTTPException(status_code=400, detail={"error_code": "invalid_headers"})
+        value = values[0]
+        if not value or len(value) > maximum_chars or any(ord(char) < 32 for char in value):
+            raise HTTPException(status_code=400, detail={"error_code": "invalid_headers"})
+        return value
+
+    project_id_text = required_header("x-ssh-project-id", 36)
+    encoded_node_name = required_header(
+        "x-ssh-node-name-b64", ((MAX_NODE_NAME_CHARS * 4 + 2) // 3) * 4
+    )
+    expected_session_id = required_header("x-ssh-session-id", 36)
+    filename = required_header("x-ssh-file-name", 128)
+    content_types = request.headers.getlist("content-type")
+    content_type = (
+        content_types[0].split(";", 1)[0].strip().lower()
+        if len(content_types) == 1
+        else ""
+    )
+    if content_type != "application/octet-stream":
+        raise HTTPException(
+            status_code=415,
+            detail={"error_code": "application_octet_stream_required"},
+        )
+
+    try:
+        project_id = UUID(project_id_text)
+        session_uuid = UUID(expected_session_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail={"error_code": "invalid_identity"}) from None
+    if str(project_id) != project_id_text or str(session_uuid) != expected_session_id:
+        raise HTTPException(status_code=400, detail={"error_code": "invalid_identity"})
+    try:
+        node_name = base64.b64decode(
+            encoded_node_name.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8")
+    except (UnicodeDecodeError, ValueError, binascii.Error):
+        raise HTTPException(status_code=400, detail={"error_code": "invalid_identity"}) from None
+    if (
+        not node_name
+        or len(node_name) > MAX_NODE_NAME_CHARS
+        or any(ord(char) < 32 or ord(char) == 127 for char in node_name)
+    ):
+        raise HTTPException(status_code=400, detail={"error_code": "invalid_identity"})
+
+    content_lengths = request.headers.getlist("content-length")
+    if len(content_lengths) > 1:
+        raise HTTPException(status_code=400, detail={"error_code": "invalid_content_length"})
+    raw_content_length = content_lengths[0] if content_lengths else None
+    if raw_content_length is not None:
+        if not raw_content_length.isdigit() or len(raw_content_length) > 20:
+            raise HTTPException(status_code=400, detail={"error_code": "invalid_content_length"})
+        if int(raw_content_length) > MAX_SFTP_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail={"error_code": "upload_limit_exceeded"})
+
+    try:
+        content = await request.body()
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=408,
+            detail={"error_code": "request_body_timeout"},
+        ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("SFTP request body read failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=400, detail={"error_code": "request_body_unavailable"}) from None
+    if len(content) > MAX_SFTP_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail={"error_code": "upload_limit_exceeded"})
+    if raw_content_length is not None and int(raw_content_length) != len(content):
+        raise HTTPException(status_code=400, detail={"error_code": "content_length_mismatch"})
+
+    try:
+        result = await session_manager.upload_file_via_sftp(
+            make_session_identity(project_id, node_name),
+            expected_session_id=expected_session_id,
+            filename=filename,
+            content=content,
+        )
+        return {
+            **result,
+            "project_id": str(project_id),
+            "node_name": node_name,
+            "session_id": expected_session_id,
+        }
+    except SSHFileTransferError as exc:
+        status_by_code = {
+            "invalid_filename": 400,
+            "upload_limit_exceeded": 413,
+            "session_not_found": 404,
+            "session_identity_changed": 409,
+            "device_type_unsupported": 409,
+            "session_not_connected": 409,
+            "sftp_unavailable": 409,
+            "remote_directory_unverified": 409,
+            "target_exists": 409,
+            "verification_failed": 502,
+            "operation_timed_out": 504,
+            "transfer_failed": 502,
+            "outcome_uncertain": 502,
+        }
+        code = exc.error_code if exc.error_code in status_by_code else "transfer_failed"
+        raise HTTPException(status_code=status_by_code[code], detail={"error_code": code}) from None
+    except SSHSessionBusyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error_code": exc.error_code},
+        ) from None
+    except SSHProxyShuttingDownError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": exc.error_code},
+        ) from None
+    except Exception as exc:
+        logger.error("SFTP upload route failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail={"error_code": "transfer_failed"}) from None
 
 
 @app.get("/ssh/sessions", response_model=list[SessionStatusResponse])

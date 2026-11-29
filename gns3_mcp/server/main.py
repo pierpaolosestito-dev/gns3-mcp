@@ -46,6 +46,8 @@ from models import (
     ErrorResponse,
     LinkStylePatch,
     ProjectMetadataChanges,
+    TrafficMarkerDefinitionCreateRequest,
+    TrafficMarkerDefinitionUpdateRequest,
     TrafficMarkerCreateRequest,
     TrafficMarkerUpdateRequest,
 )
@@ -87,6 +89,7 @@ from tools.image_tools import list_images_impl
 from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
+from tools.lab_report_tools import lab_report_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.lab_plan_tools import (
     LabPlanV1,
@@ -102,11 +105,16 @@ from tools.link_capture_tools import (
 )
 from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_capture_stream_tools import link_capture_stream_impl
+from tools.pcap_analysis_tools import pcap_frame_search_impl, pcap_timeline_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.marker_tools import (
     link_markers_create_impl,
     link_markers_delete_impl,
+    link_markers_definition_create_impl,
+    link_markers_definition_delete_impl,
+    link_markers_definition_state_impl,
+    link_markers_definition_update_impl,
     link_markers_inventory_impl,
     link_markers_update_impl,
 )
@@ -128,6 +136,8 @@ from tools.node_tools import (
     set_node_plan_impl,
     write_node_file_impl,
 )
+from tools.node_file_tools import node_file_inventory_impl
+from tools.ssh_file_upload_tools import ssh_file_upload_impl
 from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_import_tools import project_archive_import_impl
@@ -160,6 +170,9 @@ from tools.resource_tools import (
     query_resource as query_resource_impl,
 )
 from tools.snapshot_tools import snapshot_impl
+from tools.symbol_tools import symbol_dimensions_impl, symbol_inventory_impl
+from tools.symbol_export_tools import symbol_export_impl
+from tools.symbol_delete_tools import symbol_delete_impl
 from tools.template_base_config_tools import template_base_config_impl
 from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
 from tools.tftp_tools import (
@@ -2000,8 +2013,20 @@ async def link(
 async def link_markers(
     ctx: Context,
     action: Annotated[
-        Literal["link", "project", "definitions", "create", "update", "delete"],
-        "Read marker records or preview and confirm private per-link marker creation, update, or deletion",
+        Literal[
+            "link",
+            "project",
+            "definitions",
+            "create",
+            "update",
+            "delete",
+            "definition_create",
+            "definition_update",
+            "definition_pause",
+            "definition_resume",
+            "definition_delete",
+        ],
+        "Read marker records or preview and confirm private per-link or global project-definition mutations",
     ],
     project_id: Annotated[str, "Canonical UUID of the project to inspect"],
     link_id: Annotated[
@@ -2011,9 +2036,13 @@ async def link_markers(
     marker_name: Annotated[
         str | None, "For create/update/delete, exact private marker name (1-32 safe ASCII characters)"
     ] = None,
+    definition_name: Annotated[
+        str | None,
+        "For definition_* actions, exact project-wide definition name (1-32 safe ASCII characters)",
+    ] = None,
     bpf: Annotated[
         str | None,
-        "For create, required BPF; for update, new non-empty printable BPF up to 4096 characters",
+        "For create/definition_create, required BPF; for update actions, an optional new non-empty printable BPF up to 4096 characters",
     ] = None,
     capture_node_id: Annotated[
         str | None, "For create, exact UUID of the marker-capable observer endpoint"
@@ -2041,10 +2070,10 @@ async def link_markers(
             "DLT_ATM_RFC1483",
         ]
         | None,
-        "For create, packet link-layer format; update cannot change the create-only DLT",
+        "For create/definition_create, packet link-layer format; definition_update may change it and re-fan-out links",
     ] = None,
     confirm: Annotated[
-        bool, "Apply marker creation/update only after reviewing the exact preview"
+        bool, "Apply marker or project definition changes only after reviewing the exact preview"
     ] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local HMAC fingerprint returned by the marker mutation preview"
@@ -2063,10 +2092,141 @@ async def link_markers(
     the marker PCAP, but the controller may swallow compute errors, so read-back
     cannot verify PCAP deletion. GNS3 marker routes have no `If-Match`; update
     read-back proves controller state only. Changing BPF, tag or direction may
-    flush/reopen that marker's PCAP. The mutation policy must allow writes.
+    flush/reopen that marker's PCAP. `definition_create` previews eligible
+    existing links (up to 64) and reconciles controller marker records after
+    one global POST; GNS3 has no atomic fan-out or compute convergence proof.
+    `definition_update` previews current and target fan-out, sends the full
+    BPF required by the upstream update schema, and sends DLT only when it
+    changes because DLT updates rebuild the inherited link set.
+    `definition_pause` and `definition_resume` reconcile the definition's
+    paused flag and each inherited controller marker's enabled flag;
+    compute convergence remains unverified. `definition_delete` is
+    irreversible and reconciles definition/controller-copy removal, while
+    compute and PCAP cleanup remain unverified.
+    The mutation policy must allow writes.
     """
     app: IAppContext = ctx.request_context.lifespan_context
+    if action == "definition_create":
+        if (
+            link_id is not None
+            or marker_name is not None
+            or capture_node_id is not None
+            or enabled is not None
+        ):
+            raise ValueError(
+                "definition_create does not accept link, private marker, observer, or enabled fields"
+            )
+        if direction not in {None, "both"}:
+            raise ValueError("project marker definitions support only direction='both'")
+        if definition_name is None or bpf is None:
+            raise ValueError("definition_create requires definition_name and bpf")
+        request = TrafficMarkerDefinitionCreateRequest(
+            definition_name=definition_name,
+            bpf=bpf,
+            tag=tag,
+            color=color,
+            highlight_duration=highlight_duration,
+            direction="both",
+            data_link_type=data_link_type or "DLT_EN10MB",
+        )
+        return await link_markers_definition_create_impl(
+            app.gns3,
+            project_id,
+            request,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action == "definition_update":
+        if (
+            link_id is not None
+            or marker_name is not None
+            or capture_node_id is not None
+            or enabled is not None
+        ):
+            raise ValueError(
+                "definition_update does not accept link, private marker, observer, or enabled fields"
+            )
+        if direction not in {None, "both"}:
+            raise ValueError("project marker definitions support only direction='both'")
+        if definition_name is None:
+            raise ValueError("definition_update requires definition_name")
+        changes = {
+            field: value
+            for field, value in {
+                "bpf": bpf,
+                "tag": tag,
+                "direction": direction,
+                "color": color,
+                "highlight_duration": highlight_duration,
+                "data_link_type": data_link_type,
+            }.items()
+            if value is not None
+        }
+        request = TrafficMarkerDefinitionUpdateRequest.model_validate(changes)
+        return await link_markers_definition_update_impl(
+            app.gns3,
+            project_id,
+            definition_name,
+            request,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action in {"definition_pause", "definition_resume"}:
+        if definition_name is None:
+            raise ValueError(f"{action} requires definition_name")
+        if any(
+            value is not None
+            for value in (
+                link_id,
+                marker_name,
+                bpf,
+                capture_node_id,
+                tag,
+                color,
+                highlight_duration,
+                enabled,
+                direction,
+                data_link_type,
+            )
+        ):
+            raise ValueError(f"{action} does not accept link or marker configuration fields")
+        return await link_markers_definition_state_impl(
+            app.gns3,
+            project_id,
+            definition_name,
+            action=action,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action == "definition_delete":
+        if definition_name is None:
+            raise ValueError("definition_delete requires definition_name")
+        if any(
+            value is not None
+            for value in (
+                link_id,
+                marker_name,
+                bpf,
+                capture_node_id,
+                tag,
+                color,
+                highlight_duration,
+                enabled,
+                direction,
+                data_link_type,
+            )
+        ):
+            raise ValueError("definition_delete does not accept link or marker configuration fields")
+        return await link_markers_definition_delete_impl(
+            app.gns3,
+            project_id,
+            definition_name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
     if action == "create":
+        if definition_name is not None:
+            raise ValueError("definition_name is accepted only for action='definition_create'")
         if enabled is not None:
             raise ValueError("enabled is accepted only for action='update'")
         if not link_id or not marker_name or not bpf or not capture_node_id:
@@ -2090,6 +2250,8 @@ async def link_markers(
             expected_plan_sha256=expected_plan_sha256,
         )
     if action == "update":
+        if definition_name is not None:
+            raise ValueError("definition_name is accepted only for action='definition_create'")
         if not link_id or not marker_name:
             raise ValueError("update requires link_id and marker_name")
         if capture_node_id is not None or data_link_type is not None:
@@ -2117,6 +2279,8 @@ async def link_markers(
             expected_plan_sha256=expected_plan_sha256,
         )
     if action == "delete":
+        if definition_name is not None:
+            raise ValueError("definition_name is accepted only for action='definition_create'")
         if not link_id or not marker_name:
             raise ValueError("delete requires link_id and marker_name")
         if any(
@@ -2153,9 +2317,12 @@ async def link_markers(
             enabled,
             direction,
             data_link_type,
+            definition_name,
         )
     ) or confirm or expected_plan_sha256 is not None:
-        raise ValueError("marker mutation fields and confirmation are accepted only for action='create', 'update', or 'delete'")
+        raise ValueError("marker mutation fields and confirmation are accepted only for marker mutations")
+    if action not in {"link", "project", "definitions"}:
+        raise ValueError("unsupported marker action")
     return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
 
 
@@ -2266,6 +2433,75 @@ async def link_capture(
 
 
 @mcp.tool(
+    name="pcap_timeline",
+    tags={"packet-capture", "local-file", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def pcap_timeline(
+    file_path: Annotated[
+        str,
+        "Local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; symlink/reparse paths and PCAPNG are rejected",
+    ],
+    bucket_seconds: Annotated[
+        int,
+        "Timeline bucket width in whole seconds, from 1 to 3600",
+    ] = 1,
+) -> str:
+    """Summarize packet counts and captured/original bytes from an allowlisted local PCAP.
+
+    The parser accepts classic PCAP 2.4 only, streams without retaining frame
+    payloads, and caps file bytes, frame count, timeline buckets, output, and
+    scan time. PCAPNG and packet/protocol decoding are not supported. Results
+    contain no local full path, packet bytes, addresses, or protocol contents.
+    """
+    return await pcap_timeline_impl(file_path, bucket_seconds)
+
+
+@mcp.tool(
+    name="pcap_frame_search",
+    tags={"packet-capture", "local-file", "read-only", "bounded", "metadata-only"},
+    annotations={"read_only": True},
+)
+async def pcap_frame_search(
+    file_path: Annotated[
+        str,
+        "Local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; symlink/reparse paths and PCAPNG are rejected",
+    ],
+    start_timestamp_unix_ns: Annotated[
+        int | None,
+        "Inclusive lower PCAP timestamp bound in Unix nanoseconds; pair with an upper bound when needed",
+    ] = None,
+    end_timestamp_unix_ns: Annotated[
+        int | None,
+        "Inclusive upper PCAP timestamp bound in Unix nanoseconds",
+    ] = None,
+    min_captured_bytes: Annotated[
+        int | None,
+        "Inclusive minimum captured frame length in bytes",
+    ] = None,
+    max_captured_bytes: Annotated[
+        int | None,
+        "Inclusive maximum captured frame length in bytes",
+    ] = None,
+    result_limit: Annotated[int, "Maximum metadata rows to return, from 1 to 100"] = 50,
+) -> str:
+    """Search classic PCAP frame metadata by timestamp and captured length.
+
+    At least one filter bound is required. The entire scan remains subject to
+    the same local allowlist, byte/frame/deadline limits as pcap_timeline; the
+    response never includes frame bytes, addresses, or protocol contents.
+    """
+    return await pcap_frame_search_impl(
+        file_path,
+        start_timestamp_unix_ns=start_timestamp_unix_ns,
+        end_timestamp_unix_ns=end_timestamp_unix_ns,
+        min_captured_bytes=min_captured_bytes,
+        max_captured_bytes=max_captured_bytes,
+        result_limit=result_limit,
+    )
+
+
+@mcp.tool(
     name="compute_inventory",
     tags={"compute", "inventory", "read-only"},
     annotations={"read_only": True},
@@ -2357,6 +2593,20 @@ async def project_manifest(
     """Build a redacted read-only manifest of one project's observable dependencies and coverage."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await project_manifest_impl(app, project_id=project_id)
+
+
+@mcp.tool(
+    name="lab_report",
+    tags={"lab", "project", "report", "audit", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def lab_report(
+    ctx: Context,
+    project_id: Annotated[str, "Exact canonical project UUID; required, never inferred from current selection"],
+) -> str:
+    """Build a bounded, redacted operational report from observed project dependencies and coverage."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await lab_report_impl(app, project_id=project_id)
 
 
 @mcp.tool(
@@ -2758,6 +3008,90 @@ async def image_inventory(
         image_type=image_type,
         availability=availability,
         name=name,
+    )
+
+
+@mcp.tool(
+    name="symbol_inventory",
+    tags={"symbol", "image", "inventory", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def symbol_inventory(
+    ctx: Context,
+    include_builtin: Annotated[bool, "Include GNS3 built-in symbols"] = True,
+    include_custom: Annotated[bool, "Include controller custom symbols"] = True,
+) -> str:
+    """List bounded metadata for built-in and custom controller symbols."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await symbol_inventory_impl(
+        app.gns3,
+        include_builtin=include_builtin,
+        include_custom=include_custom,
+    )
+
+
+@mcp.tool(
+    name="symbol_dimensions",
+    tags={"symbol", "image", "metadata", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def symbol_dimensions(
+    ctx: Context,
+    symbol_id: Annotated[str, "Exact symbol_id copied from symbol_inventory"],
+) -> str:
+    """Read one exact bounded raw symbol and calculate its dimensions locally."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await symbol_dimensions_impl(app.gns3, symbol_id)
+
+
+@mcp.tool(
+    name="symbol_export",
+    tags={"symbol", "image", "export", "writes-local-files", "requires-confirmation", "mutating"},
+    annotations={"modifies_state": True},
+)
+async def symbol_export(
+    ctx: Context,
+    symbol_id: Annotated[str, "Exact symbol_id copied from symbol_inventory"],
+    output_path: Annotated[
+        str,
+        "New .svg/.png/.gif/.jpg/.jpeg path beneath GNS3_SYMBOL_EXPORT_ALLOWED_DIRS",
+    ],
+    confirm: Annotated[bool, "Confirm local file creation after reviewing the preview"] = False,
+    expected_plan_hmac_sha256: Annotated[
+        str | None, "Exact plan_hmac_sha256 returned by the symbol export preview"
+    ] = None,
+) -> str:
+    """Preview and confirm one bounded symbol export to a new allowlisted local file."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await symbol_export_impl(
+        app.gns3,
+        symbol_id=symbol_id,
+        output_path=output_path,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+
+
+@mcp.tool(
+    name="symbol_delete",
+    tags={"symbol", "image", "delete", "destructive", "requires-confirmation", "mutating"},
+    annotations={"modifies_state": True},
+)
+async def symbol_delete(
+    ctx: Context,
+    symbol_id: Annotated[str, "Exact custom symbol_id copied from symbol_inventory"],
+    confirm: Annotated[bool, "Confirm deletion after reviewing the controller-wide impact"] = False,
+    expected_plan_hmac_sha256: Annotated[
+        str | None, "Exact plan_hmac_sha256 returned by the symbol delete preview"
+    ] = None,
+) -> str:
+    """Preview and confirm deletion of one exact custom controller symbol."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await symbol_delete_impl(
+        app.gns3,
+        symbol_id=symbol_id,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
     )
 
 
@@ -3945,6 +4279,58 @@ async def node_file(
 
 
 @mcp.tool(
+    name="node_file_inventory",
+    tags={"node", "file", "read-only"},
+)
+async def node_file_inventory(
+    ctx: Context,
+    project_id: Annotated[str, "Exact GNS3 project UUID"],
+    node_id: Annotated[str, "Exact GNS3 node UUID from the selected project"],
+) -> str:
+    """List bounded top-level metadata from a supported node's GNS3 working directory.
+
+    This endpoint is not a mount of the guest filesystem and does not read virtual disks.
+    Use the explicit project and node UUIDs so the result is not tied to mutable context.
+    """
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await node_file_inventory_impl(app.gns3, project_id, node_id)
+
+
+@mcp.tool(
+    name="ssh_file_upload",
+    tags={"ssh", "file", "mutating", "requires-confirmation", "bounded"},
+)
+async def ssh_file_upload(
+    ctx: Context,
+    project_id: Annotated[str, "Exact GNS3 project UUID; must be the selected open project"],
+    node_id: Annotated[str, "Exact GNS3 node UUID from the selected project"],
+    filename: Annotated[str, "New safe basename; remote directories and overwrite are unsupported"],
+    content_base64: Annotated[str, "Base64-encoded file bytes, up to 4 MiB before encoding"],
+    confirm: Annotated[bool, "Set true only after reviewing the upload preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact plan_sha256 returned by the latest preview"
+    ] = None,
+) -> str:
+    """Upload a file over SFTP into a confirmed Linux guest SSH session directory.
+
+    Requires an existing connected SSH session whose Netmiko device_type is exactly
+    'linux' and whose guest offers the SFTP subsystem. This label does not independently
+    verify the guest OS. The proxy writes only a new basename in the server-normalized
+    initial SFTP directory; use TFTP staging for guest-initiated pulls when SFTP is absent.
+    """
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await ssh_file_upload_impl(
+        app,
+        project_id,
+        node_id,
+        filename,
+        content_base64,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
     name="project_docs",
     tags={"documentation", "project", "plan", "mutating", "requires-confirmation"},
 )
@@ -4602,8 +4988,8 @@ TOOL_REGISTRY = {
         "categories": ["connection", "packet-inspection", "marker", "inventory", "management"],
         "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "Read bounded typed marker inventories or preview, confirm, create/update/delete and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
-        "actions": ["link", "project", "definitions", "create", "update", "delete"],
+        "description": "Read bounded marker inventories or preview and reconcile private per-link markers and project-wide definition create/update/pause/resume/delete; compute state and PCAP paths are not exposed",
+        "actions": ["link", "project", "definitions", "create", "update", "delete", "definition_create", "definition_update", "definition_pause", "definition_resume", "definition_delete"],
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],
@@ -4611,6 +4997,20 @@ TOOL_REGISTRY = {
         "resources": ["links://{project_id}/"],
         "description": "Preview and reconcile capture lifecycle or Web Wireshark restart, download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; use link detail for capture state",
         "actions": ["start", "stop", "download", "restart_viewer", "stream"],
+    },
+    "pcap_timeline": {
+        "categories": ["packet-capture", "analysis", "local-file"],
+        "capabilities": ["read-only", "bounded", "metadata-only"],
+        "resources": [],
+        "description": "Summarize a classic PCAP file from the configured local export directories without exposing packet payloads or full paths",
+        "actions": ["timeline"],
+    },
+    "pcap_frame_search": {
+        "categories": ["packet-capture", "analysis", "local-file"],
+        "capabilities": ["read-only", "bounded", "metadata-only"],
+        "resources": [],
+        "description": "Search bounded classic PCAP frame metadata by timestamp or captured length without returning packet bytes",
+        "actions": ["search"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],
@@ -4626,12 +5026,54 @@ TOOL_REGISTRY = {
         "description": "Manage Docker node files (read, write, configure network)",
         "actions": ["read", "write", "configure_network"],
     },
+    "node_file_inventory": {
+        "categories": ["file", "node", "inventory"],
+        "capabilities": ["read-only", "bounded"],
+        "resources": [],
+        "description": "List bounded top-level metadata from an exact supported node's GNS3 working directory",
+        "actions": ["list"],
+    },
+    "ssh_file_upload": {
+        "categories": ["ssh", "file", "guest"],
+        "capabilities": ["bounded", "plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and confirm a bounded no-overwrite SFTP upload to an exact Linux-labeled guest session",
+        "actions": ["preview", "upload"],
+    },
     "docker_image_inventory": {
         "categories": ["docker", "image", "compute"],
         "capabilities": ["read-only"],
         "resources": [],
         "description": "List Docker images installed on one explicit GNS3 compute",
         "actions": ["list"],
+    },
+    "symbol_inventory": {
+        "categories": ["symbol", "image", "inventory"],
+        "capabilities": ["read-only", "bounded"],
+        "resources": [],
+        "description": "List complete bounded built-in/custom symbol metadata from the controller; the GNS3 endpoint is unpaginated",
+        "actions": ["list"],
+    },
+    "symbol_dimensions": {
+        "categories": ["symbol", "image", "metadata"],
+        "capabilities": ["read-only", "bounded"],
+        "resources": [],
+        "description": "Read one exact inventory-verified symbol within byte/time caps and calculate GIF/PNG/JPEG/UTF-8 SVG dimensions locally",
+        "actions": ["get"],
+    },
+    "symbol_export": {
+        "categories": ["symbol", "image", "export"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "writes-local-files", "bounded"],
+        "resources": [],
+        "description": "Preview and confirm bounded export of an exact controller symbol to a new file under GNS3_SYMBOL_EXPORT_ALLOWED_DIRS",
+        "actions": ["preview", "export"],
+    },
+    "symbol_delete": {
+        "categories": ["symbol", "image", "delete"],
+        "capabilities": ["plan", "mutating", "destructive", "requires-confirmation", "reconciliation"],
+        "resources": [],
+        "description": "Preview and confirm deletion of one exact inventory-listed custom controller symbol; references are not scanned and GNS3 has no conditional delete",
+        "actions": ["preview", "delete"],
     },
     "qemu_image_create": {
         "categories": ["qemu", "image", "disk"],
@@ -4688,6 +5130,13 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Build a redacted read-only dependency manifest with exact project, template, compute and image evidence; generic project files remain unenumerable",
         "actions": ["manifest"],
+    },
+    "lab_report": {
+        "categories": ["lab", "project", "report", "audit"],
+        "capabilities": ["read-only", "bounded", "redacted", "partial-coverage"],
+        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "description": "Build a bounded operational JSON report from the project manifest, with topology, snapshot references, prerequisite evidence, and explicit coverage limits",
+        "actions": ["report"],
     },
     "project_archive": {
         "categories": ["project", "archive", "backup", "inventory"],
@@ -4894,10 +5343,10 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, lock, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, lock, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, symbol, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
-        str | None, "Filter by capability: CRUD, batch, bulk-write, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, conditional-write, bounded, reconciliation, unclassified-target, admin"
+        str | None, "Filter by capability: CRUD, batch, bulk-write, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, requires-confirmation, writes-local-files, conditional-write, bounded, reconciliation, unclassified-target, admin"
     ] = None,
     resource_uri: Annotated[
         str | None,

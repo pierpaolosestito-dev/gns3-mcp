@@ -16,6 +16,9 @@ from models import (
     MarkerDefinitionSnapshot,
     ProjectTrafficMarkerSnapshot,
     TrafficMarkerCreateRequest,
+    TrafficMarkerDefinitionCreateRequest,
+    TrafficMarkerDefinitionMutationResponse,
+    TrafficMarkerDefinitionUpdateRequest,
     TrafficMarkerSnapshot,
     TrafficMarkerUpdateRequest,
 )
@@ -33,6 +36,10 @@ _READ_TIMEOUT_SECONDS = 20.0
 _CREATE_PLAN_KEY = secrets.token_bytes(32)
 _UPDATE_PLAN_KEY = secrets.token_bytes(32)
 _DELETE_PLAN_KEY = secrets.token_bytes(32)
+_DEFINITION_CREATE_PLAN_KEY = secrets.token_bytes(32)
+_DEFINITION_UPDATE_PLAN_KEY = secrets.token_bytes(32)
+_DEFINITION_STATE_PLAN_KEY = secrets.token_bytes(32)
+_DEFINITION_DELETE_PLAN_KEY = secrets.token_bytes(32)
 _CREATE_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_NODES_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_LINK_MAX_BYTES = 512 * 1024
@@ -54,6 +61,16 @@ _DELETE_MARKERS_MAX_BYTES = 2 * 1024 * 1024
 _DELETE_OUTPUT_MAX_BYTES = 64 * 1024
 _DELETE_DISPATCH_TIMEOUT_SECONDS = 62.0
 _DELETE_OPERATION_TIMEOUT_SECONDS = 120.0
+_DEFINITION_LINK_MAX_RECORDS = 64
+_DEFINITION_NODE_MAX_RECORDS = 2_000
+_DEFINITION_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
+_DEFINITION_LINKS_MAX_BYTES = 8 * 1024 * 1024
+_DEFINITION_NODES_MAX_BYTES = 8 * 1024 * 1024
+_DEFINITION_MARKERS_MAX_BYTES = 2 * 1024 * 1024
+_DEFINITION_RESPONSE_MAX_BYTES = 512 * 1024
+_DEFINITION_OUTPUT_MAX_BYTES = 64 * 1024
+_DEFINITION_DISPATCH_TIMEOUT_SECONDS = 335.0
+_DEFINITION_OPERATION_TIMEOUT_SECONDS = 480.0
 _MARKER_CAPABLE_TYPES = frozenset(
     {"vpcs", "qemu", "docker", "iou", "dynamips", "cloud", "ethernet_switch"}
 )
@@ -1644,6 +1661,2130 @@ async def link_markers_delete_impl(
         raise request_cancelled
     return _marker_delete_outcome(
         plan=fresh,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+class _DefinitionFanoutLimitError(ValueError):
+    """Raised when a project-wide mutation would exceed the local link fan-out cap."""
+
+
+def _definition_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(
+        _DEFINITION_CREATE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _definition_direction(value: Any) -> Any:
+    return None if value in {None, "both"} else value
+
+
+async def _read_project_marker_definition_snapshot(
+    gns3: Any,
+    project_id: str,
+    definition_name: str,
+    data_link_type: str | None,
+    *,
+    allow_orphaned_definition_name: bool = False,
+) -> dict[str, Any]:
+    _definition_name(definition_name)
+    if data_link_type is not None and data_link_type not in {"DLT_EN10MB", *_SERIAL_DLT_TYPES}:
+        raise ValueError("project marker definition DLT is outside the supported allowlist")
+    raw_projects = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=_DEFINITION_PROJECTS_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    if not isinstance(raw_projects, list) or len(raw_projects) > 10_000:
+        raise ValueError("project inventory is invalid or exceeds its record bound")
+    projects: dict[str, dict[str, Any]] = {}
+    for raw in raw_projects:
+        if not isinstance(raw, dict):
+            raise ValueError("project inventory contains an invalid record")
+        current_id = _canonical_uuid(raw.get("project_id"), "project_id")
+        if current_id in projects:
+            raise ValueError("project inventory contains duplicate IDs")
+        status = raw.get("status")
+        if not isinstance(status, str) or not 1 <= len(status) <= 64:
+            raise ValueError("project inventory contains an invalid status")
+        projects[current_id] = {"project_id": current_id, "status": status.casefold()}
+    project = projects.get(project_id)
+    if project is None:
+        raise ValueError("project is missing from the controller inventory")
+    locked = await asyncio.wait_for(
+        gns3.get_project_locked(project_id), timeout=_READ_TIMEOUT_SECONDS
+    )
+    if type(locked) is not bool:
+        raise ValueError("project lock state is unknown")
+    project = {**project, "locked": locked}
+
+    raw_links, raw_nodes, raw_definitions, raw_markers = await asyncio.gather(
+        asyncio.wait_for(
+            gns3.get_links(project_id, max_response_bytes=_DEFINITION_LINKS_MAX_BYTES),
+            timeout=_READ_TIMEOUT_SECONDS,
+        ),
+        asyncio.wait_for(
+            gns3.get_nodes(project_id, max_response_bytes=_DEFINITION_NODES_MAX_BYTES),
+            timeout=_READ_TIMEOUT_SECONDS,
+        ),
+        asyncio.wait_for(
+            gns3.get_project_marker_definitions(
+                project_id, max_response_bytes=_DEFINITION_MARKERS_MAX_BYTES
+            ),
+            timeout=_READ_TIMEOUT_SECONDS,
+        ),
+        asyncio.wait_for(
+            gns3.get_project_markers(
+                project_id, max_response_bytes=_DEFINITION_MARKERS_MAX_BYTES
+            ),
+            timeout=_READ_TIMEOUT_SECONDS,
+        ),
+    )
+
+    definitions = _parse_definitions(raw_definitions)
+    current_definition = next(
+        (item for item in definitions if item["definition_name"] == definition_name),
+        None,
+    )
+    effective_dlt = data_link_type
+    if effective_dlt is None:
+        effective_dlt = (
+            current_definition.get("data_link_type") or "DLT_EN10MB"
+            if current_definition is not None
+            else "DLT_EN10MB"
+        )
+    if effective_dlt not in {"DLT_EN10MB", *_SERIAL_DLT_TYPES}:
+        raise ValueError("stored project marker definition DLT is outside the supported allowlist")
+
+    if not isinstance(raw_links, list):
+        raise ValueError("project link inventory is invalid")
+    if len(raw_links) > _DEFINITION_LINK_MAX_RECORDS:
+        raise _DefinitionFanoutLimitError("project link inventory exceeds the 64-link fan-out cap")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) > _DEFINITION_NODE_MAX_RECORDS:
+        raise ValueError("project node inventory is invalid or exceeds its record bound")
+
+    node_types: dict[str, str] = {}
+    for raw_node in raw_nodes:
+        if not isinstance(raw_node, dict):
+            raise ValueError("project node inventory contains an invalid record")
+        node_id = _canonical_uuid(raw_node.get("node_id"), "node_id")
+        if _canonical_uuid(raw_node.get("project_id"), "project_id") != project_id:
+            raise ValueError("project node inventory contains a node from another project")
+        node_type = raw_node.get("node_type")
+        if not isinstance(node_type, str) or not 1 <= len(node_type) <= 64:
+            raise ValueError("project node inventory contains an invalid node type")
+        if node_id in node_types:
+            raise ValueError("project node inventory contains duplicate IDs")
+        node_types[node_id] = node_type
+
+    all_links: list[dict[str, Any]] = []
+    seen_link_ids: set[str] = set()
+    for raw_link in raw_links:
+        if not isinstance(raw_link, dict):
+            raise ValueError("project link inventory contains an invalid record")
+        link_id = _canonical_uuid(raw_link.get("link_id"), "link_id")
+        if link_id in seen_link_ids:
+            raise ValueError("project link inventory contains duplicate IDs")
+        seen_link_ids.add(link_id)
+        detail, _has_link_markers = _link_detail_snapshot(raw_link, project_id, link_id)
+        if detail.link_type not in {"ethernet", "serial"}:
+            raise ValueError("project link inventory contains an unknown link type")
+        endpoints: list[dict[str, str]] = []
+        for endpoint in detail.nodes or []:
+            node_type = node_types.get(endpoint.node_id)
+            if node_type is None:
+                raise ValueError("a project link endpoint is missing from the node inventory")
+            endpoints.append({"node_id": endpoint.node_id, "node_type": node_type})
+        capable = [
+            item
+            for item in endpoints
+            if item["node_type"].casefold() in _MARKER_CAPABLE_TYPES
+        ]
+        record = {
+            "link_id": link_id,
+            "link_type": detail.link_type,
+            "endpoints": endpoints,
+            "marker_capable_endpoint_ids": sorted(item["node_id"] for item in capable),
+        }
+        all_links.append(record)
+
+    all_links.sort(key=lambda item: item["link_id"])
+    eligible_links, skipped_links = _definition_link_partition(all_links, effective_dlt)
+
+    marker_inventory = _parse_project_markers(raw_markers)
+    inherited_by_definition: dict[str, set[str]] = {}
+    for marker in marker_inventory:
+        inherited_from = marker.get("inherited_from")
+        if inherited_from is not None:
+            inherited_by_definition.setdefault(inherited_from, set()).add(marker["link_id"])
+    definition_names = {item["definition_name"] for item in definitions}
+    orphaned_definitions = set(inherited_by_definition).difference(definition_names)
+    if allow_orphaned_definition_name:
+        orphaned_definitions.discard(definition_name)
+    if orphaned_definitions:
+        raise ValueError("project contains inherited markers without a matching definition")
+    for definition in definitions:
+        bound = set(definition["link_ids"])
+        observed = inherited_by_definition.get(definition["definition_name"], set())
+        if bound != observed:
+            raise ValueError("definition link IDs disagree with inherited project markers")
+
+    return {
+        "server": _safe_server_identity(gns3),
+        "project": project,
+        "all_links": all_links,
+        "links": eligible_links + skipped_links,
+        "eligible_links": eligible_links,
+        "skipped_links": skipped_links,
+        "definitions": definitions,
+        "project_markers": marker_inventory,
+        "definition_name": definition_name,
+        "data_link_type": effective_dlt,
+    }
+
+
+def _definition_link_partition(
+    all_links: list[dict[str, Any]], data_link_type: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    eligible: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for link in all_links:
+        dlt_compatible = link["link_type"] == "ethernet" or data_link_type in _SERIAL_DLT_TYPES
+        if not dlt_compatible:
+            skipped.append({**link, "reason": "definition_dlt_does_not_match_link_type"})
+        elif not link["marker_capable_endpoint_ids"]:
+            skipped.append({**link, "reason": "no_marker_capable_endpoint"})
+        else:
+            eligible.append(link)
+    return eligible, skipped
+
+
+async def _read_project_definition_create_snapshot(
+    gns3: Any,
+    project_id: str,
+    request: TrafficMarkerDefinitionCreateRequest,
+) -> dict[str, Any]:
+    snapshot = await _read_project_marker_definition_snapshot(
+        gns3,
+        project_id,
+        request.definition_name,
+        request.data_link_type,
+    )
+    return {**snapshot, "request": request.model_dump(mode="json", exclude_none=True)}
+
+
+def _definition_create_blockers(snapshot: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if snapshot["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if snapshot["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    name = snapshot["request"]["definition_name"]
+    if any(item["definition_name"] == name for item in snapshot["definitions"]):
+        blockers.append("definition_name_already_exists")
+    return blockers
+
+
+def _definition_create_plan_result(
+    snapshot: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_create",
+            "target": {
+                "project_id": snapshot["project"]["project_id"],
+                "definition_name": snapshot["request"]["definition_name"],
+            },
+            "server": snapshot["server"],
+            "project": snapshot["project"],
+            "requested_definition": snapshot["request"],
+            "fanout": {
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+                "project_link_count": len(snapshot["links"]),
+                "eligible_link_ids": [item["link_id"] for item in snapshot["eligible_links"]],
+                "eligible_links": snapshot["eligible_links"],
+                "skipped_links": snapshot["skipped_links"],
+                "existing_definition_count": len(snapshot["definitions"]),
+                "existing_inherited_marker_count": sum(
+                    item.get("inherited_from") == snapshot["request"]["definition_name"]
+                    for item in snapshot["project_markers"]
+                ),
+            },
+            "side_effects": [
+                "GNS3 stores the project definition and fans it out to eligible existing links; links without a marker-capable endpoint or with a different link-layer type are skipped.",
+                "The controller has no transaction/rollback for the per-compute fan-out and may suppress individual compute errors.",
+                "A successful controller response and read-back do not prove that every compute installed the marker.",
+                "GNS3 marker definition routes have no If-Match; another controller client can race after the final recheck.",
+            ],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review the definition and complete eligible-link fan-out, then repeat with confirm=true and this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+            "limits": {
+                "project_links": _DEFINITION_LINK_MAX_RECORDS,
+                "project_nodes": _DEFINITION_NODE_MAX_RECORDS,
+                "project_markers": _PROJECT_MARKER_MAX_RECORDS,
+                "definitions": _DEFINITION_MAX_RECORDS,
+                "response_bytes": {
+                    "projects": _DEFINITION_PROJECTS_MAX_BYTES,
+                    "links": _DEFINITION_LINKS_MAX_BYTES,
+                    "nodes": _DEFINITION_NODES_MAX_BYTES,
+                    "markers_and_definitions": _DEFINITION_MARKERS_MAX_BYTES,
+                },
+                "output_bytes": _DEFINITION_OUTPUT_MAX_BYTES,
+            },
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+def _definition_create_state_matches(
+    definition: dict[str, Any],
+    request: TrafficMarkerDefinitionCreateRequest,
+) -> bool:
+    return (
+        definition.get("bpf") == request.bpf
+        and definition.get("tag") == request.tag
+        and _definition_direction(definition.get("direction")) is None
+        and definition.get("color") == request.color
+        and definition.get("highlight_duration") == request.highlight_duration
+        and definition.get("data_link_type") == request.data_link_type
+        and definition.get("paused", False) is False
+    )
+
+
+def _definition_create_fanout_matches(
+    snapshot: dict[str, Any],
+    request: TrafficMarkerDefinitionCreateRequest,
+) -> tuple[bool, list[str], list[str]]:
+    definition = next(
+        (
+            item
+            for item in snapshot["definitions"]
+            if item["definition_name"] == request.definition_name
+        ),
+        None,
+    )
+    if definition is None:
+        return False, [], []
+    expected = {item["link_id"] for item in snapshot["eligible_links"]}
+    observed_definition = set(definition["link_ids"])
+    copies = [
+        item
+        for item in snapshot["project_markers"]
+        if item.get("inherited_from") == request.definition_name
+    ]
+    observed_copies = {item["link_id"] for item in copies}
+    link_types = {item["link_id"]: item["link_type"] for item in snapshot["eligible_links"]}
+    expected_direction = None
+    copies_match = all(
+        item.get("bpf") == request.bpf
+        and item.get("tag") == request.tag
+        and item.get("enabled", True) is True
+        and item.get("color") == request.color
+        and item.get("highlight_duration") == request.highlight_duration
+        and _definition_direction(item.get("direction")) == expected_direction
+        and item.get("data_link_type")
+        == (
+            "DLT_EN10MB"
+            if link_types.get(item["link_id"]) == "ethernet"
+            else request.data_link_type
+        )
+        for item in copies
+    )
+    matches = (
+        _definition_create_state_matches(definition, request)
+        and observed_definition == expected
+        and observed_copies == expected
+        and len(copies) == len(observed_copies)
+        and copies_match
+    )
+    return matches, sorted(observed_definition), sorted(observed_copies)
+
+
+def _definition_create_outcome(
+    *,
+    before: dict[str, Any],
+    request: TrafficMarkerDefinitionCreateRequest,
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: dict[str, Any] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    definition = None
+    definition_matches = False
+    fanout_matches = False
+    observed_definition_links: list[str] = []
+    observed_marker_links: list[str] = []
+    if observed is not None:
+        definition = next(
+            (
+                item
+                for item in observed["definitions"]
+                if item["definition_name"] == request.definition_name
+            ),
+            None,
+        )
+        if definition is not None:
+            definition_matches = _definition_create_state_matches(definition, request)
+            fanout_matches, observed_definition_links, observed_marker_links = (
+                _definition_create_fanout_matches(observed, request)
+            )
+    definition_present = definition is not None
+    if controller_acknowledged and definition_matches and fanout_matches:
+        status = "acknowledged"
+        message = "GNS3 acknowledged the project definition and bounded read-back matches the expected inherited marker fan-out. Compute installation is not independently verified."
+    elif definition_matches and fanout_matches:
+        status = "uncertain"
+        message = "Controller read-back matches the requested definition and fan-out, but the mutation response was not confirmed; another client may have created the same state."
+    elif definition_present:
+        status = "partial"
+        message = "The project definition exists, but its stored fields or inherited-link fan-out differ from the bounded preflight projection. Compute convergence is unverified."
+    elif (
+        not controller_acknowledged
+        and response_status is not None
+        and 400 <= response_status < 500
+        and observed is not None
+        and observed["definitions"] == before["definitions"]
+        and observed["project_markers"] == before["project_markers"]
+    ):
+        status = "failed"
+        message = "GNS3 rejected definition creation and bounded controller inventories remained unchanged; no retry was sent."
+    else:
+        status = "uncertain"
+        message = "Definition creation may have been applied or partially fanned out; inspect this project before retrying."
+
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_create",
+            "target": {
+                "project_id": before["project"]["project_id"],
+                "definition_name": request.definition_name,
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "definition_state_matches": definition_matches,
+            "fanout_matches": fanout_matches,
+            "expected_eligible_link_ids": [
+                item["link_id"] for item in before["eligible_links"]
+            ],
+            "observed_definition_link_ids": observed_definition_links,
+            "observed_inherited_marker_link_ids": observed_marker_links,
+            "definition_observed": definition,
+            "compute_effect_verified": False,
+            "pcap_deletion_verified": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "Review definitions and inherited marker records before any retry."
+                if status in {"partial", "uncertain"}
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_definition_create_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    request: TrafficMarkerDefinitionCreateRequest,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm once, and reconcile project-wide marker definition creation."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        if not isinstance(request, TrafficMarkerDefinitionCreateRequest):
+            raise ValueError("marker definition create request is invalid")
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_definition_create_arguments")
+
+    try:
+        snapshot = await asyncio.wait_for(
+            _read_project_definition_create_snapshot(gns3, project_uuid, request),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _definition_create_blockers(snapshot)
+        fingerprint = _definition_fingerprint(snapshot)
+    except asyncio.CancelledError:
+        raise
+    except _DefinitionFanoutLimitError:
+        return _json_result(
+            {
+                "status": "blocked",
+                "action": "definition_create",
+                "failure_category": "project_link_fanout_limit_exceeded",
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+                "message": "No definition request was sent because the project exceeds the bounded 64-link fan-out limit.",
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_definition_create_preflight_deadline")
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_definition_create_preflight_failed",
+                "http_status": status_code,
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+
+    if blockers:
+        return _definition_create_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No definition request was sent because project or definition preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _definition_create_plan_result(
+            snapshot,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the project definition, every eligible link, and the non-atomic compute fan-out before confirming.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _definition_create_plan_result(
+            snapshot,
+            fingerprint,
+            status="confirmation_required",
+            message="No definition request was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _definition_create_plan_result(
+            snapshot,
+            fingerprint,
+            status="plan_changed",
+            message="The project, link eligibility, definition inventory, inherited markers, or request changed; no POST was sent.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_project_definition_create_snapshot(gns3, project_uuid, request),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _definition_create_blockers(fresh)
+        fresh_fingerprint = _definition_fingerprint(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _definition_create_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No definition request was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _definition_create_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="No definition request was sent because project or definition preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _definition_create_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="The project, link eligibility, definition inventory, inherited markers, or request changed during recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("create project-wide traffic marker definition")
+    except MutationPolicyError:
+        return _definition_create_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The process mutation policy blocked definition creation before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _definition_create_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The configured mutation policy is invalid; no definition request was sent.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        response = await asyncio.wait_for(
+            gns3.create_project_marker_definition(
+                project_uuid,
+                request,
+                max_response_bytes=_DEFINITION_RESPONSE_MAX_BYTES,
+            ),
+            timeout=_DEFINITION_DISPATCH_TIMEOUT_SECONDS,
+        )
+        response_status = 201
+        response_state = TrafficMarkerDefinitionMutationResponse.model_validate(response)
+        controller_acknowledged = True
+        if not _definition_create_state_matches(
+            response_state.model_dump(exclude_none=True), request
+        ):
+            error_type = "MarkerDefinitionCreateResponseMismatch"
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            _read_project_definition_create_snapshot(gns3, project_uuid, request),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+        )
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+            )
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _definition_create_outcome(
+            before=fresh,
+            request=request,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _definition_create_outcome(
+        before=fresh,
+        request=request,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+def _definition_update_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(
+        _DEFINITION_UPDATE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+async def _read_project_definition_update_snapshot(
+    gns3: Any,
+    project_id: str,
+    definition_name: str,
+    request: TrafficMarkerDefinitionUpdateRequest,
+) -> dict[str, Any]:
+    snapshot = await _read_project_marker_definition_snapshot(
+        gns3, project_id, definition_name, None
+    )
+    current = next(
+        (
+            item
+            for item in snapshot["definitions"]
+            if item["definition_name"] == definition_name
+        ),
+        None,
+    )
+    requested = request.model_dump(mode="json", exclude_unset=True)
+    effective: dict[str, Any] = {}
+    if current is not None:
+        current_dlt = current.get("data_link_type") or "DLT_EN10MB"
+        for field, value in requested.items():
+            if field == "direction":
+                if _definition_direction(current.get("direction")) is not None:
+                    effective[field] = "both"
+            elif field == "data_link_type":
+                if value != current_dlt:
+                    effective[field] = value
+            elif current.get(field) != value:
+                effective[field] = value
+        target_dlt = effective.get("data_link_type", current_dlt)
+        before_eligible, before_skipped = _definition_link_partition(
+            snapshot["all_links"], current_dlt
+        )
+        after_eligible, after_skipped = _definition_link_partition(
+            snapshot["all_links"], target_dlt
+        )
+        actual_link_ids = sorted(current["link_ids"])
+        projected_before_ids = sorted(item["link_id"] for item in before_eligible)
+        expected_link_ids = sorted(item["link_id"] for item in after_eligible)
+        expected_definition = {
+            field: current.get(field)
+            for field in (
+                "bpf",
+                "tag",
+                "direction",
+                "color",
+                "highlight_duration",
+                "data_link_type",
+                "paused",
+            )
+        }
+        for field, value in effective.items():
+            expected_definition[field] = None if field == "direction" else value
+        if "data_link_type" in effective:
+            expected_definition["data_link_type"] = effective["data_link_type"]
+        expected_definition["link_ids"] = expected_link_ids
+    else:
+        current_dlt = "DLT_EN10MB"
+        target_dlt = current_dlt
+        before_eligible, before_skipped = _definition_link_partition(
+            snapshot["all_links"], current_dlt
+        )
+        after_eligible, after_skipped = before_eligible, before_skipped
+        actual_link_ids = []
+        projected_before_ids = sorted(item["link_id"] for item in before_eligible)
+        expected_link_ids = []
+        expected_definition = None
+
+    snapshot.update(
+        {
+            "definition_name": definition_name,
+            "current_definition": current,
+            "requested_changes": requested,
+            "effective_changes": effective,
+            "current_data_link_type": current_dlt,
+            "target_data_link_type": target_dlt,
+            "fanout_before_eligible": before_eligible,
+            "fanout_before_skipped": before_skipped,
+            "fanout_after_eligible": after_eligible,
+            "fanout_after_skipped": after_skipped,
+            "actual_before_link_ids": actual_link_ids,
+            "projected_before_link_ids": projected_before_ids,
+            "expected_after_link_ids": expected_link_ids,
+            "expected_definition": expected_definition,
+        }
+    )
+    return snapshot
+
+
+def _definition_update_blockers(snapshot: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if snapshot["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if snapshot["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    if snapshot["current_definition"] is None:
+        blockers.append("definition_not_found")
+        return blockers
+    if not snapshot["effective_changes"]:
+        blockers.append("no_effective_definition_change")
+    if (
+        "data_link_type" not in snapshot["effective_changes"]
+        and snapshot["actual_before_link_ids"] != snapshot["projected_before_link_ids"]
+    ):
+        blockers.append("current_fanout_does_not_match_topology_projection")
+    return blockers
+
+
+def _definition_update_plan_result(
+    snapshot: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    current = snapshot["current_definition"]
+    before_ids = snapshot["actual_before_link_ids"]
+    expected_ids = snapshot["expected_after_link_ids"]
+    before_set = set(before_ids)
+    after_set = set(expected_ids)
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_update",
+            "target": {
+                "project_id": snapshot["project"]["project_id"],
+                "definition_name": snapshot["definition_name"],
+            },
+            "server": snapshot["server"],
+            "project": snapshot["project"],
+            "definition_before": current,
+            "requested_changes": snapshot["requested_changes"],
+            "effective_changes": snapshot["effective_changes"],
+            "fanout": {
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+                "project_link_count": len(snapshot["all_links"]),
+                "existing_link_ids": before_ids,
+                "projected_current_link_ids": snapshot["projected_before_link_ids"],
+                "expected_after_link_ids": expected_ids,
+                "added_link_ids": sorted(after_set - before_set),
+                "removed_link_ids": sorted(before_set - after_set),
+                "eligible_links_after": snapshot["fanout_after_eligible"],
+                "skipped_links_after": snapshot["fanout_after_skipped"],
+            },
+            "side_effects": [
+                "A BPF, tag, or direction change may rebuild each inherited marker and flush/reopen its PCAP session.",
+                "Changing data_link_type removes and re-fans-out inherited copies; Ethernet remains EN10MB while serial links need a WAN DLT.",
+                "GNS3 has no transaction/rollback for project fan-out and may suppress individual compute errors; read-back proves controller state only.",
+                "GNS3 marker definition routes have no If-Match; another controller client can race after the final recheck.",
+            ],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review the exact update and current/target fan-out, then repeat with confirm=true and this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+            "limits": {
+                "project_links": _DEFINITION_LINK_MAX_RECORDS,
+                "project_nodes": _DEFINITION_NODE_MAX_RECORDS,
+                "project_markers": _PROJECT_MARKER_MAX_RECORDS,
+                "definitions": _DEFINITION_MAX_RECORDS,
+                "output_bytes": _DEFINITION_OUTPUT_MAX_BYTES,
+            },
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+def _definition_update_state_matches(
+    observed: dict[str, Any], snapshot: dict[str, Any]
+) -> tuple[bool, list[str], list[str]]:
+    definition = next(
+        (
+            item
+            for item in observed["definitions"]
+            if item["definition_name"] == snapshot["definition_name"]
+        ),
+        None,
+    )
+    if definition is None:
+        return False, [], []
+    expected = snapshot["expected_definition"]
+    fields_match = all(
+        (
+            _definition_direction(definition.get(field))
+            == _definition_direction(expected.get(field))
+            if field == "direction"
+            else definition.get(field) == expected.get(field)
+        )
+        for field in (
+            "bpf",
+            "tag",
+            "direction",
+            "color",
+            "highlight_duration",
+            "data_link_type",
+            "paused",
+        )
+    )
+    observed_definition_ids = set(definition["link_ids"])
+    observed_copies = [
+        item
+        for item in observed["project_markers"]
+        if item.get("inherited_from") == snapshot["definition_name"]
+    ]
+    observed_copy_ids = {item["link_id"] for item in observed_copies}
+    target_dlt = snapshot["target_data_link_type"]
+    link_types = {
+        item["link_id"]: item["link_type"]
+        for item in snapshot["fanout_after_eligible"]
+    }
+    copies_match = all(
+        item.get("bpf") == expected.get("bpf")
+        and item.get("tag") == expected.get("tag")
+        and item.get("enabled", True) is (not bool(expected.get("paused", False)))
+        and item.get("color") == expected.get("color")
+        and item.get("highlight_duration") == expected.get("highlight_duration")
+        and _definition_direction(item.get("direction"))
+        == _definition_direction(expected.get("direction"))
+        and item.get("data_link_type")
+        == (
+            "DLT_EN10MB"
+            if link_types.get(item["link_id"]) == "ethernet"
+            else target_dlt
+        )
+        for item in observed_copies
+    )
+    expected_ids = set(snapshot["expected_after_link_ids"])
+    matches = (
+        fields_match
+        and observed_definition_ids == expected_ids
+        and observed_copy_ids == expected_ids
+        and len(observed_copies) == len(observed_copy_ids)
+        and copies_match
+    )
+    return matches, sorted(observed_definition_ids), sorted(observed_copy_ids)
+
+
+def _definition_update_outcome(
+    *,
+    before: dict[str, Any],
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: dict[str, Any] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    definition = None
+    matches = False
+    observed_definition_ids: list[str] = []
+    observed_copy_ids: list[str] = []
+    if observed is not None:
+        definition = next(
+            (
+                item
+                for item in observed["definitions"]
+                if item["definition_name"] == before["definition_name"]
+            ),
+            None,
+        )
+        if definition is not None:
+            matches, observed_definition_ids, observed_copy_ids = (
+                _definition_update_state_matches(observed, before)
+            )
+    if controller_acknowledged and matches:
+        status = "acknowledged"
+        message = "GNS3 acknowledged the update and bounded controller read-back matches the expected definition and inherited-link fan-out. Compute effects are not independently verified."
+    elif matches:
+        status = "uncertain"
+        message = "Controller read-back matches the requested update, but the mutation response was not confirmed; another client may have made the same change."
+    elif definition is not None:
+        status = "partial"
+        message = "The project definition exists, but its stored fields or inherited copies differ from the expected post-update state."
+    elif (
+        not controller_acknowledged
+        and response_status is not None
+        and 400 <= response_status < 500
+        and observed is not None
+        and observed["definitions"] == before["definitions"]
+        and observed["project_markers"] == before["project_markers"]
+    ):
+        status = "failed"
+        message = "GNS3 rejected definition update and bounded controller inventories remained unchanged; no retry was sent."
+    else:
+        status = "uncertain"
+        message = "Definition update may have been applied or partially fanned out; inspect this project before retrying."
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_update",
+            "target": {
+                "project_id": before["project"]["project_id"],
+                "definition_name": before["definition_name"],
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "definition_matches": matches,
+            "expected_after_link_ids": before["expected_after_link_ids"],
+            "observed_definition_link_ids": observed_definition_ids,
+            "observed_inherited_marker_link_ids": observed_copy_ids,
+            "definition_observed": definition,
+            "compute_effect_verified": False,
+            "pcap_effect_verified": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "Inspect the definition, inherited marker records, and affected computes before any retry."
+                if status in {"partial", "uncertain"}
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_definition_update_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    definition_name: str,
+    request: TrafficMarkerDefinitionUpdateRequest,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm once, and reconcile an update to one global marker definition."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        name = _definition_name(definition_name)
+        if name.casefold().startswith("global"):
+            raise ValueError("global prefix is reserved")
+        if not isinstance(request, TrafficMarkerDefinitionUpdateRequest):
+            raise ValueError("marker definition update request is invalid")
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_definition_update_arguments")
+
+    try:
+        snapshot = await asyncio.wait_for(
+            _read_project_definition_update_snapshot(gns3, project_uuid, name, request),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _definition_update_blockers(snapshot)
+        fingerprint = _definition_update_fingerprint(snapshot)
+    except asyncio.CancelledError:
+        raise
+    except _DefinitionFanoutLimitError:
+        return _json_result(
+            {
+                "status": "blocked",
+                "action": "definition_update",
+                "failure_category": "project_link_fanout_limit_exceeded",
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_definition_update_preflight_deadline")
+    except Exception as exc:
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_definition_update_preflight_failed",
+                "http_status": getattr(getattr(exc, "response", None), "status_code", None),
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+
+    if blockers:
+        return _definition_update_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No definition update was sent because project, definition, or fan-out preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _definition_update_plan_result(
+            snapshot,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the typed patch, expected current/target links, and possible PCAP rebuilds before confirming.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _definition_update_plan_result(
+            snapshot,
+            fingerprint,
+            status="confirmation_required",
+            message="No update was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _definition_update_plan_result(
+            snapshot,
+            fingerprint,
+            status="plan_changed",
+            message="Project state, inherited copies, fan-out eligibility, or requested changes differ from the preview.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_project_definition_update_snapshot(gns3, project_uuid, name, request),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _definition_update_blockers(fresh)
+        fresh_fingerprint = _definition_update_fingerprint(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _definition_update_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No update was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _definition_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="No update was sent because project, definition, or fan-out preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _definition_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="Project state, inherited copies, fan-out eligibility, or requested changes changed during recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("update project-wide traffic marker definition")
+    except MutationPolicyError:
+        return _definition_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The process mutation policy blocked definition update before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _definition_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The configured mutation policy is invalid; no definition update was sent.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        response = await asyncio.wait_for(
+            gns3.update_project_marker_definition(
+                project_uuid,
+                name,
+                TrafficMarkerDefinitionUpdateRequest.model_validate(
+                    fresh["effective_changes"]
+                ),
+                current_bpf=fresh["current_definition"]["bpf"],
+                max_response_bytes=_DEFINITION_RESPONSE_MAX_BYTES,
+            ),
+            timeout=_DEFINITION_DISPATCH_TIMEOUT_SECONDS,
+        )
+        response_status = 200
+        response_state = TrafficMarkerDefinitionMutationResponse.model_validate(response)
+        controller_acknowledged = True
+        if response_state.model_dump(exclude_none=True).get("bpf") != fresh["expected_definition"].get("bpf"):
+            error_type = "MarkerDefinitionUpdateResponseMismatch"
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            _read_project_definition_update_snapshot(
+                gns3,
+                project_uuid,
+                name,
+                TrafficMarkerDefinitionUpdateRequest.model_validate(
+                    fresh["effective_changes"]
+                ),
+            ),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+        )
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+            )
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _definition_update_outcome(
+            before=fresh,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _definition_update_outcome(
+        before=fresh,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+def _definition_state_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(
+        _DEFINITION_STATE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+async def _read_project_definition_state_snapshot(
+    gns3: Any,
+    project_id: str,
+    definition_name: str,
+    *,
+    target_paused: bool,
+) -> dict[str, Any]:
+    snapshot = await _read_project_marker_definition_snapshot(
+        gns3, project_id, definition_name, None
+    )
+    current = next(
+        (
+            item
+            for item in snapshot["definitions"]
+            if item["definition_name"] == definition_name
+        ),
+        None,
+    )
+    copies = [
+        item
+        for item in snapshot["project_markers"]
+        if item.get("inherited_from") == definition_name
+    ]
+    topology_link_ids = sorted(
+        item["link_id"] for item in snapshot["eligible_links"]
+    )
+    snapshot.update(
+        {
+            "definition_name": definition_name,
+            "current_definition": current,
+            "current_copies": copies,
+            "target_paused": target_paused,
+            "expected_definition": (
+                {**current, "paused": target_paused} if current is not None else None
+            ),
+            "expected_link_ids": sorted(current["link_ids"]) if current is not None else [],
+            "topology_link_ids": topology_link_ids,
+        }
+    )
+    return snapshot
+
+
+def _definition_state_blockers(snapshot: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if snapshot["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if snapshot["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    current = snapshot["current_definition"]
+    if current is None:
+        blockers.append("definition_not_found")
+    else:
+        if snapshot["expected_link_ids"] != snapshot["topology_link_ids"]:
+            blockers.append("definition_fanout_does_not_match_current_topology")
+        elif (
+            current.get("paused", False) is snapshot["target_paused"]
+            and all(
+                item.get("enabled", True) is (not snapshot["target_paused"])
+                for item in snapshot["current_copies"]
+            )
+        ):
+            blockers.append("definition_already_in_requested_state")
+    return blockers
+
+
+def _definition_state_plan_result(
+    snapshot: dict[str, Any],
+    fingerprint: str,
+    *,
+    action: str,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": action,
+            "target": {
+                "project_id": snapshot["project"]["project_id"],
+                "definition_name": snapshot["definition_name"],
+            },
+            "server": snapshot["server"],
+            "project": snapshot["project"],
+            "definition_before": snapshot["current_definition"],
+            "target_paused": snapshot["target_paused"],
+            "inherited_copies": [
+                {
+                    "link_id": item["link_id"],
+                    "marker_name": item["marker_name"],
+                    "enabled_before": item.get("enabled", True),
+                    "enabled_after": not snapshot["target_paused"],
+                }
+                for item in snapshot["current_copies"]
+            ],
+            "affected_link_ids": snapshot["expected_link_ids"],
+            "eligible_topology_link_ids": snapshot["topology_link_ids"],
+            "side_effects": [
+                "GNS3 changes the project paused flag and toggles every inherited marker copy on its capture-node compute without a NIO rebuild.",
+                "The route can suppress per-compute errors; controller read-back of paused/enabled fields does not prove compute convergence.",
+                "GNS3 marker definition routes have no If-Match or transaction; another controller client can race after the final recheck.",
+            ],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review every inherited copy and repeat with confirm=true and this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+            "limits": {
+                "project_links": _DEFINITION_LINK_MAX_RECORDS,
+                "project_nodes": _DEFINITION_NODE_MAX_RECORDS,
+                "project_markers": _PROJECT_MARKER_MAX_RECORDS,
+                "definitions": _DEFINITION_MAX_RECORDS,
+                "output_bytes": _DEFINITION_OUTPUT_MAX_BYTES,
+            },
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+def _definition_state_matches(
+    before: dict[str, Any], observed: dict[str, Any]
+) -> tuple[bool, dict[str, Any] | None, list[str]]:
+    name = before["definition_name"]
+    definition = next(
+        (item for item in observed["definitions"] if item["definition_name"] == name),
+        None,
+    )
+    if definition is None:
+        return False, None, []
+    expected = before["expected_definition"]
+    definition_matches = all(
+        (
+            _definition_direction(definition.get(field))
+            == _definition_direction(expected.get(field))
+            if field == "direction"
+            else definition.get(field) == expected.get(field)
+        )
+        for field in (
+            "bpf",
+            "tag",
+            "direction",
+            "color",
+            "highlight_duration",
+            "data_link_type",
+        )
+    ) and definition.get("paused", False) is before["target_paused"]
+    observed_copies = [
+        item
+        for item in observed["project_markers"]
+        if item.get("inherited_from") == name
+    ]
+    copy_fields = (
+        "marker_name",
+        "link_id",
+        "node_id",
+        "capture_node_id",
+        "bpf",
+        "tag",
+        "color",
+        "highlight_duration",
+        "direction",
+        "data_link_type",
+        "inherited_from",
+    )
+    before_by_key = {
+        (item["link_id"], item["marker_name"]): item
+        for item in before["current_copies"]
+    }
+    observed_by_key = {
+        (item["link_id"], item["marker_name"]): item
+        for item in observed_copies
+    }
+    expected_keys = set(before_by_key)
+    observed_keys = set(observed_by_key)
+    copies_match = expected_keys == observed_keys and all(
+        all(
+            (
+                _definition_direction(actual.get(field))
+                == _definition_direction(original.get(field))
+                if field == "direction"
+                else actual.get(field) == original.get(field)
+            )
+            for field in copy_fields
+        )
+        and actual.get("enabled", True) is (not before["target_paused"])
+        for key, actual in observed_by_key.items()
+        for original in [before_by_key.get(key, {})]
+    )
+    link_ids = sorted(definition["link_ids"])
+    topology_link_ids = sorted(
+        item["link_id"] for item in observed["eligible_links"]
+    )
+    matches = (
+        definition_matches
+        and link_ids == before["expected_link_ids"]
+        and topology_link_ids == before["topology_link_ids"]
+        and link_ids == topology_link_ids
+        and len(observed_copies) == len(observed_by_key)
+        and copies_match
+    )
+    return matches, definition, sorted({link_id for link_id, _name in observed_keys})
+
+
+def _definition_state_outcome(
+    *,
+    before: dict[str, Any],
+    action: str,
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: dict[str, Any] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    definition = None
+    matches = False
+    observed_link_ids: list[str] = []
+    if observed is not None:
+        matches, definition, observed_link_ids = _definition_state_matches(before, observed)
+    unchanged = (
+        observed is not None
+        and observed["definitions"] == before["definitions"]
+        and observed["project_markers"] == before["project_markers"]
+    )
+    if controller_acknowledged and matches:
+        status = "acknowledged"
+        message = "GNS3 acknowledged the definition state change and bounded controller read-back matches every inherited copy; compute convergence is not independently verified."
+    elif matches:
+        status = "uncertain"
+        message = "Controller read-back matches the requested state, but the mutation response was not confirmed; another client may have made the same change."
+    elif not controller_acknowledged and response_status is not None and 400 <= response_status < 500 and unchanged:
+        status = "failed"
+        message = "GNS3 rejected the definition state change and controller inventories remained unchanged; no retry was sent."
+    elif definition is not None:
+        status = "partial"
+        message = "The project definition or inherited-copy enabled states differ from the requested state."
+    else:
+        status = "uncertain"
+        message = "The global definition state change may have been applied; inspect the project before retrying."
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": action,
+            "target": {
+                "project_id": before["project"]["project_id"],
+                "definition_name": before["definition_name"],
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "definition_paused_expected": before["target_paused"],
+            "definition_paused_observed": definition.get("paused") if definition else None,
+            "state_matches": matches,
+            "expected_link_ids": before["expected_link_ids"],
+            "observed_link_ids": observed_link_ids,
+            "compute_effect_verified": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "Inspect the definition and affected computes before any retry."
+                if status in {"partial", "uncertain"}
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_definition_state_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    definition_name: str,
+    *,
+    action: Literal["definition_pause", "definition_resume"],
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm, and reconcile the paused/enabled state of one definition."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        name = _definition_name(definition_name)
+        if name.casefold().startswith("global"):
+            raise ValueError("global prefix is reserved")
+        if action not in {"definition_pause", "definition_resume"}:
+            raise ValueError("unsupported definition state action")
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_definition_state_arguments")
+
+    target_paused = action == "definition_pause"
+    try:
+        snapshot = await asyncio.wait_for(
+            _read_project_definition_state_snapshot(
+                gns3, project_uuid, name, target_paused=target_paused
+            ),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _definition_state_blockers(snapshot)
+        fingerprint = _definition_state_fingerprint({**snapshot, "action": action})
+    except asyncio.CancelledError:
+        raise
+    except _DefinitionFanoutLimitError:
+        return _json_result(
+            {
+                "status": "blocked",
+                "action": action,
+                "failure_category": "project_link_fanout_limit_exceeded",
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_definition_state_preflight_deadline")
+    except Exception as exc:
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_definition_state_preflight_failed",
+                "http_status": getattr(getattr(exc, "response", None), "status_code", None),
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+
+    if blockers:
+        return _definition_state_plan_result(
+            snapshot,
+            fingerprint,
+            action=action,
+            status="blocked",
+            message="No pause/resume request was sent because project or definition preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _definition_state_plan_result(
+            snapshot,
+            fingerprint,
+            action=action,
+            status="ready_for_confirmation",
+            message="Review the target paused state and each inherited marker copy before confirming.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _definition_state_plan_result(
+            snapshot,
+            fingerprint,
+            action=action,
+            status="confirmation_required",
+            message="No pause/resume request was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _definition_state_plan_result(
+            snapshot,
+            fingerprint,
+            action=action,
+            status="plan_changed",
+            message="The project, definition, inherited copies, requested state, or target changed since preview.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_project_definition_state_snapshot(
+                gns3, project_uuid, name, target_paused=target_paused
+            ),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _definition_state_blockers(fresh)
+        fresh_fingerprint = _definition_state_fingerprint({**fresh, "action": action})
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _definition_state_plan_result(
+            snapshot,
+            fingerprint,
+            action=action,
+            status="blocked",
+            message="No pause/resume request was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _definition_state_plan_result(
+            fresh,
+            fresh_fingerprint,
+            action=action,
+            status="blocked",
+            message="No pause/resume request was sent because project or definition state changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _definition_state_plan_result(
+            fresh,
+            fresh_fingerprint,
+            action=action,
+            status="plan_changed",
+            message="The project, definition, inherited copies, or target changed during recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed(
+            "pause project-wide traffic marker definition"
+            if target_paused
+            else "resume project-wide traffic marker definition"
+        )
+    except MutationPolicyError:
+        return _definition_state_plan_result(
+            fresh,
+            fresh_fingerprint,
+            action=action,
+            status="blocked",
+            message="The process mutation policy blocked the definition state change before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _definition_state_plan_result(
+            fresh,
+            fresh_fingerprint,
+            action=action,
+            status="blocked",
+            message="The configured mutation policy is invalid; no state change was sent.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        if target_paused:
+            await asyncio.wait_for(
+                gns3.pause_project_marker_definition(project_uuid, name),
+                timeout=_DEFINITION_DISPATCH_TIMEOUT_SECONDS,
+            )
+        else:
+            await asyncio.wait_for(
+                gns3.resume_project_marker_definition(project_uuid, name),
+                timeout=_DEFINITION_DISPATCH_TIMEOUT_SECONDS,
+            )
+        response_status = 204
+        controller_acknowledged = True
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            _read_project_definition_state_snapshot(
+                gns3, project_uuid, name, target_paused=target_paused
+            ),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+        )
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+            )
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _definition_state_outcome(
+            before=fresh,
+            action=action,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _definition_state_outcome(
+        before=fresh,
+        action=action,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+def _definition_delete_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(
+        _DEFINITION_DELETE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+async def _read_project_definition_delete_snapshot(
+    gns3: Any,
+    project_id: str,
+    definition_name: str,
+    *,
+    allow_deleted_copy_orphans: bool = False,
+) -> dict[str, Any]:
+    snapshot = await _read_project_marker_definition_snapshot(
+        gns3,
+        project_id,
+        definition_name,
+        None,
+        allow_orphaned_definition_name=allow_deleted_copy_orphans,
+    )
+    current = next(
+        (
+            item
+            for item in snapshot["definitions"]
+            if item["definition_name"] == definition_name
+        ),
+        None,
+    )
+    copies = [
+        item
+        for item in snapshot["project_markers"]
+        if item.get("inherited_from") == definition_name
+    ]
+    snapshot.update(
+        {
+            "definition_name": definition_name,
+            "current_definition": current,
+            "current_copies": copies,
+            "expected_link_ids": sorted(current["link_ids"]) if current is not None else [],
+        }
+    )
+    return snapshot
+
+
+def _definition_delete_blockers(snapshot: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if snapshot["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if snapshot["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    if snapshot["current_definition"] is None:
+        blockers.append("definition_not_found")
+    return blockers
+
+
+def _definition_delete_plan_result(
+    snapshot: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_delete",
+            "target": {
+                "project_id": snapshot["project"]["project_id"],
+                "definition_name": snapshot["definition_name"],
+            },
+            "server": snapshot["server"],
+            "project": snapshot["project"],
+            "definition_before": snapshot["current_definition"],
+            "affected_link_ids": snapshot["expected_link_ids"],
+            "inherited_copies": [
+                {
+                    "link_id": item["link_id"],
+                    "marker_name": item["marker_name"],
+                    "capture_node_id": item.get("capture_node_id"),
+                }
+                for item in snapshot["current_copies"]
+            ],
+            "side_effects": [
+                "GNS3 removes the project definition and its inherited controller marker copies.",
+                "The controller asks each compute to remove its marker state/PCAP, but suppresses individual errors; PCAP deletion cannot be verified through this API.",
+                "The operation has no transaction/rollback or If-Match; compute and external-client state can race after final recheck.",
+            ],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review the irreversible removal of this definition and all inherited copies, then repeat with confirm=true and this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+            "limits": {
+                "project_links": _DEFINITION_LINK_MAX_RECORDS,
+                "project_nodes": _DEFINITION_NODE_MAX_RECORDS,
+                "project_markers": _PROJECT_MARKER_MAX_RECORDS,
+                "definitions": _DEFINITION_MAX_RECORDS,
+                "output_bytes": _DEFINITION_OUTPUT_MAX_BYTES,
+            },
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+def _definition_delete_state_matches(
+    observed: dict[str, Any], definition_name: str
+) -> tuple[bool, list[str], bool]:
+    definition = next(
+        (
+            item
+            for item in observed["definitions"]
+            if item["definition_name"] == definition_name
+        ),
+        None,
+    )
+    copies = [
+        item
+        for item in observed["project_markers"]
+        if item.get("inherited_from") == definition_name
+    ]
+    copy_ids = sorted({item["link_id"] for item in copies})
+    return definition is None and not copies, copy_ids, definition is not None
+
+
+def _definition_delete_outcome(
+    *,
+    before: dict[str, Any],
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: dict[str, Any] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    definition_present: bool | None = None
+    matches = False
+    observed_copy_ids: list[str] = []
+    if observed is not None:
+        matches, observed_copy_ids, definition_present = _definition_delete_state_matches(
+            observed, before["definition_name"]
+        )
+    unchanged = (
+        observed is not None
+        and observed["definitions"] == before["definitions"]
+        and observed["project_markers"] == before["project_markers"]
+    )
+    if controller_acknowledged and matches:
+        status = "acknowledged"
+        message = "GNS3 acknowledged definition deletion and bounded controller read-back shows no definition or inherited marker copies. Compute/PCAP cleanup is not verified."
+    elif matches:
+        status = "uncertain"
+        message = "The definition and controller marker copies are absent, but the DELETE response was not confirmed; another client may have removed them."
+    elif not controller_acknowledged and response_status is not None and 400 <= response_status < 500 and unchanged:
+        status = "failed"
+        message = "GNS3 rejected definition deletion and controller inventories remained unchanged; no retry was sent."
+    else:
+        status = "partial"
+        message = "The definition or some inherited controller marker copies remain after the delete attempt."
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "definition_delete",
+            "target": {
+                "project_id": before["project"]["project_id"],
+                "definition_name": before["definition_name"],
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "definition_present_after": definition_present,
+            "expected_removed_link_ids": before["expected_link_ids"],
+            "inherited_marker_link_ids_after": observed_copy_ids,
+            "pcap_deletion_verified": False,
+            "compute_effect_verified": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "Inspect remaining definitions, inherited markers, and computes before any retry."
+                if status in {"partial", "uncertain"}
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_definition_delete_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    definition_name: str,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview and confirm irreversible global definition deletion, then reconcile controller state."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        name = _definition_name(definition_name)
+        if name.casefold().startswith("global"):
+            raise ValueError("global prefix is reserved")
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_definition_delete_arguments")
+
+    try:
+        snapshot = await asyncio.wait_for(
+            _read_project_definition_delete_snapshot(gns3, project_uuid, name),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _definition_delete_blockers(snapshot)
+        fingerprint = _definition_delete_fingerprint(snapshot)
+    except asyncio.CancelledError:
+        raise
+    except _DefinitionFanoutLimitError:
+        return _json_result(
+            {
+                "status": "blocked",
+                "action": "definition_delete",
+                "failure_category": "project_link_fanout_limit_exceeded",
+                "link_limit": _DEFINITION_LINK_MAX_RECORDS,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_definition_delete_preflight_deadline")
+    except Exception as exc:
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_definition_delete_preflight_failed",
+                "http_status": getattr(getattr(exc, "response", None), "status_code", None),
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
+        )
+
+    if blockers:
+        return _definition_delete_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No definition DELETE was sent because project or definition preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _definition_delete_plan_result(
+            snapshot,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the irreversible removal of the global definition and its inherited marker copies.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _definition_delete_plan_result(
+            snapshot,
+            fingerprint,
+            status="confirmation_required",
+            message="No definition DELETE was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _definition_delete_plan_result(
+            snapshot,
+            fingerprint,
+            status="plan_changed",
+            message="The project, definition, inherited copies, or target changed since preview.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_project_definition_delete_snapshot(gns3, project_uuid, name),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _definition_delete_blockers(fresh)
+        fresh_fingerprint = _definition_delete_fingerprint(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _definition_delete_plan_result(
+            snapshot,
+            fingerprint,
+            status="blocked",
+            message="No definition DELETE was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _definition_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="No definition DELETE was sent because project or definition preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _definition_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="The project, definition, or inherited copies changed during recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("delete project-wide traffic marker definition")
+    except MutationPolicyError:
+        return _definition_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The process mutation policy blocked definition deletion before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _definition_delete_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The configured mutation policy is invalid; no definition DELETE was sent.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        await asyncio.wait_for(
+            gns3.delete_project_marker_definition(project_uuid, name),
+            timeout=_DEFINITION_DISPATCH_TIMEOUT_SECONDS,
+        )
+        response_status = 204
+        controller_acknowledged = True
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            _read_project_definition_delete_snapshot(
+                gns3,
+                project_uuid,
+                name,
+                allow_deleted_copy_orphans=True,
+            ),
+            timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+        )
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(readback_task), timeout=_DEFINITION_OPERATION_TIMEOUT_SECONDS + 1
+            )
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _definition_delete_outcome(
+            before=fresh,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _definition_delete_outcome(
+        before=fresh,
         fingerprint=fresh_fingerprint,
         controller_acknowledged=controller_acknowledged,
         response_status=response_status,

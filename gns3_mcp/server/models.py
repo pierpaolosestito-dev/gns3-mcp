@@ -491,6 +491,48 @@ class ImageInfo(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class SymbolInfo(BaseModel):
+    """Allowlisted metadata returned by the GNS3 controller symbol inventory."""
+
+    symbol_id: str = Field(min_length=1, max_length=2048)
+    filename: str = Field(min_length=1, max_length=255)
+    theme: str = Field(min_length=1, max_length=256)
+    builtin: bool
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class NodeFileInfo(BaseModel):
+    """Allowlisted metadata for one file in a GNS3 node working directory."""
+
+    path: str = Field(min_length=1, max_length=1024)
+    size: int = Field(ge=0)
+    created_at: datetime | None = None
+    modified_at: datetime | None = None
+    file_type: str = Field(min_length=1, max_length=128)
+
+    @field_validator("path")
+    @classmethod
+    def validate_relative_path(cls, value: str) -> str:
+        if (
+            value.startswith("/")
+            or "\\" in value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+        ):
+            raise ValueError("node file path must be a normalized relative path")
+        return value
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def validate_integer_size(cls, value: Any) -> int:
+        if type(value) is not int or value < 0:
+            raise ValueError("node file size must be a non-negative integer")
+        return value
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class ComputeCapabilitiesInfo(BaseModel):
     """Hardware and node-type capabilities reported by one connected compute."""
 
@@ -1047,6 +1089,97 @@ class MarkerDefinitionSnapshot(BaseModel):
     data_link_type: str | None = Field(default=None, max_length=64)
     paused: bool = False
     link_ids: List[str] = Field(max_length=5000)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TrafficMarkerDefinitionCreateRequest(BaseModel):
+    """Strict caller request for creating a project-wide inherited marker definition."""
+
+    definition_name: str = Field(
+        min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )
+    bpf: str = Field(min_length=1, max_length=4096)
+    tag: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    direction: Literal["both"] = "both"
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_duration: int | None = Field(default=None, ge=1, le=86_400_000)
+    data_link_type: Literal[
+        "DLT_EN10MB",
+        "DLT_C_HDLC",
+        "DLT_PPP_SERIAL",
+        "DLT_FRELAY",
+        "DLT_ATM_RFC1483",
+    ] = "DLT_EN10MB"
+
+    @field_validator("definition_name")
+    @classmethod
+    def reject_reserved_definition_name(cls, value: str) -> str:
+        if value.casefold().startswith("global"):
+            raise ValueError("definition_name cannot use the reserved global prefix")
+        return value
+
+    @field_validator("bpf")
+    @classmethod
+    def validate_bpf_text(cls, value: str) -> str:
+        if not value.strip() or any(ord(char) < 0x20 or ord(char) > 0x7E for char in value):
+            raise ValueError("bpf must be non-empty printable ASCII without control characters")
+        return value
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TrafficMarkerDefinitionUpdateRequest(BaseModel):
+    """Strict partial update for an existing project-wide marker definition."""
+
+    bpf: str | None = Field(default=None, min_length=1, max_length=4096)
+    tag: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    direction: Literal["both"] | None = None
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_duration: int | None = Field(default=None, ge=1, le=86_400_000)
+    data_link_type: Literal[
+        "DLT_EN10MB",
+        "DLT_C_HDLC",
+        "DLT_PPP_SERIAL",
+        "DLT_FRELAY",
+        "DLT_ATM_RFC1483",
+    ] | None = None
+
+    @field_validator("bpf")
+    @classmethod
+    def validate_bpf_text(cls, value: str | None) -> str | None:
+        if value is None:
+            raise ValueError("bpf cannot be cleared; omit it to keep the current expression")
+        if not value.strip() or any(ord(char) < 0x20 or ord(char) > 0x7E for char in value):
+            raise ValueError("bpf must be non-empty printable ASCII without control characters")
+        return value
+
+    @field_validator("tag", "color", "highlight_duration", "data_link_type")
+    @classmethod
+    def reject_unsupported_clears(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("null cannot clear this definition field; omit it to keep the current value")
+        return value
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "TrafficMarkerDefinitionUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("at least one project marker definition update field is required")
+        return self
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TrafficMarkerDefinitionMutationResponse(BaseModel):
+    """Definition state returned by a mutation route (without inherited link IDs)."""
+
+    bpf: str = Field(max_length=4096)
+    tag: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    direction: Literal["tx", "rx", "both"] | None = None
+    color: str | None = Field(default=None, max_length=64)
+    highlight_duration: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    data_link_type: str | None = Field(default=None, max_length=64)
+    paused: bool = False
 
     model_config = ConfigDict(extra="forbid", strict=True)
 

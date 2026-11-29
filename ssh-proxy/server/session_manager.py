@@ -13,9 +13,12 @@ import hashlib
 import hmac
 import json
 import logging
+import posixpath
 import re
 import regex
 import secrets
+import socket
+import stat
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -23,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from netmiko import ConnectHandler
+from paramiko import SFTPClient
 from netmiko.exceptions import (
     NetmikoAuthenticationException,
     NetmikoTimeoutException,
@@ -46,10 +50,13 @@ from .ssh_limits import (
     MAX_SSH_SESSIONS,
     MAX_SESSION_JOB_OUTPUT_BYTES,
     MAX_REGEX_INPUT_BYTES,
+    MAX_SFTP_UPLOAD_BYTES,
+    MAX_ACTIVE_SFTP_UPLOADS,
     OUTPUT_TRUNCATION_MARKER,
     REGEX_TIME_BUDGET_SECONDS,
     SSH_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
     SSH_SESSION_SWEEP_INTERVAL_SECONDS,
+    SFTP_OPERATION_TIMEOUT_SECONDS,
     TRIM_BUFFER_SIZE as CONFIGURED_TRIM_BUFFER_SIZE,
     truncate_utf8,
     utf8_size,
@@ -91,6 +98,14 @@ class SSHProxyShuttingDownError(RuntimeError):
 
 class SSHRegexFilterError(ValueError):
     """A bounded, caller-supplied buffer filter could not be safely completed."""
+
+
+class SSHFileTransferError(RuntimeError):
+    """A bounded SFTP upload failed with a safe, non-sensitive error code."""
+
+    def __init__(self, error_code: str):
+        super().__init__(error_code)
+        self.error_code = error_code
 
 
 # ============================================================================
@@ -247,6 +262,7 @@ class SSHSessionManager:
         self._accepting_work = True
         self._shutdown_event = asyncio.Event()
         self._session_creation_tasks: set[asyncio.Task] = set()
+        self._sftp_upload_semaphore = asyncio.Semaphore(MAX_ACTIVE_SFTP_UPLOADS)
         self._session_config_fingerprints: Dict[SessionIdentity, str] = {}
         self._session_fingerprint_key = secrets.token_bytes(32)
 
@@ -684,6 +700,284 @@ class SSHSessionManager:
                     "A command/configuration job is still running for this SSH session."
                 )
             return await self._disconnect_session_locked(node_name)
+
+    @asynccontextmanager
+    async def _bounded_sftp_upload_semaphore(self, deadline: float):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SSHFileTransferError("operation_timed_out")
+        try:
+            await asyncio.wait_for(self._sftp_upload_semaphore.acquire(), timeout=remaining)
+        except asyncio.TimeoutError:
+            raise SSHFileTransferError("operation_timed_out") from None
+        try:
+            yield
+        finally:
+            self._sftp_upload_semaphore.release()
+
+    @asynccontextmanager
+    async def _bounded_sftp_target_lock(
+        self, node_identity: SessionIdentity, deadline: float
+    ):
+        lock_context = self._target_operation_lock(node_identity)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SSHFileTransferError("operation_timed_out")
+        try:
+            await asyncio.wait_for(lock_context.__aenter__(), timeout=remaining)
+        except asyncio.TimeoutError:
+            raise SSHFileTransferError("operation_timed_out") from None
+        try:
+            yield
+        finally:
+            await lock_context.__aexit__(None, None, None)
+
+    async def upload_file_via_sftp(
+        self,
+        node_identity: SessionIdentity,
+        *,
+        expected_session_id: str,
+        filename: str,
+        content: bytes,
+    ) -> Dict[str, Any]:
+        """Upload one new basename into an exact Linux SSH session directory."""
+        if (
+            not isinstance(filename, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", filename)
+            or ".." in filename
+        ):
+            raise SSHFileTransferError("invalid_filename")
+        if not isinstance(content, bytes) or len(content) > MAX_SFTP_UPLOAD_BYTES:
+            raise SSHFileTransferError("upload_limit_exceeded")
+
+        operation_deadline = time.monotonic() + SFTP_OPERATION_TIMEOUT_SECONDS
+        async with self._bounded_sftp_upload_semaphore(operation_deadline):
+            async with self._bounded_sftp_target_lock(node_identity, operation_deadline):
+                session = self.sessions.get(node_identity)
+                connection = self.connections.get(node_identity)
+                if session is None or connection is None:
+                    raise SSHFileTransferError("session_not_found")
+                if (
+                    session.session_id != expected_session_id
+                    or session.project_id != split_session_identity(node_identity)[0]
+                    or session.node_name != split_session_identity(node_identity)[1]
+                ):
+                    raise SSHFileTransferError("session_identity_changed")
+                if session.device_type != "linux":
+                    raise SSHFileTransferError("device_type_unsupported")
+                if self._active_job_for(node_identity) is not None:
+                    raise SSHSessionBusyError(
+                        "A command/configuration job is still running for this SSH session."
+                    )
+                if not self._accepting_work:
+                    raise SSHProxyShuttingDownError("The SSH proxy is shutting down.")
+                self._update_activity(node_identity)
+
+                expected_sha256 = hashlib.sha256(content).hexdigest()
+
+                def transfer() -> Dict[str, Any]:
+                    sftp = None
+                    sftp_channel = None
+                    temporary_path: str | None = None
+                    temporary_created = False
+                    published = False
+                    rename_attempted = False
+                    deadline = operation_deadline
+
+                    def set_io_timeout() -> None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SSHFileTransferError(
+                                "outcome_uncertain"
+                                if rename_attempted or published
+                                else "operation_timed_out"
+                            )
+                        sftp_channel.settimeout(min(SFTP_OPERATION_TIMEOUT_SECONDS, remaining))
+
+                    try:
+                        shell_channel = getattr(connection, "remote_conn", None)
+                        transport = getattr(shell_channel, "transport", None)
+                        if transport is None or not transport.is_active():
+                            raise SSHFileTransferError("session_not_connected")
+                        try:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise SSHFileTransferError("operation_timed_out")
+                            sftp_channel = transport.open_session(
+                                timeout=min(SFTP_OPERATION_TIMEOUT_SECONDS, remaining)
+                            )
+                            sftp_channel.settimeout(min(SFTP_OPERATION_TIMEOUT_SECONDS, remaining))
+                            sftp_channel.invoke_subsystem("sftp")
+                            sftp = SFTPClient(sftp_channel)
+                        except SSHFileTransferError:
+                            raise
+                        except Exception:
+                            raise SSHFileTransferError("sftp_unavailable") from None
+
+                        set_io_timeout()
+                        session_directory = sftp.normalize(".")
+                        if (
+                            not isinstance(session_directory, str)
+                            or len(session_directory) > 1024
+                            or not session_directory.startswith("/")
+                            or "\\" in session_directory
+                            or any(
+                                ord(char) < 32 or ord(char) == 127
+                                for char in session_directory
+                            )
+                        ):
+                            raise SSHFileTransferError("remote_directory_unverified")
+                        session_directory = posixpath.normpath(session_directory)
+                        if session_directory in {"/", "//"} or ".." in session_directory.split("/"):
+                            raise SSHFileTransferError("remote_directory_unverified")
+                        directory_stat = sftp.lstat(session_directory)
+                        if not stat.S_ISDIR(directory_stat.st_mode):
+                            raise SSHFileTransferError("remote_directory_unverified")
+
+                        # Use a single relative basename for all file operations. The
+                        # SFTP server resolves it against this session's working directory.
+                        destination_path = filename
+                        try:
+                            set_io_timeout()
+                            sftp.lstat(destination_path)
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise SSHFileTransferError("target_exists")
+
+                        temporary_name = f".gns3-mcp-upload-{secrets.token_hex(12)}.part"
+                        temporary_path = temporary_name
+                        set_io_timeout()
+                        with sftp.open(temporary_path, "wx", bufsize=0) as remote_file:
+                            temporary_created = True
+                            # Keep configuration content private before any bytes are written.
+                            set_io_timeout()
+                            sftp.chmod(temporary_path, 0o600)
+                            for offset in range(0, len(content), 64 * 1024):
+                                set_io_timeout()
+                                remote_file.write(content[offset : offset + 64 * 1024])
+
+                        set_io_timeout()
+                        temporary_stat = sftp.lstat(temporary_path)
+                        if (
+                            not stat.S_ISREG(temporary_stat.st_mode)
+                            or temporary_stat.st_size != len(content)
+                            or temporary_stat.st_size > MAX_SFTP_UPLOAD_BYTES
+                        ):
+                            raise SSHFileTransferError("verification_failed")
+
+                        remote_digest = hashlib.sha256()
+                        read_bytes = 0
+                        set_io_timeout()
+                        with sftp.open(temporary_path, "r") as remote_file:
+                            while True:
+                                set_io_timeout()
+                                chunk = remote_file.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                read_bytes += len(chunk)
+                                if read_bytes > MAX_SFTP_UPLOAD_BYTES:
+                                    raise SSHFileTransferError("verification_failed")
+                                remote_digest.update(chunk)
+                        if read_bytes != len(content) or remote_digest.hexdigest() != expected_sha256:
+                            raise SSHFileTransferError("verification_failed")
+
+                        try:
+                            # Standard SFTP rename must fail when the destination exists.
+                            set_io_timeout()
+                            rename_attempted = True
+                            sftp.rename(temporary_path, destination_path)
+                        except Exception:
+                            destination_exists = None
+                            temporary_still_exists = None
+                            try:
+                                set_io_timeout()
+                                sftp.lstat(destination_path)
+                                destination_exists = True
+                            except FileNotFoundError:
+                                destination_exists = False
+                            except Exception:
+                                pass
+                            try:
+                                set_io_timeout()
+                                sftp.lstat(temporary_path)
+                                temporary_still_exists = True
+                            except FileNotFoundError:
+                                temporary_still_exists = False
+                            except Exception:
+                                pass
+                            if destination_exists and temporary_still_exists:
+                                raise SSHFileTransferError("target_exists") from None
+                            raise SSHFileTransferError("outcome_uncertain") from None
+                        published = True
+
+                        set_io_timeout()
+                        final_stat = sftp.lstat(destination_path)
+                        if (
+                            not stat.S_ISREG(final_stat.st_mode)
+                            or final_stat.st_size != len(content)
+                        ):
+                            raise SSHFileTransferError("outcome_uncertain")
+                        final_digest = hashlib.sha256()
+                        final_read_bytes = 0
+                        set_io_timeout()
+                        with sftp.open(destination_path, "r") as final_file:
+                            while True:
+                                set_io_timeout()
+                                chunk = final_file.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                final_read_bytes += len(chunk)
+                                if final_read_bytes > MAX_SFTP_UPLOAD_BYTES:
+                                    raise SSHFileTransferError("outcome_uncertain")
+                                final_digest.update(chunk)
+                        if (
+                            final_read_bytes != len(content)
+                            or final_digest.hexdigest() != expected_sha256
+                        ):
+                            raise SSHFileTransferError("outcome_uncertain")
+                        return {
+                            "status": "uploaded",
+                            "filename": filename,
+                            "size_bytes": len(content),
+                            "sha256": expected_sha256,
+                            "remote_scope": "sftp_session_directory",
+                        }
+                    except SSHFileTransferError:
+                        raise
+                    except (socket.timeout, TimeoutError):
+                        raise SSHFileTransferError(
+                            "outcome_uncertain" if rename_attempted else "operation_timed_out"
+                        ) from None
+                    except Exception:
+                        if published:
+                            raise SSHFileTransferError("outcome_uncertain") from None
+                        raise SSHFileTransferError("transfer_failed") from None
+                    finally:
+                        if sftp is not None:
+                            if temporary_created and temporary_path is not None and not published:
+                                try:
+                                    set_io_timeout()
+                                    sftp.remove(temporary_path)
+                                except Exception:
+                                    pass
+                            try:
+                                sftp.close()
+                            except Exception:
+                                pass
+                        elif sftp_channel is not None:
+                            try:
+                                sftp_channel.close()
+                            except Exception:
+                                pass
+
+                try:
+                    return await self._run_netmiko_blocking(transfer)
+                except SSHFileTransferError:
+                    raise
+                except Exception:
+                    logger.warning("SFTP upload failed for %s", node_identity)
+                    raise SSHFileTransferError("transfer_failed") from None
 
     async def _disconnect_session_locked(self, node_name: SessionIdentity) -> bool:
         """Disconnect a session while the caller holds its per-target operation lock."""

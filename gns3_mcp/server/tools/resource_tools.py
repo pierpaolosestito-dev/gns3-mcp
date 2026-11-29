@@ -7,6 +7,8 @@ Resources remain the primary data access method for Claude Code.
 These tools are thin wrappers that delegate to resource implementations.
 """
 
+import html
+import json
 import logging
 import sys
 from pathlib import Path
@@ -211,41 +213,69 @@ async def get_topology(
     project_id: str,
     format: Literal["table", "json"] = "table",
 ) -> str:
-    """Get unified topology report for a project (convenience wrapper).
-
-    Convenience tool that wraps query_resource(f"projects://{project_id}/topology_report").
-    Provides quick access to v0.40.0 topology_report feature - comprehensive overview
-    with nodes, links, and statistics in single call.
-
-    Replaces 3+ separate tool calls (list_projects, list_nodes, get_links).
-
-    For Claude Code users: Resource gns3://projects://{project_id}/topology_report is preferred.
-    For Claude Desktop users: Use this tool for convenience.
-
-    Args:
-        project_id: GNS3 project ID (UUID format)
-        format: Output format:
-            - "table" (default): Human-readable report with:
-              - Node statistics (types, statuses, connection counts)
-              - Node table (name, type, status, console_type)
-              - Link topology table (node_a, port_a, node_b, port_b)
-            - "json": Structured JSON with nodes, links, statistics
-
-    Returns:
-        Topology report in requested format
-
-    Examples:
-        # Get topology as formatted report
-        get_topology("abc-123-def-456")
-
-        # Get topology as JSON for analysis
-        get_topology("abc-123-def-456", format="json")
-
-    See also:
-        - query_resource(f"projects://{project_id}/topology_report") - equivalent
-        - list_nodes(project_id) - just nodes, no links
-        - query_resource(f"links://{project_id}/") - just links, no nodes
-    """
-    return await query_resource(
-        app.resource_manager, f"projects://{project_id}/topology_report", format
+    """Return the bounded project report as JSON or a compact human-readable table."""
+    result = await query_resource(
+        app.resource_manager, f"projects://{project_id}/topology_report", "json"
     )
+    if format == "json":
+        return result
+    try:
+        report = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(report, dict) or report.get("report_type") != "gns3_lab_operational_report":
+        return result
+
+    def cell(value: object, maximum: int = 128) -> str:
+        if not isinstance(value, (str, int)):
+            return "unknown"
+        text = html.escape(str(value)[:maximum], quote=False)
+        return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+    project = report.get("project")
+    project = project if isinstance(project, dict) else {}
+    summary = report.get("summary")
+    summary = summary if isinstance(summary, dict) else {}
+    topology = report.get("topology")
+    topology = topology if isinstance(topology, dict) else {}
+    nodes = topology.get("nodes") if isinstance(topology.get("nodes"), list) else []
+    links = topology.get("links") if isinstance(topology.get("links"), list) else []
+    snapshots = topology.get("snapshots") if isinstance(topology.get("snapshots"), list) else []
+    lines = [
+        f"# Lab report: {cell(project.get('name', project.get('project_id')))}",
+        f"Status: {cell(report.get('status'))} | Generated: {cell(report.get('generated_at'))}",
+        f"Nodes: {cell(summary.get('nodes_reported', 0))} | Links: {cell(summary.get('links_reported', 0))} | Snapshots: {cell(summary.get('snapshots_reported', 0))}",
+        "",
+        "## Nodes",
+        "| Name | Type | State | Node ID |",
+        "| --- | --- | --- | --- |",
+    ]
+    for node in nodes[:100]:
+        if isinstance(node, dict):
+            lines.append(
+                f"| {cell(node.get('name'))} | {cell(node.get('node_type'))} | {cell(node.get('status'))} | {cell(node.get('node_id'))} |"
+            )
+    if len(nodes) > 100:
+        lines.append(f"| … | … | … | {len(nodes) - 100} node rows omitted by table view |")
+    lines.extend(["", "## Links", "| Link ID | Endpoints |", "| --- | --- |"])
+    for link in links[:200]:
+        if not isinstance(link, dict):
+            continue
+        endpoints = link.get("endpoints")
+        endpoint_text = " ↔ ".join(
+            f"{cell(item.get('node_id'))}:a{cell(item.get('adapter_number'))}/p{cell(item.get('port_number'))}"
+            for item in endpoints[:2]
+            if isinstance(item, dict)
+        ) if isinstance(endpoints, list) else "unknown"
+        lines.append(f"| {cell(link.get('link_id'))} | {endpoint_text or 'unknown'} |")
+    if len(links) > 200:
+        lines.append(f"| … | {len(links) - 200} link rows omitted by table view |")
+    lines.extend(["", "## Snapshots"])
+    lines.extend(
+        f"- {cell(item.get('snapshot_id'))} (created_at_unix={cell(item.get('created_at_unix'))})"
+        for item in snapshots[:100]
+        if isinstance(item, dict)
+    )
+    if not snapshots:
+        lines.append("- No snapshot records were included.")
+    return "\n".join(lines)
