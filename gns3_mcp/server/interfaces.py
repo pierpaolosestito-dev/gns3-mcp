@@ -322,6 +322,19 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def download_link_capture_file(
+        self,
+        project_id: str,
+        link_id: str,
+        destination: BinaryIO,
+        *,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[int, str]:
+        """Stream one stopped link capture to a caller-owned binary file."""
+        pass
+
+    @abstractmethod
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:

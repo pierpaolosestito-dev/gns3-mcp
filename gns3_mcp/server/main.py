@@ -95,6 +95,7 @@ from tools.lab_plan_tools import (
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_capture_tools import link_capture_plan_impl
+from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.link_update_tools import link_update_plan_impl
@@ -1981,13 +1982,13 @@ async def link(
 
 @mcp.tool(
     name="link_capture",
-    tags={"network", "packet-capture", "plan", "requires-confirmation", "modifies-state", "reconciliation"},
+    tags={"network", "packet-capture", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation"},
 )
 async def link_capture(
     ctx: Context,
     action: Annotated[
-        Literal["start", "stop"],
-        "Start or stop packet capture on one exact link. Use link(action='detail') to read capture state.",
+        Literal["start", "stop", "download"],
+        "Start/stop capture on one exact link, or download its stopped PCAP to a new allowlisted local file. Use link(action='detail') to read capture state.",
     ],
     project_id: Annotated[str, "Canonical UUID of the project containing the link"],
     link_id: Annotated[str, "Canonical UUID of the exact link"],
@@ -1995,12 +1996,16 @@ async def link_capture(
         str | None,
         "For start only, a new safe ASCII basename ending in .pcap; the controller cannot verify remote filename uniqueness",
     ] = None,
+    output_path: Annotated[
+        str | None,
+        "For download only, new local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; existing files are never overwritten",
+    ] = None,
     confirm: Annotated[bool, "Apply the exact preview only when true"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest preview"
     ] = None,
 ) -> str:
-    """Start or stop one GNS3 link capture with explicit confirmation.
+    """Start/stop one exact GNS3 capture or export its stopped PCAP locally.
 
     Start uses the bounded native Link.Capture route with DLT_EN10MB and leaves
     Web Wireshark disabled. The project and link are explicit, the project must
@@ -2011,8 +2016,29 @@ async def link_capture(
     detail. The native routes have no If-Match, so a final TOCTOU window remains.
     Read current state with link(action="detail"); no server filesystem path,
     raw viewer notification, or PCAP bytes are returned.
+
+    Download requires a stopped capture, an observed safe remote basename, and
+    an allowlisted new local path. It uses bounded identity-encoded PCAP
+    streaming, verifies media type and content length, stages beside the
+    destination, hashes and publishes without overwriting. The local path is
+    not returned; confirm the exact preview.
     """
     app: IAppContext = ctx.request_context.lifespan_context
+    if action == "download":
+        if capture_file_name is not None:
+            raise ValueError("capture_file_name is accepted only for start")
+        if not isinstance(output_path, str) or not output_path:
+            raise ValueError("output_path is required for capture download")
+        return await link_capture_file_export_impl(
+            app.gns3,
+            project_id=project_id,
+            link_id=link_id,
+            output_path=output_path,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if output_path is not None:
+        raise ValueError("output_path is accepted only for download")
     return await link_capture_plan_impl(
         app.gns3,
         action,
@@ -4359,10 +4385,10 @@ TOOL_REGISTRY = {
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],
-        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "reconciliation"],
+        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "Preview, confirm, and reconcile start/stop of packet capture on one exact link; use link detail for capture state",
-        "actions": ["start", "stop"],
+        "description": "Preview and reconcile start/stop on one exact link, or download a stopped PCAP to an allowlisted local file; use link detail for capture state",
+        "actions": ["start", "stop", "download"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

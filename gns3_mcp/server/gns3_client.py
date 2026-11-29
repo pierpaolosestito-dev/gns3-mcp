@@ -41,6 +41,10 @@ class GNS3ProjectArchiveTooLargeError(ValueError):
     """Raised when a streamed project archive exceeds its configured byte budget."""
 
 
+class GNS3LinkCaptureTooLargeError(ValueError):
+    """Raised when a streamed link capture exceeds its configured byte budget."""
+
+
 class GNS3ProjectArchiveSourceChangedError(ValueError):
     """Raised before the final upload chunk if the validated local archive changed."""
 
@@ -1139,6 +1143,89 @@ class GNS3Client(IGns3Client):
             response.raise_for_status()
             if response.status_code != 204:
                 raise ValueError("GNS3 returned an unexpected status for link capture stop")
+
+    async def download_link_capture_file(
+        self,
+        project_id: str,
+        link_id: str,
+        destination: BinaryIO,
+        *,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[int, str]:
+        """Stream a PCAP response in bounded chunks and hash the persisted bytes."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 100 * 1024**3:
+            raise ValueError("Link capture max_bytes is outside its supported range")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not 5 <= timeout <= 7_200
+        ):
+            raise ValueError("Link capture timeout is outside its supported range")
+
+        await self._ensure_authenticated()
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/capture/file"
+        )
+        headers = {
+            **self._headers(),
+            "Accept": "application/vnd.tcpdump.pcap",
+            "Accept-Encoding": "identity",
+        }
+        digest = hashlib.sha256()
+        total = 0
+        declared_length: int | None = None
+
+        async with self.client.stream(
+            "GET", url, headers=headers, timeout=float(timeout)
+        ) as response:
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("GNS3 returned an unexpected status for PCAP download")
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+            if content_type.strip().casefold() != "application/vnd.tcpdump.pcap":
+                raise ValueError("GNS3 returned an unexpected PCAP content type")
+            content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 returned an encoded PCAP despite identity encoding")
+            raw_content_length = response.headers.get("Content-Length")
+            if raw_content_length is not None:
+                normalized_length = raw_content_length.strip()
+                if not re.fullmatch(r"[0-9]+", normalized_length):
+                    raise ValueError("GNS3 returned an invalid PCAP Content-Length")
+                declared_length = int(normalized_length)
+                if declared_length > max_bytes:
+                    raise GNS3LinkCaptureTooLargeError(
+                        "GNS3 PCAP exceeds the configured byte limit"
+                    )
+
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if total + len(chunk) > max_bytes:
+                    raise GNS3LinkCaptureTooLargeError(
+                        "GNS3 PCAP exceeds the configured byte limit"
+                    )
+                write_task = asyncio.create_task(asyncio.to_thread(destination.write, chunk))
+                try:
+                    written = await asyncio.shield(write_task)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(write_task)
+                    except Exception:
+                        pass
+                    raise
+                if written != len(chunk):
+                    raise OSError("The local PCAP staging file accepted a short write")
+                digest.update(chunk)
+                total += len(chunk)
+
+        if total == 0:
+            raise ValueError("GNS3 returned an empty PCAP file")
+        if declared_length is not None and declared_length != total:
+            raise ValueError("GNS3 PCAP byte count did not match Content-Length")
+        return total, digest.hexdigest()
 
     @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
