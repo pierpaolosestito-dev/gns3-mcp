@@ -4,6 +4,7 @@ Provides tools for interacting with node consoles via telnet.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -27,6 +28,17 @@ if TYPE_CHECKING:
     from interfaces import IAppContext
 
 logger = logging.getLogger(__name__)
+
+_READONLY_IOS_INTERFACE_RE = re.compile(
+    r"^(?:GigabitEthernet|FastEthernet|Ethernet|TenGigabitEthernet)"
+    r"\d+(?:/\d+){0,2}$",
+    re.IGNORECASE,
+)
+_READONLY_IOS_ROUTER_ID_RE = re.compile(
+    r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$"
+)
+_READONLY_IOS_SHOW_TIMEOUT_SECONDS = 8
+_READONLY_IOS_SHOW_MAX_BYTES = 256 * 1024
 
 
 async def _auto_connect_console(
@@ -1368,3 +1380,113 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
         }
 
     return json.dumps(response, indent=2)
+
+
+@serialized_console_operation
+async def send_readonly_ios_show_impl(
+    app: "IAppContext",
+    node_name: str,
+    command_id: str,
+    hostname: str,
+    interface_name: str | None = None,
+    neighbor_router_id: str | None = None,
+) -> str:
+    """Run one fixed IOS show command without opening the arbitrary console sender.
+
+    This is an internal read-only exception for typed observers. The caller chooses a
+    command ID, never command text; all interpolated values are strictly validated.
+    """
+    if not isinstance(hostname, str) or re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", hostname) is None:
+        return json.dumps({"error": "ios_prompt_hostname_invalid", "output": ""})
+    if command_id == "show_version":
+        command = "show version"
+    elif command_id == "interface_brief":
+        command = "show ip interface brief"
+    elif command_id == "ospf_interface":
+        if (
+            not isinstance(interface_name, str)
+            or _READONLY_IOS_INTERFACE_RE.fullmatch(interface_name) is None
+            or interface_name.casefold() == "gigabitethernet0/0"
+        ):
+            return json.dumps({"error": "ios_interface_name_invalid", "output": ""})
+        command = f"show ip ospf interface {interface_name}"
+    elif command_id == "ospf_neighbor":
+        if (
+            not isinstance(interface_name, str)
+            or _READONLY_IOS_INTERFACE_RE.fullmatch(interface_name) is None
+            or interface_name.casefold() == "gigabitethernet0/0"
+            or not isinstance(neighbor_router_id, str)
+            or _READONLY_IOS_ROUTER_ID_RE.fullmatch(neighbor_router_id) is None
+        ):
+            return json.dumps({"error": "ios_neighbor_query_parameters_invalid", "output": ""})
+        try:
+            parsed_router_id = ipaddress.IPv4Address(neighbor_router_id)
+        except ipaddress.AddressValueError:
+            return json.dumps({"error": "ios_neighbor_query_parameters_invalid", "output": ""})
+        if (
+            str(parsed_router_id) != neighbor_router_id
+            or parsed_router_id.is_unspecified
+            or parsed_router_id.is_multicast
+            or parsed_router_id.is_loopback
+            or parsed_router_id.is_link_local
+            or parsed_router_id.is_reserved
+        ):
+            return json.dumps({"error": "ios_neighbor_query_parameters_invalid", "output": ""})
+        command = f"show ip ospf neighbor {interface_name} {neighbor_router_id}"
+    else:
+        return json.dumps({"error": "readonly_ios_command_not_allowlisted", "output": ""})
+
+    connect_error = await _auto_connect_console(app, node_name)
+    if connect_error:
+        return json.dumps({"error": "console_unavailable", "output": ""})
+    if not app.console.has_accessed_terminal_by_node(node_name):
+        return json.dumps({"error": "console_terminal_not_observed", "output": ""})
+    try:
+        sent = await asyncio.wait_for(
+            app.console.send_by_node(node_name, command + "\n"),
+            timeout=2.0,
+        )
+    except asyncio.TimeoutError:
+        return json.dumps({"error": "readonly_console_send_timeout", "output": ""})
+    except Exception:
+        return json.dumps({"error": "readonly_console_send_error", "output": ""})
+    if not sent:
+        return json.dumps({"error": "readonly_console_send_failed", "output": ""})
+
+    prompt = re.compile(rf"(?m)^{re.escape(hostname)}#\s*$")
+    start = time.monotonic()
+    chunks: list[str] = []
+    byte_count = 0
+    while time.monotonic() - start < _READONLY_IOS_SHOW_TIMEOUT_SECONDS:
+        await asyncio.sleep(0.25)
+        chunk = app.console.get_diff_by_node(node_name) or ""
+        if not isinstance(chunk, str):
+            return json.dumps({"error": "readonly_console_output_invalid", "output": ""})
+        if chunk:
+            try:
+                byte_count += len(chunk.encode("utf-8"))
+            except UnicodeEncodeError:
+                return json.dumps({"error": "readonly_console_output_invalid_encoding", "output": ""})
+            if byte_count > _READONLY_IOS_SHOW_MAX_BYTES:
+                return json.dumps({"error": "readonly_console_output_too_large", "output": ""})
+            chunks.append(chunk)
+        accumulated = "".join(chunks)
+        if "--More--" in accumulated:
+            return json.dumps({"error": "readonly_console_pagination_detected", "output": ""})
+        if prompt.search(accumulated):
+            return json.dumps(
+                {
+                    "output": accumulated,
+                    "pattern_found": True,
+                    "timeout_occurred": False,
+                    "wait_time": time.monotonic() - start,
+                }
+            )
+    return json.dumps(
+        {
+            "output": "".join(chunks),
+            "pattern_found": False,
+            "timeout_occurred": True,
+            "wait_time": time.monotonic() - start,
+        }
+    )

@@ -661,7 +661,24 @@ def render_lab_setup_prompt(
             '"guest_release": "<exact show version release>"})  # preview\n'
             '```\n'
             "Confirm only that preview with its returned plan_sha256; do not infer IDs, areas, "
-            "addresses, or interface names."
+            "addresses, or interface names. After both endpoints of each link have completed "
+            "OSPF configuration, observe each endpoint with the read-only `ios_ospf_adjacency_wait` "
+            "tool using its planned local/peer router IDs, /30 addresses, area, process, release, "
+            "and exact interface. Continue only when both local observations return `full_observed`; "
+            "this confirms each router's local FULL view of the other and does not prove routes or "
+            "general reachability."
+            "\n\nExample observer shape (repeat once from each endpoint):\n"
+            "```python\n"
+            'ios_ospf_adjacency_wait(project_id="<project UUID>", node_id="<local node UUID>",\n'
+            '  parameters={"guest_release": "<exact show version release>", "process_id": 1, '
+            '"area_id": <link area>, "router_id": "<planned local router ID>",\n'
+            '    "interface_name": "<exact GNS3 and IOS interface>", '
+            '"expected_ipv4_address": "<local /30 host>",\n'
+            '    "expected_neighbor_router_id": "<planned peer router ID>", '
+            '"expected_neighbor_ipv4_address": "<peer /30 host>", '
+            '"timeout_seconds": 60})\n'
+            '```\n'
+            "The observer is read-only, bounded to 5-120 seconds, and never changes configuration."
         )
     else:
         address_configuration_instructions = (

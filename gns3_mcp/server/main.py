@@ -3222,6 +3222,33 @@ async def workflow_run(
 
 
 @mcp.tool(
+    name="ios_ospf_adjacency_wait",
+    tags={"routing", "ospf", "readiness", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def ios_ospf_adjacency_wait(
+    ctx: Context,
+    project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
+    node_id: Annotated[str, "Exact canonical UUID of the started Cisco IOS node"],
+    parameters: Annotated[
+        dict[str, Any],
+        "Strict IOS OSPF peer/interface plan: release, process/area/local router ID, exact interface and "
+        "local/neighbor /30 addresses, optional timeout_seconds (5-120)",
+    ],
+) -> str:
+    """Wait read-only for one planned IOS OSPF neighbor to reach FULL on an exact interface."""
+    from tools.ios_ospf_adjacency_tools import ios_ospf_adjacency_wait_impl
+
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await ios_ospf_adjacency_wait_impl(
+        app,
+        project_id=project_id,
+        node_id=node_id,
+        parameters_raw=parameters,
+    )
+
+
+@mcp.tool(
     name="lab_link_preflight",
     tags={"lab", "project", "link", "network", "preflight", "read-only"},
     annotations={"read_only": True},
@@ -5741,6 +5768,16 @@ TOOL_REGISTRY = {
             "workflows with exact target checks, bounded commands, and redacted evidence"
         ),
         "actions": ["preview", "confirm"],
+    },
+    "ios_ospf_adjacency_wait": {
+        "categories": ["workflow", "guest", "routing", "ospf", "readiness"],
+        "capabilities": ["read-only", "bounded", "evidence", "readiness"],
+        "resources": [],
+        "description": (
+            "Observe one exact IOS 15.x OSPF peer/interface until FULL or a bounded deadline; "
+            "reports only the local adjacency view, not remote configuration or reachability"
+        ),
+        "actions": ["observe", "wait"],
     },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
