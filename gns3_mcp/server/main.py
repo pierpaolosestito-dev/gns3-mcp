@@ -943,21 +943,24 @@ async def troubleshooting(
     name="Lab Setup Workflow",
     title="Automated lab topology creation",
     description=(
-        "Plan topologies with nodes, logical links, inventory-verified ports, deterministic OSPF "
-        "transit IPv4, and README guidance"
+        "Plan topologies with nodes, logical links, inventory-verified ports, bounded per-link "
+        "transit IPv4 for OSPF and other supported topologies, and README guidance"
     ),
     tags={"workflow", "topology", "automation", "creates-resource", "guided"},
 )
 async def lab_setup(
     topology_type: Annotated[str, "Topology type (star, mesh, linear, ring, ospf, bgp); OSPF uses 1-16 areas"],
-    device_count: Annotated[int, "Number of devices (spokes for star, areas 1-16 for OSPF, AS for BGP)"],
+    device_count: Annotated[
+        int,
+        "Count limits: star 1-64 spokes; mesh 2-11 routers; linear 2-65; ring 3-64; OSPF 1-16 areas; BGP 1-32 AS",
+    ],
     template_name: Annotated[str, "GNS3 template to use"] = "Alpine Linux",
     project_name: Annotated[str, "Name for the new project"] = "Lab Topology",
 ) -> str:
     """Lab Setup Workflow - Automated lab topology creation
 
-    Generates node placement and logical-link plans, with bounded OSPF transit IP plans.
-    Exact ports come from inventory after node creation; guest addressing follows node startup.
+    Generates bounded node placement, logical-link, and transit IPv4 plans.
+    Exact ports come from inventory after node creation; guest interface mapping stays pending until observed.
 
     Topology Types:
         - star: Hub-and-spoke with central hub
@@ -969,7 +972,7 @@ async def lab_setup(
 
     Returns:
         Guided workflow with node creation, inventory-verified link setup, startup, and
-        topology-specific address and configuration guidance
+        bounded topology-specific address and configuration guidance
     """
     return render_lab_setup_prompt(topology_type, device_count, template_name, project_name)
 

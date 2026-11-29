@@ -8,6 +8,9 @@ import ipaddress
 import math
 from typing import Dict, List, Tuple
 
+_MAX_LOGICAL_LINKS = 64
+_TRANSIT_IPV4_POOL = ipaddress.IPv4Network("172.30.0.0/16")
+
 # ============================================================================
 # Layout Algorithms - Calculate Node Positions
 # ============================================================================
@@ -82,7 +85,7 @@ def calculate_linear_layout(device_count: int) -> Dict[str, Tuple[int, int]]:
         return {}
 
     start_x, y = 200, 540
-    spacing = 350  # Horizontal spacing between devices
+    spacing = min(350, 15_000 // max(1, device_count - 1))
 
     positions = {}
     for i in range(device_count):
@@ -305,80 +308,143 @@ def generate_bgp_links(as_count: int) -> List[Tuple[str, str]]:
     return links
 
 
+def _topology_request_error(topology_type: str, device_count: int) -> str | None:
+    """Validate counts before layout/link generation can allocate unbounded output."""
+    if not isinstance(topology_type, str):
+        return "topology_type must be a string"
+    if topology_type not in {"star", "mesh", "linear", "ring", "ospf", "bgp"}:
+        return "topology_type must be star, mesh, linear, ring, ospf, or bgp"
+    if type(device_count) is not int:
+        return "device_count must be an integer"
+    limits = {
+        "star": (1, 64),
+        "mesh": (2, 11),
+        "linear": (2, 65),
+        "ring": (3, 64),
+        "ospf": (1, 16),
+        "bgp": (1, 32),
+    }
+    minimum, maximum = limits[topology_type]
+    if not minimum <= device_count <= maximum:
+        return f"{topology_type} device_count must be from {minimum} through {maximum}"
+    return None
+
+
 # ============================================================================
 # IP Addressing Schemes
 # ============================================================================
 
 
+def generate_topology_link_address_plan(
+    topology_type: str, links: List[Tuple[str, str]]
+) -> List[Dict[str, object]]:
+    """Plan unique /30 transit addresses per logical non-OSPF link, without guest names."""
+    if not isinstance(topology_type, str):
+        raise ValueError("a supported non-OSPF topology is required")
+    if topology_type not in {"star", "mesh", "linear", "ring", "bgp"}:
+        raise ValueError("a supported non-OSPF topology is required")
+    if not isinstance(links, list) or not 1 <= len(links) <= _MAX_LOGICAL_LINKS:
+        raise ValueError("logical link count must be from 1 through 64")
+
+    normalized_links = set()
+    plan: List[Dict[str, object]] = []
+    subnets = set()
+    for index, link in enumerate(links):
+        if (
+            not isinstance(link, tuple)
+            or len(link) != 2
+            or any(not isinstance(name, str) or not 1 <= len(name) <= 64 for name in link)
+        ):
+            raise ValueError("each logical link must contain two bounded node names")
+        node_a, node_b = link
+        if node_a == node_b:
+            raise ValueError("a logical link cannot connect a node to itself")
+        normalized = tuple(sorted((node_a, node_b)))
+        if normalized in normalized_links:
+            raise ValueError("logical links must be unique")
+        normalized_links.add(normalized)
+
+        subnet = ipaddress.IPv4Network(
+            (int(_TRANSIT_IPV4_POOL.network_address) + index * 4, 30)
+        )
+        if not subnet.subnet_of(_TRANSIT_IPV4_POOL) or subnet in subnets:
+            raise ValueError("transit subnet pool is exhausted or overlapping")
+        subnets.add(subnet)
+        link_kind = "transit"
+        if topology_type == "bgp":
+            as_a = node_a.partition("-")[0]
+            as_b = node_b.partition("-")[0]
+            link_kind = "intra_as_transit" if as_a == as_b else "inter_as_transit"
+        plan.append(
+            {
+                "link_key": f"LINK-{index + 1:04d}",
+                "link_kind": link_kind,
+                "subnet_cidr": str(subnet),
+                "endpoint_a": {
+                    "node_name": node_a,
+                    "ipv4_cidr": f"{subnet.network_address + 1}/30",
+                },
+                "endpoint_b": {
+                    "node_name": node_b,
+                    "ipv4_cidr": f"{subnet.network_address + 2}/30",
+                },
+            }
+        )
+    return plan
+
+
+def _link_address_map(plan: List[Dict[str, object]]) -> Dict[str, Dict[str, str]]:
+    """Project planned addresses by node and stable link key, never by guest interface."""
+    result: Dict[str, Dict[str, str]] = {}
+    for link in plan:
+        link_key = str(link["link_key"])
+        for endpoint_key in ("endpoint_a", "endpoint_b"):
+            endpoint = link[endpoint_key]
+            if not isinstance(endpoint, dict):
+                raise ValueError("logical link endpoint is malformed")
+            node_name = str(endpoint["node_name"])
+            result.setdefault(node_name, {})[link_key] = str(endpoint["ipv4_cidr"])
+    return result
+
+
 def generate_star_ips(spoke_count: int) -> Dict[str, Dict[str, str]]:
-    """Generate IP addresses for star topology
-
-    Args:
-        spoke_count: Number of spoke devices
-
-    Returns:
-        Dict mapping node names to interface IP configs
-    """
-    ips = {}
-    base = "10.0"
-
-    # Hub gets .1 on each spoke subnet
-    hub_ips = {}
-    for i in range(1, spoke_count + 1):
-        hub_ips[f"Gi0/{i - 1}"] = f"{base}.{i}.1/24"
-    ips["Hub"] = hub_ips
-
-    # Each spoke gets .2 on its subnet
-    for i in range(1, spoke_count + 1):
-        ips[f"Spoke{i}"] = {"Gi0/0": f"{base}.{i}.2/24"}
-
-    return ips
+    """Return link-keyed star IPs; values are plans, not guest interface assignments."""
+    error = _topology_request_error("star", spoke_count)
+    if error:
+        raise ValueError(error)
+    return _link_address_map(
+        generate_topology_link_address_plan("star", generate_star_links(spoke_count))
+    )
 
 
 def generate_mesh_ips(device_count: int) -> Dict[str, Dict[str, str]]:
-    """Generate IP addresses for mesh topology (point-to-point links)
-
-    Args:
-        device_count: Number of devices
-
-    Returns:
-        Dict mapping node names to interface IP configs
-    """
-    ips = {f"R{i}": {} for i in range(1, device_count + 1)}
-
-    subnet = 1
-    interface_counters = {f"R{i}": 0 for i in range(1, device_count + 1)}
-
-    for i in range(1, device_count + 1):
-        for j in range(i + 1, device_count + 1):
-            # R{i} gets .1, R{j} gets .2 on subnet
-            ips[f"R{i}"][f"Gi0/{interface_counters[f'R{i}']}"] = f"10.0.{subnet}.1/30"
-            ips[f"R{j}"][f"Gi0/{interface_counters[f'R{j}']}"] = f"10.0.{subnet}.2/30"
-
-            interface_counters[f"R{i}"] += 1
-            interface_counters[f"R{j}"] += 1
-            subnet += 1
-
-    return ips
+    """Return link-keyed mesh IPs; values are plans, not guest interface assignments."""
+    error = _topology_request_error("mesh", device_count)
+    if error:
+        raise ValueError(error)
+    return _link_address_map(
+        generate_topology_link_address_plan("mesh", generate_mesh_links(device_count))
+    )
 
 
 def generate_linear_ips(device_count: int) -> Dict[str, Dict[str, str]]:
-    """Generate IP addresses for linear topology
+    """Return link-keyed linear IPs; values are plans, not guest interface assignments."""
+    error = _topology_request_error("linear", device_count)
+    if error:
+        raise ValueError(error)
+    return _link_address_map(
+        generate_topology_link_address_plan("linear", generate_linear_links(device_count))
+    )
 
-    Args:
-        device_count: Number of devices
 
-    Returns:
-        Dict mapping node names to interface IP configs
-    """
-    ips = {f"R{i}": {} for i in range(1, device_count + 1)}
-
-    for i in range(1, device_count):
-        # Link between R{i} and R{i+1}
-        ips[f"R{i}"]["Gi0/1"] = f"10.0.{i}.1/30"
-        ips[f"R{i + 1}"]["Gi0/0"] = f"10.0.{i}.2/30"
-
-    return ips
+def generate_ring_ips(device_count: int) -> Dict[str, Dict[str, str]]:
+    """Return link-keyed ring IPs; values are plans, not guest interface assignments."""
+    error = _topology_request_error("ring", device_count)
+    if error:
+        raise ValueError(error)
+    return _link_address_map(
+        generate_topology_link_address_plan("ring", generate_ring_links(device_count))
+    )
 
 
 def generate_ospf_ips(area_count: int, routers_per_area: int) -> Dict[str, Dict[str, str]]:
@@ -472,40 +538,13 @@ def generate_ospf_link_address_plan(
 
 
 def generate_bgp_ips(as_count: int) -> Dict[str, Dict[str, str]]:
-    """Generate IP addresses for BGP topology
-
-    Args:
-        as_count: Number of Autonomous Systems
-
-    Returns:
-        Dict mapping node names to interface IP configs
-    """
-    ips = {}
-
-    for as_idx in range(1, as_count + 1):
-        # iBGP link within AS
-        ips[f"AS{as_idx}-R1"] = {
-            "Loopback0": f"192.168.{as_idx}.1/32",
-            "Gi0/0": f"10.{as_idx}.1.1/30",  # iBGP link
-        }
-        ips[f"AS{as_idx}-R2"] = {
-            "Loopback0": f"192.168.{as_idx}.2/32",
-            "Gi0/0": f"10.{as_idx}.1.2/30",  # iBGP link
-        }
-
-    # eBGP links use 172.16.x.x range
-    ebgp_subnet = 1
-    for as_idx in range(1, as_count):
-        ips[f"AS{as_idx}-R2"]["Gi0/1"] = f"172.16.{ebgp_subnet}.1/30"
-        ips[f"AS{as_idx + 1}-R1"]["Gi0/1"] = f"172.16.{ebgp_subnet}.2/30"
-        ebgp_subnet += 1
-
-    # Close the circle
-    if as_count > 2:
-        ips[f"AS{as_count}-R2"]["Gi0/1"] = f"172.16.{ebgp_subnet}.1/30"
-        ips["AS1-R1"]["Gi0/1"] = f"172.16.{ebgp_subnet}.2/30"
-
-    return ips
+    """Return link-keyed BGP underlay IPs, without AS policy or guest interface assignments."""
+    error = _topology_request_error("bgp", as_count)
+    if error:
+        raise ValueError(error)
+    return _link_address_map(
+        generate_topology_link_address_plan("bgp", generate_bgp_links(as_count))
+    )
 
 
 # ============================================================================
@@ -531,13 +570,13 @@ def render_lab_setup_prompt(
         Formatted workflow prompt
     """
 
-    if topology_type == "ospf" and (
-        type(device_count) is not int or not 1 <= device_count <= 16
-    ):
-        return "Error: OSPF area count must be an integer from 1 through 16."
+    request_error = _topology_request_error(topology_type, device_count)
+    if request_error:
+        return f"Error: {request_error}."
 
     ospf_link_address_plan: List[Dict[str, object]] = []
     ospf_router_id_plan: Dict[str, str] = {}
+    topology_link_address_plan: List[Dict[str, object]] = []
 
     # Calculate layout based on topology type
     if topology_type == "star":
@@ -587,6 +626,9 @@ def render_lab_setup_prompt(
     else:
         return f"Error: Unknown topology type '{topology_type}'. Supported: star, mesh, linear, ring, ospf, bgp"
 
+    if topology_type != "ospf":
+        topology_link_address_plan = generate_topology_link_address_plan(topology_type, links)
+
     # Generate node creation commands
     node_commands = []
     for node_name, (x, y) in positions.items():
@@ -618,6 +660,14 @@ def render_lab_setup_prompt(
     ospf_router_id_plan_lines = [
         f"- {node_name}: router ID {router_id} (identifier only; do not configure Loopback0)"
         for node_name, router_id in sorted(ospf_router_id_plan.items())
+    ]
+    topology_address_plan_lines = [
+        (
+            f"- {item['link_key']} | {item['link_kind']} | subnet {item['subnet_cidr']} | "
+            f"{item['endpoint_a']['node_name']}={item['endpoint_a']['ipv4_cidr']} | "
+            f"{item['endpoint_b']['node_name']}={item['endpoint_b']['ipv4_cidr']}"
+        )
+        for item in topology_link_address_plan
     ]
     if topology_type == "ospf":
         address_configuration_instructions = (
@@ -682,9 +732,17 @@ def render_lab_setup_prompt(
         )
     else:
         address_configuration_instructions = (
-            "This prompt does not provide an executable address-to-interface mapping for this "
-            "topology. Treat legacy Gi0/x helper values as placeholders; do not configure them "
-            "until exact GNS3 and guest interfaces are observed and matched."
+            "Logical transit IPv4 plan (not a guest interface assignment): each link receives a "
+            "unique /30 in 172.30.0.0/16. The pool is disjoint from the other generated plans, but "
+            "is not checked against networks outside this plan; compare it with the intended lab and "
+            "management networks before configuring addresses. No guest interface names are guessed.\n\n"
+            + "\n".join(topology_address_plan_lines)
+            + "\n\nAfter link creation and node startup, configure an address only when the exact guest "
+            "interface is independently matched to the GNS3 endpoint and the selected platform has an "
+            "executable workflow. IOS IPv4 requires the same unique interface name in GNS3 and guest, "
+            "an observed IOS 15.x release, and a fresh overlap check; if any evidence is unavailable, "
+            "leave the address as a plan. For BGP, these are underlay transit addresses only: no ASN, "
+            "BGP peer, route policy, or BGP configuration is generated."
         )
 
     workflow = f"""# Lab Setup: {topology_desc}
@@ -817,9 +875,8 @@ Example:
 ### Links and Connectivity
 [Document physical connections between nodes]
 
-Example:
-- Node1 Gi0/0 ← → Node2 Gi0/0
-- Node2 Gi0/1 ← → Node3 Gi0/0
+Record each link with its stable logical link ID and the exact endpoints/port names observed in GNS3.
+Document guest interface names only after they have been independently matched to the connected ports.
 
 ## Configuration Notes
 

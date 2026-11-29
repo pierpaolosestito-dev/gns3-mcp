@@ -12,7 +12,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **Claude plugin**: one install for Claude Code and Cowork - the server plus a skill with lab workflows
 - **Tools**: project, node and topology operations plus compute and Docker image inventory, image compatibility/upload, and appliance/template workflows
 - **41 Resources**: Read-only data including images, appliances, computes, pools, GNS3 VM, project stats/manifests, snapshots, per-compute inventories, nodes, links, templates, sessions, proxies, and topology reports
-- **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
+- **5 Prompts**: Guided SSH/setup, discovery, and troubleshooting workflows; Lab Setup provides bounded per-link `/30` plans and requires observed GNS3 ports plus guest-interface mapping before address configuration
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
 - **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
 - **Console Access**: Batch telnet automation with pattern waits, wait-only mode, pagination handling, grep filtering
