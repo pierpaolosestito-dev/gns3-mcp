@@ -737,6 +737,30 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 project lock response must be a boolean")
         return locked
 
+    @guard_controller_mutation
+    async def lock_project(self, project_id: str) -> None:
+        """POST /v3/projects/{project_id}/lock - lock every node and drawing."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/lock",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        if response.status_code != 204 or response.content:
+            raise ValueError("GNS3 project lock endpoint returned an unexpected response")
+
+    @guard_controller_mutation
+    async def unlock_project(self, project_id: str) -> None:
+        """POST /v3/projects/{project_id}/unlock - unlock every node and drawing."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/unlock",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        if response.status_code != 204 or response.content:
+            raise ValueError("GNS3 project unlock endpoint returned an unexpected response")
+
     async def get_current_user(self) -> Dict[str, Any]:
         """GET /v3/access/users/me - return the authenticated GNS3 user."""
         await self._ensure_authenticated()

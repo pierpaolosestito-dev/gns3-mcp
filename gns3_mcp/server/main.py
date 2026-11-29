@@ -112,6 +112,7 @@ from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
 from tools.project_manifest_tools import project_manifest_impl
+from tools.project_lock_tools import project_lock_impl
 from tools.project_metadata_tools import project_metadata_impl
 from tools.project_tools import (
     close_project_impl,
@@ -1254,6 +1255,38 @@ async def project_metadata(
         action,
         project_id,
         changes,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
+    name="project_lock",
+    tags={"project", "lock", "plan", "mutates-state"},
+)
+async def project_lock(
+    ctx: Context,
+    action: Annotated[
+        Literal["get", "lock", "unlock"],
+        "Read lock state or preview/apply a bulk lock or unlock for every node and drawing",
+    ],
+    project_id: Annotated[str, "Canonical UUID of the exact open GNS3 project"],
+    confirm: Annotated[bool, "For lock/unlock: apply only after reviewing the latest preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact process-local fingerprint returned by the latest lock/unlock preview"
+    ] = None,
+) -> str:
+    """Read project lock state or preview and apply a lock/unlock to all nodes and drawings.
+
+    Mutations require an exact preview fingerprint and a bounded recheck. GNS3 reports
+    the aggregate as locked only when a non-empty project has every node and drawing
+    locked; the owner/lease is unavailable and the write route has no conditional token.
+    """
+    app: AppContext = ctx.request_context.lifespan_context
+    return await project_lock_impl(
+        app.gns3,
+        action,
+        project_id,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -4031,6 +4064,13 @@ TOOL_REGISTRY = {
         "description": "Read allowlisted project metadata or preview and ETag-conditionally update safe fields; blocks variable broadcasts and preflights/verifies .gns3 file renames",
         "actions": ["get", "update"],
     },
+    "project_lock": {
+        "categories": ["project", "lock", "management"],
+        "capabilities": ["read-only", "bulk-write", "plan", "mutating", "bounded", "reconciliation"],
+        "resources": ["projects://{project_id}"],
+        "description": "Read lock state or preview and reconcile lock/unlock of every node and drawing in an open project; GNS3 provides no owner or conditional lock token",
+        "actions": ["get", "lock", "unlock"],
+    },
     "node": {
         "categories": ["node", "topology"],
         "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan", "mutating"],
@@ -4334,10 +4374,10 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
+        "Filter by category: project, lock, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
     ] = None,
     capability: Annotated[
-        str | None, "Filter by capability: CRUD, batch, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, unclassified-target, admin"
+        str | None, "Filter by capability: CRUD, batch, bulk-write, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, conditional-write, bounded, reconciliation, unclassified-target, admin"
     ] = None,
     resource_uri: Annotated[
         str | None,
@@ -4377,7 +4417,7 @@ async def search_tools(
     - **idempotent**: Multiple executions produce same result
 
     **Resource Mapping:**
-    - **projects://**: project, project_stats, project_metadata, query_resource
+    - **projects://**: project, project_stats, project_metadata, project_lock, query_resource
     - **projects://{project_id}/topology_report**: query_resource
     - **nodes://{project_id}/**: node, query_resource
     - **links://{project_id}/**: link, query_resource

@@ -111,6 +111,16 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def lock_project(self, project_id: str) -> None:
+        """POST /v3/projects/{project_id}/lock - lock all nodes and drawings."""
+        pass
+
+    @abstractmethod
+    async def unlock_project(self, project_id: str) -> None:
+        """POST /v3/projects/{project_id}/unlock - unlock all nodes and drawings."""
+        pass
+
+    @abstractmethod
     async def get_current_user(self) -> Dict[str, Any]:
         """GET /v3/access/users/me - identity and server-reported privileges."""
         pass
