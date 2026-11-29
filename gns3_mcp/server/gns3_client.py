@@ -45,6 +45,10 @@ class GNS3ResponseTooLargeError(ValueError):
     """Raised when an opt-in bounded JSON read exceeds its byte budget."""
 
 
+class GNS3ProjectReadmeTooLargeError(ValueError):
+    """Raised when a streamed project README exceeds its configured byte budget."""
+
+
 class GNS3ProjectArchiveTooLargeError(ValueError):
     """Raised when a streamed project archive exceeds its configured byte budget."""
 
@@ -2817,7 +2821,9 @@ class GNS3Client(IGns3Client):
                         raise ValueError("GNS3 returned an invalid symbol Content-Length") from exc
                     if declared_length < 0 or declared_length > max_bytes:
                         raise ValueError("GNS3 symbol file exceeded the configured byte limit")
-                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                async for chunk in response.aiter_bytes(
+                    chunk_size=min(64 * 1024, max_bytes - len(body) + 1)
+                ):
                     if len(body) + len(chunk) > max_bytes:
                         raise ValueError("GNS3 symbol file exceeded the configured byte limit")
                     body.extend(chunk)
@@ -2871,8 +2877,10 @@ class GNS3Client(IGns3Client):
             type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024 * 1024
         ):
             raise ValueError("README max_bytes must be an integer from 1 to 16777216")
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
         try:
-            url = f"{self.base_url}/v3/projects/{project_id}/files/README.txt"
+            url = f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/files/README.txt"
             headers = self._headers()
             if max_bytes is None:
                 response = await self.client.get(url, headers=headers)
@@ -2881,14 +2889,30 @@ class GNS3Client(IGns3Client):
                 response.raise_for_status()
                 return True, response.text
 
+            headers["Accept-Encoding"] = "identity"
             async with self.client.stream("GET", url, headers=headers) as response:
                 if response.status_code == 404:
                     return False, ""
                 response.raise_for_status()
+                content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+                if content_encoding not in {"", "identity"}:
+                    raise ValueError("GNS3 returned an encoded README to an identity request")
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_length = int(content_length)
+                    except ValueError:
+                        declared_length = -1
+                    if declared_length > max_bytes:
+                        raise GNS3ProjectReadmeTooLargeError(
+                            "Project README exceeds the requested byte limit"
+                        )
                 content = bytearray()
                 async for chunk in response.aiter_bytes():
                     if max_bytes is not None and len(content) + len(chunk) > max_bytes:
-                        raise ValueError("Project README exceeds the requested byte limit")
+                        raise GNS3ProjectReadmeTooLargeError(
+                            "Project README exceeds the requested byte limit"
+                        )
                     content.extend(chunk)
                 return True, bytes(content).decode(
                     response.encoding or "utf-8", errors="replace"

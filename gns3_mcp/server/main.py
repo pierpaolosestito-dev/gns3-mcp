@@ -40,6 +40,7 @@ from context import get_app, validate_current_project
 from export_tools import (
     export_topology_diagram,
 )
+from topology_diagram import TopologyDiagramError
 from fastmcp import Context, FastMCP
 from interfaces import IAppContext
 from models import (
@@ -780,8 +781,17 @@ async def resource_topology_diagram(ctx: Context, project_id: str) -> str:
     try:
         return await app.resource_manager.get_topology_diagram(project_id)
 
-    except Exception as e:
-        error_response = ErrorResponse(error="Failed to generate topology diagram", details=str(e))
+    except TopologyDiagramError as exc:
+        error_response = ErrorResponse(
+            error="Failed to generate topology diagram",
+            details=exc.code,
+        )
+        return json.dumps(error_response.model_dump(), indent=2)
+    except Exception:
+        error_response = ErrorResponse(
+            error="Failed to generate topology diagram",
+            details="The complete diagram could not be generated within the configured limits.",
+        )
         return json.dumps(error_response.model_dump(), indent=2)
 
 

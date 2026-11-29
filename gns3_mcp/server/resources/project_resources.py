@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List
 from uuid import UUID
 
 from tabulate import tabulate
+from gns3_client import GNS3ProjectReadmeTooLargeError
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -22,6 +23,7 @@ _TEMPLATE_DETAIL_MAX_RESPONSE_BYTES = 1024 * 1024
 _NODE_LIST_MAX_RECORDS = 20_000
 _LINK_LIST_MAX_RECORDS = 20_000
 _DRAWING_LIST_MAX_RECORDS = 20_000
+_README_RESOURCE_MAX_BYTES = 1024 * 1024
 _RESOURCE_REQUEST_TIMEOUT_SECONDS = 20
 _RESOURCE_DEADLINE_SECONDS = 45
 _RESOURCE_OUTPUT_MAX_BYTES = 4 * 1024 * 1024
@@ -949,25 +951,90 @@ async def get_snapshot_impl(app: "IAppContext", project_id: str, snapshot_id: st
     )
 
 
-async def get_project_readme_impl(app: "IAppContext", project_id: str):
+async def get_project_readme_impl(app: "IAppContext", project_id: str) -> str:
     """Resource handler for projects://{id}/readme
 
     Returns project README/notes in markdown format
     """
+    normalized_project_id = _canonical_uuid(project_id)
     try:
-        content = await app.gns3.get_project_readme(project_id)
+        if normalized_project_id is None:
+            raise ValueError("project_id must be a canonical UUID")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        project = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_project(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(project, dict) or project.get("project_id") != normalized_project_id:
+            return json.dumps(
+                {"error": "Project not found or identity mismatch", "project_id": normalized_project_id},
+                separators=(",", ":"),
+            )
+        exists, content = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_project_readme_state(
+                normalized_project_id,
+                max_bytes=_README_RESOURCE_MAX_BYTES,
+            ),
+        )
+        if not isinstance(exists, bool) or not isinstance(content, str):
+            raise ValueError("GNS3 project README response is invalid")
+        if not exists:
+            project_after = await _bounded_read(
+                deadline,
+                lambda: app.gns3.get_project(
+                    normalized_project_id,
+                    max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
+                ),
+            )
+            if (
+                not isinstance(project_after, dict)
+                or project_after.get("project_id") != normalized_project_id
+            ):
+                return json.dumps(
+                    {"error": "Project not found or identity mismatch", "project_id": normalized_project_id},
+                    separators=(",", ":"),
+                )
 
         # If empty, provide default template
-        if not content:
+        if not exists or not content:
             content = "# Project Notes\n\n(No notes yet - use update_project_readme tool to add documentation)"
 
+        payload = {"project_id": normalized_project_id, "content": content, "format": "markdown"}
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+        if len(encoded.encode("utf-8")) > _RESOURCE_OUTPUT_MAX_BYTES:
+            return json.dumps(
+                {
+                    "error": "Project README exceeds the resource output limit",
+                    "project_id": normalized_project_id,
+                    "output_byte_limit": _RESOURCE_OUTPUT_MAX_BYTES,
+                    "content_omitted": True,
+                },
+                separators=(",", ":"),
+            )
+        return encoded
+    except GNS3ProjectReadmeTooLargeError:
         return json.dumps(
-            {"project_id": project_id, "content": content, "format": "markdown"}, indent=2
+            {
+                "error": "Project README exceeds the resource source limit",
+                "project_id": normalized_project_id,
+                "source_byte_limit": _README_RESOURCE_MAX_BYTES,
+                "partial_content_returned": False,
+            },
+            separators=(",", ":"),
         )
     except Exception as e:
         return json.dumps(
-            {"error": "Failed to get project README", "project_id": project_id, "details": str(e)},
-            indent=2,
+            {
+                "error": "Failed to get project README",
+                "project_id": normalized_project_id or _safe_identifier(project_id),
+                "failure_category": type(e).__name__,
+            },
+            separators=(",", ":"),
         )
 
 
