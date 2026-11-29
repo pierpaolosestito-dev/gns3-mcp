@@ -995,6 +995,7 @@ async def project_archive_import_impl(
     request_started = False
     response_data: dict[str, Any] | None = None
     request_error: Exception | None = None
+    request_cancelled: asyncio.CancelledError | None = None
     try:
         opened_candidate, archive_file, opened_stat = _open_allowed_file(file_path, limits)
         if (
@@ -1019,13 +1020,26 @@ async def project_archive_import_impl(
             ),
             timeout=timeout,
         )
-    except asyncio.CancelledError:
-        raise
+    except asyncio.CancelledError as exc:
+        # The POST may already have reached GNS3. Preserve cancellation, but
+        # first close the local source and make one bounded read-only attempt
+        # to observe the exact UUID before the tool task exits.
+        request_cancelled = exc
     except Exception as exc:
         request_error = exc
     finally:
         if archive_file is not None:
             archive_file.close()
+
+    if request_cancelled is not None:
+        reconciliation = asyncio.create_task(_reconcile_project(gns3, target_id))
+        try:
+            await asyncio.shield(reconciliation)
+        except asyncio.CancelledError:
+            # A second cancellation must still stop this tool. Shield keeps
+            # the bounded reconciliation read alive without retrying the POST.
+            raise
+        raise request_cancelled
 
     if not request_started:
         return _result(
