@@ -1413,7 +1413,13 @@ async def node(
     format: Annotated[
         str, "Output format: 'table' (default) or 'json' (for 'list' action)"
     ] = "table",
-    compute_id: Annotated[str, "Compute server ID (for 'create')"] = "local",
+    compute_id: Annotated[
+        str,
+        (
+            "Explicit target compute ID for 'create'; template, capabilities, and supported assets "
+            "are preflighted on this target"
+        ),
+    ] = "local",
     properties: Annotated[
         Dict[str, Any] | None,
         "Raw GNS3 node properties for 'create' and 'set' (e.g. {'ram': 4096, 'hdc_disk_image': "
@@ -1445,7 +1451,7 @@ async def node(
 
     Actions:
         - list: List nodes in a project
-        - create: Preview, then create a node from an exact template at specified coordinates
+        - create: Preflight and preview an exact template/compute target, then create on that compute
         - delete: Delete node(s) from project (WARNING: destructive, cannot be undone)
         - set: Configure node properties and/or control state (supports wildcards/bulk)
         - reset_console: Preview and reset one exact node console; any active MCP console session is disconnected
@@ -2768,7 +2774,10 @@ async def lab_preflight(
     ctx: Context,
     candidates: Annotated[
         list[LabNodeCandidate],
-        "One to 32 candidate nodes. Each object requires node_name, exact template_id, and explicit compute_id.",
+        (
+            "One to 32 candidates; each needs node_name, exact template_id, and explicit compute_id. "
+            "Optional properties accept only readiness-relevant resource, image, VM, or Cloud mapping overrides."
+        ),
     ],
 ) -> str:
     """Check candidate node templates, compute support, assets, and evidence limits without mutations."""
@@ -5216,7 +5225,10 @@ TOOL_REGISTRY = {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
         "capabilities": ["read-only"],
         "resources": [],
-        "description": "Check exact template, compute, capability, and asset prerequisites for candidate nodes without creating them",
+        "description": (
+            "Check exact template, compute, capability, and effective asset prerequisites without creating nodes; "
+            "may compare compute targets"
+        ),
         "actions": ["check"],
     },
     "lab_link_preflight": {

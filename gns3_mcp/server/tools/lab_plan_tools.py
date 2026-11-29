@@ -27,7 +27,10 @@ from link_validator import LinkValidator
 from models import ErrorCode
 from tools.drawing_plan_tools import drawing_plan_impl
 from tools.lab_link_preflight_tools import lab_link_preflight_impl
-from tools.lab_preflight_tools import lab_preflight_impl
+from tools.lab_preflight_tools import (
+    lab_preflight_impl,
+    preflight_property_overrides,
+)
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.node_tools import node_create_plan_impl, set_node_plan_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
@@ -701,6 +704,7 @@ async def _preflight_missing_nodes(
                             "node_name": node.name,
                             "template_id": str(node.template_id),
                             "compute_id": node.compute_id,
+                            "properties": preflight_property_overrides(node.properties),
                         }
                         for node in batch
                     ],
@@ -2470,17 +2474,38 @@ async def lab_plan_apply_impl(
             outcomes.append(_operation_result("node", node.key, "already_satisfied", node_id=item.get("node_id")))
             continue
         if state == "create":
-            async def preview_create(node: LabNodeSpec = node) -> Any:
+            observed_preflight = item.get("preflight") if isinstance(item, dict) else None
+            node_preflight = (
+                {
+                    "template_id": str(node.template_id),
+                    "compute_id": node.compute_id,
+                    "status": observed_preflight.get("status"),
+                    "checks": observed_preflight.get("checks"),
+                }
+                if isinstance(observed_preflight, dict)
+                else None
+            )
+
+            async def preview_create(
+                node: LabNodeSpec = node,
+                preflight: dict[str, Any] | None = node_preflight,
+            ) -> Any:
                 return await node_create_plan_impl(
                     app.gns3, project_id, None, node.x, node.y, node.name, node.compute_id,
                     node.properties or None, template_id=str(node.template_id), confirm=False,
+                    preflight_override=preflight,
                 )
 
-            async def apply_create(local_hash: str, node: LabNodeSpec = node) -> Any:
+            async def apply_create(
+                local_hash: str,
+                node: LabNodeSpec = node,
+                preflight: dict[str, Any] | None = node_preflight,
+            ) -> Any:
                 return await node_create_plan_impl(
                     app.gns3, project_id, None, node.x, node.y, node.name, node.compute_id,
                     node.properties or None, template_id=str(node.template_id), confirm=True,
                     expected_plan_sha256=local_hash,
+                    preflight_override=preflight,
                 )
 
             dependent_links = {

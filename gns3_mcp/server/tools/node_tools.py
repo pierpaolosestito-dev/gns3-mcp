@@ -35,6 +35,10 @@ from ssh_proxy_state import (
     ssh_mapping_key,
 )
 from wait_utils import StateObservation, StateWaitResult, wait_for_state
+from tools.lab_preflight_tools import (
+    lab_preflight_for_client_impl,
+    preflight_property_overrides,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext, IGns3Client
@@ -2285,9 +2289,15 @@ def _node_create_preview(
     request = plan["request"]
     properties = plan["properties"]
     warnings = []
+    preflight = plan["prerequisite_preflight"]
     if compute["connected"] is None:
         warnings.append(
             "Compute connection state is unknown; the controller may still reject node placement."
+        )
+    if preflight["status"] == "unknown":
+        warnings.append(
+            "One or more prerequisite checks are unknown. Review prerequisite_preflight.checks; "
+            "the exact confirmation permits proceeding without proving those requirements."
         )
     response = {
         "status": status,
@@ -2317,6 +2327,7 @@ def _node_create_preview(
             "values_redacted": True,
             "values_fingerprint": properties["fingerprint"],
         },
+        "prerequisite_preflight": preflight,
         "effects": [
             "Create one node from the selected template on the selected compute",
             "Apply a requested node name/position or property overrides with follow-up update calls when needed",
@@ -2326,6 +2337,7 @@ def _node_create_preview(
             "GNS3 does not reserve a node name between preview and create; another client can change the project after the final read.",
             "Node creation and follow-up name/position/property updates are separate requests, not a transaction. A failed follow-up can leave the node created; inspect its node_id before retrying.",
             "Property values are omitted from this preview. Review the values in the original request; the fingerprint binds them without exposing them in the response.",
+            "GNS3 node state and prerequisite inventory do not prove guest boot or service readiness.",
             "The fingerprint is authenticated with a process-local key. If the MCP process restarts, request a fresh preview.",
         ],
         "plan_sha256": plan_sha256,
@@ -2348,6 +2360,7 @@ async def _build_node_create_plan(
     node_name: str | None,
     compute_id: str,
     properties: Dict[str, Any] | None,
+    preflight_override: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     projects = await gns3.get_projects()
     if not isinstance(projects, list):
@@ -2390,6 +2403,68 @@ async def _build_node_create_plan(
     connected = raw_compute.get("connected")
     if connected not in (True, False, None):
         raise ValueError("GNS3 returned an invalid compute connection state")
+
+    if preflight_override is None:
+        preflight_raw = await lab_preflight_for_client_impl(
+            gns3,
+            [
+                {
+                    "node_name": "node-create-candidate",
+                    "template_id": template["template_id"],
+                    "compute_id": compute_id,
+                    "properties": preflight_property_overrides(properties),
+                }
+            ],
+        )
+        try:
+            preflight_response = json.loads(preflight_raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("The exact template/compute preflight returned invalid JSON") from exc
+        preflight_candidates = (
+            preflight_response.get("candidates")
+            if isinstance(preflight_response, dict)
+            else None
+        )
+        matching_preflight = [
+            candidate
+            for candidate in preflight_candidates
+            if isinstance(candidate, dict)
+            and candidate.get("template_id") == template["template_id"]
+            and candidate.get("compute_id") == compute_id
+        ] if isinstance(preflight_candidates, list) else []
+        if len(matching_preflight) != 1:
+            raise ValueError("The exact template/compute preflight did not return one matching candidate")
+        candidate_preflight = matching_preflight[0]
+    else:
+        if (
+            preflight_override.get("template_id") != template["template_id"]
+            or preflight_override.get("compute_id") != compute_id
+        ):
+            raise ValueError("The reused preflight does not match the selected template and compute")
+        candidate_preflight = preflight_override
+    preflight_status = candidate_preflight.get("status")
+    preflight_checks = candidate_preflight.get("checks")
+    if preflight_status not in {"blocked", "unknown", "prerequisites_observed"}:
+        raise ValueError("The exact template/compute preflight returned an invalid readiness status")
+    if not isinstance(preflight_checks, list) or any(
+        not isinstance(check, dict)
+        or check.get("status") not in {"pass", "blocked", "unknown", "not_applicable"}
+        for check in preflight_checks
+    ):
+        raise ValueError("The exact template/compute preflight returned invalid checks")
+    stable_preflight_checks = [
+        {
+            key: value
+            for key, value in check.items()
+            if key != "compute_memory_usage_percent"
+        }
+        for check in preflight_checks
+    ]
+    prerequisite_preflight = {
+        "status": preflight_status,
+        "runtime_readiness": candidate_preflight.get("runtime_readiness", "not_proven"),
+        "checks": stable_preflight_checks,
+    }
 
     nodes = await gns3.get_nodes(project_id)
     if not isinstance(nodes, list) or any(
@@ -2451,6 +2526,7 @@ async def _build_node_create_plan(
             "connected": connected,
             "record_fingerprint": _node_plan_fingerprint(_node_compute_state(raw_compute)),
         },
+        "prerequisite_preflight": prerequisite_preflight,
         "request": {"name": requested_name, "x": x, "y": y},
         "properties": {
             "keys": sorted(normalized_properties),
@@ -2468,6 +2544,20 @@ async def _build_node_create_plan(
         blockers.append("The selected project is not confirmed open.")
     if connected is False:
         blockers.append("The selected compute is disconnected.")
+    blocked_preflight_checks = [
+        check["check"]
+        for check in preflight_checks
+        if check.get("status") == "blocked" and isinstance(check.get("check"), str)
+    ]
+    if preflight_status == "blocked":
+        if blocked_preflight_checks:
+            blockers.append(
+                "Prerequisite preflight found observed blockers: "
+                + ", ".join(sorted(set(blocked_preflight_checks)))
+                + "."
+            )
+        else:
+            blockers.append("Prerequisite preflight reports a blocker without a valid check detail.")
     if name_collisions:
         blockers.append(
             "The requested node name already exists: "
@@ -2489,6 +2579,7 @@ async def node_create_plan_impl(
     template_id: str | None = None,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
+    preflight_override: dict[str, Any] | None = None,
 ) -> str:
     """Preview or apply one node create after a fresh read and exact confirmation."""
     try:
@@ -2502,6 +2593,7 @@ async def node_create_plan_impl(
             node_name,
             compute_id,
             properties,
+            preflight_override,
         )
         plan_sha256 = _node_plan_fingerprint(plan)
     except Exception as exc:

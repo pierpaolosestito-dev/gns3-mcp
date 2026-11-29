@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from error_utils import create_error_response
 from models import (
@@ -21,12 +21,94 @@ from tools.lab_inventory_tools import (
     _object_list,
     _safe_compute,
     _safe_image,
+    _safe_mapping,
     _safe_template,
 )
 from tools.network_template_tools import _cloud_interface_preflight
 
 if TYPE_CHECKING:
-    from interfaces import IAppContext
+    from interfaces import IAppContext, IGns3Client
+
+
+_PREFLIGHT_OVERRIDE_KEYS = frozenset(
+    {
+        "ram",
+        "cpus",
+        "maxcpus",
+        "hda_disk_image",
+        "hdb_disk_image",
+        "hdc_disk_image",
+        "hdd_disk_image",
+        "cdrom_image",
+        "cdrom2_image",
+        "cdrom_image2",
+        "kernel_image",
+        "initrd",
+        "bios_image",
+        "path",
+        "image",
+        "vmname",
+        "vmx_path",
+        "ports_mapping",
+    }
+)
+_IMAGE_REFERENCE_KEYS = frozenset(
+    {
+        "hda_disk_image",
+        "hdb_disk_image",
+        "hdc_disk_image",
+        "hdd_disk_image",
+        "cdrom_image",
+        "cdrom2_image",
+        "cdrom_image2",
+        "kernel_image",
+        "initrd",
+        "bios_image",
+        "path",
+        "image",
+        "vmname",
+        "vmx_path",
+    }
+)
+
+
+def preflight_property_overrides(properties: Any) -> dict[str, Any]:
+    """Keep only bounded resource, image, and Cloud mapping values relevant to readiness."""
+    if not isinstance(properties, dict):
+        return {}
+    return {
+        key: value
+        for key, value in properties.items()
+        if isinstance(key, str) and key in _PREFLIGHT_OVERRIDE_KEYS
+    }
+
+
+def _effective_template(
+    template: dict[str, Any], overrides: dict[str, Any]
+) -> dict[str, Any]:
+    overrides = {
+        key: value for key, value in overrides.items() if value is not None and value != {}
+    }
+    if not overrides:
+        return template
+    effective = dict(template)
+    properties = dict(template.get("safe_properties") or {})
+    properties.update(
+        {key: value for key, value in overrides.items() if key != "ports_mapping"}
+    )
+    effective["safe_properties"] = properties
+
+    references = dict(template.get("asset_references") or {})
+    for key in _IMAGE_REFERENCE_KEYS.intersection(overrides):
+        value = overrides[key]
+        if value in (None, ""):
+            references.pop(key, None)
+        else:
+            references[key] = value
+    effective["asset_references"] = references
+    if "ports_mapping" in overrides:
+        effective["ports_mapping"] = _safe_mapping(overrides["ports_mapping"])
+    return effective
 
 
 class LabNodeCandidate(BaseModel):
@@ -35,8 +117,31 @@ class LabNodeCandidate(BaseModel):
     node_name: str = Field(min_length=1, max_length=128)
     template_id: str = Field(min_length=1, max_length=255)
     compute_id: str = Field(min_length=1, max_length=255)
+    properties: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    @field_validator("properties")
+    @classmethod
+    def validate_properties(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 32 or any(key not in _PREFLIGHT_OVERRIDE_KEYS for key in value):
+            raise ValueError("properties may contain at most 32 supported readiness override keys")
+        mapping = value.get("ports_mapping")
+        if mapping is not None and (not isinstance(mapping, list) or len(mapping) > 64):
+            raise ValueError("ports_mapping must be a list of at most 64 entries")
+        try:
+            encoded = json.dumps(
+                value,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("properties must be JSON-compatible readiness overrides") from exc
+        if len(encoded) > 64 * 1024:
+            raise ValueError("properties exceeds the 64 KiB preflight input limit")
+        return value
 
 
 def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
@@ -167,8 +272,8 @@ def _is_printable(value: str) -> bool:
     return not any(ord(char) < 32 or ord(char) == 127 for char in value)
 
 
-async def lab_preflight_impl(
-    app: "IAppContext", candidates: list[LabNodeCandidate] | list[dict[str, Any]]
+async def lab_preflight_for_client_impl(
+    gns3: "IGns3Client", candidates: list[LabNodeCandidate] | list[dict[str, Any]]
 ) -> str:
     """Check candidate node template/compute/asset prerequisites without mutations."""
     if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
@@ -219,7 +324,6 @@ async def lab_preflight_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
-    gns3 = app.gns3
     template_source = await _collect(
         api="GET /v3/templates",
         scope="controller_templates",
@@ -234,7 +338,9 @@ async def lab_preflight_impl(
             for template in templates
             if template.get("template_id") == item.template_id
         ]
-        template_by_candidate[index] = matches[0] if len(matches) == 1 else None
+        template_by_candidate[index] = (
+            _effective_template(matches[0], item.properties) if len(matches) == 1 else None
+        )
 
     compute_ids = sorted({item.compute_id for item in parsed})
     async def read_compute(compute_id: str) -> tuple[str, dict[str, Any]]:
@@ -686,12 +792,20 @@ async def lab_preflight_impl(
                                 )
                             )
                         elif isinstance(requested_reference, str) and requested_reference:
+                            docker_sync = kind == "docker"
                             asset_checks.append(
                                 _candidate_check(
                                     "compute_asset_present",
-                                    "blocked",
+                                    "unknown" if docker_sync else "blocked",
                                     "observed",
-                                    f"The exact {field} reference is not present in the selected compute inventory.",
+                                    (
+                                        "The Docker image is not present in the selected compute inventory. "
+                                        "GNS3 may pull or synchronize it during node creation, but registry "
+                                        "availability, credentials, and reachability are not verified; use "
+                                        "docker_image_pull for an explicit pre-pull."
+                                        if docker_sync
+                                        else f"The exact {field} reference is not present in the selected compute inventory."
+                                    ),
                                     asset_type=kind,
                                     reference=requested_reference,
                                     compute_id=candidate.compute_id,
@@ -896,3 +1010,10 @@ async def lab_preflight_impl(
         indent=2,
         ensure_ascii=False,
     )
+
+
+async def lab_preflight_impl(
+    app: "IAppContext", candidates: list[LabNodeCandidate] | list[dict[str, Any]]
+) -> str:
+    """Application-context wrapper for the shared client-level preflight."""
+    return await lab_preflight_for_client_impl(app.gns3, candidates)

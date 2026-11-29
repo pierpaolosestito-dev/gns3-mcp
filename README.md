@@ -168,7 +168,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `lab_plan` | Validate and diff declarative topology, runtime dependencies, and E1 guest intents; apply with whole-plan confirmation, topological lifecycle, verified configurations, preview-only checks, and redacted evidence |
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; currently Cisco IOS, RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. Prerequisite attestations are operator claims; Alpine SSH does not provision accounts or verify remote login |
-| `lab_preflight` | Read-only template/compute/asset preflight for candidate nodes; reports blocked and unknown prerequisites without creating nodes |
+| `lab_preflight` | Read-only template/compute/asset preflight for up to 32 candidate nodes, with optional bounded asset/resource overrides; compare a template across explicit compute targets |
 | `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied ports and conflicts across proposed links without creating links |
 | `docker_image_inventory` | Read-only Docker image list on an explicit compute |
 | `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
@@ -205,6 +205,8 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `proxy_ping` | Bounded ICMP diagnostics (literal IP only; disabled in standard proxy deployments) |
 | `tftp`, `http_client` | SSH proxy lab services |
 | `query_resource`, `search_tools`, `export_topology_diagram` | resource access, tool discovery, diagram export |
+
+For standalone `node(action="create")`, the preview now embeds `prerequisite_preflight` for the exact template and `compute_id`, including safe image/VM/Cloud/resource properties that override template defaults. Review every check before confirming: an observed blocker stops creation, while unknown availability stays visible, is bound to the plan fingerprint, and can proceed only with that exact confirmation. To compare placement candidates first, call `lab_preflight` with the same `template_id` and a different `compute_id` for each candidate; its optional `properties` object accepts only bounded readiness overrides, not arbitrary node settings. Select explicitly, since GNS3 does not expose reliable free CPU/RAM for ranking. An absent Docker image is unknown because GNS3 may pull/synchronize it during native node creation; registry access is not guaranteed. Use `docker_image_pull` when you want an explicit pre-pull. `lab_plan` already performs its own batch preflight and reuses that evidence.
 
 ### Project README updates
 
