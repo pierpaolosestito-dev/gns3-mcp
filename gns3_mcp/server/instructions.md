@@ -38,7 +38,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
-| `link` | `list`, bounded UUID-exact `detail` / `filters`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
+| `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
@@ -213,6 +213,11 @@ link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical
 # Discover capabilities first; filters replaces the full current filter map.
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
      filters={"delay": [25, 5]})
+# Preview and confirm one exact link reset.
+link(action="reset", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+# Repeat with confirm=True and expected_plan_sha256 from that reset preview.
+link(action="reset", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+     confirm=True, expected_plan_sha256="<hash-from-reset-preview>")
 link(action="batch", connections=[
     {"action": "connect", "node_a": "R1", "adapter_a": "GigabitEthernet0/0", "port_a": 0,
      "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0},
@@ -231,6 +236,8 @@ A batch first returns a process-local HMAC plan; no link changes happen until th
 `detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
 
 `update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, an observed ETag and a preview hash confirmed exactly before one conditional PUT. The MCP rechecks state immediately before sending, then performs a bounded read-back even when the PUT errors or times out. A filter map is a full replacement, so omitted filters are removed; style fields are merged with the observed style. Never retry an uncertain result without inspecting the exact link and requesting a new preview. Reapplying `window_drop` restarts its outage schedule even when the values are unchanged.
+
+`reset` requires explicit canonical project/link UUIDs, an open unlocked project, and a strong ETag in the preview. Confirmation rereads the project, lock, link, endpoints, and ETag immediately before a single POST, but GNS3 v3.1.0a7 does not accept `If-Match` on reset; the recheck cannot prevent a race after the last GET. The controller reset may delete and recreate the compute-side link, briefly interrupt traffic, or leave a partial failure. MCP performs bounded read-back after every possible POST and returns `acknowledged`, `failed` (4xx plus unchanged read-back), or `uncertain`. Do not blindly retry `uncertain`; inspect the exact link first. Requires `Project.Audit`, `Link.Audit`, `Link.Modify`, and `GNS3_MCP_MUTATION_POLICY=allow`.
 
 ## Console
 

@@ -293,6 +293,7 @@ class GNS3Client(IGns3Client):
         max_response_bytes: int,
         json_body: Dict[str, Any] | None = None,
         expected_status: int | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> tuple[Any, str | None]:
         """Stream a small JSON response and preserve its ETag without buffering it unbounded."""
         if (
@@ -306,6 +307,8 @@ class GNS3Client(IGns3Client):
         request_kwargs: Dict[str, Any] = {"headers": request_headers}
         if json_body is not None:
             request_kwargs["json"] = json_body
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
         async with self.client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
             if expected_status is not None and response.status_code != expected_status:
@@ -1047,6 +1050,34 @@ class GNS3Client(IGns3Client):
         if not isinstance(payload, dict):
             raise ValueError("GNS3 link update response must be a JSON object")
         return payload, etag
+
+    @guard_controller_mutation
+    async def reset_link(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """POST one bounded exact link reset; GNS3 provides no If-Match here."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 8 * 1024 * 1024:
+            raise ValueError("max_response_bytes is outside the supported range")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/reset",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            expected_status=200,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 link reset response must be a JSON object")
+        return payload
 
     @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:

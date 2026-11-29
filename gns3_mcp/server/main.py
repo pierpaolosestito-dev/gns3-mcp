@@ -94,6 +94,7 @@ from tools.lab_plan_tools import (
 )
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
+from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
@@ -1805,14 +1806,14 @@ async def console(
 async def link(
     ctx: Context,
     action: Annotated[
-        Literal["list", "detail", "filters", "batch", "update"],
-        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), 'batch' (preview and confirm ordered connect/disconnect operations), or 'update' (preview and conditionally update one exact link branch)",
+        Literal["list", "detail", "filters", "batch", "update", "reset"],
+        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), 'batch' (preview and confirm ordered connect/disconnect operations), 'update' (preview and conditionally update one exact link branch), or 'reset' (preview and confirm one non-conditional exact-link reset)",
     ],
     project_id: Annotated[
-        str | None, "Project ID for 'list', 'detail', 'filters', or 'update'; explicit 'batch' target (batch defaults to the selected project)"
+        str | None, "Project ID for 'list', 'detail', 'filters', 'update', or 'reset'; explicit 'batch' target (batch defaults to the selected project)"
     ] = None,
     link_id: Annotated[
-        str | None, "Exact link UUID required for 'detail', 'filters', and 'update'"
+        str | None, "Exact link UUID required for 'detail', 'filters', 'update', and 'reset'"
     ] = None,
     connections: Annotated[
         List[Dict[str, Any]] | None, "One to 64 ordered connect/disconnect operations for 'batch'"
@@ -1831,9 +1832,9 @@ async def link(
         "For 'update', set whether filter icons are shown; provide exactly one update field.",
     ] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
-    confirm: Annotated[bool, "Apply the exact link batch or single-link update returned by preview"] = False,
+    confirm: Annotated[bool, "Apply the exact link batch, update, or reset returned by preview"] = False,
     expected_plan_sha256: Annotated[
-        str | None, "Exact process-local fingerprint returned by the latest 'batch' or 'update' preview"
+        str | None, "Exact process-local fingerprint returned by the latest 'batch', 'update', or 'reset' preview"
     ] = None,
 ) -> str:
     """Manage network connections (links)
@@ -1846,6 +1847,7 @@ async def link(
         - filters: List the filter capabilities available on one exact link
         - batch: Preview an ordered batch, then apply only with its exact fingerprint
         - update: Preview and apply one conditional per-link update branch (suspend, filters, link_style, show_filters_icon)
+        - reset: Preview and reset one exact link once; GNS3 does not accept If-Match on this route
 
     Batch behavior: first call without confirmation to see the resolved nodes, ports,
     impact, and plan_sha256. Repeat with confirm=True and expected_plan_sha256 copied
@@ -1871,6 +1873,8 @@ async def link(
         >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
         >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
         ...      filters={"delay": [25, 5]}, confirm=True, expected_plan_sha256="<hash-from-preview>")
+        >>> link(action="reset", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+        # Confirm reset with confirm=True and the exact expected_plan_sha256 from preview.
 
         # List links
         >>> link(action="list", project_id="abc-123")
@@ -1899,8 +1903,13 @@ async def link(
     style. A bounded read-back follows every dispatched update and uncertain outcomes
     are never retried automatically.
 
+    Reset requires an explicit project and link UUID, an open unlocked project, and a
+    strong ETag observed at preview and rechecked before one POST. The reset route has
+    no If-Match, so the final recheck is not atomic; bounded read-back follows every
+    possible POST, and uncertain outcomes must not be retried blindly.
+
     Returns: detail/filter data for their read actions, preview/confirmed per-operation
-    results for 'batch', a preview/reconciled result for 'update', or a list of links
+    results for 'batch', a preview/reconciled result for 'update' or 'reset', or a list of links
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1931,6 +1940,25 @@ async def link(
             filters=filters,
             link_style=link_style,
             show_filters_icon=show_filters_icon,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+
+    elif action == "reset":
+        if not project_id or not link_id:
+            raise ValueError("project_id and link_id are required for 'reset' action")
+        if (
+            connections is not None
+            or suspend is not None
+            or filters is not None
+            or link_style is not None
+            or show_filters_icon is not None
+        ):
+            raise ValueError("reset does not accept batch or update fields")
+        return await link_reset_plan_impl(
+            app.gns3,
+            project_id,
+            link_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
@@ -4278,10 +4306,10 @@ TOOL_REGISTRY = {
     },
     "link": {
         "categories": ["connection", "topology"],
-        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "conditional-update", "batch", "plan", "mutating", "requires-confirmation", "reconciliation"],
+        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "conditional-update", "non-conditional-reset", "batch", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "List or read links, discover per-link filter capabilities, preview and conditionally update one link branch with ETag confirmation/read-back, or apply a reconciled ordered connect/disconnect batch",
-        "actions": ["list", "detail", "filters", "batch", "update"],
+        "description": "List or read links, discover per-link filter capabilities, conditionally update or preview/reset one exact link, or apply a reconciled ordered connect/disconnect batch",
+        "actions": ["list", "detail", "filters", "batch", "update", "reset"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

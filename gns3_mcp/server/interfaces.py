@@ -294,6 +294,17 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def reset_link(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """POST one exact link reset; upstream does not support If-Match."""
+        pass
+
+    @abstractmethod
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:

@@ -146,7 +146,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; mutations require an exact preview hash, and restore uses a pre-restore checkpoint when safe |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console`, `duplicate`, `isolate`, and `restore_connectivity` (mutations use preview and exact `expected_plan_sha256`; connectivity restore uses an opaque process-local `isolation_id`) |
 | `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |
-| `link` | `list`, `detail`, `filters`, `batch` (connect / disconnect) and `update` (one conditional per-link branch; exact plan confirmation); detail/filter reads require exact project/link UUIDs |
+| `link` | `list`, `detail`, `filters`, `batch` (connect / disconnect), `update` (one conditional per-link branch), and `reset` (one non-conditional exact-link reset); mutations use exact plan confirmation |
 | `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
@@ -256,6 +256,7 @@ link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical
 # Filter updates replace the complete map; discover capabilities first.
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
      filters={"delay": [25, 5]})
+link(action="reset", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 # Preview the ordered link change, then confirm the exact hash returned by the preview.
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
      "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}])
@@ -276,6 +277,8 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 Link `detail` returns one bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the per-link filter capabilities reported by GNS3. Both require canonical UUIDs and `Link.Audit`. The existing list tool and `links://` resource also omit `capture_file_path`.
 
 `update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, a controller ETag, preview plus exact process-local HMAC confirmation, and a final recheck before one conditional PUT. Filter maps replace the complete current map (omitted filters are removed); style fields merge with the observed style. Every dispatched update gets bounded read-back; a 412 or uncertain result is never retried automatically. A repeated `window_drop` filter restarts its schedule even when its values are unchanged.
+
+`reset` requires explicit canonical project/link UUIDs, an open unlocked project, a preview fingerprint, and a final read of the strong ETag immediately before one POST. GNS3 v3.1.0a7's reset route does not accept `If-Match`, so another writer can race after that read. The controller may delete and recreate the compute-side link, causing a brief outage or partial failure. MCP reads the exact link back after every possible POST and reports `acknowledged`, `failed`, or `uncertain`; never retry an uncertain reset blindly. This requires `Project.Audit`, `Link.Audit`, `Link.Modify`, and `GNS3_MCP_MUTATION_POLICY=allow`.
 
 For selective node isolation, use `node(action="isolate", project_id=..., node_id=...)` with exact UUIDs, review the incident-link preview, then repeat with its `expected_plan_sha256`. The tool suspends only links observed active and preserves links already suspended. Save the returned opaque `isolation_id`; `node(action="restore_connectivity", project_id=..., node_id=..., isolation_id=...)` previews and restores only the links recorded for that handle. Handles live in this MCP process for up to 24 hours and are lost on restart; GNS3's native `unisolate` resumes every incident link, so it is not used. Each operation is limited to 64 incident links and stops at the first stale or uncertain result.
 
