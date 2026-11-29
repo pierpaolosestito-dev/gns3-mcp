@@ -995,6 +995,23 @@ class GNS3Client(IGns3Client):
         return response.json()
 
     @guard_controller_mutation
+    async def reset_node_console(self, project_id: str, node_id: str) -> None:
+        """POST /v3/projects/{id}/nodes/{node_id}/console/reset - reset one console.
+
+        The controller waits up to 240 seconds for the compute. Use a slightly
+        larger read timeout so a successful upstream reset is not cut off at
+        HTTPX's default timeout.
+        """
+        response = await self.client.post(
+            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/console/reset",
+            headers=self._headers(),
+            timeout=httpx.Timeout(250.0, connect=10.0),
+        )
+        if response.status_code != 204:
+            response.raise_for_status()
+            raise ValueError("GNS3 console reset returned an unexpected status")
+
+    @guard_controller_mutation
     async def update_node(
         self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:

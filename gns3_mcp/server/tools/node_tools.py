@@ -23,8 +23,10 @@ from error_utils import (
     template_not_found_error,
     validation_error,
 )
+from console_operation_locks import serialized_console_operation
 from fastmcp import Context
 from models import ErrorCode, NodeInfo, NodeSummary
+from mutation_policy import MutationPolicyError
 from ssh_proxy_client import create_ssh_proxy_client
 from ssh_proxy_state import (
     disconnect_ssh_proxy_session,
@@ -3928,3 +3930,417 @@ async def configure_node_network_impl(
             suggested_action="Check interface configuration parameters and verify node is accessible",
             context={"node_name": node_name, "interfaces": interfaces, "exception": str(e)},
         )
+
+
+_NODE_CONSOLE_RESET_INVENTORY_CAP = 8 * 1024 * 1024
+
+
+def _node_console_reset_uuid(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a UUID")
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{field} must be a UUID") from exc
+
+
+async def _build_node_console_reset_plan(
+    app: "IAppContext", node_name: str, project_id: str | None
+) -> tuple[Dict[str, Any], list[str]]:
+    selected_project_id = project_id or app.current_project_id
+    if not selected_project_id:
+        raise LookupError("No project is selected")
+    if not app.current_project_id:
+        raise LookupError("No project is selected")
+    target_project_id = _node_console_reset_uuid(selected_project_id, "project_id")
+    current_project_id = _node_console_reset_uuid(app.current_project_id, "current_project_id")
+    if target_project_id != current_project_id:
+        raise PermissionError("project_id must match the currently selected project")
+
+    raw_projects = await app.gns3.get_projects(
+        max_response_bytes=_NODE_CONSOLE_RESET_INVENTORY_CAP
+    )
+    if not isinstance(raw_projects, list):
+        raise ValueError("Project inventory is incomplete")
+    projects_by_id: dict[str, dict[str, Any]] = {}
+    for record in raw_projects:
+        if not isinstance(record, dict):
+            raise ValueError("Project inventory contains an invalid record")
+        record_id = _node_console_reset_uuid(record.get("project_id"), "inventory project_id")
+        if record_id in projects_by_id:
+            raise ValueError("Project inventory contains duplicate IDs")
+        if not isinstance(record.get("name"), str) or not isinstance(record.get("status"), str):
+            raise ValueError("Project inventory is incomplete")
+        projects_by_id[record_id] = record
+    project = projects_by_id.get(target_project_id)
+    if project is None:
+        raise FileNotFoundError("Selected project is not present in the controller inventory")
+
+    raw_nodes = await app.gns3.get_nodes(
+        target_project_id, max_response_bytes=_NODE_CONSOLE_RESET_INVENTORY_CAP
+    )
+    if not isinstance(raw_nodes, list):
+        raise ValueError("Node inventory is incomplete")
+    node_ids: set[str] = set()
+    exact_name_matches: list[dict[str, Any]] = []
+    available_names: list[str] = []
+    for record in raw_nodes:
+        if not isinstance(record, dict):
+            raise ValueError("Node inventory contains an invalid record")
+        record_id = _node_console_reset_uuid(record.get("node_id"), "inventory node_id")
+        if record_id in node_ids:
+            raise ValueError("Node inventory contains duplicate IDs")
+        node_ids.add(record_id)
+        if not isinstance(record.get("name"), str) or not isinstance(record.get("node_type"), str):
+            raise ValueError("Node inventory is incomplete")
+        available_names.append(record["name"])
+        if record["name"] == node_name:
+            exact_name_matches.append(record)
+    if not exact_name_matches:
+        raise KeyError(json.dumps(sorted(set(available_names)), ensure_ascii=False))
+    if len(exact_name_matches) != 1:
+        raise ValueError("Exact node name is ambiguous in the project inventory")
+
+    node = exact_name_matches[0]
+    node_id = _node_console_reset_uuid(node.get("node_id"), "node_id")
+    console_type = node.get("console_type")
+    console = node.get("console")
+    blockers: list[str] = []
+    project_status = project.get("status")
+    if project_status.casefold() not in {"opened", "open"}:
+        blockers.append("The selected project is not confirmed open.")
+    if (
+        not isinstance(console_type, str)
+        or console_type not in {"telnet", "ssh"}
+        or isinstance(console, bool)
+        or not isinstance(console, int)
+        or not 1 <= console <= 65535
+    ):
+        blockers.append("The node does not expose a resettable telnet or SSH console.")
+
+    session_id = app.console.get_session_id(node_name)
+    project_summary = {
+        "project_id": target_project_id,
+        "name": project["name"],
+        "status": project_status,
+    }
+    node_summary = {
+        "node_id": node_id,
+        "name": node_name,
+        "node_type": node["node_type"],
+        "status": node.get("status") if isinstance(node.get("status"), str) else "unknown",
+        "console": console if isinstance(console, int) and not isinstance(console, bool) else None,
+        "console_type": console_type if isinstance(console_type, str) else "unknown",
+    }
+    plan = {
+        "operation": "node.console_reset",
+        "server": getattr(app.gns3, "base_url", None),
+        "selected_project_id": current_project_id,
+        "project": project_summary,
+        "node": node_summary,
+        "node_record_fingerprint": _node_plan_fingerprint(node),
+        "console_session_id": session_id,
+        "request": {
+            "method": "POST",
+            "path": f"/v3/projects/{target_project_id}/nodes/{node_id}/console/reset",
+        },
+    }
+    return plan, blockers
+
+
+def _node_console_reset_preview(
+    plan: Dict[str, Any], plan_sha256: str, *, status: str, message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "operation": "node.console_reset",
+            "status": status,
+            "message": message,
+            "plan_sha256": plan_sha256,
+            "confirmation_required": status in {"preview", "confirmation_required"},
+            "project": plan["project"],
+            "node": plan["node"],
+            "mcp_console_session_present": plan["console_session_id"] is not None,
+            "effects": [
+                "GNS3 may close and recreate the compute console endpoint.",
+                "The captured MCP console session is disconnected after a successful or uncertain dispatch.",
+                "GNS3 does not expose a read-back flag proving that the console reset completed.",
+            ],
+            "blockers": blockers or [],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+async def _disconnect_captured_console_session(
+    app: "IAppContext", session_id: str | None
+) -> tuple[bool | None, str | None]:
+    if session_id is None:
+        return False, None
+    try:
+        return await app.console.disconnect(session_id), None
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+async def _disconnect_captured_console_session_shielded(
+    app: "IAppContext", session_id: str | None
+) -> None:
+    if session_id is None:
+        return
+    task = asyncio.create_task(app.console.disconnect(session_id))
+    try:
+        await asyncio.shield(task)
+    except BaseException:
+        # The reset request may have reached GNS3. Keep session cleanup running
+        # even when the MCP operation itself is cancelled.
+        return
+
+
+def _node_console_reset_result(
+    *, status: str, message: str, plan: Dict[str, Any],
+    controller_acknowledged: bool, session_disconnected: bool | None,
+    session_cleanup_error_type: str | None = None, readback: str | None = None,
+    error_type: str | None = None, http_status: int | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "operation": "node.console_reset",
+            "status": status,
+            "message": message,
+            "controller_acknowledged": controller_acknowledged,
+            "project": plan["project"],
+            "node": plan["node"],
+            "session_disconnected": session_disconnected,
+            "session_cleanup_error_type": session_cleanup_error_type,
+            "post_readback": readback,
+            "error_type": error_type,
+            "http_status": http_status,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@serialized_console_operation
+async def reset_node_console_plan_impl(
+    app: "IAppContext",
+    node_name: str,
+    *,
+    project_id: str | None = None,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview/confirm a single node console reset without retrying uncertain POSTs."""
+    if not isinstance(node_name, str) or not node_name or node_name != node_name.strip():
+        return create_error_response(
+            error="node_name must be an exact, non-empty node name",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": project_id},
+        )
+    if not project_id and not app.current_project_id:
+        return project_not_found_error()
+    try:
+        plan, blockers = await _build_node_console_reset_plan(app, node_name, project_id)
+        plan_sha256 = _node_plan_fingerprint(plan)
+    except PermissionError as exc:
+        return create_error_response(
+            error="Console reset must target the currently selected project",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details=str(exc),
+            suggested_action="Select the target project, then request a fresh console-reset preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except FileNotFoundError:
+        return create_error_response(
+            error="Selected project was not found",
+            error_code=ErrorCode.PROJECT_NOT_FOUND.value,
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except KeyError as exc:
+        try:
+            available_names = json.loads(str(exc).strip("'"))
+        except (json.JSONDecodeError, TypeError):
+            available_names = []
+        return node_not_found_error(
+            node_name=node_name,
+            project_id=project_id or app.current_project_id or "",
+            available_nodes=(available_names[:100] if isinstance(available_names, list) else []),
+        )
+    except LookupError:
+        return project_not_found_error()
+    except ValueError as exc:
+        if "project_id must be a UUID" in str(exc):
+            return create_error_response(
+                error="project_id must be a valid UUID",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                context={"project_id": project_id},
+            )
+        return create_error_response(
+            error="Failed to prepare node console-reset plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project/node state is invalid or incomplete ({type(exc).__name__}).",
+            suggested_action="Refresh project and node inventories, then request a new preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except Exception as exc:
+        return create_error_response(
+            error="Failed to prepare node console-reset plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project/node inventories could not be read ({type(exc).__name__}).",
+            suggested_action="Check the controller connection and request a fresh preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+
+    if blockers:
+        return _node_console_reset_preview(
+            plan,
+            plan_sha256,
+            status="blocked",
+            message="No console reset was requested. Resolve the listed blocker first.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _node_console_reset_preview(
+            plan,
+            plan_sha256,
+            status="preview",
+            message="Review the exact project, node and console, then confirm with this plan hash.",
+        )
+    if expected_plan_sha256 is None:
+        return _node_console_reset_preview(
+            plan,
+            plan_sha256,
+            status="confirmation_required",
+            message="Console reset requires the exact fingerprint from the latest preview.",
+        )
+    if re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None:
+        return create_error_response(
+            error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": plan["project"]["project_id"], "node_id": plan["node"]["node_id"]},
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan_sha256):
+        return _node_console_reset_preview(
+            plan,
+            plan_sha256,
+            status="plan_changed",
+            message="Project, node, console or MCP session state changed; no reset was requested.",
+        )
+
+    try:
+        fresh_plan, fresh_blockers = await _build_node_console_reset_plan(
+            app, node_name, plan["project"]["project_id"]
+        )
+        fresh_sha256 = _node_plan_fingerprint(fresh_plan)
+    except Exception as exc:
+        return create_error_response(
+            error="Could not recheck node console-reset target",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"No reset request was sent because preflight failed ({type(exc).__name__}).",
+            suggested_action="Refresh the project and node inventories, then request a new preview.",
+            context={"project_id": plan["project"]["project_id"], "node_id": plan["node"]["node_id"]},
+        )
+    if fresh_blockers:
+        return _node_console_reset_preview(
+            fresh_plan,
+            fresh_sha256,
+            status="blocked",
+            message="No console reset was requested because the target is no longer eligible.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_sha256, expected_plan_sha256.casefold()):
+        return _node_console_reset_preview(
+            fresh_plan,
+            fresh_sha256,
+            status="plan_changed",
+            message="Project, node, console or MCP session state changed during recheck; no reset was requested.",
+        )
+
+    session_id = fresh_plan["console_session_id"]
+    try:
+        await app.gns3.reset_node_console(
+            fresh_plan["project"]["project_id"], fresh_plan["node"]["node_id"]
+        )
+    except MutationPolicyError:
+        return _node_console_reset_result(
+            status="blocked",
+            message="The server mutation policy blocked the console reset before dispatch.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+            session_disconnected=False,
+        )
+    except asyncio.CancelledError:
+        await _disconnect_captured_console_session_shielded(app, session_id)
+        raise
+    except httpx.HTTPStatusError as exc:
+        response_status = exc.response.status_code
+        if response_status < 500:
+            return _node_console_reset_result(
+                status="failed",
+                message="GNS3 rejected the console reset request; no automatic retry was made.",
+                plan=fresh_plan,
+                controller_acknowledged=False,
+                session_disconnected=False,
+                error_type=type(exc).__name__,
+                http_status=response_status,
+            )
+        session_disconnected, cleanup_error = await _disconnect_captured_console_session(
+            app, session_id
+        )
+        return _node_console_reset_result(
+            status="uncertain",
+            message="GNS3 returned a server error after dispatch may have begun. Do not retry blindly; inspect and reopen the console.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+            session_disconnected=session_disconnected,
+            session_cleanup_error_type=cleanup_error,
+            error_type=type(exc).__name__,
+            http_status=response_status,
+        )
+    except Exception as exc:
+        session_disconnected, cleanup_error = await _disconnect_captured_console_session(
+            app, session_id
+        )
+        return _node_console_reset_result(
+            status="uncertain",
+            message="The console-reset request may have reached GNS3. Do not retry blindly; inspect and reopen the console.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+            session_disconnected=session_disconnected,
+            session_cleanup_error_type=cleanup_error,
+            error_type=type(exc).__name__,
+        )
+
+    session_disconnected, cleanup_error = await _disconnect_captured_console_session(
+        app, session_id
+    )
+    try:
+        post_plan, post_blockers = await _build_node_console_reset_plan(
+            app, node_name, fresh_plan["project"]["project_id"]
+        )
+        readback = (
+            "target_present"
+            if post_plan["node"]["node_id"] == fresh_plan["node"]["node_id"]
+            and not post_blockers
+            else "target_or_project_changed"
+        )
+    except Exception:
+        readback = "unavailable"
+    result_status = "partial" if cleanup_error is not None else "completed"
+    result_message = (
+        "GNS3 acknowledged the reset with HTTP 204. The node was reread, but GNS3 exposes no field that independently proves the console restart."
+    )
+    if cleanup_error is not None:
+        result_message += " The captured MCP session could not be confirmed closed."
+    return _node_console_reset_result(
+        status=result_status,
+        message=result_message,
+        plan=fresh_plan,
+        controller_acknowledged=True,
+        session_disconnected=session_disconnected,
+        session_cleanup_error_type=cleanup_error,
+        readback=readback,
+    )

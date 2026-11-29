@@ -220,6 +220,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def reset_node_console(self, project_id: str, node_id: str) -> None:
+        """POST /v3/projects/{id}/nodes/{node_id}/console/reset - reset a node console"""
+        pass
+
+    @abstractmethod
     async def update_node(
         self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:
