@@ -150,7 +150,11 @@ async def get_link_detail_impl(
             "detail": detail.model_dump(exclude_none=True),
             "etag_available": isinstance(etag, str) and bool(etag),
             "markers_present": bool(markers),
-            "omitted_fields": ["capture_file_path", "marker_details"],
+            "omitted_fields": [
+                "capture_file_path",
+                "unsafe_capture_file_name",
+                "marker_details",
+            ],
         }
         encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
         if len(encoded.encode("utf-8")) > _LINK_OUTPUT_MAX_BYTES:

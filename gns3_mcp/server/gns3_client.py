@@ -1080,6 +1080,67 @@ class GNS3Client(IGns3Client):
         return payload
 
     @guard_controller_mutation
+    async def start_link_capture(
+        self,
+        project_id: str,
+        link_id: str,
+        capture_file_name: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Start one bounded exact-link PCAP capture using Ethernet DLT."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if (
+            not isinstance(capture_file_name, str)
+            or len(capture_file_name) > 85
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.pcap", capture_file_name)
+            is None
+        ):
+            raise ValueError("capture_file_name must be one safe ASCII .pcap basename")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 8 * 1024 * 1024:
+            raise ValueError("max_response_bytes is outside the supported range")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/capture/start",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            json_body={
+                "data_link_type": "DLT_EN10MB",
+                "capture_file_name": capture_file_name,
+                "wireshark": False,
+            },
+            expected_status=201,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 link capture start response must be a JSON object")
+        return payload
+
+    @guard_controller_mutation
+    async def stop_link_capture(self, project_id: str, link_id: str) -> None:
+        """Stop one exact link capture and require the native 204 response."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        await self._ensure_authenticated()
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/capture/stop"
+        )
+        async with self.client.stream(
+            "POST",
+            url,
+            headers=self._headers(),
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        ) as response:
+            response.raise_for_status()
+            if response.status_code != 204:
+                raise ValueError("GNS3 returned an unexpected status for link capture stop")
+
+    @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
         response = await self.client.post(

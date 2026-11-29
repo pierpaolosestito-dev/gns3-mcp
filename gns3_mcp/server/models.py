@@ -16,6 +16,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 _WINDOWS_RESERVED_PROJECT_NAME = re.compile(
     r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$", re.IGNORECASE
 )
+_SAFE_CAPTURE_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,249}\.pcap$")
+
+
+def _redact_unsafe_capture_file_name(value: Any) -> str | None:
+    """Keep only a bounded PCAP basename; upstream leaves this field unconstrained."""
+    if value is None:
+        return None
+    if isinstance(value, str) and _SAFE_CAPTURE_FILE_NAME.fullmatch(value):
+        return value
+    return None
 
 
 def is_safe_project_name(value: Any) -> bool:
@@ -326,6 +336,11 @@ class LinkInfo(BaseModel):
     capture_file_name: str | None = None
     capture_compute_id: str | None = None
     suspend: bool = False
+
+    @field_validator("capture_file_name", mode="before")
+    @classmethod
+    def redact_unsafe_capture_name(cls, value: Any) -> str | None:
+        return _redact_unsafe_capture_file_name(value)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -863,6 +878,11 @@ class LinkDetailSnapshot(BaseModel):
     show_filters_icon: bool | None = None
 
     model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("capture_file_name", mode="before")
+    @classmethod
+    def redact_unsafe_capture_name(cls, value: Any) -> str | None:
+        return _redact_unsafe_capture_file_name(value)
 
     @field_validator("filters")
     @classmethod

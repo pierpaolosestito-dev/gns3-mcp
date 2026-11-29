@@ -94,6 +94,7 @@ from tools.lab_plan_tools import (
 )
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
+from tools.link_capture_tools import link_capture_plan_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.link_update_tools import link_update_plan_impl
@@ -1976,6 +1977,51 @@ async def link(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+
+
+@mcp.tool(
+    name="link_capture",
+    tags={"network", "packet-capture", "plan", "requires-confirmation", "modifies-state", "reconciliation"},
+)
+async def link_capture(
+    ctx: Context,
+    action: Annotated[
+        Literal["start", "stop"],
+        "Start or stop packet capture on one exact link. Use link(action='detail') to read capture state.",
+    ],
+    project_id: Annotated[str, "Canonical UUID of the project containing the link"],
+    link_id: Annotated[str, "Canonical UUID of the exact link"],
+    capture_file_name: Annotated[
+        str | None,
+        "For start only, a new safe ASCII basename ending in .pcap; the controller cannot verify remote filename uniqueness",
+    ] = None,
+    confirm: Annotated[bool, "Apply the exact preview only when true"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact process-local fingerprint returned by the latest preview"
+    ] = None,
+) -> str:
+    """Start or stop one GNS3 link capture with explicit confirmation.
+
+    Start uses the bounded native Link.Capture route with DLT_EN10MB and leaves
+    Web Wireshark disabled. The project and link are explicit, the project must
+    be open and unlocked, and a safe new capture basename is required. The
+    controller cannot check whether that remote filename already exists.
+    Stop requires an observed active capture. Both mutations are previewed,
+    fingerprinted, rechecked, dispatched once, and reconciled from bounded link
+    detail. The native routes have no If-Match, so a final TOCTOU window remains.
+    Read current state with link(action="detail"); no server filesystem path,
+    raw viewer notification, or PCAP bytes are returned.
+    """
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await link_capture_plan_impl(
+        app.gns3,
+        action,
+        project_id,
+        link_id,
+        capture_file_name=capture_file_name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
 
 
 @mcp.tool(
@@ -4310,6 +4356,13 @@ TOOL_REGISTRY = {
         "resources": ["links://{project_id}/"],
         "description": "List or read links, discover per-link filter capabilities, conditionally update or preview/reset one exact link, or apply a reconciled ordered connect/disconnect batch",
         "actions": ["list", "detail", "filters", "batch", "update", "reset"],
+    },
+    "link_capture": {
+        "categories": ["connection", "packet-capture", "operations"],
+        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "reconciliation"],
+        "resources": ["links://{project_id}/"],
+        "description": "Preview, confirm, and reconcile start/stop of packet capture on one exact link; use link detail for capture state",
+        "actions": ["start", "stop"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

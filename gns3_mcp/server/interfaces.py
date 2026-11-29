@@ -305,6 +305,23 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def start_link_capture(
+        self,
+        project_id: str,
+        link_id: str,
+        capture_file_name: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Start one exact link capture using a safe local basename."""
+        pass
+
+    @abstractmethod
+    async def stop_link_capture(self, project_id: str, link_id: str) -> None:
+        """Stop capture on one exact link; the native route has no response body."""
+        pass
+
+    @abstractmethod
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:
