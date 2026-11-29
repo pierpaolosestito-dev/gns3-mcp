@@ -4,10 +4,12 @@ Project-related MCP Resources
 Handles resources for projects, nodes, links, templates, and drawings.
 """
 
+import asyncio
 import json
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Callable, Dict, List
 from uuid import UUID
 
+from tabulate import tabulate
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -15,6 +17,14 @@ if TYPE_CHECKING:
 
 _PROJECT_LIST_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _PROJECT_LIST_MAX_RECORDS = 5_000
+_PROJECT_DETAIL_MAX_RESPONSE_BYTES = 1024 * 1024
+_TEMPLATE_DETAIL_MAX_RESPONSE_BYTES = 1024 * 1024
+_NODE_LIST_MAX_RECORDS = 20_000
+_LINK_LIST_MAX_RECORDS = 20_000
+_DRAWING_LIST_MAX_RECORDS = 20_000
+_RESOURCE_REQUEST_TIMEOUT_SECONDS = 20
+_RESOURCE_DEADLINE_SECONDS = 45
+_RESOURCE_OUTPUT_MAX_BYTES = 4 * 1024 * 1024
 _PROJECT_DETAIL_FIELDS = (
     "project_id",
     "name",
@@ -116,6 +126,144 @@ def format_table(data: List[Dict[str, Any]], columns: List[str]) -> str:
     return tabulate(rows, headers=columns, tablefmt="simple")
 
 
+def _canonical_uuid(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        normalized = str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return normalized if normalized == value else None
+
+
+def _safe_identifier(value: Any) -> str | None:
+    return value if isinstance(value, str) and len(value) <= 64 else None
+
+
+async def _bounded_read(deadline: float, loader: Callable[[], Any]) -> Any:
+    loop = asyncio.get_running_loop()
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    return await asyncio.wait_for(
+        loader(), timeout=min(_RESOURCE_REQUEST_TIMEOUT_SECONDS, remaining)
+    )
+
+
+def _bounded_json_list(
+    records: List[Dict[str, Any]],
+    *,
+    resource: str,
+    max_records: int,
+    total_count: int | None = None,
+) -> str:
+    """Keep complete arrays compatible; use a valid counted envelope when partial."""
+    total = len(records) if total_count is None else total_count
+    if total < len(records):
+        raise ValueError("resource JSON count is inconsistent")
+    complete = json.dumps(records, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if (
+        total == len(records)
+        and total <= max_records
+        and len(complete.encode("utf-8")) <= _RESOURCE_OUTPUT_MAX_BYTES
+    ):
+        return complete
+
+    candidates = records[:max_records]
+
+    def encode(returned_count: int) -> str:
+        omitted_count = total - returned_count
+        return json.dumps(
+            {
+                "status": "partial",
+                "resource": resource,
+                "count": total,
+                "returned_count": returned_count,
+                "omitted_count": omitted_count,
+                "truncated": omitted_count > 0,
+                "record_limit_reached": total > max_records,
+                "output_limit_reached": returned_count < len(candidates),
+                "records": candidates[:returned_count],
+            },
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+
+    low, high = 0, len(candidates)
+    best: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = encode(middle)
+        if len(candidate.encode("utf-8")) <= _RESOURCE_OUTPUT_MAX_BYTES:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best or json.dumps(
+        {"status": "error", "reason": "resource_output_exceeds_limit"},
+        separators=(",", ":"),
+    )
+
+
+def _bounded_table(
+    rows: List[Dict[str, Any]],
+    columns: List[str],
+    *,
+    resource: str,
+    max_records: int,
+    total_count: int | None = None,
+) -> str:
+    """Bound a native text table and state the exact number of omitted rows."""
+    total = len(rows) if total_count is None else total_count
+    if total < len(rows):
+        raise ValueError("resource table count is inconsistent")
+    candidates = rows[:max_records]
+
+    def encode(returned_count: int) -> str:
+        table = format_table(candidates[:returned_count], columns)
+        omitted = total - returned_count
+        if omitted:
+            table += (
+                f"\n\nPartial {resource} inventory: returned {returned_count} of {total}; "
+                f"omitted {omitted}; output limit {_RESOURCE_OUTPUT_MAX_BYTES} UTF-8 bytes."
+            )
+        return table
+
+    low, high = 0, len(candidates)
+    best: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = encode(middle)
+        if len(candidate.encode("utf-8")) <= _RESOURCE_OUTPUT_MAX_BYTES:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best or f"Partial {resource} inventory omitted because it exceeds the output limit."
+
+
+def _bounded_json_object(payload: Dict[str, Any], *, resource: str) -> str:
+    encoded = json.dumps(payload, indent=2, ensure_ascii=True, allow_nan=False)
+    if len(encoded.encode("utf-8")) <= _RESOURCE_OUTPUT_MAX_BYTES:
+        return encoded
+    identity = {
+        key: payload[key]
+        for key in ("project_id", "node_id", "template_id")
+        if isinstance(payload.get(key), str) and len(payload[key]) <= 64
+    }
+    return json.dumps(
+        {
+            "status": "partial",
+            "resource": resource,
+            **identity,
+            "details_omitted": True,
+            "output_byte_limit": _RESOURCE_OUTPUT_MAX_BYTES,
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
 async def list_projects_impl(app: "IAppContext", detailed: bool = False) -> str:
     """
     List all GNS3 projects with their statuses and URIs
@@ -130,18 +278,28 @@ async def list_projects_impl(app: "IAppContext", detailed: bool = False) -> str:
         Formatted text table of project summaries (default) or JSON (detailed=True)
     """
     try:
-        projects = await app.gns3.get_projects(
-            max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        projects = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_projects(
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
+            ),
         )
-        if not isinstance(projects, list) or len(projects) > _PROJECT_LIST_MAX_RECORDS:
-            raise ValueError("GNS3 project inventory is invalid or exceeds its record limit")
+        if not isinstance(projects, list):
+            raise ValueError("GNS3 project inventory is invalid")
         if any(not isinstance(project, dict) for project in projects):
             raise ValueError("GNS3 project inventory contains an invalid record")
 
         if detailed:
-            return json.dumps(
-                [_redacted_project_details(project) for project in projects],
-                indent=2,
+            return _bounded_json_list(
+                [
+                    _redacted_project_details(project)
+                    for project in projects[:_PROJECT_LIST_MAX_RECORDS]
+                ],
+                resource="projects",
+                max_records=_PROJECT_LIST_MAX_RECORDS,
+                total_count=len(projects),
             )
         else:
             # Return formatted table with ProjectSummary data
@@ -151,11 +309,20 @@ async def list_projects_impl(app: "IAppContext", detailed: bool = False) -> str:
                 ProjectSummary(
                     status=p["status"], name=p["name"], project_id=p["project_id"]
                 ).model_dump()
-                for p in projects
+                for p in projects[:_PROJECT_LIST_MAX_RECORDS]
             ]
-            return format_table(summaries, columns=["status", "name", "uri"])
+            return _bounded_table(
+                summaries,
+                ["status", "name", "uri"],
+                resource="projects",
+                max_records=_PROJECT_LIST_MAX_RECORDS,
+                total_count=len(projects),
+            )
     except Exception as e:
-        return f"Error: Failed to list projects\nFailure category: {type(e).__name__}"
+        return json.dumps(
+            {"error": "Failed to list projects", "failure_category": type(e).__name__},
+            separators=(",", ":"),
+        )
 
 
 async def get_project_impl(app: "IAppContext", project_id: str) -> str:
@@ -171,39 +338,33 @@ async def get_project_impl(app: "IAppContext", project_id: str) -> str:
         JSON object with project details
     """
     try:
-        from uuid import UUID
-
-        normalized_id = str(UUID(project_id))
-        if normalized_id != project_id:
+        normalized_id = _canonical_uuid(project_id)
+        if normalized_id is None:
             raise ValueError("project_id must be a canonical UUID")
-        projects = await app.gns3.get_projects(
-            max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
-        )
-        if not isinstance(projects, list) or len(projects) > _PROJECT_LIST_MAX_RECORDS:
-            raise ValueError("GNS3 project inventory is invalid or exceeds its record limit")
-        if any(not isinstance(item, dict) for item in projects):
-            raise ValueError("GNS3 project inventory contains an invalid record")
-        project = next(
-            (
-                item
-                for item in projects
-                if item.get("project_id") == normalized_id
+        loop = asyncio.get_running_loop()
+        project = await _bounded_read(
+            loop.time() + _RESOURCE_DEADLINE_SECONDS,
+            lambda: app.gns3.get_project(
+                normalized_id,
+                max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
             ),
-            None,
         )
-
-        if not project:
-            return json.dumps({"error": "Project not found", "project_id": project_id}, indent=2)
-
-        return json.dumps(_redacted_project_details(project), indent=2)
+        if not isinstance(project, dict):
+            raise ValueError("GNS3 project detail is invalid")
+        if project.get("project_id") != normalized_id:
+            return json.dumps(
+                {"error": "Project identity mismatch", "project_id": normalized_id},
+                separators=(",", ":"),
+            )
+        return _bounded_json_object(_redacted_project_details(project), resource="project")
     except Exception as e:
         return json.dumps(
             {
                 "error": "Failed to get project",
-                "project_id": project_id,
+                "project_id": _safe_identifier(project_id),
                 "failure_category": type(e).__name__,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
 
@@ -220,22 +381,41 @@ async def list_nodes_impl(app: "IAppContext", project_id: str) -> str:
         JSON array of node summaries
     """
     try:
-        # Verify project exists
-        projects = await app.gns3.get_projects()
-        project = next((p for p in projects if p["project_id"] == project_id), None)
-
-        if not project:
-            return json.dumps({"error": "Project not found", "project_id": project_id}, indent=2)
-
-        # Get nodes
-        nodes = await app.gns3.get_nodes(project_id)
+        normalized_project_id = _canonical_uuid(project_id)
+        if normalized_project_id is None:
+            raise ValueError("project_id must be a canonical UUID")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        project = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_project(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(project, dict) or project.get("project_id") != normalized_project_id:
+            return json.dumps(
+                {"error": "Project not found or identity mismatch", "project_id": normalized_project_id},
+                separators=(",", ":"),
+            )
+        nodes = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_nodes(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(nodes, list) or any(not isinstance(node, dict) for node in nodes):
+            raise ValueError("GNS3 node inventory is invalid")
+        node_count = len(nodes)
+        nodes = nodes[:_NODE_LIST_MAX_RECORDS]
 
         # Return formatted table with NodeSummary data
         from models import NodeSummary
 
         summaries = [
             NodeSummary(
-                project_id=project_id,
+                project_id=normalized_project_id,
                 node_id=n["node_id"],
                 name=n["name"],
                 node_type=n["node_type"],
@@ -246,11 +426,18 @@ async def list_nodes_impl(app: "IAppContext", project_id: str) -> str:
             for n in nodes
         ]
 
-        return format_table(
-            summaries, columns=["name", "node_type", "status", "console_type", "console", "uri"]
+        return _bounded_table(
+            summaries,
+            ["name", "node_type", "status", "console_type", "console", "uri"],
+            resource="nodes",
+            max_records=_NODE_LIST_MAX_RECORDS,
+            total_count=node_count,
         )
     except Exception as e:
-        return f"Error: Failed to list nodes in project {project_id}\nDetails: {str(e)}"
+        return json.dumps(
+            {"error": "Failed to list nodes", "failure_category": type(e).__name__},
+            separators=(",", ":"),
+        )
 
 
 async def get_node_impl(app: "IAppContext", project_id: str, node_id: str) -> str:
@@ -267,19 +454,37 @@ async def get_node_impl(app: "IAppContext", project_id: str, node_id: str) -> st
         JSON object with complete node details (NodeInfo)
     """
     try:
-        # Get all nodes
-        nodes = await app.gns3.get_nodes(project_id)
-        node = next((n for n in nodes if n["node_id"] == node_id), None)
-
-        if not node:
+        normalized_project_id = _canonical_uuid(project_id)
+        normalized_node_id = _canonical_uuid(node_id)
+        if normalized_project_id is None or normalized_node_id is None:
+            raise ValueError("project_id and node_id must be canonical UUIDs")
+        loop = asyncio.get_running_loop()
+        node = await _bounded_read(
+            loop.time() + _RESOURCE_DEADLINE_SECONDS,
+            lambda: app.gns3.get_node(
+                normalized_project_id,
+                normalized_node_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(node, dict):
+            raise ValueError("GNS3 node detail is invalid")
+        if node.get("node_id") != normalized_node_id:
             return json.dumps(
-                {"error": "Node not found", "project_id": project_id, "node_id": node_id}, indent=2
+                {
+                    "error": "Node not found or identity mismatch",
+                    "project_id": normalized_project_id,
+                    "node_id": normalized_node_id,
+                },
+                separators=(",", ":"),
             )
 
         # Return full NodeInfo format
         from models import NodeInfo
 
         props = node.get("properties", {})
+        if not isinstance(props, dict):
+            raise ValueError("GNS3 node properties are invalid")
         info = NodeInfo(
             node_id=node["node_id"],
             name=node["name"],
@@ -306,16 +511,16 @@ async def get_node_impl(app: "IAppContext", project_id: str, node_id: str) -> st
             options=props.get("options"),
         ).model_dump()
 
-        return json.dumps(info, indent=2)
+        return _bounded_json_object(info, resource="node")
     except Exception as e:
         return json.dumps(
             {
                 "error": "Failed to get node",
-                "project_id": project_id,
-                "node_id": node_id,
-                "details": str(e),
+                "project_id": _safe_identifier(project_id),
+                "node_id": _safe_identifier(node_id),
+                "failure_category": type(e).__name__,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
 
@@ -332,97 +537,131 @@ async def list_links_impl(app: "IAppContext", project_id: str) -> str:
         JSON array of link information with adapter/port details
     """
     try:
-        # Verify project exists
-        projects = await app.gns3.get_projects()
-        project = next((p for p in projects if p["project_id"] == project_id), None)
+        normalized_project_id = _canonical_uuid(project_id)
+        if normalized_project_id is None:
+            raise ValueError("project_id must be a canonical UUID")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        project = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_project(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(project, dict) or project.get("project_id") != normalized_project_id:
+            return json.dumps(
+                {"error": "Project not found or identity mismatch", "project_id": normalized_project_id},
+                separators=(",", ":"),
+            )
+        links = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_links(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        nodes = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_nodes(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(links, list) or any(not isinstance(link, dict) for link in links):
+            raise ValueError("GNS3 link inventory is invalid")
+        if not isinstance(nodes, list) or any(not isinstance(node, dict) for node in nodes):
+            raise ValueError("GNS3 node inventory is invalid")
 
-        if not project:
-            return json.dumps({"error": "Project not found", "project_id": project_id}, indent=2)
-
-        # Get links and nodes
-        links = await app.gns3.get_links(project_id)
-        nodes = await app.gns3.get_nodes(project_id)
-
-        # Build node lookup
-        node_lookup = {n["node_id"]: n for n in nodes}
+        node_lookup: Dict[str, Dict[str, Any]] = {}
+        port_lookup: Dict[tuple[str, int, int], str] = {}
+        for node in nodes[:_NODE_LIST_MAX_RECORDS]:
+            node_id = _canonical_uuid(node.get("node_id"))
+            if node_id is None:
+                raise ValueError("GNS3 node identity is invalid")
+            node_lookup[node_id] = node
+            ports = node.get("ports") or []
+            if not isinstance(ports, list):
+                raise ValueError("GNS3 node ports are invalid")
+            for port in ports:
+                if not isinstance(port, dict):
+                    continue
+                adapter_number = port.get("adapter_number")
+                port_number = port.get("port_number")
+                port_name = port.get("name")
+                if (
+                    type(adapter_number) is int
+                    and type(port_number) is int
+                    and isinstance(port_name, str)
+                    and len(port_name) <= 512
+                ):
+                    port_lookup.setdefault((node_id, adapter_number, port_number), port_name)
 
         # Build link info with port names
         from models import LinkInfo
 
         link_infos = []
 
-        for link in links:
+        for link in links[:_LINK_LIST_MAX_RECORDS]:
             nodes_data = link.get("nodes", [])
-            if len(nodes_data) >= 2:
-                node_a_id = nodes_data[0].get("node_id")
-                node_b_id = nodes_data[1].get("node_id")
-                node_a = node_lookup.get(node_a_id)
-                node_b = node_lookup.get(node_b_id)
+            if not isinstance(nodes_data, list) or len(nodes_data) < 2:
+                continue
+            endpoints = []
+            for endpoint in nodes_data[:2]:
+                if not isinstance(endpoint, dict):
+                    endpoints = []
+                    break
+                node_id = _canonical_uuid(endpoint.get("node_id"))
+                node = node_lookup.get(node_id) if node_id is not None else None
+                if node is None or not isinstance(node.get("name"), str) or len(node["name"]) > 512:
+                    endpoints = []
+                    break
+                adapter_number = endpoint.get("adapter_number", 0)
+                port_number = endpoint.get("port_number", 0)
+                if type(adapter_number) is not int or type(port_number) is not int:
+                    endpoints = []
+                    break
+                endpoints.append(
+                    {
+                        "node_id": node_id,
+                        "node_name": node["name"],
+                        "adapter_number": adapter_number,
+                        "port_number": port_number,
+                        "port_name": port_lookup.get((node_id, adapter_number, port_number)),
+                    }
+                )
+            if len(endpoints) != 2:
+                continue
+            link_id = _canonical_uuid(link.get("link_id"))
+            if link_id is None:
+                continue
+            link_infos.append(
+                LinkInfo(
+                    link_id=link_id,
+                    link_type=link.get("link_type", "ethernet"),
+                    node_a=endpoints[0],
+                    node_b=endpoints[1],
+                    capturing=link.get("capturing", False),
+                    capture_file_name=link.get("capture_file_name"),
+                    capture_compute_id=link.get("capture_compute_id"),
+                    suspend=link.get("suspend", False),
+                ).model_dump()
+            )
 
-                if node_a and node_b:
-                    # Get port names from node ports
-                    port_a_num = nodes_data[0].get("port_number", 0)
-                    port_b_num = nodes_data[1].get("port_number", 0)
-                    adapter_a_num = nodes_data[0].get("adapter_number", 0)
-                    adapter_b_num = nodes_data[1].get("adapter_number", 0)
-
-                    port_a_name = None
-                    port_b_name = None
-
-                    if node_a.get("ports"):
-                        for port in node_a["ports"]:
-                            if (
-                                port.get("adapter_number") == adapter_a_num
-                                and port.get("port_number") == port_a_num
-                            ):
-                                port_a_name = port.get("name")
-                                break
-
-                    if node_b.get("ports"):
-                        for port in node_b["ports"]:
-                            if (
-                                port.get("adapter_number") == adapter_b_num
-                                and port.get("port_number") == port_b_num
-                            ):
-                                port_b_name = port.get("name")
-                                break
-
-                    # Build LinkEndpoint objects
-                    from models import LinkEndpoint
-
-                    endpoint_a = LinkEndpoint(
-                        node_id=node_a_id,
-                        node_name=node_a["name"],
-                        adapter_number=adapter_a_num,
-                        port_number=port_a_num,
-                        port_name=port_a_name,
-                    )
-
-                    endpoint_b = LinkEndpoint(
-                        node_id=node_b_id,
-                        node_name=node_b["name"],
-                        adapter_number=adapter_b_num,
-                        port_number=port_b_num,
-                        port_name=port_b_name,
-                    )
-
-                    link_info = LinkInfo(
-                        link_id=link["link_id"],
-                        link_type=link.get("link_type", "ethernet"),
-                        node_a=endpoint_a,
-                        node_b=endpoint_b,
-                        capturing=link.get("capturing", False),
-                        capture_file_name=link.get("capture_file_name"),
-                        capture_compute_id=link.get("capture_compute_id"),
-                        suspend=link.get("suspend", False),
-                    ).model_dump()
-
-                    link_infos.append(link_info)
-
-        return json.dumps(link_infos, indent=2)
+        return _bounded_json_list(
+            link_infos,
+            resource="links",
+            max_records=_LINK_LIST_MAX_RECORDS,
+            total_count=len(links),
+        )
     except Exception as e:
         return json.dumps(
-            {"error": "Failed to list links", "project_id": project_id, "details": str(e)}, indent=2
+            {
+                "error": "Failed to list links",
+                "project_id": _safe_identifier(project_id),
+                "failure_category": type(e).__name__,
+            },
+            separators=(",", ":"),
         )
 
 
@@ -436,7 +675,15 @@ async def list_templates_impl(app: "IAppContext") -> str:
         Formatted text table of template information (excludes compute_id, symbol, usage)
     """
     try:
-        templates = await app.gns3.get_templates()
+        loop = asyncio.get_running_loop()
+        templates = await _bounded_read(
+            loop.time() + _RESOURCE_DEADLINE_SECONDS,
+            lambda: app.gns3.get_templates(
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
+            ),
+        )
+        if not isinstance(templates, list) or any(not isinstance(template, dict) for template in templates):
+            raise ValueError("GNS3 template inventory is invalid")
 
         # Build template info using list view (hides compute_id, symbol, usage)
         from models import TemplateInfo
@@ -451,14 +698,21 @@ async def list_templates_impl(app: "IAppContext") -> str:
                 compute_id=t.get("compute_id", "local"),
                 symbol=t.get("symbol"),
             ).to_list_view()
-            for t in templates
+            for t in templates[:_PROJECT_LIST_MAX_RECORDS]
         ]
 
-        return format_table(
-            template_infos, columns=["name", "category", "node_type", "builtin", "uri"]
+        return _bounded_table(
+            template_infos,
+            ["name", "category", "node_type", "builtin", "uri"],
+            resource="templates",
+            max_records=_PROJECT_LIST_MAX_RECORDS,
+            total_count=len(templates),
         )
     except Exception as e:
-        return f"Error: Failed to list templates\nDetails: {str(e)}"
+        return json.dumps(
+            {"error": "Failed to list templates", "failure_category": type(e).__name__},
+            separators=(",", ":"),
+        )
 
 
 async def get_template_impl(app: "IAppContext", template_id: str) -> str:
@@ -475,7 +729,22 @@ async def get_template_impl(app: "IAppContext", template_id: str) -> str:
         (credentials, setup instructions, persistent storage notes)
     """
     try:
-        template = await app.gns3.get_template(template_id)
+        normalized_template_id = _canonical_uuid(template_id)
+        if normalized_template_id is None:
+            raise ValueError("template_id must be a canonical UUID")
+        loop = asyncio.get_running_loop()
+        template = await _bounded_read(
+            loop.time() + _RESOURCE_DEADLINE_SECONDS,
+            lambda: app.gns3.get_template(
+                normalized_template_id,
+                max_response_bytes=_TEMPLATE_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(template, dict) or template.get("template_id") != normalized_template_id:
+            return json.dumps(
+                {"error": "Template not found or identity mismatch", "template_id": normalized_template_id},
+                separators=(",", ":"),
+            )
 
         from models import TemplateInfo
 
@@ -490,11 +759,15 @@ async def get_template_impl(app: "IAppContext", template_id: str) -> str:
             usage=template.get("usage", ""),  # Includes credentials/setup instructions
         )
 
-        return json.dumps(template_info.to_detail_view(), indent=2)
+        return _bounded_json_object(template_info.to_detail_view(), resource="template")
     except Exception as e:
         return json.dumps(
-            {"error": "Failed to get template", "template_id": template_id, "details": str(e)},
-            indent=2,
+            {
+                "error": "Failed to get template",
+                "template_id": _safe_identifier(template_id),
+                "failure_category": type(e).__name__,
+            },
+            separators=(",", ":"),
         )
 
 
@@ -512,49 +785,78 @@ async def get_node_template_usage_impl(app: "IAppContext", project_id: str, node
         JSON object with template details and usage notes for the node's template
     """
     try:
-        nodes = await app.gns3.get_nodes(project_id)
-        node = next((n for n in nodes if n["node_id"] == node_id), None)
-
-        if not node:
+        normalized_project_id = _canonical_uuid(project_id)
+        normalized_node_id = _canonical_uuid(node_id)
+        if normalized_project_id is None or normalized_node_id is None:
+            raise ValueError("project_id and node_id must be canonical UUIDs")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        node = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_node(
+                normalized_project_id,
+                normalized_node_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(node, dict):
+            raise ValueError("GNS3 node detail is invalid")
+        if node.get("node_id") != normalized_node_id:
             return json.dumps(
-                {"error": "Node not found", "project_id": project_id, "node_id": node_id}, indent=2
+                {
+                    "error": "Node not found or identity mismatch",
+                    "project_id": normalized_project_id,
+                    "node_id": normalized_node_id,
+                },
+                separators=(",", ":"),
             )
 
         template_id = node.get("template_id")
-        if not template_id:
-            return json.dumps(
-                {
-                    "error": "Node has no associated template",
-                    "node_id": node_id,
-                    "node_name": node.get("name"),
-                },
-                indent=2,
-            )
+        normalized_template_id = _canonical_uuid(template_id)
+        if normalized_template_id is None:
+            if template_id is None or template_id == "":
+                return json.dumps(
+                    {"error": "Node has no associated template", "node_id": normalized_node_id},
+                    separators=(",", ":"),
+                )
+            raise ValueError("GNS3 node template identity is invalid")
+        if not isinstance(node.get("name"), str) or len(node["name"]) > 512:
+            raise ValueError("GNS3 node name is invalid")
 
         # Get template with usage
-        template = await app.gns3.get_template(template_id)
-
-        return json.dumps(
+        template = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_template(
+                normalized_template_id,
+                max_response_bytes=_TEMPLATE_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(template, dict) or template.get("template_id") != normalized_template_id:
+            return json.dumps(
+                {"error": "Template not found or identity mismatch", "template_id": normalized_template_id},
+                separators=(",", ":"),
+            )
+        return _bounded_json_object(
             {
-                "node_id": node_id,
+                "node_id": normalized_node_id,
                 "node_name": node.get("name"),
-                "template_id": template_id,
+                "template_id": normalized_template_id,
                 "template_name": template["name"],
                 "usage": template.get("usage", ""),
                 "category": template.get("category"),
                 "node_type": template.get("template_type"),
             },
-            indent=2,
+            resource="node_template_usage",
         )
     except Exception as e:
         return json.dumps(
             {
                 "error": "Failed to get node template usage",
-                "project_id": project_id,
-                "node_id": node_id,
-                "details": str(e),
+                "project_id": _safe_identifier(project_id),
+                "node_id": _safe_identifier(node_id),
+                "failure_category": type(e).__name__,
             },
-            indent=2,
+            separators=(",", ":"),
         )
 
 
@@ -571,15 +873,32 @@ async def list_drawings_impl(app: "IAppContext", project_id: str) -> str:
         JSON array of drawing information
     """
     try:
-        # Verify project exists
-        projects = await app.gns3.get_projects()
-        project = next((p for p in projects if p["project_id"] == project_id), None)
-
-        if not project:
-            return json.dumps({"error": "Project not found", "project_id": project_id}, indent=2)
-
-        # Get drawings
-        drawings = await app.gns3.get_drawings(project_id)
+        normalized_project_id = _canonical_uuid(project_id)
+        if normalized_project_id is None:
+            raise ValueError("project_id must be a canonical UUID")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_DEADLINE_SECONDS
+        project = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_project(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_DETAIL_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(project, dict) or project.get("project_id") != normalized_project_id:
+            return json.dumps(
+                {"error": "Project not found or identity mismatch", "project_id": normalized_project_id},
+                separators=(",", ":"),
+            )
+        drawings = await _bounded_read(
+            deadline,
+            lambda: app.gns3.get_drawings(
+                normalized_project_id,
+                max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES,
+            ),
+        )
+        if not isinstance(drawings, list) or any(not isinstance(drawing, dict) for drawing in drawings):
+            raise ValueError("GNS3 drawing inventory is invalid")
 
         # Build drawing info
         from models import DrawingInfo
@@ -587,20 +906,30 @@ async def list_drawings_impl(app: "IAppContext", project_id: str) -> str:
         drawing_infos = [
             DrawingInfo(
                 drawing_id=d["drawing_id"],
+                project_id=normalized_project_id,
                 x=d.get("x", 0),
                 y=d.get("y", 0),
                 z=d.get("z", 0),
                 rotation=d.get("rotation", 0),
                 svg=d.get("svg", ""),
             ).model_dump()
-            for d in drawings
+            for d in drawings[:_DRAWING_LIST_MAX_RECORDS]
         ]
 
-        return json.dumps(drawing_infos, indent=2)
+        return _bounded_json_list(
+            drawing_infos,
+            resource="drawings",
+            max_records=_DRAWING_LIST_MAX_RECORDS,
+            total_count=len(drawings),
+        )
     except Exception as e:
         return json.dumps(
-            {"error": "Failed to list drawings", "project_id": project_id, "details": str(e)},
-            indent=2,
+            {
+                "error": "Failed to list drawings",
+                "project_id": _safe_identifier(project_id),
+                "failure_category": type(e).__name__,
+            },
+            separators=(",", ":"),
         )
 
 

@@ -11,7 +11,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **One-command setup**: `uvx gns3-mcp configure <agent>` for Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Cline, Kiro, OpenCode, Codex and Gemini CLI - or ask your agent to install it from the [install page](https://chistokhinsv.github.io/gns3-mcp)
 - **Claude plugin**: one install for Claude Code and Cowork - the server plus a skill with lab workflows
 - **Tools**: project, node and topology operations plus compute and Docker image inventory, image compatibility/upload, and appliance/template workflows
-- **36 Resources**: Read-only data including images, appliances, computes, pools, GNS3 VM, project stats/manifests, snapshots, nodes, links, templates, sessions, proxies, and topology reports
+- **41 Resources**: Read-only data including images, appliances, computes, pools, GNS3 VM, project stats/manifests, snapshots, per-compute inventories, nodes, links, templates, sessions, proxies, and topology reports
 - **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
 - **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
@@ -227,6 +227,12 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 `query_resource("gns3vm://")` returns the same bounded, read-only controller GNS3 VM inventory as `gns3vm_inventory`. Source responses are capped at 64 KiB for settings, 128 KiB for engines, and 512 KiB per engine VM list; reads share a 90-second deadline, with at most 8 engines and 2,000 VMs per engine. Output is capped at 4 MiB and returns a deterministic prefix with explicit partial counts if necessary.
 
 Per-compute resources require an explicit compute ID from `compute_inventory(action="list")`: `computes://<compute_id>/docker/images`, `/virtualbox/vms`, `/vmware/vms`, and `/network/interfaces`. The upstream lists are unpaginated. Each inventory GET uses an 8 MiB body cap, compute detail checks use 1 MiB, requests time out after 20 seconds within one 45-second deadline, records are limited to 20,000 and serialized MCP output to 4 MiB. Truncation returns a deterministic prefix with total, returned, and omitted counts. Interface results omit IP addresses, MAC addresses, and netmasks; Docker and VM errors omit raw upstream details. GNS3 v3.1.0a7's Docker image response schema guarantees the `image` reference; optional daemon metadata is retained only if the controller returns it.
+
+### Project and node inventory resources
+
+`projects://` reads the unpaginated project list with an 8 MiB body cap and a 45-second deadline. It accepts up to 5,000 records and caps the rendered table or JSON at 4 MiB; omitted rows are reported with counts. `projects://<id>` uses a direct GET for the canonical project UUID, capped at 1 MiB. `nodes://<pid>/` verifies that exact project, then reads its node list with an 8 MiB cap and the same 45-second overall deadline; output is limited to 20,000 rows and 4 MiB. Exact node detail uses the direct GNS3 node GET, with an 8 MiB body cap and 4 MiB output cap. Node template usage reads the exact node and associated template (template body capped at 1 MiB) within one 45-second deadline.
+
+`links://<pid>/` and `drawings://<pid>/` verify the canonical project UUID, then read source arrays with 8 MiB caps under a shared 45-second deadline. Link reads also fetch nodes (8 MiB) to resolve exact endpoints and port names. Each list is limited to 20,000 source records and 4 MiB output; link or drawing records that cannot be represented, or do not fit whole, are omitted and counted. SVG is never cut mid-record. `templates://` uses an 8 MiB source cap and 5,000-row/4 MiB table limits; `templates://<tid>` uses a canonical UUID, exact response identity, a 1 MiB source cap and 4 MiB output. Node/template detail over the output budget returns a valid partial identity summary. Reader failures omit raw GNS3 exception text.
 
 ### Project README updates
 

@@ -459,6 +459,18 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
+    async def get_project(
+        self, project_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET one exact project with an optional decoded-body cap."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
     async def get_project_stats(self, project_id: str) -> ProjectStats:
         """GET bounded native counts for one canonical project UUID."""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
@@ -1169,8 +1181,27 @@ class GNS3Client(IGns3Client):
         self, project_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/nodes - list all nodes in project"""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
         return await self._get_json(
-            f"{self.base_url}/v3/projects/{project_id}/nodes",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_node(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        max_response_bytes: int | None = None,
+    ) -> Dict[str, Any]:
+        """GET one exact node with an optional decoded-body cap."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        node_id = _canonical_snapshot_uuid(node_id, "node_id")
+        await self._ensure_authenticated()
+        return await self._get_json(
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/{quote(node_id, safe='')}",
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
@@ -1187,8 +1218,10 @@ class GNS3Client(IGns3Client):
         self, project_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/links - list all links in project"""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
         return await self._get_json(
-            f"{self.base_url}/v3/projects/{project_id}/links",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links",
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
@@ -2233,6 +2266,7 @@ class GNS3Client(IGns3Client):
 
     async def get_templates(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/templates - list all templates"""
+        await self._ensure_authenticated()
         return await self._get_json(
             f"{self.base_url}/v3/templates",
             headers=self._headers(),
@@ -2605,13 +2639,17 @@ class GNS3Client(IGns3Client):
         response.raise_for_status()
         return response.json()
 
-    async def get_template(self, template_id: str) -> Dict[str, Any]:
-        """GET /v3/templates/{id} - get template details"""
-        response = await self.client.get(
-            f"{self.base_url}/v3/templates/{template_id}", headers=self._headers()
+    async def get_template(
+        self, template_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET one exact template with an optional decoded-body cap."""
+        template_id = _canonical_snapshot_uuid(template_id, "template_id")
+        await self._ensure_authenticated()
+        return await self._get_json(
+            f"{self.base_url}/v3/templates/{quote(template_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     @guard_controller_mutation
     async def create_node_from_template(
@@ -2639,8 +2677,10 @@ class GNS3Client(IGns3Client):
         self, project_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
         """GET /v3/projects/{id}/drawings - list all drawings"""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        await self._ensure_authenticated()
         return await self._get_json(
-            f"{self.base_url}/v3/projects/{project_id}/drawings",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/drawings",
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
