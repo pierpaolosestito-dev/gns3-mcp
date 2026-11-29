@@ -537,6 +537,7 @@ def render_lab_setup_prompt(
         return "Error: OSPF area count must be an integer from 1 through 16."
 
     ospf_link_address_plan: List[Dict[str, object]] = []
+    ospf_router_id_plan: Dict[str, str] = {}
 
     # Calculate layout based on topology type
     if topology_type == "star":
@@ -567,6 +568,12 @@ def render_lab_setup_prompt(
         ospf_link_address_plan = generate_ospf_link_address_plan(
             device_count, routers_per_area
         )
+        ospf_router_id_plan = {
+            node_name: str(ipaddress.IPv4Interface(values["Loopback0"]).ip)
+            for node_name, values in generate_ospf_ips(
+                device_count, routers_per_area
+            ).items()
+        }
         total_devices = device_count * routers_per_area
         topology_desc = (
             f"OSPF topology with {device_count} areas, {routers_per_area} routers per area"
@@ -608,20 +615,46 @@ def render_lab_setup_prompt(
         )
         for item in ospf_link_address_plan
     ]
+    ospf_router_id_plan_lines = [
+        f"- {node_name}: router ID {router_id} (identifier only; do not configure Loopback0)"
+        for node_name, router_id in sorted(ospf_router_id_plan.items())
+    ]
     if topology_type == "ospf":
         address_configuration_instructions = (
             "For OSPF, use the deterministic transit plan below. It assigns a /30 per logical link "
-            "in 172.31.0.0/16 and one host address per endpoint; the range is disjoint from the "
-            "generated 10/8 loopbacks. Port names remain unresolved until exact node inventory is read.\n\n"
+            "in 172.31.0.0/16 and one host address per endpoint. Router IDs reuse the deterministic "
+            "10/8 values below as identifiers only; do not configure them as Loopback addresses. "
+            "Port names remain unresolved until exact node inventory is read.\n\n"
             + "\n".join(ospf_link_plan_lines)
+            + "\n\nPlanned router IDs:\n"
+            + "\n".join(ospf_router_id_plan_lines)
             + "\n\nAfter nodes start, configure one endpoint at a time only with the exact IOS 15.x "
             "data-interface workflow from workflow_catalog. Use the observed GNS3 Ethernet port "
             "name as the candidate interface name; the runner requires the same unique name in the "
             "guest, checks the observed release and existing subnet overlap, and blocks if any "
             "evidence differs. Preview and confirm each address separately. If the template, release, "
-            "or interface is not verified, leave the endpoint unconfigured. This workflow does not "
-            "configure OSPF itself; OSPF routing remains unavailable until its separate bounded "
-            "runner is implemented."
+            "or interface is not verified, leave the endpoint unconfigured. Then run the executable "
+            "workflow `gns3.guest.routing.ospf_interface.configure.cisco_ios` once per link endpoint "
+            "using process_id=1, that link's area_id, the endpoint node's planned router_id, the exact "
+            "observed interface_name, that endpoint's expected_ipv4_address, and prefix_length=30. "
+            "Attest platform_variant=cisco_ios and the exact guest_release; the runner independently "
+            "checks `show version`. Preview and confirm every interface separately. The runner changes "
+            "only local OSPF process/interface configuration, never enables interfaces or saves startup "
+            "configuration, and reports neighbor state as separate evidence. An admin-down interface "
+            "cannot form an adjacency; the separate IOS interface admin-state runner is still queued."
+            "\n\nExample shape for each endpoint (fill only from this plan and observed inventory):\n"
+            "```python\n"
+            'workflow_run(workflow_id="gns3.guest.routing.ospf_interface.configure.cisco_ios", '
+            'project_id="<project UUID>", node_id="<node UUID>",\n'
+            '  parameters={"process_id": 1, "area_id": <link area>, '
+            '"router_id": "<planned node router ID>",\n'
+            '    "interface_name": "<exact GNS3 and IOS interface>", '
+            '"expected_ipv4_address": "<planned endpoint /30 host>", "prefix_length": 30},\n'
+            '  prerequisite_attestations={"platform_variant": "cisco_ios", '
+            '"guest_release": "<exact show version release>"})  # preview\n'
+            '```\n'
+            "Confirm only that preview with its returned plan_sha256; do not infer IDs, areas, "
+            "addresses, or interface names."
         )
     else:
         address_configuration_instructions = (
@@ -767,7 +800,7 @@ Example:
 ## Configuration Notes
 
 ### Routing Protocol
-[If using OSPF/BGP, document areas, AS numbers, network statements]
+[Document OSPF link areas, planned router IDs, exact interface names, and BGP AS/peer policy as applicable]
 
 ### Known Issues
 [Document any limitations or known problems]
@@ -841,8 +874,9 @@ request with the identical `section`, `confirm=True`, and the returned
 - {device_count - 1} additional areas radiating outward
 - ABRs connect areas to backbone
 - Good for: OSPF learning, hierarchical routing
-- Transit /30 plan is generated; configure interface addresses only through the exact IOS workflow
-- OSPF process/area configuration remains unavailable until a verified runner exists
+- Transit /30 addresses, per-link areas, and unique planned router IDs are generated
+- Configure addresses and interface-level OSPF only through their exact previewed IOS workflows
+- OSPF configuration does not enable interfaces or prove neighbor adjacency
 """
     elif topology_type == "bgp":
         workflow += f"""**BGP Topology:**
@@ -860,8 +894,10 @@ request with the identical `section`, `confirm=True`, and the returned
    Cisco IOS 15.x supports one previewed IPv4 address on a non-management Ethernet interface only
    when its name exactly matches both the GNS3 port and IOS interface inventory. The runner does not
    enable the interface or save startup configuration. It also supports one static IPv4 route per
-   call with a directly connected next hop. OSPF and BGP remain catalog-only. Do not send guessed
-   routing CLI through generic console or SSH tools.
+   call with a directly connected next hop. It also supports one planned interface-level OSPFv2
+   assignment per IOS 15.x interface; use the generated router ID/area/address and exact matched
+   interface. OSPF does not enable interfaces or guarantee adjacency. BGP remains catalog-only.
+   Do not send guessed routing CLI through generic console or SSH tools.
 2. **Test connectivity**: Verify reachability between nodes
 3. **Review persistence**: The static-route workflow changes running configuration only. Save device
    configuration through a separately reviewed platform-specific process, then note the result with

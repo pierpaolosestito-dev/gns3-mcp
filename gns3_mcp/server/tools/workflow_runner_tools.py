@@ -22,6 +22,7 @@ from workflow_catalog import (
     ALPINE_SSH_SERVICE_WORKFLOW_ID,
     IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
     IOS_INTERFACE_IPV4_WORKFLOW_ID,
+    IOS_OSPF_INTERFACE_WORKFLOW_ID,
     IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
@@ -33,6 +34,7 @@ from workflow_catalog import (
 
 _IOS_IPV4_WORKFLOW_ID = IOS_MANAGEMENT_IPV4_WORKFLOW_ID
 _IOS_INTERFACE_IPV4_WORKFLOW_ID = IOS_INTERFACE_IPV4_WORKFLOW_ID
+_IOS_OSPF_INTERFACE_WORKFLOW_ID = IOS_OSPF_INTERFACE_WORKFLOW_ID
 _IOS_STATIC_ROUTE_WORKFLOW_ID = IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID
 _IOS_INTERFACE = "GigabitEthernet0/0"
 _IOS_RUNNING_CONFIG_COMMAND = f"show running-config interface {_IOS_INTERFACE}"
@@ -735,6 +737,7 @@ async def workflow_run_impl(
         not in {
             _IOS_IPV4_WORKFLOW_ID,
             _IOS_INTERFACE_IPV4_WORKFLOW_ID,
+            _IOS_OSPF_INTERFACE_WORKFLOW_ID,
             _IOS_STATIC_ROUTE_WORKFLOW_ID,
             _ROUTEROS_IPV4_WORKFLOW_ID,
             _ALPINE_IPV4_WORKFLOW_ID,
@@ -769,7 +772,7 @@ async def workflow_run_impl(
         return _json({"status": "invalid_parameters", "message": "Parameters do not match the registered workflow schema."})
     address: str | None = None
     prefix: int | None = None
-    if workflow_id == _IOS_STATIC_ROUTE_WORKFLOW_ID:
+    if workflow_id in {_IOS_STATIC_ROUTE_WORKFLOW_ID, _IOS_OSPF_INTERFACE_WORKFLOW_ID}:
         address = None
         prefix = None
     elif workflow_id != _ALPINE_SSH_WORKFLOW_ID:
@@ -781,7 +784,11 @@ async def workflow_run_impl(
     if attestations is None:
         attestation_message = (
             "Attest platform_variant=cisco_ios and the exact guest_release shown by the guest."
-            if workflow_id in {_IOS_STATIC_ROUTE_WORKFLOW_ID, _IOS_INTERFACE_IPV4_WORKFLOW_ID}
+            if workflow_id in {
+                _IOS_STATIC_ROUTE_WORKFLOW_ID,
+                _IOS_INTERFACE_IPV4_WORKFLOW_ID,
+                _IOS_OSPF_INTERFACE_WORKFLOW_ID,
+            }
             else (
                 "For Alpine SSH, attest the exact platform and guest release, plus "
                 "package_repository_reachable=true and ssh_account_provisioned=true."
@@ -911,6 +918,21 @@ async def workflow_run_impl(
         )
 
         return await workflow_run_ios_interface_ipv4_locked_impl(
+            app=app,
+            project_id=project_id,
+            node_id=node_id,
+            parameters=validated,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _IOS_OSPF_INTERFACE_WORKFLOW_ID:
+        from tools.workflow_runner_ios_ospf import workflow_run_ios_ospf_locked_impl
+
+        return await workflow_run_ios_ospf_locked_impl(
             app=app,
             project_id=project_id,
             node_id=node_id,

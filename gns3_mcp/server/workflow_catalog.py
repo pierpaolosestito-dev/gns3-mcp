@@ -52,6 +52,8 @@ class WorkflowParameterType(str, Enum):
     IPV4_ADDRESS = "ipv4_address"
     IPV4_NETWORK = "ipv4_network"
     PREFIX_LENGTH = "prefix_length"
+    OSPF_PROCESS_ID = "ospf_process_id"
+    OSPF_AREA_ID = "ospf_area_id"
     IOS_INTERFACE_NAME = "ios_interface_name"
     HOSTNAME = "hostname"
     DNS_DOMAIN = "dns_domain"
@@ -62,6 +64,7 @@ class WorkflowParameterModelId(str, Enum):
     MANAGEMENT_IPV4 = "management_ipv4"
     IOS_STATIC_IPV4_ROUTE = "ios_static_ipv4_route"
     IOS_INTERFACE_IPV4 = "ios_interface_ipv4"
+    IOS_OSPF_INTERFACE = "ios_ospf_interface"
     CISCO_IOS_SSH = "cisco_ios_ssh"
 
 
@@ -85,6 +88,14 @@ _PARAMETER_MODEL_FIELDS: Mapping[
             ("ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
             ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
         ),
+        WorkflowParameterModelId.IOS_OSPF_INTERFACE: (
+            ("process_id", WorkflowParameterType.OSPF_PROCESS_ID),
+            ("area_id", WorkflowParameterType.OSPF_AREA_ID),
+            ("router_id", WorkflowParameterType.IPV4_ADDRESS),
+            ("interface_name", WorkflowParameterType.IOS_INTERFACE_NAME),
+            ("expected_ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
+            ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
+        ),
         WorkflowParameterModelId.CISCO_IOS_SSH: (
             ("hostname", WorkflowParameterType.HOSTNAME),
             ("domain_name", WorkflowParameterType.DNS_DOMAIN),
@@ -99,6 +110,8 @@ class WorkflowOperation(str, Enum):
     VERIFY_STATIC_IPV4_ROUTE = "verify_static_ipv4_route"
     CONFIGURE_INTERFACE_IPV4 = "configure_interface_ipv4"
     VERIFY_INTERFACE_IPV4 = "verify_interface_ipv4"
+    CONFIGURE_OSPF_INTERFACE = "configure_ospf_interface"
+    VERIFY_OSPF_INTERFACE = "verify_ospf_interface"
     CONFIGURE_MANAGEMENT_IPV4 = "configure_management_ipv4"
     VERIFY_MANAGEMENT_IPV4 = "verify_management_ipv4"
     PERSIST_NETWORK_CONFIGURATION = "persist_network_configuration"
@@ -119,6 +132,7 @@ class WorkflowEffect(str, Enum):
     CONFIGURE_NETWORK = "configure_network"
     CONFIGURE_INTERFACE_ADDRESS = "configure_interface_address"
     CONFIGURE_STATIC_ROUTE = "configure_static_route"
+    CONFIGURE_OSPF = "configure_ospf"
     PERSIST_NETWORK = "persist_network"
     CONFIGURE_DEVICE_IDENTITY = "configure_device_identity"
     RESTART_SERVICE = "restart_service"
@@ -157,6 +171,7 @@ class WorkflowExecutionState(str, Enum):
 IOS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.cisco_ios"
 IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID = "gns3.guest.routing.static_ipv4.configure.cisco_ios"
 IOS_INTERFACE_IPV4_WORKFLOW_ID = "gns3.guest.interface_ipv4.configure.cisco_ios"
+IOS_OSPF_INTERFACE_WORKFLOW_ID = "gns3.guest.routing.ospf_interface.configure.cisco_ios"
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
 ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_openrc"
@@ -169,6 +184,8 @@ _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyTyp
         WorkflowOperation.VERIFY_STATIC_IPV4_ROUTE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_INTERFACE_IPV4: WorkflowEffect.CONFIGURE_INTERFACE_ADDRESS,
         WorkflowOperation.VERIFY_INTERFACE_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.CONFIGURE_OSPF_INTERFACE: WorkflowEffect.CONFIGURE_OSPF,
+        WorkflowOperation.VERIFY_OSPF_INTERFACE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_MANAGEMENT_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
         WorkflowOperation.VERIFY_MANAGEMENT_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.PERSIST_NETWORK_CONFIGURATION: WorkflowEffect.PERSIST_NETWORK,
@@ -211,14 +228,20 @@ class WorkflowParameterDefinition(_StrictFrozenModel):
         if self.minimum is not None and self.maximum is not None:
             if self.minimum > self.maximum:
                 raise ValueError("parameter minimum must not exceed maximum")
-        if self.value_type is WorkflowParameterType.PREFIX_LENGTH:
+        numeric_bounds = {
+            WorkflowParameterType.PREFIX_LENGTH: (1, 32),
+            WorkflowParameterType.OSPF_PROCESS_ID: (1, 65535),
+            WorkflowParameterType.OSPF_AREA_ID: (0, 4294967295),
+        }
+        if self.value_type in numeric_bounds:
+            minimum, maximum = numeric_bounds[self.value_type]
             if (
                 self.minimum is None
                 or self.maximum is None
-                or self.minimum < 1
-                or self.maximum > 32
+                or self.minimum < minimum
+                or self.maximum > maximum
             ):
-                raise ValueError("IPv4 prefix length bounds must be within 1 through 32")
+                raise ValueError("numeric parameter bounds are outside the registered range")
         elif self.minimum is not None or self.maximum is not None:
             raise ValueError("numeric bounds are only valid for numeric parameter types")
         return self
@@ -281,6 +304,7 @@ class WorkflowDefinition(_StrictFrozenModel):
             IOS_MANAGEMENT_IPV4_WORKFLOW_ID,
             IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
             IOS_INTERFACE_IPV4_WORKFLOW_ID,
+            IOS_OSPF_INTERFACE_WORKFLOW_ID,
             ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_SSH_SERVICE_WORKFLOW_ID,
@@ -451,6 +475,69 @@ class IOSInterfaceIPv4Parameters(_StrictWorkflowParameters):
         return self
 
 
+class IOSOSPFInterfaceParameters(_StrictWorkflowParameters):
+    process_id: StrictInt = Field(ge=1, le=65535)
+    area_id: StrictInt = Field(ge=0, le=4294967295)
+    router_id: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+    interface_name: StrictStr = Field(
+        min_length=5,
+        max_length=48,
+        json_schema_extra={"format": "ios-interface"},
+    )
+    expected_ipv4_address: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+    prefix_length: StrictInt = Field(ge=30, le=30)
+
+    @field_validator("router_id", "expected_ipv4_address")
+    @classmethod
+    def validate_canonical_unicast_ipv4(cls, value: str) -> str:
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("IPv4 values must use canonical dotted-decimal notation") from exc
+        if str(address) != value:
+            raise ValueError("IPv4 values must use canonical dotted-decimal notation")
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+            or int(address) == 0xFFFFFFFF
+        ):
+            raise ValueError("IPv4 values must be unicast lab addresses")
+        return value
+
+    @field_validator("interface_name")
+    @classmethod
+    def validate_data_interface(cls, value: str) -> str:
+        if re.fullmatch(
+            r"(?:GigabitEthernet|FastEthernet|Ethernet|TenGigabitEthernet)"
+            r"\d+(?:/\d+){0,2}",
+            value,
+            flags=re.IGNORECASE,
+        ) is None:
+            raise ValueError("interface_name must be a supported physical IOS interface name")
+        if value.casefold() == "gigabitethernet0/0":
+            raise ValueError("the management interface cannot be used for transit OSPF")
+        return value
+
+    @model_validator(mode="after")
+    def validate_expected_host(self) -> IOSOSPFInterfaceParameters:
+        address = ipaddress.IPv4Address(self.expected_ipv4_address)
+        network = ipaddress.IPv4Network(f"{address}/30", strict=False)
+        if address == network.network_address or address == network.broadcast_address:
+            raise ValueError("expected_ipv4_address must be a usable /30 host address")
+        return self
+
+
 _HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
@@ -483,6 +570,7 @@ _PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParamet
             WorkflowParameterModelId.MANAGEMENT_IPV4: ManagementIPv4Parameters,
             WorkflowParameterModelId.IOS_STATIC_IPV4_ROUTE: IOSStaticIPv4RouteParameters,
             WorkflowParameterModelId.IOS_INTERFACE_IPV4: IOSInterfaceIPv4Parameters,
+            WorkflowParameterModelId.IOS_OSPF_INTERFACE: IOSOSPFInterfaceParameters,
             WorkflowParameterModelId.CISCO_IOS_SSH: CiscoIOSSSHParameters,
         }
     )
@@ -559,9 +647,98 @@ _IOS_INTERFACE_IPV4_PARAMETERS = (
     ),
 )
 
+_IOS_OSPF_INTERFACE_PARAMETERS = (
+    WorkflowParameterDefinition(
+        name="process_id",
+        value_type=WorkflowParameterType.OSPF_PROCESS_ID,
+        minimum=1,
+        maximum=65535,
+        description="Local IOS OSPFv2 process ID from 1 through 65535.",
+    ),
+    WorkflowParameterDefinition(
+        name="area_id",
+        value_type=WorkflowParameterType.OSPF_AREA_ID,
+        minimum=0,
+        maximum=4294967295,
+        description="Decimal OSPF area ID from 0 through 4294967295.",
+    ),
+    WorkflowParameterDefinition(
+        name="router_id",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="Unique planned IPv4-format OSPF router ID; this is not a configured interface address.",
+    ),
+    WorkflowParameterDefinition(
+        name="interface_name",
+        value_type=WorkflowParameterType.IOS_INTERFACE_NAME,
+        format="ios-interface",
+        description="Exact physical interface name observed in GNS3 and the IOS guest.",
+    ),
+    WorkflowParameterDefinition(
+        name="expected_ipv4_address",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="Expected transit /30 host address already configured on the exact interface.",
+    ),
+    WorkflowParameterDefinition(
+        name="prefix_length",
+        value_type=WorkflowParameterType.PREFIX_LENGTH,
+        minimum=30,
+        maximum=30,
+        description="Transit link prefix; this runner accepts /30 only.",
+    ),
+)
+
 _EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
 
 WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
+    WorkflowDefinition(
+        workflow_id=IOS_OSPF_INTERFACE_WORKFLOW_ID,
+        version="1.0.0",
+        platform=WorkflowPlatform.CISCO_IOS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure OSPF on one Cisco IOS interface",
+        summary=(
+            "Preview, confirm, and verify one interface-level OSPFv2 assignment against "
+            "an exact planned router ID and transit address."
+        ),
+        parameter_model=WorkflowParameterModelId.IOS_OSPF_INTERFACE,
+        parameters=_IOS_OSPF_INTERFACE_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+            WorkflowPrerequisite.GNS3_GUEST_INTERFACE_MATCHED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.VERIFY_OSPF_INTERFACE),
+            _step(WorkflowOperation.CONFIGURE_OSPF_INTERFACE),
+            _step(WorkflowOperation.VERIFY_OSPF_INTERFACE),
+        ),
+        source_prompts=(WorkflowPromptSource.LAB_SETUP,),
+        limitations=(
+            (
+                "Only IOS 15.x with an exact observed release, template UUID, node type, "
+                "GNS3 Ethernet port, and guest interface is eligible."
+            ),
+            "The runner requires the planned /30 address already to be configured on the exact interface.",
+            "Only one interface-level `ip ospf <process-id> area <decimal-area-id>` assignment is managed per call.",
+            (
+                "Existing OSPF configuration must contain one matching explicit router ID and "
+                "compatible interface assignments; the active process ID/router ID is read back "
+                "before extending it. Network statements, unknown directives, other processes, "
+                "or ID conflicts block."
+            ),
+            (
+                "The runner does not enable the interface, reset OSPF, configure routing policy, "
+                "or save startup configuration; neighbor state is evidence only."
+            ),
+        ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
+    ),
     WorkflowDefinition(
         workflow_id=IOS_INTERFACE_IPV4_WORKFLOW_ID,
         version="1.0.0",
@@ -984,7 +1161,8 @@ PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingP
                 "Cisco IOS",
                 (
                     "Static-route and data-interface IPv4 runners support Cisco IOS 15.x after "
-                    "show-version family/release match; other IOS/IOS-XE workflows retain their declared prerequisites."
+                    "show-version family/release match; the OSPF runner supports one explicitly mapped interface. "
+                    "Other IOS/IOS-XE workflows retain their declared prerequisites."
                 ),
                 (
                     "Interface names and management/SSH capabilities vary by platform/model/release.",
@@ -1095,6 +1273,7 @@ def validate_workflow_attestations(
     elif workflow_id in {
         IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
         IOS_INTERFACE_IPV4_WORKFLOW_ID,
+        IOS_OSPF_INTERFACE_WORKFLOW_ID,
     }:
         if set(value) != {"platform_variant", "guest_release"}:
             return None

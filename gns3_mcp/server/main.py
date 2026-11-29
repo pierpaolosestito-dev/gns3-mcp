@@ -3196,9 +3196,9 @@ async def workflow_run(
     prerequisite_attestations: Annotated[
         dict[str, Any],
         "Attest platform/release/interface for management workflows. "
-        "IOS static route and data-interface IPv4 require cisco_ios and the exact IOS 15.x release "
+        "IOS static route, data-interface IPv4, and OSPF require cisco_ios and the exact IOS 15.x release "
         "checked against show version. "
-        "The data-interface runner also requires an exact Ethernet port/interface name match. "
+        "The data-interface and OSPF runners also require an exact Ethernet port/interface name match. "
         "Alpine SSH also requires package_repository_reachable=true and ssh_account_provisioned=true",
     ],
     confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
@@ -3207,7 +3207,7 @@ async def workflow_run(
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview or run mapped IOS interface/routing/IPv4, RouterOS IPv4, and restricted Alpine workflows."""
+    """Preview or run mapped IOS interface/routing/IPv4/OSPF, RouterOS IPv4, and restricted Alpine workflows."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await workflow_run_impl(
         app,
@@ -5735,7 +5735,7 @@ TOOL_REGISTRY = {
         "capabilities": ["plan", "execute", "mutating", "requires-confirmation", "evidence", "versioned-workflow"],
         "resources": [],
         "description": (
-            "Preview and apply mapped IOS data-interface/static-route/management IPv4, RouterOS IPv4, "
+            "Preview and apply mapped IOS data-interface/static-route/management IPv4 and OSPF, RouterOS IPv4, "
             "and restricted Alpine "
             "workflows with exact target checks, bounded commands, and redacted evidence"
         ),

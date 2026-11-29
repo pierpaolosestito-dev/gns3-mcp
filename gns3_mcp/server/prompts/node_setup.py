@@ -391,8 +391,12 @@ Then add the non-secret connection note with the README append flow from Step 4.
    an exact executable mapping. The IOS interface runner adds one primary IPv4 to a non-management
    Ethernet interface only when its exact name matches a GNS3 port and the guest inventory; it does
    not enable the interface or save startup configuration. The static route runner adds one
-   non-default route with a connected next hop. OSPF and BGP remain catalog-only; do not invent
-   commands or use generic console/SSH as a substitute.
+   non-default route with a connected next hop. The IOS OSPF runner adds one interface-level
+   assignment only for an inventory-matched interface with its planned /30 address, area, and
+   router ID. It checks the active router ID and reports neighbors separately; it does not enable
+   the interface, reset OSPF, prove adjacency, or save startup configuration. Use it only with
+   values from the verified OSPF plan; BGP remains catalog-only. Do not invent commands or use
+   generic console/SSH as a substitute.
 2. **Back up before major changes**: save the device config and keep non-secret architecture/addressing notes in the README (there is no snapshot tool)
 3. **Update architecture notes** in the README with role and relationships
 4. **Review the lab**: `query_resource("projects://<project_id>/topology_report")`
