@@ -51,18 +51,27 @@ def _variables_redaction_summary(value: Any) -> Dict[str, Any]:
     }
 
 
-def _redact_notification_variables(value: Any) -> Any:
-    """Recursively redact variables in any buffered notification payload."""
+def _redact_notification_payload(value: Any) -> Any:
+    """Redact project variables and WebSocket endpoints before notification buffering."""
     if isinstance(value, dict):
         redacted: Dict[str, Any] = {}
         for key, item in value.items():
-            if isinstance(key, str) and key.casefold() == "variables":
+            normalized_key = key.casefold() if isinstance(key, str) else ""
+            if normalized_key == "variables":
                 redacted[key] = _variables_redaction_summary(item)
+            elif normalized_key in {"ws_url", "websocket_url", "websocketurl"}:
+                redacted[key] = "[redacted]"
+            elif (
+                normalized_key in {"url", "uri"}
+                and isinstance(item, str)
+                and item.partition(":")[0].casefold() in {"ws", "wss"}
+            ):
+                redacted[key] = "[redacted]"
             else:
-                redacted[key] = _redact_notification_variables(item)
+                redacted[key] = _redact_notification_payload(item)
         return redacted
     if isinstance(value, list):
-        return [_redact_notification_variables(item) for item in value]
+        return [_redact_notification_payload(item) for item in value]
     return value
 
 
@@ -285,7 +294,7 @@ class NotificationManager:
                             logger.warning("Skipping non-object notification payload")
                             continue
 
-                        event = _redact_notification_variables(event)
+                        event = _redact_notification_payload(event)
 
                         # Add receive timestamp
                         event["_received_at"] = datetime.now().strftime("%H:%M:%S %d.%m.%Y")

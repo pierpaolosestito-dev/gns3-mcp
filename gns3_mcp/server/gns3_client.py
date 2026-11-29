@@ -297,6 +297,7 @@ class GNS3Client(IGns3Client):
         max_response_bytes: int,
         json_body: Dict[str, Any] | None = None,
         expected_status: int | None = None,
+        expected_content_type: str | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> tuple[Any, str | None]:
         """Stream a small JSON response and preserve its ETag without buffering it unbounded."""
@@ -317,6 +318,10 @@ class GNS3Client(IGns3Client):
             response.raise_for_status()
             if expected_status is not None and response.status_code != expected_status:
                 raise ValueError("GNS3 returned an unexpected status for the bounded JSON request")
+            if expected_content_type is not None:
+                content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip()
+                if content_type.casefold() != expected_content_type.casefold():
+                    raise ValueError("GNS3 returned an unexpected content type for the bounded JSON request")
             content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
             if content_encoding not in {"", "identity"}:
                 raise ValueError("GNS3 returned a compressed response to a bounded identity request")
@@ -1143,6 +1148,35 @@ class GNS3Client(IGns3Client):
             response.raise_for_status()
             if response.status_code != 204:
                 raise ValueError("GNS3 returned an unexpected status for link capture stop")
+
+    @guard_controller_mutation
+    async def restart_link_capture_viewer(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Restart the Web Wireshark session without exposing its notification URL."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 64 * 1024:
+            raise ValueError("max_response_bytes is outside the supported restart response range")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/capture/wireshark/restart",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            expected_status=200,
+            expected_content_type="application/json",
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if payload != {"status": "restarted"}:
+            raise ValueError("GNS3 returned an unexpected Web Wireshark restart response")
+        return {"status": "restarted"}
 
     async def download_link_capture_file(
         self,

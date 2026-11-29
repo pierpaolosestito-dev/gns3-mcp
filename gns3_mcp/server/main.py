@@ -94,7 +94,10 @@ from tools.lab_plan_tools import (
 )
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
-from tools.link_capture_tools import link_capture_plan_impl
+from tools.link_capture_tools import (
+    link_capture_plan_impl,
+    link_capture_viewer_restart_impl,
+)
 from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
@@ -938,8 +941,9 @@ async def notification(
     """Subscribe to GNS3 server event notifications and read buffered events.
 
     GNS3 streams real-time events: node state changes, link updates, log messages, etc.
-    This tool subscribes in background; nested project variables are redacted before MCP
-    buffering and output. The controller's broadcasts to other clients are unchanged.
+    This tool subscribes in background; nested project variables and WebSocket endpoint
+    URLs are redacted before MCP buffering and output. The controller's broadcasts to
+    other clients are unchanged.
 
     Actions:
         - subscribe: Start listening to notification stream (controller or project-level)
@@ -1987,8 +1991,8 @@ async def link(
 async def link_capture(
     ctx: Context,
     action: Annotated[
-        Literal["start", "stop", "download"],
-        "Start/stop capture on one exact link, or download its stopped PCAP to a new allowlisted local file. Use link(action='detail') to read capture state.",
+        Literal["start", "stop", "download", "restart_viewer"],
+        "Start/stop capture, restart Web Wireshark for one active link capture, or download its stopped PCAP to a new allowlisted local file. Use link(action='detail') to read capture state.",
     ],
     project_id: Annotated[str, "Canonical UUID of the project containing the link"],
     link_id: Annotated[str, "Canonical UUID of the exact link"],
@@ -2005,7 +2009,7 @@ async def link_capture(
         str | None, "Exact process-local fingerprint returned by the latest preview"
     ] = None,
 ) -> str:
-    """Start/stop one exact GNS3 capture or export its stopped PCAP locally.
+    """Manage one exact GNS3 link capture, restart its viewer, or export its stopped PCAP locally.
 
     Start uses the bounded native Link.Capture route with DLT_EN10MB and leaves
     Web Wireshark disabled. The project and link are explicit, the project must
@@ -2016,6 +2020,11 @@ async def link_capture(
     detail. The native routes have no If-Match, so a final TOCTOU window remains.
     Read current state with link(action="detail"); no server filesystem path,
     raw viewer notification, or PCAP bytes are returned.
+
+    restart_viewer requires an active capture and preview/confirmation. GNS3
+    acknowledges the session restart, but MCP cannot control or verify a browser
+    window or WebSocket connection. Any notification WebSocket URL is redacted
+    before it enters the shared notification buffer.
 
     Download requires a stopped capture, an observed safe remote basename, and
     an allowlisted new local path. It uses bounded identity-encoded PCAP
@@ -2037,6 +2046,18 @@ async def link_capture(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+    if action == "restart_viewer":
+        if capture_file_name is not None or output_path is not None:
+            raise ValueError("capture_file_name and output_path are not accepted for restart_viewer")
+        return await link_capture_viewer_restart_impl(
+            app.gns3,
+            project_id,
+            link_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action not in {"start", "stop"}:
+        raise ValueError("action must be start, stop, download, or restart_viewer")
     if output_path is not None:
         raise ValueError("output_path is accepted only for download")
     return await link_capture_plan_impl(
@@ -4385,10 +4406,10 @@ TOOL_REGISTRY = {
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],
-        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation"],
+        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation", "viewer-restart"],
         "resources": ["links://{project_id}/"],
-        "description": "Preview and reconcile start/stop on one exact link, or download a stopped PCAP to an allowlisted local file; use link detail for capture state",
-        "actions": ["start", "stop", "download"],
+        "description": "Preview and reconcile capture lifecycle or Web Wireshark restart on one exact link, or download a stopped PCAP to an allowlisted local file; use link detail for capture state",
+        "actions": ["start", "stop", "download", "restart_viewer"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

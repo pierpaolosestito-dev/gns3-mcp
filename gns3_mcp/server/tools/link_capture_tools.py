@@ -500,3 +500,293 @@ async def link_capture_plan_impl(
         error_type=error_type,
         observed=observed,
     )
+
+
+def _make_viewer_restart_plan(snapshot: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    project = snapshot["project"]
+    detail = snapshot["link"]
+    blockers: list[str] = []
+    if project["status"].casefold() not in {"open", "opened"}:
+        blockers.append("The target project is not open.")
+    if project["locked"] is not False:
+        blockers.append("The target project is not observed as unlocked.")
+    if snapshot["etag"] is None:
+        blockers.append("A strong link ETag is required for the final pre-dispatch recheck.")
+    if detail.capturing is not True:
+        blockers.append("An active capture is not observed on the target link.")
+
+    plan = {
+        "server": snapshot["server"],
+        "project": project,
+        "link": _detail_projection(detail),
+        "etag": snapshot["etag"],
+        "operation": "restart_viewer",
+        "side_effects": [
+            "GNS3 will request a Web Wireshark session restart for the exact link without stopping its capture.",
+            "The controller emits a WebSocket URL notification; MCP redacts that URL before buffering it.",
+            "A successful controller response does not prove that a browser window opened or the WebSocket connected.",
+            "The route has no If-Match condition, so another client can race after the final recheck.",
+        ],
+    }
+    return plan, blockers
+
+
+def _viewer_restart_plan_result(
+    plan: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    detail, _markers = _safe_detail(
+        plan["link"], plan["project"]["project_id"], plan["link"]["link_id"]
+    )
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "restart_viewer",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": plan["link"]["link_id"],
+            },
+            "project": plan["project"],
+            "link_before": _capture_summary(detail),
+            "controller_acknowledged": False,
+            "viewer_state_verified": False,
+            "browser_controlled": False,
+            "ws_url_redacted": True,
+            "side_effects": plan["side_effects"],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "next_action": (
+                "Repeat with confirm=true and this exact expected_plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+        }
+    )
+
+
+def _viewer_restart_outcome(
+    *,
+    plan: dict[str, Any],
+    status: str,
+    message: str,
+    controller_acknowledged: bool,
+    http_status: int | None,
+    error_type: str | None,
+) -> str:
+    detail, _markers = _safe_detail(
+        plan["link"], plan["project"]["project_id"], plan["link"]["link_id"]
+    )
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "restart_viewer",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": plan["link"]["link_id"],
+            },
+            "link_before": _capture_summary(detail),
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": http_status,
+            "error_type": error_type,
+            "viewer_state_verified": False,
+            "browser_controlled": False,
+            "ws_url_redacted": True,
+            "next_action": (
+                "Inspect this link and the viewer manually before retrying; no automatic retry was sent."
+                if status == "uncertain"
+                else None
+            ),
+        }
+    )
+
+
+async def link_capture_viewer_restart_impl(
+    gns3: Any,
+    project_id: str,
+    link_id: str,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview and dispatch one confirmed Web Wireshark restart without exposing its URL."""
+    project_uuid = _canonical_uuid(project_id, "project_id")
+    link_uuid = _canonical_uuid(link_id, "link_id")
+    if type(confirm) is not bool:
+        raise ValueError("confirm must be a boolean")
+
+    try:
+        snapshot = await _read_snapshot(gns3, project_uuid, link_uuid)
+        if snapshot["link"].project_id is not None and snapshot["link"].project_id != project_uuid:
+            raise ValueError("link project identity mismatch")
+        plan, blockers = _make_viewer_restart_plan(snapshot)
+        fingerprint = _fingerprint(plan)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "web_wireshark_restart_preflight_failed",
+                "http_status": getattr(getattr(exc, "response", None), "status_code", None),
+                "error_type": type(exc).__name__,
+                "ws_url_redacted": True,
+            }
+        )
+
+    if blockers:
+        return _viewer_restart_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No restart request was sent because the project, link, or capture preconditions failed.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _viewer_restart_plan_result(
+            plan,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the exact project and link, then confirm this fingerprint to restart Web Wireshark.",
+        )
+    if (
+        not isinstance(expected_plan_sha256, str)
+        or len(expected_plan_sha256) != 64
+        or _HASH_TEXT.fullmatch(expected_plan_sha256) is None
+    ):
+        return _viewer_restart_plan_result(
+            plan,
+            fingerprint,
+            status="confirmation_required",
+            message="No restart request was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _viewer_restart_plan_result(
+            plan,
+            fingerprint,
+            status="plan_changed",
+            message="Project, link, capture state, or ETag changed; no restart request was sent.",
+        )
+
+    try:
+        fresh_snapshot = await _read_snapshot(gns3, project_uuid, link_uuid)
+        if (
+            fresh_snapshot["link"].project_id is not None
+            and fresh_snapshot["link"].project_id != project_uuid
+        ):
+            raise ValueError("link project identity mismatch during recheck")
+        fresh_plan, fresh_blockers = _make_viewer_restart_plan(fresh_snapshot)
+        fresh_fingerprint = _fingerprint(fresh_plan)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _viewer_restart_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No restart request was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _viewer_restart_plan_result(
+            fresh_plan,
+            fresh_fingerprint,
+            status="blocked",
+            message="No restart request was sent because project or capture preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _viewer_restart_plan_result(
+            fresh_plan,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="Project, link, capture state, or ETag changed during the final recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("link capture Web Wireshark restart")
+    except MutationPolicyError:
+        return _viewer_restart_plan_result(
+            fresh_plan,
+            fresh_fingerprint,
+            status="blocked",
+            message="The mutation policy blocked the restart request before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _viewer_restart_plan_result(
+            fresh_plan,
+            fresh_fingerprint,
+            status="blocked",
+            message="The mutation policy configuration is invalid.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    request_task = asyncio.create_task(
+        gns3.restart_link_capture_viewer(
+            project_uuid,
+            link_uuid,
+            max_response_bytes=64 * 1024,
+        )
+    )
+    try:
+        response = await asyncio.wait_for(
+            asyncio.shield(request_task), timeout=_LINK_CAPTURE_DISPATCH_TIMEOUT_SECONDS
+        )
+    except asyncio.CancelledError as cancelled:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(request_task), timeout=_LINK_CAPTURE_DISPATCH_TIMEOUT_SECONDS
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        raise cancelled
+    except MutationPolicyError:
+        return _viewer_restart_plan_result(
+            fresh_plan,
+            fresh_fingerprint,
+            status="blocked",
+            message="The mutation policy blocked the restart request before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except Exception as exc:
+        if not request_task.done():
+            request_task.cancel()
+            await asyncio.gather(request_task, return_exceptions=True)
+        return _viewer_restart_outcome(
+            plan=fresh_plan,
+            status="uncertain",
+            message="The restart request may have been applied; inspect the link and viewer before any retry.",
+            controller_acknowledged=False,
+            http_status=getattr(getattr(exc, "response", None), "status_code", None),
+            error_type=type(exc).__name__,
+        )
+
+    if response != {"status": "restarted"}:
+        return _viewer_restart_outcome(
+            plan=fresh_plan,
+            status="uncertain",
+            message="GNS3 did not return the exact restart acknowledgement; inspect the viewer before any retry.",
+            controller_acknowledged=False,
+            http_status=None,
+            error_type="UnexpectedRestartResponse",
+        )
+
+    return _viewer_restart_outcome(
+        plan=fresh_plan,
+        status="acknowledged",
+        message=(
+            "GNS3 acknowledged the Web Wireshark restart. The MCP cannot verify that a browser window opened or connected."
+        ),
+        controller_acknowledged=True,
+        http_status=200,
+        error_type=None,
+    )

@@ -322,6 +322,17 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def restart_link_capture_viewer(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Restart Web Wireshark for one link and return only its status acknowledgement."""
+        pass
+
+    @abstractmethod
     async def download_link_capture_file(
         self,
         project_id: str,
