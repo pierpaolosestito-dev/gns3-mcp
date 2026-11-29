@@ -5101,7 +5101,7 @@ async def query_resource(
 # Tool metadata registry for search_tools
 TOOL_REGISTRY = {
     "gns3_connection": {
-        "categories": ["connection", "management"],
+        "categories": ["connection", "management", "diagnostics"],
         "capabilities": ["CRUD", "mutating"],
         "resources": [],
         "description": "Manage GNS3 server connection (check, retry, reconnect with session cleanup)",
@@ -5172,21 +5172,34 @@ TOOL_REGISTRY = {
         "actions": ["wait"],
     },
     "link": {
-        "categories": ["connection", "topology"],
-        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "conditional-update", "non-conditional-reset", "batch", "plan", "mutating", "requires-confirmation", "reconciliation"],
+        "categories": ["connection", "topology", "network"],
+        "capabilities": [
+            "read-only",
+            "bounded",
+            "detail",
+            "filter-discovery",
+            "conditional-update",
+            "non-conditional-reset",
+            "batch",
+            "bulk",
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "reconciliation",
+        ],
         "resources": ["links://{project_id}/"],
         "description": "List or read links, discover per-link filter capabilities, conditionally update or preview/reset one exact link, or apply a reconciled ordered connect/disconnect batch",
         "actions": ["list", "detail", "filters", "batch", "update", "reset"],
     },
     "link_markers": {
-        "categories": ["connection", "packet-inspection", "marker", "inventory", "management"],
+        "categories": ["connection", "packet-inspection", "marker", "inventory", "management", "network"],
         "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
         "description": "Read bounded marker inventories or preview and reconcile private per-link markers and project-wide definition create/update/pause/resume/delete; compute state and PCAP paths are not exposed",
         "actions": ["link", "project", "definitions", "create", "update", "delete", "definition_create", "definition_update", "definition_pause", "definition_resume", "definition_delete"],
     },
     "link_capture": {
-        "categories": ["connection", "packet-capture", "operations"],
+        "categories": ["connection", "packet-capture", "operations", "network"],
         "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation", "viewer-restart", "live-partial-stream"],
         "resources": ["links://{project_id}/"],
         "description": "Preview and reconcile capture lifecycle or Web Wireshark restart, download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; use link detail for capture state",
@@ -5207,8 +5220,8 @@ TOOL_REGISTRY = {
         "actions": ["search"],
     },
     "drawing": {
-        "categories": ["drawing", "visualization"],
-        "capabilities": ["CRUD", "batch", "plan", "mutating", "requires-confirmation"],
+        "categories": ["drawing", "visualization", "topology"],
+        "capabilities": ["CRUD", "batch", "bulk", "plan", "mutating", "requires-confirmation"],
         "resources": ["drawings://{project_id}/"],
         "description": "List drawings or preview, confirm, apply, and reconcile validated drawing mutations",
         "actions": ["list", "create", "update", "delete", "batch"],
@@ -5235,10 +5248,17 @@ TOOL_REGISTRY = {
         "actions": ["preview", "upload"],
     },
     "docker_image_inventory": {
-        "categories": ["docker", "image", "compute"],
+        "categories": ["docker", "image", "compute", "inventory"],
         "capabilities": ["read-only"],
         "resources": [],
         "description": "List Docker images installed on one explicit GNS3 compute",
+        "actions": ["list"],
+    },
+    "image_inventory": {
+        "categories": ["image", "inventory"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "List controller-indexed images with optional type, availability, or exact filename filters",
         "actions": ["list"],
     },
     "image_catalog_sync": {
@@ -5250,6 +5270,34 @@ TOOL_REGISTRY = {
             "and confirm one clean dry-run"
         ),
         "actions": ["preview", "status", "start"],
+    },
+    "image_compatibility": {
+        "categories": ["image", "compatibility"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "Read the appliance image-size catalog or match exact MD5 checksums to appliance definitions",
+        "actions": ["catalog", "check"],
+    },
+    "image_upload": {
+        "categories": ["image", "file-transfer"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming"],
+        "resources": [],
+        "description": "Preview or stream an allowlisted local image with explicit overwrite consent",
+        "actions": ["preview", "upload"],
+    },
+    "appliance": {
+        "categories": ["appliance", "template", "inventory"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Search or read local appliance definitions, then preview and confirm template installation",
+        "actions": ["list", "get", "install"],
+    },
+    "image_template_install": {
+        "categories": ["image", "template", "install"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview matching existing images and confirm template creation for the exact checksum set",
+        "actions": ["preview", "create"],
     },
     "symbol_inventory": {
         "categories": ["symbol", "image", "inventory"],
@@ -5313,6 +5361,13 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "List VirtualBox or VMware VMs on one explicit GNS3 compute",
         "actions": ["list"],
+    },
+    "compute_inventory": {
+        "categories": ["compute", "inventory"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "List controller-known computes or read one compute's runtime state and reported capabilities",
+        "actions": ["list", "get"],
     },
     "gns3vm_inventory": {
         "categories": ["gns3vm", "virtualization", "inventory"],
@@ -5395,8 +5450,18 @@ TOOL_REGISTRY = {
         "actions": ["list", "get", "create", "delete", "restore"],
     },
     "lab_plan": {
-        "categories": ["lab", "plan", "declarative", "lifecycle"],
-        "capabilities": ["validate", "diff", "apply", "runtime-state", "dependencies", "mutating", "requires-confirmation", "versioned-schema"],
+        "categories": ["lab", "plan", "declarative", "lifecycle", "guest", "guest-workflow", "workflow"],
+        "capabilities": [
+            "validate",
+            "diff",
+            "apply",
+            "runtime-state",
+            "dependencies",
+            "evidence",
+            "mutating",
+            "requires-confirmation",
+            "versioned-schema",
+        ],
         "resources": [],
         "description": "Validate, diff, and globally confirm version 1.0 topology, runtime dependencies, and supported guest workflows; configuration uses E1 preview/confirmation and verification is preview-only with redacted evidence",
         "actions": ["validate", "diff", "apply"],
@@ -5431,6 +5496,27 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Resolve explicit link endpoint ports and simulate existing/requested occupancy without modifying the project",
         "actions": ["check"],
+    },
+    "qemu_template_create": {
+        "categories": ["template", "qemu", "image"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and create a QEMU template from exact controller images and typed disk settings",
+        "actions": ["preview", "create"],
+    },
+    "dynamips_template_create": {
+        "categories": ["template", "dynamips", "image"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and confirm a Dynamips template from an exact controller-indexed IOS image",
+        "actions": ["preview", "create"],
+    },
+    "iou_template_create": {
+        "categories": ["template", "iou", "image"],
+        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "Preview and confirm an IOU template from an exact controller-indexed IOL image",
+        "actions": ["preview", "create"],
     },
     "vpcs_template_create": {
         "categories": ["template", "vpcs", "network"],
@@ -5509,23 +5595,37 @@ TOOL_REGISTRY = {
         "description": "Preview and create a Docker template after verifying an exact image reference on its compute",
         "actions": ["preview", "create"],
     },
+    "template_manage": {
+        "categories": ["template", "metadata", "management"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive"],
+        "resources": [],
+        "description": "Preview metadata changes, duplicate, or delete non-built-in templates; images are preserved",
+        "actions": ["update", "duplicate", "delete"],
+    },
+    "template_base_config": {
+        "categories": ["template", "configuration", "base-config"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "resources": [],
+        "description": "List or read template base configs, or preview and confirm a safe-basename file update",
+        "actions": ["list", "get", "update"],
+    },
     "project_docs": {
-        "categories": ["docs", "project"],
+        "categories": ["docs", "project", "documentation"],
         "capabilities": ["plan", "mutating", "requires-confirmation"],
         "resources": ["projects://{id}/readme"],
         "description": "Read a project README or preview, confirm and verify a redacted README update/append",
         "actions": ["get", "update", "append"],
     },
     "console": {
-        "categories": ["console", "device-access"],
-        "capabilities": ["batch", "mutating"],
+        "categories": ["console", "device-access", "automation"],
+        "capabilities": ["batch", "bulk", "mutating"],
         "resources": ["sessions://console/"],
         "description": "Execute console operations in batch (send, read, keystroke, send_and_wait)",
         "actions": ["batch"],
     },
     "ssh": {
-        "categories": ["ssh", "device-access"],
-        "capabilities": ["batch", "mutating"],
+        "categories": ["ssh", "device-access", "automation"],
+        "capabilities": ["batch", "bulk", "mutating"],
         "resources": ["sessions://ssh/"],
         "description": "Execute serialized SSH operations (configure, command, read, job_status, job_wait, disconnect); job_wait polls an exact project/node/job scope for up to 120 seconds plus one bounded final read, with output omitted; configure resolves server-mounted password_secret_ref values, rejects raw credentials, and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; stops on failure, pending, or uncertain jobs without rollback",
         "actions": ["batch"],
@@ -5540,14 +5640,14 @@ TOOL_REGISTRY = {
         "actions": ["ping"],
     },
     "tftp": {
-        "categories": ["tftp", "file-transfer"],
-        "capabilities": ["CRUD", "mutating"],
+        "categories": ["tftp", "file-transfer", "automation"],
+        "capabilities": ["CRUD", "mutating", "potentially-mutating"],
         "resources": [],
         "description": "Manage bounded TFTP files through authenticated HTTP; basename-only, explicit overwrite, UDP read-only and opt-in",
         "actions": ["list", "upload", "download", "delete", "status"],
     },
     "http_client": {
-        "categories": ["http", "https", "web"],
+        "categories": ["http", "https", "web", "automation"],
         "capabilities": ["potentially-mutating", "unclassified-target"],
         "resources": [],
         "description": "HTTP/HTTPS GET/HEAD to literal IP targets inside configured egress CIDRs and scheme ports; TLS verified by default, redirects off, response bounded; read-only policy blocks this tool",
@@ -5560,9 +5660,16 @@ TOOL_REGISTRY = {
         "description": "Subscribe to GNS3 event stream (node/link/log events), read buffered events",
         "actions": ["subscribe", "read", "unsubscribe", "status"],
     },
+    "search_tools": {
+        "categories": ["discovery", "search"],
+        "capabilities": ["read-only"],
+        "resources": [],
+        "description": "Search this registry by category, capability, or applicable MCP resource URI",
+        "actions": ["search"],
+    },
     "query_resource": {
-        "categories": ["resource", "query"],
-        "capabilities": [],
+        "categories": ["resource", "query", "claude-desktop"],
+        "capabilities": ["read-only"],
         "resources": ["*"],
         "description": "Universal resource query tool - access any GNS3 MCP resource by URI",
         "actions": [],
@@ -5585,10 +5692,11 @@ async def search_tools(
     ctx: Context,
     category: Annotated[
         str | None,
-        "Filter by category: project, lock, node, console, ssh, network, diagnostics, drawing, resource, docker, compute, image, symbol, template, lab, plan, workflow, setup, catalog, guest, connection, docs, management, device-access, topology, visualization, discovery",
+        "Exact registry category label; examples: project, compute, image, template, lab, discovery",
     ] = None,
     capability: Annotated[
-        str | None, "Filter by capability: CRUD, batch, bulk-write, wildcard, parallel, idempotent, read-only, plan, mutating, potentially-mutating, requires-confirmation, writes-local-files, conditional-write, bounded, reconciliation, unclassified-target, admin"
+        str | None,
+        "Exact registry capability label; examples: read-only, plan, mutating, bounded",
     ] = None,
     resource_uri: Annotated[
         str | None,
@@ -5600,32 +5708,9 @@ async def search_tools(
     Search and filter available tools by category, capability, or resource URI.
     Returns tool metadata including description, actions, and applicable resources.
 
-    **Categories:**
-    - **project**: Project management and read-only native statistics
-    - **node**: Node management (create, delete, configure)
-    - **connection**: Network connections and GNS3 server
-    - **console**: Console access to devices
-    - **ssh**: SSH access to devices
-    - **drawing**: Topology visualization
-    - **resource**: Resource query tools
-    - **compute**: Compute inventory and per-compute capabilities
-    - **image**: Controller and compute image inventory/management
-    - **template**: GNS3 node template operations
-    - **lab**: Aggregated read-only lab inventory and preflight
-    - **docker**: Docker-specific operations
-    - **docs**: Documentation management
-    - **topology**: Topology operations
-    - **management**: Management operations
-    - **device-access**: Device access (console/SSH)
-    - **visualization**: Visual elements
-    - **discovery**: Tool discovery
-
-    **Capabilities:**
-    - **CRUD**: Supports create/read/update/delete operations via action parameter
-    - **batch**: Supports batch operations (multiple operations in one call)
-    - **wildcard**: Supports wildcard patterns (*, Router*, R[123])
-    - **parallel**: Supports parallel execution
-    - **idempotent**: Multiple executions produce same result
+    **Categories and capabilities:**
+    Filter values are the labels present in this registry. Call `search_tools()` without filters to
+    inspect all descriptors and their current category, capability, action, and resource labels.
 
     **Resource Mapping:**
     - **projects://**: project, project_stats, project_metadata, project_lock, query_resource
