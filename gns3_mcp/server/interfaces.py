@@ -259,6 +259,28 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_link_with_etag(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> tuple[Dict[str, Any], str | None]:
+        """GET one exact link and return its bounded representation and optional ETag."""
+        pass
+
+    @abstractmethod
+    async def get_link_available_filters(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> List[Dict[str, Any]]:
+        """GET bounded per-link filter capabilities."""
+        pass
+
+    @abstractmethod
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:

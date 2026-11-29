@@ -146,7 +146,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; mutations require an exact preview hash, and restore uses a pre-restore checkpoint when safe |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact `expected_plan_sha256` confirmation; property values are redacted) |
 | `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |
-| `link` | `list`, `batch` (connect / disconnect; exact plan preview and confirmation) |
+| `link` | `list`, `detail`, `filters`, `batch` (connect / disconnect; exact plan preview and confirmation); detail/filter reads require exact project/link UUIDs |
 | `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
@@ -246,6 +246,9 @@ node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0,
      cdrom_image="ops1-seed.iso", options="-cpu host", confirm=True,
      expected_plan_sha256="<preview plan_sha256>")
 
+# Read one exact link and discover its available filters (both UUIDs must be canonical).
+link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 # Preview the ordered link change, then confirm the exact hash returned by the preview.
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
      "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}])
@@ -262,6 +265,8 @@ console(operations=[{"type": "read", "node_name": "ops1"}])  # first access: rea
 console(operations=[{"type": "send_and_wait", "node_name": "ops1",
                      "wait_pattern": "login:", "timeout": 180}])  # wait-only, sends nothing
 ```
+
+Link `detail` returns one bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the per-link filter capabilities reported by GNS3. Both require canonical UUIDs and `Link.Audit`. The existing list tool and `links://` resource also omit `capture_file_path`.
 
 ## Manual setup
 

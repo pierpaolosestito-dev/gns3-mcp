@@ -91,6 +91,7 @@ from tools.lab_plan_tools import (
 )
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
+from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
     create_ethernet_hub_template_impl,
@@ -1734,11 +1735,14 @@ async def console(
 async def link(
     ctx: Context,
     action: Annotated[
-        Literal["list", "batch"],
-        "Action: 'list' (list links) or 'batch' (preview, then confirm ordered connect/disconnect operations)",
+        Literal["list", "detail", "filters", "batch"],
+        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), or 'batch' (preview and confirm ordered connect/disconnect operations)",
     ],
     project_id: Annotated[
-        str | None, "Project ID for 'list' or explicit 'batch' target; batch defaults to the selected project"
+        str | None, "Project ID for 'list', 'detail', or 'filters', or explicit 'batch' target; batch defaults to the selected project"
+    ] = None,
+    link_id: Annotated[
+        str | None, "Exact link UUID required for 'detail' and 'filters'"
     ] = None,
     connections: Annotated[
         List[Dict[str, Any]] | None, "One to 64 ordered connect/disconnect operations for 'batch'"
@@ -1755,6 +1759,8 @@ async def link(
 
     Actions:
         - list: List all links in a project
+        - detail: Read one link by exact project and link UUID; output omits capture filesystem paths
+        - filters: List the filter capabilities available on one exact link
         - batch: Preview an ordered batch, then apply only with its exact fingerprint
 
     Batch behavior: first call without confirmation to see the resolved nodes, ports,
@@ -1775,6 +1781,10 @@ async def link(
           and port; port_* is ignored.
 
     Examples:
+        # Read an exact link and see the filter capabilities reported for it
+        >>> link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+        >>> link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+
         # List links
         >>> link(action="list", project_id="abc-123")
         >>> link(action="list", project_id="abc-123", format="json")
@@ -1794,7 +1804,12 @@ async def link(
         # Disconnect link (batch)
         >>> link(action="batch", connections=[{"action": "disconnect", "link_id": "abc123"}])
 
-    Returns: preview/confirmed per-operation results for 'batch', or a list of links
+    Detail and filter reads require canonical project_id/link_id UUIDs and use bounded,
+    strict response models. The detail result omits capture_file_path. Batch behavior
+    remains an ordered, separately reconciled sequence of non-conditional mutations.
+
+    Returns: detail/filter data for their read actions, preview/confirmed per-operation
+    results for 'batch', or a list of links
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1803,6 +1818,16 @@ async def link(
             raise ValueError("project_id is required for 'list' action")
         # Use query_resource to get links
         return await query_resource_impl(app.resource_manager, f"links://{project_id}/", format)
+
+    elif action == "detail":
+        if not project_id or not link_id:
+            raise ValueError("project_id and link_id are required for 'detail' action")
+        return await get_link_detail_impl(app.gns3, project_id, link_id)
+
+    elif action == "filters":
+        if not project_id or not link_id:
+            raise ValueError("project_id and link_id are required for 'filters' action")
+        return await get_link_available_filters_impl(app.gns3, project_id, link_id)
 
     elif action == "batch":
         if connections is None:
@@ -4125,10 +4150,10 @@ TOOL_REGISTRY = {
     },
     "link": {
         "categories": ["connection", "topology"],
-        "capabilities": ["CRUD", "batch", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "batch", "plan", "mutating", "requires-confirmation"],
         "resources": ["links://{project_id}/"],
-        "description": "List links or preview and apply an ordered connect/disconnect batch with exact plan confirmation and reconciliation",
-        "actions": ["list", "batch"],
+        "description": "List links, read one exact sanitized link and its available filter capabilities, or preview and apply an ordered connect/disconnect batch with exact plan confirmation and reconciliation",
+        "actions": ["list", "detail", "filters", "batch"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

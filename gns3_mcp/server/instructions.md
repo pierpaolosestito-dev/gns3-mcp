@@ -38,7 +38,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
-| `link` | `list`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
+| `link` | `list`, bounded UUID-exact `detail` / `filters`, `batch` of `connect` / `disconnect` (ordered preview and exact fingerprint confirmation; per-operation reconciliation; no rollback) |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
 | `node_file` | Docker nodes: `read`, `write`, `configure_network` |
@@ -195,6 +195,9 @@ node_wait(project_id="<project UUID>", node_id="<node UUID>", target_status="sta
 ## Links
 
 ```python
+# Read one exact link and discover its available filters (both UUIDs must be canonical).
+link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link(action="batch", connections=[
     {"action": "connect", "node_a": "R1", "adapter_a": "GigabitEthernet0/0", "port_a": 0,
      "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0},
@@ -209,6 +212,8 @@ link(action="batch", connections=[{"action": "connect", "node_a": "R1",
 ```
 
 A batch first returns a process-local HMAC plan; no link changes happen until the exact `plan_sha256` is sent with `confirm=True`. It can target an explicit `project_id`, otherwise it uses the selected project. The plan simulates connect/disconnect operations in order, rereads project/nodes/links before each request, and verifies each result. A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive. GNS3 create/delete requests have no conditional fingerprint and no rollback; if a result is uncertain, inspect the topology before retrying.
+
+`detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
 
 ## Console
 

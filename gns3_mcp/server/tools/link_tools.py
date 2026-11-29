@@ -3,9 +3,11 @@
 Provides tools for viewing and managing network links (connections) between nodes.
 """
 
+import asyncio
 import json
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List
+from uuid import UUID
 
 from error_utils import create_error_response
 from link_validator import LinkValidator
@@ -15,6 +17,8 @@ from models import (
     ErrorCode,
     FailedOperation,
     LinkEndpoint,
+    LinkAvailableFilter,
+    LinkDetailSnapshot,
     LinkInfo,
     OperationResult,
     validate_connection_operations,
@@ -24,6 +28,211 @@ if TYPE_CHECKING:
     from interfaces import IGns3Client
 
 logger = logging.getLogger(__name__)
+
+_LINK_DETAIL_MAX_BYTES = 512 * 1024
+_LINK_FILTERS_MAX_BYTES = 256 * 1024
+_LINK_OUTPUT_MAX_BYTES = 768 * 1024
+_LINK_DETAIL_CONTROLLER_FIELDS = frozenset(
+    {
+        "link_id",
+        "project_id",
+        "link_type",
+        "kernel_datapath",
+        "capturing",
+        "capture_file_name",
+        "capture_file_path",
+        "capture_compute_id",
+        "wireshark",
+        "nodes",
+        "suspend",
+        "link_style",
+        "filters",
+        "markers",
+        "show_filters_icon",
+    }
+)
+_LINK_DETAIL_OUTPUT_FIELDS = (
+    "link_id",
+    "project_id",
+    "link_type",
+    "kernel_datapath",
+    "capturing",
+    "capture_file_name",
+    "capture_compute_id",
+    "wireshark",
+    "nodes",
+    "suspend",
+    "link_style",
+    "filters",
+    "show_filters_icon",
+)
+_LINK_FILTER_TYPES = frozenset(
+    {
+        "frequency_drop",
+        "packet_loss",
+        "delay",
+        "corrupt",
+        "bpf",
+        "rate",
+        "reorder",
+        "gemodel",
+        "duplicate",
+        "seed",
+        "limit",
+        "quota",
+        "window_drop",
+    }
+)
+
+
+def _canonical_link_target(value: str, field: str) -> str:
+    try:
+        normalized = str(UUID(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{field} must be a canonical UUID") from exc
+    if normalized != value:
+        raise ValueError(f"{field} must be a canonical UUID")
+    return normalized
+
+
+def _link_read_error(status: str, category: str) -> str:
+    return json.dumps(
+        {"status": status, "failure_category": category},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+async def get_link_detail_impl(
+    gns3: "IGns3Client", project_id: str, link_id: str
+) -> str:
+    """Read one exact link, validating a bounded safe projection and hiding capture paths."""
+    project_uuid = _canonical_link_target(project_id, "project_id")
+    link_uuid = _canonical_link_target(link_id, "link_id")
+    try:
+        raw, etag = await asyncio.wait_for(
+            gns3.get_link_with_etag(
+                project_uuid,
+                link_uuid,
+                max_response_bytes=_LINK_DETAIL_MAX_BYTES,
+            ),
+            timeout=20,
+        )
+        if not isinstance(raw, dict) or set(raw).difference(_LINK_DETAIL_CONTROLLER_FIELDS):
+            return _link_read_error("invalid_response", "link_detail_schema_mismatch")
+        returned_id = raw.get("link_id")
+        if not isinstance(returned_id, str) or _canonical_link_target(returned_id, "link_id") != link_uuid:
+            return _link_read_error("invalid_response", "link_id_mismatch")
+        returned_project = raw.get("project_id")
+        if returned_project is not None and (
+            not isinstance(returned_project, str)
+            or _canonical_link_target(returned_project, "project_id") != project_uuid
+        ):
+            return _link_read_error("invalid_response", "project_id_mismatch")
+        markers = raw.get("markers", {})
+        if markers is not None and (not isinstance(markers, dict) or len(markers) > 64):
+            return _link_read_error("invalid_response", "link_markers_shape_invalid")
+
+        safe_payload = {
+            field: raw[field]
+            for field in _LINK_DETAIL_OUTPUT_FIELDS
+            if field in raw
+        }
+        detail = LinkDetailSnapshot.model_validate(safe_payload)
+        if detail.project_id is not None:
+            _canonical_link_target(detail.project_id, "project_id")
+        if detail.nodes is not None:
+            for endpoint in detail.nodes:
+                _canonical_link_target(endpoint.node_id, "node_id")
+        result = {
+            "status": "ok",
+            "target": {"project_id": project_uuid, "link_id": link_uuid},
+            "detail": detail.model_dump(exclude_none=True),
+            "etag_available": isinstance(etag, str) and bool(etag),
+            "markers_present": bool(markers),
+            "omitted_fields": ["capture_file_path", "marker_details"],
+        }
+        encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > _LINK_OUTPUT_MAX_BYTES:
+            return _link_read_error("invalid_response", "link_detail_output_over_limit")
+        return encoded
+    except asyncio.TimeoutError:
+        return _link_read_error("timed_out", "link_detail_timeout")
+    except (TypeError, ValueError) as exc:
+        category = (
+            "link_detail_exceeded_response_limit"
+            if type(exc).__name__ == "GNS3ResponseTooLargeError"
+            else "link_detail_schema_mismatch"
+        )
+        return _link_read_error("invalid_response", category)
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code == 404:
+            return _link_read_error("not_found", "link_not_found")
+        if status_code == 403:
+            return _link_read_error("forbidden", "link_audit_privilege_required")
+        if type(exc).__name__ == "GNS3ResponseTooLargeError":
+            return _link_read_error("invalid_response", "link_detail_exceeded_response_limit")
+        return _link_read_error("read_error", type(exc).__name__)
+
+
+async def get_link_available_filters_impl(
+    gns3: "IGns3Client", project_id: str, link_id: str
+) -> str:
+    """Read and strictly validate the bounded filter capabilities for one link."""
+    project_uuid = _canonical_link_target(project_id, "project_id")
+    link_uuid = _canonical_link_target(link_id, "link_id")
+    try:
+        raw_filters = await asyncio.wait_for(
+            gns3.get_link_available_filters(
+                project_uuid,
+                link_uuid,
+                max_response_bytes=_LINK_FILTERS_MAX_BYTES,
+            ),
+            timeout=20,
+        )
+        if not isinstance(raw_filters, list) or len(raw_filters) > 64:
+            return _link_read_error("invalid_response", "link_filters_schema_mismatch")
+        filters = [LinkAvailableFilter.model_validate(item) for item in raw_filters]
+        names = [item.type for item in filters]
+        if (
+            len(set(names)) != len(names)
+            or any(name not in _LINK_FILTER_TYPES for name in names)
+            or any(
+                len({parameter.name for parameter in item.parameters})
+                != len(item.parameters)
+                for item in filters
+            )
+        ):
+            return _link_read_error("invalid_response", "link_filters_schema_mismatch")
+        result = {
+            "status": "ok",
+            "target": {"project_id": project_uuid, "link_id": link_uuid},
+            "filter_count": len(filters),
+            "filters": [item.model_dump() for item in filters],
+        }
+        encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > _LINK_OUTPUT_MAX_BYTES:
+            return _link_read_error("invalid_response", "link_filters_output_over_limit")
+        return encoded
+    except asyncio.TimeoutError:
+        return _link_read_error("timed_out", "link_filters_timeout")
+    except (TypeError, ValueError) as exc:
+        category = (
+            "link_filters_exceeded_response_limit"
+            if type(exc).__name__ == "GNS3ResponseTooLargeError"
+            else "link_filters_schema_mismatch"
+        )
+        return _link_read_error("invalid_response", category)
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code == 404:
+            return _link_read_error("not_found", "link_not_found")
+        if status_code == 403:
+            return _link_read_error("forbidden", "link_audit_privilege_required")
+        if type(exc).__name__ == "GNS3ResponseTooLargeError":
+            return _link_read_error("invalid_response", "link_filters_exceeded_response_limit")
+        return _link_read_error("read_error", type(exc).__name__)
 
 
 async def get_links_impl(gns3: "IGns3Client", project_id: str) -> str:
@@ -92,7 +301,6 @@ async def get_links_impl(gns3: "IGns3Client", project_id: str) -> str:
                 ),
                 capturing=link.get("capturing", False),
                 capture_file_name=link.get("capture_file_name"),
-                capture_file_path=link.get("capture_file_path"),
                 capture_compute_id=link.get("capture_compute_id"),
                 suspend=link.get("suspend", False),
             )

@@ -414,7 +414,6 @@ async def list_links_impl(app: "IAppContext", project_id: str) -> str:
                         node_b=endpoint_b,
                         capturing=link.get("capturing", False),
                         capture_file_name=link.get("capture_file_name"),
-                        capture_file_path=link.get("capture_file_path"),
                         capture_compute_id=link.get("capture_compute_id"),
                         suspend=link.get("suspend", False),
                     ).model_dump()

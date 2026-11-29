@@ -3,6 +3,7 @@
 Type-safe data models for all GNS3 entities and operations.
 """
 
+import math
 import re
 from datetime import datetime, timezone
 from enum import Enum
@@ -323,7 +324,6 @@ class LinkInfo(BaseModel):
     node_b: LinkEndpoint
     capturing: bool = False
     capture_file_name: str | None = None
-    capture_file_path: str | None = None
     capture_compute_id: str | None = None
     suspend: bool = False
 
@@ -747,6 +747,137 @@ class NetworkConfig(BaseModel):
             }
         }
     )
+
+
+class LinkDetailLabel(BaseModel):
+    """Bounded label data returned for a GNS3 link endpoint."""
+
+    text: str = Field(max_length=256)
+    style: str | None = Field(default=None, max_length=1024)
+    x: int | None = None
+    y: int | None = None
+    rotation: int | None = Field(default=None, ge=-359, le=360)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class LinkDetailEndpoint(BaseModel):
+    """Allowlisted endpoint fields from the controller link schema."""
+
+    node_id: str = Field(max_length=36)
+    adapter_number: int = Field(ge=0)
+    port_number: int = Field(ge=0)
+    label: LinkDetailLabel | None = None
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class LinkDetailStyle(BaseModel):
+    """Allowlisted link display properties."""
+
+    color: str | None = Field(default=None, max_length=64)
+    width: int | None = None
+    type: int | None = None
+    link_type: str | None = Field(default=None, max_length=64)
+    bezier_curviness: int | None = None
+    flowchart_roundness: int | None = None
+    control_offset: List[Union[int, float]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("control_offset")
+    @classmethod
+    def validate_control_offset(cls, value: List[Union[int, float]] | None):
+        if value is not None and any(
+            isinstance(item, float) and not math.isfinite(item) for item in value
+        ):
+            raise ValueError("link control offset must contain finite numbers")
+        return value
+
+
+_LINK_FILTER_NAMES = frozenset(
+    {
+        "frequency_drop",
+        "packet_loss",
+        "delay",
+        "corrupt",
+        "bpf",
+        "rate",
+        "reorder",
+        "gemodel",
+        "duplicate",
+        "seed",
+        "limit",
+        "quota",
+        "window_drop",
+    }
+)
+
+
+class LinkDetailSnapshot(BaseModel):
+    """Sanitized, typed and bounded projection of a single controller link."""
+
+    link_id: str = Field(max_length=36)
+    project_id: str | None = Field(default=None, max_length=36)
+    link_type: Literal["ethernet", "serial"] | None = None
+    kernel_datapath: bool | None = None
+    capturing: bool | None = None
+    capture_file_name: str | None = Field(default=None, max_length=255)
+    capture_compute_id: str | None = Field(default=None, max_length=36)
+    wireshark: bool | None = None
+    nodes: List[LinkDetailEndpoint] | None = Field(default=None, max_length=2)
+    suspend: bool | None = None
+    link_style: LinkDetailStyle | None = None
+    filters: Dict[str, List[Union[str, int, float, bool]]] | None = Field(
+        default=None, max_length=13
+    )
+    show_filters_icon: bool | None = None
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("filters")
+    @classmethod
+    def validate_filter_projection(
+        cls, value: Dict[str, List[Union[str, int, float, bool]]] | None
+    ):
+        if value is None:
+            return value
+        if any(name not in _LINK_FILTER_NAMES for name in value):
+            raise ValueError("link contains an unsupported filter name")
+        for values in value.values():
+            if len(values) > 16:
+                raise ValueError("link filter value list exceeds the limit")
+            for item in values:
+                if isinstance(item, str) and len(item) > 1024:
+                    raise ValueError("link filter string exceeds the limit")
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise ValueError("link filter numeric values must be finite")
+        return value
+
+
+class LinkFilterParameterInfo(BaseModel):
+    """One bounded parameter descriptor from GNS3 available_filters."""
+
+    name: str = Field(max_length=128)
+    type: str = Field(max_length=64)
+    minimum: int | None = None
+    maximum: int | None = None
+    unit: str | None = Field(default=None, max_length=64)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class LinkAvailableFilter(BaseModel):
+    """One bounded per-link filter capability descriptor."""
+
+    type: str = Field(max_length=64)
+    name: str = Field(max_length=128)
+    description: str = Field(max_length=2048)
+    parameters: List[LinkFilterParameterInfo] = Field(max_length=64)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 # Drawing Models
