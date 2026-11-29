@@ -509,6 +509,29 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def start_image_sync_job(
+        self,
+        *,
+        dry_run: bool,
+        force_checksum: bool,
+        timeout: float = 35.0,
+    ) -> Dict[str, Any]:
+        """POST /v3/images/sync - queue one controller-wide reconciliation job"""
+        pass
+
+    @abstractmethod
+    async def get_image_sync_job(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        max_response_bytes: int = 768 * 1024,
+    ) -> Dict[str, Any]:
+        """GET one controller image sync job and one bounded error page"""
+        pass
+
+    @abstractmethod
     async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
         """POST /v3/images/qemu/{image_path} - create a blank catalog QEMU image"""
         pass

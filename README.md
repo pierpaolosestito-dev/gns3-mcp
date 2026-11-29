@@ -183,6 +183,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
 | `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
 | `image_inventory` | Read-only GNS3 image inventory; filter by type, availability, or exact filename |
+| `image_catalog_sync` | Preview a controller-wide image catalog dry-run, poll a bounded job page, and confirm one clean result |
 | `symbol_inventory` | Bounded metadata inventory for built-in and custom controller symbols; the API returns one unpaginated list |
 | `symbol_dimensions` | Read one exact inventoried symbol within byte/time limits and calculate GIF/PNG/JPEG/UTF-8 SVG dimensions locally |
 | `symbol_export` | Preview and confirm a bounded symbol export to a new allowlisted local image file |
@@ -209,6 +210,8 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `proxy_ping` | Bounded ICMP diagnostics (literal IP only; disabled in standard proxy deployments) |
 | `tftp`, `http_client` | SSH proxy lab services |
 | `query_resource`, `search_tools`, `export_topology_diagram` | resource access, tool discovery, diagram export |
+
+`image_catalog_sync` operates on every image root configured on the GNS3 controller. Run `action="preview"`, poll the returned job with `action="status"`, then review the counters and confirm an error-free completed dry-run with its exact `plan_sha256` via `action="start"`. The operation is asynchronous, cannot target one compute/root, and is never retried automatically. See `gns3_mcp/server/instructions.md` for permissions, error redaction, sidecar effects, and upstream limits.
 
 For standalone `node(action="create")`, the preview now embeds `prerequisite_preflight` for the exact template and `compute_id`, including safe image/VM/Cloud/resource properties that override template defaults. Review every check before confirming: an observed blocker stops creation, while unknown availability stays visible, is bound to the plan fingerprint, and can proceed only with that exact confirmation. To compare placement candidates first, call `lab_preflight` with the same `template_id` and a different `compute_id` for each candidate; its optional `properties` object accepts only bounded readiness overrides, not arbitrary node settings. Select explicitly, since GNS3 does not expose reliable free CPU/RAM for ranking. An absent Docker image is unknown because GNS3 may pull/synchronize it during native node creation; registry access is not guaranteed. Use `docker_image_pull` when you want an explicit pre-pull. `lab_plan` already performs its own batch preflight and reuses that evidence.
 

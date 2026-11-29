@@ -89,6 +89,7 @@ from tools.http_client_tools import (
 )
 from tools.image_compatibility_tools import image_compatibility_impl
 from tools.image_tools import list_images_impl
+from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
@@ -3167,6 +3168,44 @@ async def image_inventory(
 
 
 @mcp.tool(
+    name="image_catalog_sync",
+    tags={"image", "catalog", "reconciliation", "bounded", "mutating", "requires-confirmation"},
+    annotations={"read_only": False},
+)
+async def image_catalog_sync(
+    ctx: Context,
+    action: Annotated[
+        Literal["preview", "status", "start"],
+        "Use preview for a global dry-run, status to poll one exact job, or start to confirm a clean preview",
+    ],
+    force_checksum: Annotated[
+        bool,
+        "For preview only; true can re-read and checksum every image file under all controller roots",
+    ] = False,
+    job_id: Annotated[str | None, "Exact job UUID from preview or a previous status response"] = None,
+    offset: Annotated[StrictInt, "Error-page offset for status, from 0 through 100000"] = 0,
+    limit: Annotated[StrictInt, "Error-page size for status, from 1 through 100; default 100"] = 100,
+    preview_job_id: Annotated[str | None, "Exact completed dry-run job UUID to confirm with action='start'"] = None,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 returned by status for the completed, error-free dry-run",
+    ] = None,
+) -> str:
+    """Reconcile all configured controller image roots with dry-run and exact confirmation."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await image_catalog_sync_impl(
+        app.gns3,
+        action=action,
+        force_checksum=force_checksum,
+        job_id=job_id,
+        offset=offset,
+        limit=limit,
+        preview_job_id=preview_job_id,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+
+
+@mcp.tool(
     name="symbol_inventory",
     tags={"symbol", "image", "inventory", "read-only", "bounded"},
     annotations={"read_only": True},
@@ -5201,6 +5240,16 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "List Docker images installed on one explicit GNS3 compute",
         "actions": ["list"],
+    },
+    "image_catalog_sync": {
+        "categories": ["image", "catalog", "reconciliation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "bounded", "asynchronous-job"],
+        "resources": [],
+        "description": (
+            "Preview controller-wide image catalog reconciliation, inspect bounded job status, "
+            "and confirm one clean dry-run"
+        ),
+        "actions": ["preview", "status", "start"],
     },
     "symbol_inventory": {
         "categories": ["symbol", "image", "inventory"],

@@ -1976,6 +1976,64 @@ class GNS3Client(IGns3Client):
         )
 
     @guard_controller_mutation
+    async def start_image_sync_job(
+        self,
+        *,
+        dry_run: bool,
+        force_checksum: bool,
+        timeout: float = 35.0,
+    ) -> Dict[str, Any]:
+        """Queue one controller-wide image catalog reconciliation job."""
+        if type(dry_run) is not bool or type(force_checksum) is not bool:
+            raise ValueError("Image sync flags must be booleans")
+        if not isinstance(timeout, int | float) or isinstance(timeout, bool) or not 1 <= timeout <= 60:
+            raise ValueError("Image sync dispatch timeout must be between 1 and 60 seconds")
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/images/sync",
+            headers=self._headers(),
+            max_response_bytes=128 * 1024,
+            json_body={"dry_run": dry_run, "force_checksum": force_checksum},
+            expected_status=202,
+            expected_content_type="application/json",
+            timeout=float(timeout),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 image sync response must be a JSON object")
+        return payload
+
+    async def get_image_sync_job(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        max_response_bytes: int = 768 * 1024,
+    ) -> Dict[str, Any]:
+        """Read one controller image sync job and a bounded page of error details."""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("Image sync job ID must be a non-empty string")
+        if type(offset) is not int or not 0 <= offset <= 100_000:
+            raise ValueError("Image sync offset must be an integer from 0 to 100000")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Image sync page size must be an integer from 1 to 100")
+        if (
+            type(max_response_bytes) is not int
+            or not 1 <= max_response_bytes <= 1024 * 1024
+        ):
+            raise ValueError("Image sync response limit must be between 1 byte and 1 MiB")
+        encoded_job_id = quote(job_id, safe="")
+        payload = await self._get_json(
+            f"{self.base_url}/v3/images/sync/jobs/{encoded_job_id}",
+            headers=self._headers(),
+            params={"offset": str(offset), "limit": str(limit)},
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 image sync job response must be a JSON object")
+        return payload
+
+    @guard_controller_mutation
     async def create_qemu_image(self, image_path: str, options: Dict[str, Any]) -> Dict[str, Any]:
         """POST /v3/images/qemu/{image_path} - create a blank QEMU catalog image."""
         encoded_path = quote(image_path, safe="")

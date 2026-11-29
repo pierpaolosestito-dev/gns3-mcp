@@ -527,6 +527,56 @@ class ImageInfo(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class ImageSyncJobCounts(BaseModel):
+    """Allowlisted counters returned by the GNS3 controller image reconciliation job."""
+
+    scanned: int = Field(ge=0, strict=True)
+    added: int = Field(ge=0, strict=True)
+    updated: int = Field(ge=0, strict=True)
+    unchanged: int = Field(ge=0, strict=True)
+    missing: int = Field(ge=0, strict=True)
+    unavailable: int = Field(ge=0, strict=True)
+    invalid: int = Field(ge=0, strict=True)
+    deferred: int = Field(ge=0, strict=True)
+    out_of_scope: int = Field(ge=0, strict=True)
+    errors: int = Field(ge=0, strict=True)
+    bytes_hashed: int = Field(ge=0, strict=True)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ImageSyncJobError(BaseModel):
+    """Raw upstream error details are validated here, then redacted before MCP output."""
+
+    path: str = Field(max_length=8192, strict=True)
+    reason: str = Field(max_length=8192, strict=True)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ImageSyncJobInfo(BaseModel):
+    """Bounded image reconciliation job metadata; controller-only fields are ignored."""
+
+    job_id: str = Field(min_length=36, max_length=36, strict=True)
+    status: Literal["queued", "running", "completed", "partial", "failed", "cancelled", "interrupted"]
+    dry_run: bool
+    force_checksum: bool
+    created_at: str | None = Field(default=None, max_length=64, strict=True)
+    updated_at: str | None = Field(default=None, max_length=64, strict=True)
+    finished_at: str | None = Field(default=None, max_length=64, strict=True)
+    counts: ImageSyncJobCounts
+    errors: list[ImageSyncJobError] = Field(max_length=100)
+
+    @field_validator("created_at", "updated_at", "finished_at")
+    @classmethod
+    def validate_timestamp(cls, value: str | None) -> str | None:
+        if value is not None:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+
 class SymbolInfo(BaseModel):
     """Allowlisted metadata returned by the GNS3 controller symbol inventory."""
 
