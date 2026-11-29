@@ -255,6 +255,21 @@ def _cleanup_staging(path: Path | None) -> bool:
         return False
 
 
+def _create_staging_file(target: Path, *, suffix: str = ".pcap.part") -> tuple[int, Path]:
+    fd, staging_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.stem}.",
+        suffix=suffix,
+    )
+    return fd, Path(staging_name)
+
+
+def _publish_staging_file(staging_path: Path, target: Path) -> bool:
+    """Publish without overwriting; return whether the staging name was removed."""
+    os.link(staging_path, target)
+    return _cleanup_staging(staging_path)
+
+
 async def _critical_io(function: Any, *args: Any) -> Any:
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
@@ -449,12 +464,7 @@ async def link_capture_file_export_impl(
     byte_count = 0
     digest: str | None = None
     try:
-        fd, staging_name = tempfile.mkstemp(
-            dir=target.parent,
-            prefix=f".{target.stem}.",
-            suffix=".pcap.part",
-        )
-        staging_path = Path(staging_name)
+        fd, staging_path = _create_staging_file(target)
         with os.fdopen(fd, "wb") as destination:
             fd = -1
             byte_count, digest = await asyncio.wait_for(
@@ -516,7 +526,7 @@ async def link_capture_file_export_impl(
         if final_target != target or final_limits != limits:
             raise ValueError("destination or export limits changed during PCAP download")
         try:
-            os.link(staging_path, target)
+            staged_file_removed = _publish_staging_file(staging_path, target)
         except FileExistsError:
             staged_file_removed = _cleanup_staging(staging_path)
             staging_file_name = staging_path.name if not staged_file_removed and staging_path else None
@@ -532,7 +542,6 @@ async def link_capture_file_export_impl(
                 }
             )
         published = True
-        staged_file_removed = _cleanup_staging(staging_path)
         staging_file_name = staging_path.name if not staged_file_removed and staging_path else None
         staging_path = None
         return _json(

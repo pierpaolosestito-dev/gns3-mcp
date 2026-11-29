@@ -1261,6 +1261,106 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 PCAP byte count did not match Content-Length")
         return total, digest.hexdigest()
 
+    async def stream_link_capture(
+        self,
+        project_id: str,
+        link_id: str,
+        destination: BinaryIO,
+        *,
+        max_bytes: int,
+        timeout: float,
+    ) -> tuple[int, str, str, str | None]:
+        """Stream a live PCAP with a wall-clock deadline and byte cap.
+
+        The result contains only locally written bytes, their digest, and a bounded
+        termination reason. A timeout or upstream transport error after data arrives
+        returns the available partial bytes; cancellation still propagates.
+        """
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 100 * 1024**3:
+            raise ValueError("Live link capture max_bytes is outside its supported range")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not 5 <= timeout <= 7_200
+        ):
+            raise ValueError("Live link capture timeout is outside its supported range")
+
+        await self._ensure_authenticated()
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+            f"/links/{quote(link_id, safe='')}/capture/stream"
+        )
+        headers = {
+            **self._headers(),
+            "Accept": "application/vnd.tcpdump.pcap",
+            "Accept-Encoding": "identity",
+        }
+        digest = hashlib.sha256()
+        total = 0
+        source_error_type: str | None = None
+
+        async def _consume() -> str:
+            nonlocal total
+            async with self.client.stream(
+                "GET",
+                url,
+                headers=headers,
+                timeout=httpx.Timeout(None, connect=10.0),
+            ) as response:
+                response.raise_for_status()
+                if response.status_code != 200:
+                    raise ValueError("GNS3 returned an unexpected status for live PCAP streaming")
+                content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+                if content_type.strip().casefold() != "application/vnd.tcpdump.pcap":
+                    raise ValueError("GNS3 returned an unexpected live PCAP content type")
+                content_encoding = response.headers.get("Content-Encoding", "identity")
+                if content_encoding.strip().casefold() not in {"", "identity"}:
+                    raise ValueError("GNS3 returned an encoded PCAP despite identity encoding")
+
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    remaining = max_bytes - total
+                    if remaining <= 0:
+                        return "byte_limit"
+                    bounded_chunk = chunk[:remaining]
+                    write_task = asyncio.create_task(
+                        asyncio.to_thread(destination.write, bounded_chunk)
+                    )
+                    try:
+                        written = await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        try:
+                            await asyncio.shield(write_task)
+                        except Exception:
+                            pass
+                        raise
+                    if written != len(bounded_chunk):
+                        raise OSError("The local live PCAP staging file accepted a short write")
+                    digest.update(bounded_chunk)
+                    total += len(bounded_chunk)
+                    if len(bounded_chunk) < len(chunk) or total >= max_bytes:
+                        return "byte_limit"
+            return "upstream_eof"
+
+        try:
+            termination_reason = await asyncio.wait_for(_consume(), timeout=float(timeout))
+        except asyncio.TimeoutError:
+            if total == 0:
+                raise
+            termination_reason = "deadline"
+        except httpx.TransportError as exc:
+            if total == 0:
+                raise
+            termination_reason = "upstream_error"
+            source_error_type = type(exc).__name__
+
+        if total == 0:
+            raise ValueError("GNS3 returned an empty live PCAP stream")
+        return total, digest.hexdigest(), termination_reason, source_error_type
+
     @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
