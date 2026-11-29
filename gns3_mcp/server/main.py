@@ -69,6 +69,7 @@ from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.gns3vm_tools import gns3vm_inventory_impl
+from tools.gns3vm_settings_tools import gns3vm_settings_update_impl
 from tools.resource_pool_tools import resource_pool_inventory_impl, resource_pool_manage_impl
 from tools.console_tools import (
     console_batch_impl,
@@ -2641,6 +2642,32 @@ async def gns3vm_inventory(ctx: Context) -> str:
     """Read GNS3 VM settings, supported engines, and available VMs for each engine."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await gns3vm_inventory_impl(app.gns3)
+
+
+@mcp.tool(
+    name="gns3vm_settings_update",
+    tags={"gns3vm", "settings", "admin", "plan", "mutating", "requires-confirmation"},
+)
+async def gns3vm_settings_update(
+    ctx: Context,
+    settings_patch: Annotated[
+        dict[str, Any],
+        "Non-empty JSON object with only GNS3 VM settings fields; null is allowed only for vmname",
+    ],
+    confirm: Annotated[bool, "Apply only after reviewing the complete settings preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 returned by the latest preview; required with confirm=True",
+    ] = None,
+) -> str:
+    """Preview and confirm a safe full-state GNS3 VM settings update."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await gns3vm_settings_update_impl(
+        app.gns3,
+        settings_patch=settings_patch,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
 
 
 @mcp.tool(
@@ -5244,6 +5271,13 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "Read GNS3 VM settings, supported engines, and per-engine VM inventories",
         "actions": ["list"],
+    },
+    "gns3vm_settings_update": {
+        "categories": ["gns3vm", "settings", "admin"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "admin", "restart-impact"],
+        "resources": [],
+        "description": "Preview and confirm a full-state GNS3 VM settings update with read-back",
+        "actions": ["preview", "update"],
     },
     "resource_pool_inventory": {
         "categories": ["resource-pool", "project", "inventory"],

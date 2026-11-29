@@ -188,7 +188,7 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_current_user(self) -> Dict[str, Any]:
+    async def get_current_user(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
         """GET /v3/access/users/me - identity and server-reported privileges."""
         pass
 
@@ -710,6 +710,13 @@ class IGns3Client(ABC):
         self, engine_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
         """GET /v3/gns3vm/engines/{engine_id}/vms - list VMs for one engine"""
+        pass
+
+    @abstractmethod
+    async def update_gns3vm_settings(
+        self, settings: Dict[str, Any], *, timeout: float | None = None
+    ) -> Dict[str, Any]:
+        """PUT /v3/gns3vm with a complete settings object and bounded JSON response"""
         pass
 
     @abstractmethod

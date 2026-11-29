@@ -1009,12 +1009,14 @@ class GNS3Client(IGns3Client):
         if response.status_code != 204 or response.content:
             raise ValueError("GNS3 project unlock endpoint returned an unexpected response")
 
-    async def get_current_user(self) -> Dict[str, Any]:
+    async def get_current_user(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
         """GET /v3/access/users/me - return the authenticated GNS3 user."""
         await self._ensure_authenticated()
-        response = await self.client.get(f"{self.base_url}/v3/access/users/me", headers=self._headers())
-        response.raise_for_status()
-        data = response.json()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/users/me",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
         if not isinstance(data, dict):
             raise ValueError("GNS3 current-user response must be a JSON object")
         return data
@@ -2328,6 +2330,28 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
+
+    @guard_controller_mutation
+    async def update_gns3vm_settings(
+        self, settings: Dict[str, Any], *, timeout: float | None = None
+    ) -> Dict[str, Any]:
+        """PUT /v3/gns3vm - replace GNS3 VM settings using a bounded JSON response."""
+        if not isinstance(settings, dict):
+            raise ValueError("GNS3 VM settings payload must be a JSON object")
+        await self._ensure_authenticated()
+        data, _etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/gns3vm",
+            headers=self._headers(),
+            max_response_bytes=64 * 1024,
+            json_body=settings,
+            expected_status=200,
+            expected_content_type="application/json",
+            timeout=timeout,
+        )
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 VM settings response must be a JSON object")
+        return data
 
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None

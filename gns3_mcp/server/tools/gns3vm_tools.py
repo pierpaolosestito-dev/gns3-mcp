@@ -168,6 +168,16 @@ def _vm_names(raw: Any) -> list[str]:
     return names
 
 
+def parse_gns3vm_engine_inventory(raw: Any) -> list[dict[str, Any]]:
+    """Validate engine records and return only safe metadata for other GNS3 VM tools."""
+    return _engines(raw)
+
+
+def parse_gns3vm_vm_names(raw: Any) -> list[str]:
+    """Validate a per-engine VM list and return its exact names."""
+    return _vm_names(raw)
+
+
 def _engine_error_code(exc: Exception) -> str:
     if isinstance(exc, asyncio.TimeoutError):
         return "timeout"
