@@ -90,6 +90,7 @@ from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
 from tools.lab_report_tools import lab_report_impl
+from tools.lab_report_export_tools import lab_report_export_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.lab_plan_tools import (
     LabPlanV1,
@@ -2607,6 +2608,34 @@ async def lab_report(
     """Build a bounded, redacted operational report from observed project dependencies and coverage."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_report_impl(app, project_id=project_id)
+
+
+@mcp.tool(
+    name="lab_report_export",
+    tags={"lab", "project", "report", "export", "mutating", "requires-confirmation"},
+)
+async def lab_report_export(
+    ctx: Context,
+    project_id: Annotated[str, "Exact canonical project UUID; required, never inferred from current selection"],
+    output_path: Annotated[
+        str,
+        "New local .json filename under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS; the full path is never returned",
+    ],
+    confirm: Annotated[bool, "Set true only after reviewing the preview"] = False,
+    expected_plan_hmac_sha256: Annotated[
+        str | None,
+        "Exact plan_hmac_sha256 from the preview; required when confirm=true",
+    ] = None,
+) -> str:
+    """Preview and confirm a bounded, redacted report export to one new local JSON file."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await lab_report_export_impl(
+        app,
+        project_id=project_id,
+        output_path=output_path,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
 
 
 @mcp.tool(
@@ -5137,6 +5166,13 @@ TOOL_REGISTRY = {
         "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Build a bounded operational JSON report from the project manifest, with topology, snapshot references, prerequisite evidence, and explicit coverage limits",
         "actions": ["report"],
+    },
+    "lab_report_export": {
+        "categories": ["lab", "project", "report", "export"],
+        "capabilities": ["bounded", "redacted", "mutating", "requires-confirmation", "no-overwrite"],
+        "resources": ["projects://{project_id}/", "nodes://{project_id}/", "links://{project_id}/"],
+        "description": "Preview and confirm a bounded operational report export to one new JSON file under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS",
+        "actions": ["preview", "confirm"],
     },
     "project_archive": {
         "categories": ["project", "archive", "backup", "inventory"],
