@@ -2251,6 +2251,19 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 update resource pool response must be a JSON object")
         return data
 
+    @guard_controller_mutation
+    async def add_project_to_resource_pool(self, resource_pool_id: str, project_id: str) -> None:
+        """PUT /v3/pools/{resource_pool_id}/resources/{project_id} - add one project."""
+        encoded_pool_id = quote(resource_pool_id, safe="")
+        encoded_project_id = quote(project_id, safe="")
+        response = await self.client.put(
+            f"{self.base_url}/v3/pools/{encoded_pool_id}/resources/{encoded_project_id}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        if response.status_code != 204 or response.content:
+            raise ValueError("GNS3 add project to resource pool endpoint returned an unexpected response")
+
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

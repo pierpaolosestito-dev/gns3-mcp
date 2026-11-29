@@ -1,5 +1,6 @@
-"""Read-only inventory of GNS3 resource pools and their project members."""
+"""Inventory and safely manage GNS3 resource pools and project memberships."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -20,6 +21,13 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_POOLS = 500
 MAX_POOL_MEMBERS = 1000
 MAX_POOL_NAME_LENGTH = 255
+MAX_MEMBERSHIP_SCAN_POOLS = 64
+MAX_MEMBERSHIP_SCAN_TOTAL_MEMBERS = 10000
+MAX_MEMBERSHIP_RESPONSE_BYTES = 256 * 1024
+MEMBERSHIP_READ_TIMEOUT_SECONDS = 20
+MEMBERSHIP_SCAN_TIMEOUT_SECONDS = 90
+MEMBERSHIP_READ_CONCURRENCY = 8
+MAX_PROJECTS = 10000
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
@@ -29,8 +37,8 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
         error_code=code.value,
         details=details,
         suggested_action=(
-            "Check the exact resource pool ID and the controller's Pool.Audit permission. "
-            "Use F4 management tools only when their preview and confirmation requirements are met."
+            "Check exact pool/project IDs and the required Pool.Audit, Pool.Allocate or Pool.Modify privilege. "
+            "Use pool-management actions only after reviewing the preview and its confirmation hash."
         ),
     )
 
@@ -236,27 +244,231 @@ async def _build_pool_manage_plan(
     return plan
 
 
+class _PoolMembershipConflict(Exception):
+    def __init__(self, memberships: list[dict[str, Any]]):
+        self.memberships = memberships
+
+
+async def _read_pool_membership_snapshot(gns3: "IGns3Client") -> dict[str, Any]:
+    """Read a complete bounded membership snapshot across every listed pool."""
+    pools = await asyncio.wait_for(
+        _read_pool_snapshot(gns3), timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS
+    )
+    if len(pools) > MAX_MEMBERSHIP_SCAN_POOLS:
+        raise ValueError(
+            "Complete membership scan exceeds the configured pool limit; no mutation was attempted"
+        )
+
+    semaphore = asyncio.Semaphore(MEMBERSHIP_READ_CONCURRENCY)
+
+    async def read_members(pool: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        async with semaphore:
+            raw_members: Any = await asyncio.wait_for(
+                gns3.get_pool_resources(
+                    pool["resource_pool_id"],
+                    max_response_bytes=MAX_MEMBERSHIP_RESPONSE_BYTES,
+                ),
+                timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+            )
+        if not isinstance(raw_members, list) or len(raw_members) > MAX_POOL_MEMBERS:
+            raise ValueError("A pool membership response is invalid or exceeds its record bound")
+        members = [_safe_member(item) for item in raw_members]
+        member_ids = [member["resource_id"] for member in members]
+        if len(member_ids) != len(set(member_ids)):
+            raise ValueError("A pool membership response contains duplicate project IDs")
+        return pool["resource_pool_id"], sorted(members, key=lambda item: item["resource_id"])
+
+    try:
+        membership_pairs = await asyncio.wait_for(
+            asyncio.gather(*(read_members(pool) for pool in pools)),
+            timeout=MEMBERSHIP_SCAN_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise ValueError("Complete pool membership scan exceeded its deadline") from exc
+
+    members_by_pool = {pool_id: members for pool_id, members in membership_pairs}
+    total_members = sum(len(members) for members in members_by_pool.values())
+    if total_members > MAX_MEMBERSHIP_SCAN_TOTAL_MEMBERS:
+        raise ValueError("Complete pool membership scan exceeds its aggregate record bound")
+
+    pools_after = await asyncio.wait_for(
+        _read_pool_snapshot(gns3), timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS
+    )
+    if pools_after != pools:
+        raise ValueError("The pool inventory changed during membership scan; refresh the preview")
+
+    snapshot = {
+        "pools": pools,
+        "members_by_pool": [
+            {"resource_pool_id": pool["resource_pool_id"], "members": members_by_pool[pool["resource_pool_id"]]}
+            for pool in pools
+        ],
+    }
+    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {
+        **snapshot,
+        "pool_count": len(pools),
+        "member_count": total_members,
+        "snapshot_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    }
+
+
+async def _read_project_snapshot(gns3: "IGns3Client", project_id: str) -> dict[str, Any]:
+    raw_projects: Any = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    if not isinstance(raw_projects, list) or len(raw_projects) > MAX_PROJECTS:
+        raise ValueError("Project inventory is invalid or exceeds its record bound")
+    projects: dict[str, dict[str, str]] = {}
+    for raw in raw_projects:
+        if not isinstance(raw, dict):
+            raise ValueError("Project inventory contains an invalid record")
+        current_id = _canonical_uuid(raw.get("project_id"), "project_id")
+        name = raw.get("name")
+        if not isinstance(name, str) or len(name) > 1024:
+            raise ValueError("Project inventory contains an invalid name")
+        if current_id in projects:
+            raise ValueError("Project inventory contains duplicate UUIDs")
+        projects[current_id] = {"project_id": current_id, "name": name}
+    project = projects.get(project_id)
+    if project is None:
+        raise ValueError("The exact project is not present in the controller project inventory")
+    return project
+
+
+async def _build_pool_membership_plan(
+    gns3: "IGns3Client", *, resource_pool_id: str, project_id: str
+) -> dict[str, Any]:
+    snapshot = await _read_pool_membership_snapshot(gns3)
+    listed_pool = next(
+        (pool for pool in snapshot["pools"] if pool["resource_pool_id"] == resource_pool_id),
+        None,
+    )
+    if listed_pool is None:
+        raise ValueError("The exact resource pool is not present in the controller inventory")
+    raw_pool: Any = await asyncio.wait_for(
+        gns3.get_resource_pool(resource_pool_id, max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    pool = _safe_pool(raw_pool)
+    if pool != listed_pool:
+        raise ValueError("Resource pool list and exact detail are inconsistent; refresh the preview")
+
+    project = await _read_project_snapshot(gns3, project_id)
+    members_by_pool = {
+        item["resource_pool_id"]: item["members"] for item in snapshot["members_by_pool"]
+    }
+    memberships = [
+        {
+            "resource_pool_id": pool_row["resource_pool_id"],
+            "pool_name": pool_row["name"],
+            "member": member,
+        }
+        for pool_row in snapshot["pools"]
+        for member in members_by_pool[pool_row["resource_pool_id"]]
+        if member["resource_id"] == project_id
+    ]
+    other_memberships = [item for item in memberships if item["resource_pool_id"] != resource_pool_id]
+    if other_memberships:
+        raise _PoolMembershipConflict(memberships)
+
+    already_member = any(item["resource_pool_id"] == resource_pool_id for item in memberships)
+    plan = {
+        "controller": _server_label(gns3),
+        "action": "add_project",
+        "resource_pool_id": resource_pool_id,
+        "pool_name": pool["name"],
+        "project": project,
+        "current_project_memberships": memberships,
+        "membership_scan": {
+            "complete": True,
+            "pool_count": snapshot["pool_count"],
+            "member_count": snapshot["member_count"],
+            "snapshot_sha256": snapshot["snapshot_sha256"],
+        },
+        "no_change": already_member,
+        "required_gns3_privilege": "Pool.Modify",
+        "effects": [
+            "Add the existing project to this resource pool",
+            "Project files, topology, runtime state and ACEs are not changed",
+        ],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return plan
+
+
+async def _read_pool_membership_after_add(
+    gns3: "IGns3Client", *, resource_pool_id: str, project_id: str
+) -> dict[str, Any] | None:
+    try:
+        snapshot = await _read_pool_membership_snapshot(gns3)
+    except Exception:
+        return None
+    pools = {pool["resource_pool_id"]: pool for pool in snapshot["pools"]}
+    memberships = [
+        {
+            "resource_pool_id": row["resource_pool_id"],
+            "pool_name": pools[row["resource_pool_id"]]["name"],
+            "member": member,
+        }
+        for row in snapshot["members_by_pool"]
+        for member in row["members"]
+        if member["resource_id"] == project_id
+    ]
+    target_member = any(item["resource_pool_id"] == resource_pool_id for item in memberships)
+    return {
+        "complete": True,
+        "pool_count": snapshot["pool_count"],
+        "member_count": snapshot["member_count"],
+        "snapshot_sha256": snapshot["snapshot_sha256"],
+        "project_memberships": memberships,
+        "target_membership_verified": target_member,
+        "exclusive_membership_verified": target_member and len(memberships) == 1,
+    }
+
+
 def _pool_manage_preview(plan: dict[str, Any], *, status: str = "preview", message: str | None = None) -> str:
-    response = {
-        "status": status,
-        "dry_run": True,
-        "operation": f"resource_pool.{plan['action']}",
-        "controller": plan["controller"],
-        "target": {
+    if plan["action"] == "add_project":
+        target = {
+            "resource_pool_id": plan["resource_pool_id"],
+            "pool_name": plan["pool_name"],
+            "project": plan["project"],
+            "current_project_memberships": plan["current_project_memberships"],
+        }
+        caveats = [
+            "The complete cross-pool scan is limited to 64 pools, 10,000 memberships, and 256 KiB per pool response; "
+            "a 90-second membership batch deadline applies and incomplete scans block the change.",
+            "GNS3 exposes no If-Match for pool membership; another controller client can race after the final recheck.",
+            "A timeout after dispatch is never retried automatically; inspect resource_pool_inventory before retrying.",
+        ]
+        membership_scan = plan["membership_scan"]
+    else:
+        target = {
             "resource_pool_id": plan["resource_pool_id"],
             "name_before": plan["name_before"],
             "name_after": plan["name_after"],
             "name_available": True,
-        },
-        "required_gns3_privilege": plan["required_gns3_privilege"],
-        "effects": plan["effects"],
-        "caveats": [
+        }
+        caveats = [
             "Pool names are checked case-sensitively against the complete bounded inventory; "
             "GNS3 offers no atomic name reservation.",
             "The rename route has no ETag/If-Match, so another controller client can race after the final recheck.",
             "A timeout after dispatch is never retried automatically; inspect the exact pool before "
             "requesting another change.",
-        ],
+        ]
+        membership_scan = None
+    response = {
+        "status": status,
+        "dry_run": True,
+        "operation": f"resource_pool.{plan['action']}",
+        "controller": plan["controller"],
+        "target": target,
+        "required_gns3_privilege": plan["required_gns3_privilege"],
+        "effects": plan["effects"],
+        "membership_scan": membership_scan,
+        "caveats": caveats,
         "plan_sha256": plan["plan_sha256"],
         "message": message or "No resource pool was changed.",
         "next_action": "Review the target and repeat with confirm=True and this exact plan_sha256.",
@@ -272,6 +484,21 @@ def _pool_name_conflict(action: str, name: str, existing_pool: dict[str, Any]) -
             "requested_name": name,
             "existing_pool": existing_pool,
             "message": "A resource pool with this exact name already exists; no mutation was attempted.",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+def _pool_membership_conflict(memberships: list[dict[str, Any]]) -> str:
+    return json.dumps(
+        {
+            "status": "project_already_member_elsewhere",
+            "operation": "resource_pool.add_project",
+            "project_memberships": memberships,
+            "message": (
+                "GNS3 pool membership semantics are ambiguous across pools; no second membership was added."
+            ),
         },
         indent=2,
         ensure_ascii=False,
@@ -301,39 +528,53 @@ async def resource_pool_manage_impl(
     gns3: "IGns3Client",
     *,
     action: str,
-    name: str,
+    name: str | None = None,
     resource_pool_id: str | None = None,
+    project_id: str | None = None,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
 ) -> str:
-    """Preview or confirm resource pool creation/rename with state rechecks."""
-    if action not in {"create", "rename"}:
+    """Preview or confirm bounded resource pool and project membership changes."""
+    if action not in {"create", "rename", "add_project"}:
         return _error(
             "Invalid resource pool action",
-            "This operation supports only create and rename; use resource_pool_inventory for reads.",
+            "This operation supports create, rename and add_project; use resource_pool_inventory for reads.",
             ErrorCode.INVALID_PARAMETER,
         )
     if type(confirm) is not bool:
         return _error("Invalid confirmation flag", "confirm must be a boolean.", ErrorCode.INVALID_PARAMETER)
-    if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_POOL_NAME_LENGTH:
+    pool_name: str | None = None
+    if action in {"create", "rename"}:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_POOL_NAME_LENGTH:
+            return _error(
+                "Invalid resource pool name",
+                f"name must contain 1 to {MAX_POOL_NAME_LENGTH} characters after trimming.",
+                ErrorCode.INVALID_PARAMETER,
+            )
+        pool_name = name.strip()
+        if any(ord(char) < 32 or ord(char) == 127 for char in pool_name):
+            return _error(
+                "Invalid resource pool name", "Control characters are not accepted.", ErrorCode.INVALID_PARAMETER
+            )
+    elif name is not None:
         return _error(
-            "Invalid resource pool name",
-            f"name must contain 1 to {MAX_POOL_NAME_LENGTH} characters after trimming.",
+            "Unexpected pool name",
+            "add_project accepts resource_pool_id and project_id; it does not rename the pool.",
             ErrorCode.INVALID_PARAMETER,
         )
-    pool_name = name.strip()
-    if any(ord(char) < 32 or ord(char) == 127 for char in pool_name):
-        return _error("Invalid resource pool name", "Control characters are not accepted.", ErrorCode.INVALID_PARAMETER)
 
     pool_id: str | None = None
+    target_project_id: str | None = None
     if action == "create":
         if resource_pool_id is not None:
             return _error(
                 "Unexpected resource pool ID",
-                "Create accepts a name only; resource_pool_id is used by rename.",
+                "Create accepts a name only.",
                 ErrorCode.INVALID_PARAMETER,
             )
-    else:
+        if project_id is not None:
+            return _error("Unexpected project ID", "Create accepts no project ID.", ErrorCode.INVALID_PARAMETER)
+    elif action == "rename":
         if not isinstance(resource_pool_id, str) or not resource_pool_id.strip():
             return _error(
                 "Missing resource pool ID",
@@ -344,6 +585,26 @@ async def resource_pool_manage_impl(
             pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
         except ValueError as exc:
             return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
+        if project_id is not None:
+            return _error("Unexpected project ID", "Rename accepts no project ID.", ErrorCode.INVALID_PARAMETER)
+    else:
+        if not isinstance(resource_pool_id, str) or not resource_pool_id.strip():
+            return _error(
+                "Missing resource pool ID",
+                "add_project requires an exact pool UUID from resource_pool_inventory(action='list').",
+                ErrorCode.MISSING_PARAMETER,
+            )
+        if not isinstance(project_id, str) or not project_id.strip():
+            return _error(
+                "Missing project ID",
+                "add_project requires the exact project UUID from the controller project inventory.",
+                ErrorCode.MISSING_PARAMETER,
+            )
+        try:
+            pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
+            target_project_id = _canonical_uuid(project_id.strip(), "project_id")
+        except ValueError as exc:
+            return _error("Invalid membership target ID", str(exc), ErrorCode.INVALID_PARAMETER)
 
     if not confirm and expected_plan_sha256 is not None:
         return _error(
@@ -360,20 +621,37 @@ async def resource_pool_manage_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
-    try:
-        plan = await _build_pool_manage_plan(
+    async def build_plan() -> dict[str, Any]:
+        if action == "add_project":
+            assert pool_id is not None and target_project_id is not None
+            return await _build_pool_membership_plan(
+                gns3, resource_pool_id=pool_id, project_id=target_project_id
+            )
+        assert pool_name is not None
+        return await _build_pool_manage_plan(
             gns3, action=action, name=pool_name, resource_pool_id=pool_id
         )
+
+    try:
+        plan = await build_plan()
     except _PoolNameConflict as exc:
+        assert pool_name is not None
         return _pool_name_conflict(action, pool_name, exc.existing_pool)
+    except _PoolMembershipConflict as exc:
+        return _pool_membership_conflict(exc.memberships)
     except Exception as exc:
-        return _error("Failed to prepare resource pool plan", str(exc))
+        return _error("Failed to prepare resource pool plan", f"{type(exc).__name__}: {exc}")
 
     if plan["no_change"]:
+        message = (
+            "The project already belongs exclusively to this resource pool; no mutation is needed."
+            if action == "add_project"
+            else "The pool already has this exact name; no mutation is needed."
+        )
         return _pool_manage_preview(
             plan,
             status="no_change",
-            message="The pool already has this exact name; no mutation is needed.",
+            message=message,
         )
     if not confirm:
         return _pool_manage_preview(plan)
@@ -382,7 +660,7 @@ async def resource_pool_manage_impl(
         return _pool_manage_preview(
             plan,
             status="plan_changed",
-            message="The resource pool inventory or target name changed since preview; nothing was changed.",
+            message="The resource pool or membership snapshot changed since preview; nothing was changed.",
         )
 
     try:
@@ -401,11 +679,12 @@ async def resource_pool_manage_impl(
         )
 
     try:
-        latest = await _build_pool_manage_plan(
-            gns3, action=action, name=pool_name, resource_pool_id=pool_id
-        )
+        latest = await build_plan()
     except _PoolNameConflict as exc:
+        assert pool_name is not None
         return _pool_name_conflict(action, pool_name, exc.existing_pool)
+    except _PoolMembershipConflict as exc:
+        return _pool_membership_conflict(exc.memberships)
     except Exception as exc:
         return _pool_manage_preview(
             plan,
@@ -420,10 +699,16 @@ async def resource_pool_manage_impl(
         )
 
     try:
-        if action == "create":
+        if action == "add_project":
+            assert pool_id is not None and target_project_id is not None
+            await gns3.add_project_to_resource_pool(pool_id, target_project_id)
+            response: Any = None
+        elif action == "create":
+            assert pool_name is not None
             response: Any = await gns3.create_resource_pool(pool_name)
         else:
             assert pool_id is not None
+            assert pool_name is not None
             response = await gns3.update_resource_pool(pool_id, pool_name)
     except MutationPolicyError:
         return _pool_manage_preview(
@@ -432,9 +717,16 @@ async def resource_pool_manage_impl(
             message="Mutation policy blocked the request at the client boundary; no request was sent.",
         )
     except Exception as exc:
-        observed = await _read_pool_after_manage(
-            gns3, action=action, resource_pool_id=pool_id, name=pool_name
-        )
+        if action == "add_project":
+            assert pool_id is not None and target_project_id is not None
+            observed = await _read_pool_membership_after_add(
+                gns3, resource_pool_id=pool_id, project_id=target_project_id
+            )
+        else:
+            assert pool_name is not None
+            observed = await _read_pool_after_manage(
+                gns3, action=action, resource_pool_id=pool_id, name=pool_name
+            )
         return json.dumps(
             {
                 "status": "uncertain",
@@ -443,6 +735,46 @@ async def resource_pool_manage_impl(
                 "readback_observed": observed,
                 "error_type": type(exc).__name__,
                 "message": "The request may have reached GNS3; inspect this read-back and do not retry blindly.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    if action == "add_project":
+        response_pool = None
+        assert pool_id is not None and target_project_id is not None
+        observed_membership = await _read_pool_membership_after_add(
+            gns3, resource_pool_id=pool_id, project_id=target_project_id
+        )
+        verified = bool(
+            observed_membership
+            and observed_membership["target_membership_verified"]
+            and observed_membership["exclusive_membership_verified"]
+        )
+        if verified:
+            return json.dumps(
+                {
+                    "status": "succeeded",
+                    "operation": "resource_pool.add_project",
+                    "mutation_acknowledged": True,
+                    "readback_verified": True,
+                    "readback": observed_membership,
+                    "message": "GNS3 acknowledged the request and the exclusive project membership was verified.",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "status": "partial",
+                "operation": "resource_pool.add_project",
+                "mutation_acknowledged": True,
+                "readback_verified": False,
+                "readback": observed_membership,
+                "message": (
+                    "GNS3 acknowledged the request, but the expected exclusive membership "
+                    "could not be verified."
+                ),
             },
             indent=2,
             ensure_ascii=False,

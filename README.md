@@ -159,7 +159,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `ssh_file_upload` | Preview and confirm a base64 file upload (max 4 MiB) over an existing Linux-labeled SSH/SFTP session; new basename only, no overwrite or caller-selected remote directory |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
 | `resource_pool_inventory` | Read-only resource pool list or exact pool membership in projects |
-| `resource_pool_manage` | Preview and confirm creation or renaming of a GNS3 resource pool |
+| `resource_pool_manage` | Preview and confirm GNS3 resource pool create/rename or project membership addition |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
