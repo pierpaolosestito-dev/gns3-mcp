@@ -106,6 +106,7 @@ from tools.node_tools import (
     write_node_file_impl,
 )
 from tools.project_archive_export_tools import project_archive_export_impl
+from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
@@ -1788,10 +1789,10 @@ async def project_manifest(
 )
 async def project_archive(
     ctx: Context,
-    action: Annotated[Literal["inspect", "export"], "Inspect a local archive or preview/confirm one project export"],
+    action: Annotated[Literal["inspect", "export", "import"], "Inspect a local archive, export a project, or preview/confirm import as a new project"],
     file_path: Annotated[
         str | None,
-        "For inspect, local .gns3project under GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS",
+        "For inspect/import, local .gns3project under GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS",
     ] = None,
     project_id: Annotated[
         str | None,
@@ -1803,17 +1804,33 @@ async def project_archive(
     ] = None,
     include_images: Annotated[bool, "For export, include base images; false by default"] = False,
     include_snapshots: Annotated[bool, "For export, include snapshots; false by default"] = False,
-    confirm: Annotated[bool, "Repeat a reviewed export preview with true to write the archive"] = False,
+    name: Annotated[str | None, "For import, requested new project name; defaults to the archive name"] = None,
+    new_project_id: Annotated[str | None, "For import, repeat the exact new UUID v4 returned by preview"] = None,
+    allow_image_import: Annotated[bool, "For import, explicitly accept possible controller-wide image catalog changes"] = False,
+    confirm: Annotated[bool, "Repeat the reviewed export/import preview with true to apply it"] = False,
     expected_plan_hmac_sha256: Annotated[
         str | None,
-        "Exact process-local confirmation HMAC returned by the latest export preview",
+        "Exact process-local confirmation HMAC returned by the latest export/import preview",
     ] = None,
 ) -> str:
-    """Inspect a local archive or export one stopped GNS3 project to an allowlisted directory."""
+    """Inspect a local archive, export a project, or import an archive as a new project."""
     if action == "inspect":
         if file_path is None:
             return json.dumps({"error": "file_path is required for action='inspect'"})
         return await project_archive_inspect_impl(file_path)
+    if action == "import":
+        if file_path is None:
+            return json.dumps({"error": "file_path is required for action='import'"})
+        app: IAppContext = ctx.request_context.lifespan_context
+        return await project_archive_import_impl(
+            app.gns3,
+            file_path=file_path,
+            name=name,
+            new_project_id=new_project_id,
+            allow_image_import=allow_image_import,
+            confirm=confirm,
+            expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+        )
     if project_id is None or output_path is None:
         return json.dumps({"error": "project_id and output_path are required for action='export'"})
     app: IAppContext = ctx.request_context.lifespan_context
@@ -4041,10 +4058,10 @@ TOOL_REGISTRY = {
     },
     "project_archive": {
         "categories": ["project", "archive", "backup", "inventory"],
-        "capabilities": ["read-only", "archive-validation", "dependency-manifest", "mutating", "requires-confirmation", "bounded-streaming-export"],
+        "capabilities": ["read-only", "archive-validation", "dependency-manifest", "mutating", "requires-confirmation", "bounded-streaming-export", "bounded-streaming-import"],
         "resources": [],
-        "description": "Inspect a local archive or preview and confirm a bounded, integrity-checked GNS3 project export",
-        "actions": ["inspect", "export"],
+        "description": "Inspect a local archive, or preview and confirm bounded GNS3 project archive export/import",
+        "actions": ["inspect", "export", "import"],
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],

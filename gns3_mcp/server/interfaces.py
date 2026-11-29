@@ -59,6 +59,21 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def import_project_archive(
+        self,
+        project_id: str,
+        name: str,
+        archive_file: BinaryIO,
+        archive_size: int,
+        *,
+        archive_sha256: str,
+        max_bytes: int,
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """Stream one validated project archive as a new project."""
+        pass
+
+    @abstractmethod
     async def get_project_locked(
         self, project_id: str, *, max_response_bytes: int | None = None
     ) -> bool:
@@ -347,7 +362,9 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_computes(self, name: str | None = None) -> List[Dict[str, Any]]:
+    async def get_computes(
+        self, name: str | None = None, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes - list registered and local computes with runtime state"""
         pass
 

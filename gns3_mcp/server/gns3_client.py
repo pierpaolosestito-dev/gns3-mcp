@@ -6,6 +6,7 @@ Based on actual traffic analysis from GNS3 v3.0.5.
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 from datetime import datetime
@@ -28,6 +29,10 @@ class GNS3ResponseTooLargeError(ValueError):
 
 class GNS3ProjectArchiveTooLargeError(ValueError):
     """Raised when a streamed project archive exceeds its configured byte budget."""
+
+
+class GNS3ProjectArchiveSourceChangedError(ValueError):
+    """Raised before the final upload chunk if the validated local archive changed."""
 
 
 def _canonical_snapshot_uuid(value: str, field: str) -> str:
@@ -381,6 +386,137 @@ class GNS3Client(IGns3Client):
         if total == 0:
             raise ValueError("GNS3 returned an empty project archive")
         return total, digest.hexdigest()
+
+    @guard_controller_mutation
+    async def import_project_archive(
+        self,
+        project_id: str,
+        name: str,
+        archive_file: BinaryIO,
+        archive_size: int,
+        *,
+        archive_sha256: str,
+        max_bytes: int,
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """Send one bounded ZIP project import without retrying an uncertain POST."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        if UUID(project_id).version != 4:
+            raise ValueError("Imported project_id must be a version 4 UUID")
+        if (
+            not isinstance(name, str)
+            or name != name.strip()
+            or not 1 <= len(name) <= 128
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        ):
+            raise ValueError("Imported project name must contain 1 to 128 characters")
+        if type(max_bytes) is not int or not 1_048_576 <= max_bytes <= 100 * 1024**3:
+            raise ValueError("Project archive max_bytes is outside its supported range")
+        if type(archive_size) is not int or not 1 <= archive_size <= max_bytes:
+            raise ValueError("Project archive size is outside its configured byte limit")
+        if (
+            not isinstance(archive_sha256, str)
+            or len(archive_sha256) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in archive_sha256)
+        ):
+            raise ValueError("Project archive SHA-256 must be 64 hexadecimal characters")
+        if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 5 <= timeout <= 7_200:
+            raise ValueError("Project archive timeout is outside its supported range")
+
+        await self._ensure_authenticated()
+
+        async def file_io(function, *args):
+            task = asyncio.create_task(asyncio.to_thread(function, *args))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                raise
+
+        await file_io(archive_file.seek, 0)
+        digest = hashlib.sha256()
+        total = 0
+
+        async def content_stream():
+            nonlocal total
+            remaining = archive_size
+            while remaining:
+                chunk = await file_io(archive_file.read, min(64 * 1024, remaining))
+                if not chunk or len(chunk) > remaining:
+                    raise GNS3ProjectArchiveSourceChangedError(
+                        "The validated project archive changed or ended during upload"
+                    )
+                digest.update(chunk)
+                total += len(chunk)
+                remaining -= len(chunk)
+                if remaining == 0:
+                    extra = await file_io(archive_file.read, 1)
+                    if extra or not hmac.compare_digest(
+                        digest.hexdigest(), archive_sha256.casefold()
+                    ):
+                        raise GNS3ProjectArchiveSourceChangedError(
+                            "The validated project archive changed before upload completion"
+                        )
+                yield chunk
+
+        url = f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/import"
+        headers = {
+            **self._headers(),
+            "Content-Type": "application/zip",
+            "Content-Length": str(archive_size),
+            "Accept-Encoding": "identity",
+        }
+        async with self.client.stream(
+            "POST",
+            url,
+            headers=headers,
+            params={"name": name},
+            content=content_stream(),
+            timeout=float(timeout),
+        ) as response:
+            response.raise_for_status()
+            if response.status_code != 201:
+                raise ValueError("GNS3 returned an unexpected project import status")
+            content_type = (
+                response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+            )
+            if content_type != "application/json":
+                raise ValueError("GNS3 returned an unexpected project import response type")
+            content_encoding = (
+                response.headers.get("Content-Encoding", "identity").strip().casefold()
+            )
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 compressed the project import response unexpectedly")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError as exc:
+                    raise ValueError("GNS3 returned an invalid project import response length") from exc
+                if declared_length < 0 or declared_length > 1024 * 1024:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 project import response exceeded the configured byte limit"
+                    )
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > 1024 * 1024:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 project import response exceeded the configured byte limit"
+                    )
+                body.extend(chunk)
+        result = json.loads(body)
+        if not isinstance(result, dict):
+            raise ValueError("GNS3 project import response must be a JSON object")
+        if total != archive_size or not hmac.compare_digest(
+            digest.hexdigest(), archive_sha256.casefold()
+        ):
+            raise GNS3ProjectArchiveSourceChangedError(
+                "The project archive upload did not match its validated size and SHA-256"
+            )
+        return result
 
     async def get_project_locked(
         self, project_id: str, *, max_response_bytes: int | None = None
@@ -911,16 +1047,17 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
-    async def get_computes(self, name: str | None = None) -> List[Dict[str, Any]]:
+    async def get_computes(
+        self, name: str | None = None, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/computes - list controller-known computes and runtime state."""
         params = {"name": name} if name is not None else None
-        response = await self.client.get(
+        return await self._get_json(
             f"{self.base_url}/v3/computes",
             headers=self._headers(),
             params=params,
+            max_response_bytes=max_response_bytes,
         )
-        response.raise_for_status()
-        return response.json()
 
     async def get_compute(
         self, compute_id: str, *, max_response_bytes: int | None = None

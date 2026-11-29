@@ -714,6 +714,7 @@ def _scan_members(
 
         total = 0
         project_data: bytes | None = None
+        symlink_count = 0
         category_totals: dict[str, dict[str, int]] = {
             key: {"files": 0, "directories": 0, "compressed_bytes": 0, "uncompressed_bytes": 0}
             for key in ("project_metadata", "project_files", "images", "snapshots", "other")
@@ -733,6 +734,7 @@ def _scan_members(
             counts["directories" if member.is_directory else "files"] += 1
             counts["compressed_bytes"] += member.compressed_size
             counts["uncompressed_bytes"] += member.uncompressed_size
+            symlink_count += int(member.is_symlink)
 
             collect_limit = (
                 _MAX_SYMLINK_TARGET_BYTES
@@ -784,6 +786,7 @@ def _scan_members(
             "category_totals": category_totals,
             "member_list": listed,
             "member_paths_omitted": omitted,
+            "symlink_count": symlink_count,
             "total_uncompressed_bytes": total,
         }
 
@@ -1089,6 +1092,7 @@ def _inspect_archive(file_path: str, limits: _Limits, stop: threading.Event) -> 
                 "entry_count": entry_count,
                 "file_count": sum(1 for item in members if not item.is_directory),
                 "directory_count": sum(1 for item in members if item.is_directory),
+                "symlink_count": inventory["symlink_count"],
                 "total_uncompressed_bytes": inventory["total_uncompressed_bytes"],
                 "categories": inventory["category_totals"],
             },
