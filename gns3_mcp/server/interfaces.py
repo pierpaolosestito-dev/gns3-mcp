@@ -696,6 +696,23 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_gns3vm_settings(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
+        """GET /v3/gns3vm - read controller GNS3 VM settings"""
+        pass
+
+    @abstractmethod
+    async def get_gns3vm_engines(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/gns3vm/engines - list GNS3 VM engines"""
+        pass
+
+    @abstractmethod
+    async def get_gns3vm_engine_vms(
+        self, engine_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/gns3vm/engines/{engine_id}/vms - list VMs for one engine"""
+        pass
+
+    @abstractmethod
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

@@ -2302,6 +2302,33 @@ class GNS3Client(IGns3Client):
         if response.status_code != 204 or response.content:
             raise ValueError("GNS3 remove project from resource pool endpoint returned an unexpected response")
 
+    async def get_gns3vm_settings(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
+        """GET /v3/gns3vm - read controller GNS3 VM settings."""
+        return await self._get_json(
+            f"{self.base_url}/v3/gns3vm",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_gns3vm_engines(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/gns3vm/engines - list GNS3 VM engines."""
+        return await self._get_json(
+            f"{self.base_url}/v3/gns3vm/engines",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_gns3vm_engine_vms(
+        self, engine_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/gns3vm/engines/{engine_id}/vms - list VMs for one engine."""
+        encoded_engine_id = quote(engine_id, safe="")
+        return await self._get_json(
+            f"{self.base_url}/v3/gns3vm/engines/{encoded_engine_id}/vms",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
     async def get_compute_docker_images(
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

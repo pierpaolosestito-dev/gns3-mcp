@@ -161,6 +161,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `resource_pool_inventory` | Read-only resource pool list or exact pool membership in projects |
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
+| `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |

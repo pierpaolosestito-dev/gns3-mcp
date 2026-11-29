@@ -68,6 +68,7 @@ from tools.appliance_tools import appliance_impl, install_image_templates_impl
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_vm_tools import compute_vm_inventory_impl
+from tools.gns3vm_tools import gns3vm_inventory_impl
 from tools.resource_pool_tools import resource_pool_inventory_impl, resource_pool_manage_impl
 from tools.console_tools import (
     console_batch_impl,
@@ -2629,6 +2630,17 @@ async def compute_vm_inventory(
     """List VirtualBox or VMware VMs reported by one explicit GNS3 compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await compute_vm_inventory_impl(app.gns3, compute_id=compute_id, vm_type=vm_type)
+
+
+@mcp.tool(
+    name="gns3vm_inventory",
+    tags={"gns3vm", "virtualization", "inventory", "read-only"},
+    annotations={"read_only": True},
+)
+async def gns3vm_inventory(ctx: Context) -> str:
+    """Read GNS3 VM settings, supported engines, and available VMs for each engine."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await gns3vm_inventory_impl(app.gns3)
 
 
 @mcp.tool(
@@ -5224,6 +5236,13 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only"],
         "resources": [],
         "description": "List VirtualBox or VMware VMs on one explicit GNS3 compute",
+        "actions": ["list"],
+    },
+    "gns3vm_inventory": {
+        "categories": ["gns3vm", "virtualization", "inventory"],
+        "capabilities": ["read-only", "bounded", "partial-results"],
+        "resources": [],
+        "description": "Read GNS3 VM settings, supported engines, and per-engine VM inventories",
         "actions": ["list"],
     },
     "resource_pool_inventory": {
