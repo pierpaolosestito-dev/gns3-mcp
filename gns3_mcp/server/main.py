@@ -3249,6 +3249,32 @@ async def ios_ospf_adjacency_wait(
 
 
 @mcp.tool(
+    name="ios_bgp_neighbor_wait",
+    tags={"routing", "bgp", "readiness", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def ios_bgp_neighbor_wait(
+    ctx: Context,
+    project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
+    node_id: Annotated[str, "Exact canonical UUID of the started Cisco IOS node"],
+    parameters: Annotated[
+        dict[str, Any],
+        "Strict IOS BGP observer input: exact release, peer IPv4, local/remote ASN and timeout_seconds (5-120)",
+    ],
+) -> str:
+    """Wait read-only for one planned Cisco IOS BGP peer session to become Established."""
+    from tools.ios_bgp_adjacency_tools import ios_bgp_neighbor_wait_impl
+
+    app: IAppContext = ctx.request_context.lifespan_context
+    return await ios_bgp_neighbor_wait_impl(
+        app,
+        project_id=project_id,
+        node_id=node_id,
+        parameters_raw=parameters,
+    )
+
+
+@mcp.tool(
     name="lab_link_preflight",
     tags={"lab", "project", "link", "network", "preflight", "read-only"},
     annotations={"read_only": True},
@@ -5776,6 +5802,16 @@ TOOL_REGISTRY = {
         "description": (
             "Observe one exact IOS 15.x OSPF peer/interface until FULL or a bounded deadline; "
             "reports only the local adjacency view, not remote configuration or reachability"
+        ),
+        "actions": ["observe", "wait"],
+    },
+    "ios_bgp_neighbor_wait": {
+        "categories": ["workflow", "guest", "routing", "bgp", "readiness"],
+        "capabilities": ["read-only", "bounded", "evidence", "readiness"],
+        "resources": [],
+        "description": (
+            "Observe one exact IOS 15.x BGP peer and local/remote AS until Established or a bounded "
+            "deadline; does not verify route policy, advertised prefixes, or reachability"
         ),
         "actions": ["observe", "wait"],
     },

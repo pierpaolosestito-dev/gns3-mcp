@@ -1402,6 +1402,8 @@ async def send_readonly_ios_show_impl(
         command = "show version"
     elif command_id == "interface_brief":
         command = "show ip interface brief"
+    elif command_id == "bgp_summary":
+        command = "show ip bgp summary"
     elif command_id == "ospf_interface":
         if (
             not isinstance(interface_name, str)

@@ -922,7 +922,9 @@ request with the identical `section`, `confirm=True`, and the returned
    does not change IPv4 or OSPF. It also supports one static IPv4 route per
    call with a directly connected next hop. It also supports one planned interface-level OSPFv2
    assignment per IOS 15.x interface; use the generated router ID/area/address and exact matched
-   interface. OSPF does not enable interfaces or guarantee adjacency. BGP remains catalog-only.
+   interface. OSPF does not enable interfaces or guarantee adjacency. BGP configuration remains
+   catalog-only; `ios_bgp_neighbor_wait` only observes a peer/ASN session that was configured
+   separately and does not verify route policy, prefixes, or reachability.
    Do not send guessed routing CLI through generic console or SSH tools.
 2. **Test connectivity**: Verify reachability between nodes
 3. **Review persistence**: The static-route workflow changes running configuration only. Save device

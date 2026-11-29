@@ -399,7 +399,9 @@ Then add the non-secret connection note with the README append flow from Step 4.
    assignment only for an inventory-matched interface with its planned /30 address, area, and
    router ID. It checks the active router ID and reports neighbors separately; it does not enable
    reset OSPF, prove adjacency, or save startup configuration. Use it only with
-   values from the verified OSPF plan; BGP remains catalog-only. Do not invent commands or use
+   values from the verified OSPF plan; BGP configuration remains catalog-only. The separate
+   `ios_bgp_neighbor_wait` tool can observe one explicit peer/ASN session but cannot configure BGP.
+   Do not invent commands or use
    generic console/SSH as a substitute.
 2. **Back up before major changes**: save the device config and keep non-secret architecture/addressing notes in the README (there is no snapshot tool)
 3. **Update architecture notes** in the README with role and relationships
