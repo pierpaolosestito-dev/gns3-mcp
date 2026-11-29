@@ -113,6 +113,7 @@ from tools.node_tools import (
     set_node_plan_impl,
     write_node_file_impl,
 )
+from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
@@ -1307,10 +1308,42 @@ async def project_lock(
 async def node(
     ctx: Context,
     action: Annotated[
-        Literal["list", "create", "delete", "set", "reset_console", "duplicate"],
-        "Action: 'list' (list nodes), 'create' (new node), 'delete' (remove node), 'set' (configure/control node), or 'reset_console' (reset one exact node console), or 'duplicate' (duplicate one exact stopped node)",
+        Literal[
+            "list",
+            "create",
+            "delete",
+            "set",
+            "reset_console",
+            "duplicate",
+            "isolate",
+            "restore_connectivity",
+        ],
+        (
+            "Action: 'list' (list nodes), 'create' (new node), 'delete' (remove node), "
+            "'set' (configure/control node), 'reset_console' (reset one exact node console), "
+            "'duplicate' (duplicate one exact stopped node), 'isolate' (conditionally suspend "
+            "active incident links), or 'restore_connectivity' (resume only links suspended "
+            "by a valid isolation_id)"
+        ),
     ],
-    project_id: Annotated[str | None, "Project ID (required for 'list'; reset_console and duplicate use the selected project unless supplied explicitly)"] = None,
+    project_id: Annotated[
+        str | None,
+        (
+            "Project ID (required for 'list', 'isolate' and 'restore_connectivity'; "
+            "reset_console and duplicate use the selected project unless supplied explicitly)"
+        ),
+    ] = None,
+    node_id: Annotated[
+        str | None,
+        "Exact canonical node UUID (required for 'isolate' and 'restore_connectivity')",
+    ] = None,
+    isolation_id: Annotated[
+        str | None,
+        (
+            "Opaque process-local handle returned in the 'isolate' preview/result; "
+            "required for selective 'restore_connectivity'"
+        ),
+    ] = None,
     node_name: Annotated[
         str | None,
         "Node name, wildcard pattern ('*', 'Router*', 'R[123]'), or JSON array ('[\"R1\",\"R2\"]'). Required for 'delete' and 'set'; reset_console and duplicate require one exact name",
@@ -1361,11 +1394,18 @@ async def node(
     ] = True,
     confirm: Annotated[
         bool,
-        "Required for 'create', every 'delete' and 'set', and 'reset_console' and 'duplicate'. Copy expected_plan_sha256 from the latest preview.",
+        (
+            "Required for 'create', every 'delete' and 'set', 'reset_console', 'duplicate', "
+            "'isolate', and 'restore_connectivity'. Copy expected_plan_sha256 from the "
+            "latest preview."
+        ),
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "Fingerprint from the latest 'create', 'delete', 'set', 'reset_console', or 'duplicate' preview; required with confirm=True for those actions",
+        (
+            "Fingerprint from the latest mutating node action preview, including 'isolate' "
+            "and 'restore_connectivity'; required with confirm=True"
+        ),
     ] = None,
 ) -> str:
     """Manage GNS3 nodes (CRUD operations)
@@ -1380,6 +1420,8 @@ async def node(
         - set: Configure node properties and/or control state (supports wildcards/bulk)
         - reset_console: Preview and reset one exact node console; any active MCP console session is disconnected
         - duplicate: Preview and duplicate one exact stopped node on its source compute; links are not copied
+        - isolate: Preview, confirm and conditionally suspend only active links incident to one exact node
+        - restore_connectivity: Preview, confirm and selectively resume only links recorded by an active isolation_id
 
     Wildcard Patterns (for 'set' and 'delete'):
         - Single node: "Router1"
@@ -1456,8 +1498,32 @@ async def node(
         # Duplicate one stopped node at the previewed position (defaults to x+100, same y, z+1)
         >>> node(action="duplicate", node_name="R1")
         >>> node(action="duplicate", node_name="R1", confirm=True, expected_plan_sha256="<preview hash>")
+
+        # Selectively suspend and then restore a node's incident links
+        >>> node(action="isolate", project_id="<project UUID>", node_id="<node UUID>")
+        >>> node(action="isolate", project_id="<project UUID>", node_id="<node UUID>",
+        ...      confirm=True, expected_plan_sha256="<preview hash>")
+        >>> node(action="restore_connectivity", project_id="<project UUID>", node_id="<node UUID>",
+        ...      isolation_id="<isolation_id>")
+        >>> node(action="restore_connectivity", project_id="<project UUID>", node_id="<node UUID>",
+        ...      isolation_id="<isolation_id>", confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
+
+    if action in {"isolate", "restore_connectivity"}:
+        if not project_id:
+            raise ValueError(f"project_id is required for '{action}' action")
+        if not node_id:
+            raise ValueError(f"node_id is required for '{action}' action")
+        return await node_connectivity_plan_impl(
+            app.gns3,
+            project_id,
+            node_id,
+            action=action,
+            isolation_id=isolation_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
 
     # QEMU disk/cdrom/options travel as raw properties (explicit params win)
     qemu_props = {
@@ -4176,10 +4242,32 @@ TOOL_REGISTRY = {
     },
     "node": {
         "categories": ["node", "topology"],
-        "capabilities": ["CRUD", "bulk", "wildcard", "parallel", "plan", "mutating"],
+        "capabilities": [
+            "CRUD",
+            "bulk",
+            "wildcard",
+            "parallel",
+            "plan",
+            "conditional-link-update",
+            "selective-connectivity",
+            "reconciliation",
+            "mutating",
+        ],
         "resources": ["nodes://{project_id}/"],
-        "description": "Manage GNS3 nodes; create/delete/set preview and require an exact plan fingerprint before applying",
-        "actions": ["list", "create", "delete", "set"],
+        "description": (
+            "Manage GNS3 nodes; create/delete/set and selective link-based connectivity "
+            "isolation/restoration use exact preview fingerprints"
+        ),
+        "actions": [
+            "list",
+            "create",
+            "delete",
+            "set",
+            "reset_console",
+            "duplicate",
+            "isolate",
+            "restore_connectivity",
+        ],
     },
     "node_wait": {
         "categories": ["node", "monitoring"],
