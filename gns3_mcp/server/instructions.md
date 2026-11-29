@@ -198,6 +198,13 @@ node_wait(project_id="<project UUID>", node_id="<node UUID>", target_status="sta
 # Read one exact link and discover its available filters (both UUIDs must be canonical).
 link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+# Preview an update and then confirm with its exact returned fingerprint.
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+     suspend=True, confirm=True, expected_plan_sha256="<exact hash from preview>")
+# Discover capabilities first; filters replaces the full current filter map.
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+     filters={"delay": [25, 5]})
 link(action="batch", connections=[
     {"action": "connect", "node_a": "R1", "adapter_a": "GigabitEthernet0/0", "port_a": 0,
      "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0},
@@ -214,6 +221,8 @@ link(action="batch", connections=[{"action": "connect", "node_a": "R1",
 A batch first returns a process-local HMAC plan; no link changes happen until the exact `plan_sha256` is sent with `confirm=True`. It can target an explicit `project_id`, otherwise it uses the selected project. The plan simulates connect/disconnect operations in order, rereads project/nodes/links before each request, and verifies each result. A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive. GNS3 create/delete requests have no conditional fingerprint and no rollback; if a result is uncertain, inspect the topology before retrying.
 
 `detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
+
+`update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, an observed ETag and a preview hash confirmed exactly before one conditional PUT. The MCP rechecks state immediately before sending, then performs a bounded read-back even when the PUT errors or times out. A filter map is a full replacement, so omitted filters are removed; style fields are merged with the observed style. Never retry an uncertain result without inspecting the exact link and requesting a new preview. Reapplying `window_drop` restarts its outage schedule even when the values are unchanged.
 
 ## Console
 

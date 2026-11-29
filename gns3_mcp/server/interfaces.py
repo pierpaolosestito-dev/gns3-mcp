@@ -281,6 +281,19 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def update_link_with_etag(
+        self,
+        project_id: str,
+        link_id: str,
+        changes: Dict[str, Any],
+        *,
+        if_match: str,
+        max_response_bytes: int,
+    ) -> tuple[Dict[str, Any], str | None]:
+        """PUT exactly one allowlisted link update branch with mandatory If-Match."""
+        pass
+
+    @abstractmethod
     async def create_link(
         self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
     ) -> Dict[str, Any]:

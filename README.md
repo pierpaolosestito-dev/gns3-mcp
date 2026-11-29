@@ -249,6 +249,13 @@ node(action="create", template_name="Ubuntu Cloud Guest", node_name="ops1", x=0,
 # Read one exact link and discover its available filters (both UUIDs must be canonical).
 link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+# Preview a single conditional update, then repeat it with the exact preview hash.
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+     suspend=True, confirm=True, expected_plan_sha256="<preview plan_sha256>")
+# Filter updates replace the complete map; discover capabilities first.
+link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+     filters={"delay": [25, 5]})
 # Preview the ordered link change, then confirm the exact hash returned by the preview.
 link(action="batch", connections=[{"action": "connect", "node_a": "ops1", "adapter_a": "eth0",
      "port_a": 0, "node_b": "SW1", "adapter_b": "Ethernet2", "port_b": 0}])
@@ -267,6 +274,8 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 ```
 
 Link `detail` returns one bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the per-link filter capabilities reported by GNS3. Both require canonical UUIDs and `Link.Audit`. The existing list tool and `links://` resource also omit `capture_file_path`.
+
+`update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, a controller ETag, preview plus exact process-local HMAC confirmation, and a final recheck before one conditional PUT. Filter maps replace the complete current map (omitted filters are removed); style fields merge with the observed style. Every dispatched update gets bounded read-back; a 412 or uncertain result is never retried automatically. A repeated `window_drop` filter restarts its schedule even when its values are unchanged.
 
 ## Manual setup
 

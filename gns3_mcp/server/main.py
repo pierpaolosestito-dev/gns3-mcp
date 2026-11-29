@@ -26,6 +26,8 @@ import secrets
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal
 
+from pydantic import StrictInt, StrictStr
+
 # Direct module execution still loads the same environment/.env configuration as the console script.
 # Do this before importing tools, some of which capture connection settings at module import.
 if __name__ == "__main__":
@@ -42,6 +44,7 @@ from fastmcp import Context, FastMCP
 from interfaces import IAppContext
 from models import (
     ErrorResponse,
+    LinkStylePatch,
     ProjectMetadataChanges,
 )
 from mutation_policy import policy_status
@@ -92,6 +95,7 @@ from tools.lab_plan_tools import (
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
+from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
     create_ethernet_hub_template_impl,
@@ -1735,22 +1739,35 @@ async def console(
 async def link(
     ctx: Context,
     action: Annotated[
-        Literal["list", "detail", "filters", "batch"],
-        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), or 'batch' (preview and confirm ordered connect/disconnect operations)",
+        Literal["list", "detail", "filters", "batch", "update"],
+        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), 'batch' (preview and confirm ordered connect/disconnect operations), or 'update' (preview and conditionally update one exact link branch)",
     ],
     project_id: Annotated[
-        str | None, "Project ID for 'list', 'detail', or 'filters', or explicit 'batch' target; batch defaults to the selected project"
+        str | None, "Project ID for 'list', 'detail', 'filters', or 'update'; explicit 'batch' target (batch defaults to the selected project)"
     ] = None,
     link_id: Annotated[
-        str | None, "Exact link UUID required for 'detail' and 'filters'"
+        str | None, "Exact link UUID required for 'detail', 'filters', and 'update'"
     ] = None,
     connections: Annotated[
         List[Dict[str, Any]] | None, "One to 64 ordered connect/disconnect operations for 'batch'"
     ] = None,
+    suspend: Annotated[bool | None, "For 'update', set whether this link is suspended; provide exactly one update field"] = None,
+    filters: Annotated[
+        dict[str, list[StrictInt | StrictStr]] | None,
+        "For 'update', replace the complete packet-filter map; use 'filters' first to discover compatible types and parameters. An empty object clears filters.",
+    ] = None,
+    link_style: Annotated[
+        LinkStylePatch | None,
+        "For 'update', merge these bounded display-style fields with the observed link style; provide at least one field and no other update field.",
+    ] = None,
+    show_filters_icon: Annotated[
+        bool | None,
+        "For 'update', set whether filter icons are shown; provide exactly one update field.",
+    ] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
-    confirm: Annotated[bool, "Apply the exact link plan returned by the preview"] = False,
+    confirm: Annotated[bool, "Apply the exact link batch or single-link update returned by preview"] = False,
     expected_plan_sha256: Annotated[
-        str | None, "Exact process-local fingerprint returned by the latest 'batch' preview"
+        str | None, "Exact process-local fingerprint returned by the latest 'batch' or 'update' preview"
     ] = None,
 ) -> str:
     """Manage network connections (links)
@@ -1762,6 +1779,7 @@ async def link(
         - detail: Read one link by exact project and link UUID; output omits capture filesystem paths
         - filters: List the filter capabilities available on one exact link
         - batch: Preview an ordered batch, then apply only with its exact fingerprint
+        - update: Preview and apply one conditional per-link update branch (suspend, filters, link_style, show_filters_icon)
 
     Batch behavior: first call without confirmation to see the resolved nodes, ports,
     impact, and plan_sha256. Repeat with confirm=True and expected_plan_sha256 copied
@@ -1784,6 +1802,9 @@ async def link(
         # Read an exact link and see the filter capabilities reported for it
         >>> link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
         >>> link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+        >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
+        >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+        ...      filters={"delay": [25, 5]}, confirm=True, expected_plan_sha256="<hash-from-preview>")
 
         # List links
         >>> link(action="list", project_id="abc-123")
@@ -1805,11 +1826,15 @@ async def link(
         >>> link(action="batch", connections=[{"action": "disconnect", "link_id": "abc123"}])
 
     Detail and filter reads require canonical project_id/link_id UUIDs and use bounded,
-    strict response models. The detail result omits capture_file_path. Batch behavior
-    remains an ordered, separately reconciled sequence of non-conditional mutations.
+    strict response models. The detail result omits capture_file_path. Updates require
+    exactly one typed branch, a project that is open and unlocked, an observed ETag,
+    an exact process-local confirmation, and a final recheck before one conditional PUT.
+    Filter updates replace the complete filter map; style updates merge with observed
+    style. A bounded read-back follows every dispatched update and uncertain outcomes
+    are never retried automatically.
 
     Returns: detail/filter data for their read actions, preview/confirmed per-operation
-    results for 'batch', or a list of links
+    results for 'batch', a preview/reconciled result for 'update', or a list of links
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1828,6 +1853,21 @@ async def link(
         if not project_id or not link_id:
             raise ValueError("project_id and link_id are required for 'filters' action")
         return await get_link_available_filters_impl(app.gns3, project_id, link_id)
+
+    elif action == "update":
+        if not project_id or not link_id:
+            raise ValueError("project_id and link_id are required for 'update' action")
+        return await link_update_plan_impl(
+            app.gns3,
+            project_id,
+            link_id,
+            suspend=suspend,
+            filters=filters,
+            link_style=link_style,
+            show_filters_icon=show_filters_icon,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
 
     elif action == "batch":
         if connections is None:
@@ -4150,10 +4190,10 @@ TOOL_REGISTRY = {
     },
     "link": {
         "categories": ["connection", "topology"],
-        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "batch", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["read-only", "bounded", "detail", "filter-discovery", "conditional-update", "batch", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "List links, read one exact sanitized link and its available filter capabilities, or preview and apply an ordered connect/disconnect batch with exact plan confirmation and reconciliation",
-        "actions": ["list", "detail", "filters", "batch"],
+        "description": "List or read links, discover per-link filter capabilities, preview and conditionally update one link branch with ETag confirmation/read-back, or apply a reconciled ordered connect/disconnect batch",
+        "actions": ["list", "detail", "filters", "batch", "update"],
     },
     "drawing": {
         "categories": ["drawing", "visualization"],

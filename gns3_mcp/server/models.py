@@ -797,6 +797,33 @@ class LinkDetailStyle(BaseModel):
         return value
 
 
+class LinkStylePatch(BaseModel):
+    """Strict, bounded caller-supplied partial update for link display style."""
+
+    color: str | None = Field(default=None, max_length=64)
+    width: int | None = Field(default=None, ge=0, le=1000)
+    type: int | None = Field(default=None, ge=0, le=1000)
+    link_type: str | None = Field(default=None, max_length=64)
+    bezier_curviness: int | None = Field(default=None, ge=-10000, le=10000)
+    flowchart_roundness: int | None = Field(default=None, ge=-10000, le=10000)
+    control_offset: List[Union[int, float]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("control_offset")
+    @classmethod
+    def validate_control_offset(cls, value: List[Union[int, float]] | None):
+        if value is not None and any(
+            isinstance(item, float) and not math.isfinite(item)
+            or abs(item) > 10000
+            for item in value
+        ):
+            raise ValueError("link control offset must contain finite, bounded numbers")
+        return value
+
+
 _LINK_FILTER_NAMES = frozenset(
     {
         "frequency_drop",

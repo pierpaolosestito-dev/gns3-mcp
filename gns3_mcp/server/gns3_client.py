@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import datetime
 from typing import Any, BinaryIO, Dict, List
 from urllib.parse import quote
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+_STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
 
 class GNS3ResponseTooLargeError(ValueError):
@@ -290,6 +292,7 @@ class GNS3Client(IGns3Client):
         headers: Dict[str, str],
         max_response_bytes: int,
         json_body: Dict[str, Any] | None = None,
+        expected_status: int | None = None,
     ) -> tuple[Any, str | None]:
         """Stream a small JSON response and preserve its ETag without buffering it unbounded."""
         if (
@@ -305,6 +308,8 @@ class GNS3Client(IGns3Client):
             request_kwargs["json"] = json_body
         async with self.client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
+            if expected_status is not None and response.status_code != expected_status:
+                raise ValueError("GNS3 returned an unexpected status for the bounded JSON request")
             content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
             if content_encoding not in {"", "identity"}:
                 raise ValueError("GNS3 returned a compressed response to a bounded identity request")
@@ -978,6 +983,70 @@ class GNS3Client(IGns3Client):
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ValueError("GNS3 available link filters response must be an array of objects")
         return payload
+
+    @guard_controller_mutation
+    async def update_link_with_etag(
+        self,
+        project_id: str,
+        link_id: str,
+        changes: Dict[str, Any],
+        *,
+        if_match: str,
+        max_response_bytes: int,
+    ) -> tuple[Dict[str, Any], str | None]:
+        """PUT exactly one bounded, allowlisted link update using mandatory If-Match."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if (
+            not isinstance(if_match, str)
+            or len(if_match) > 512
+            or _STRONG_ETAG.fullmatch(if_match) is None
+        ):
+            raise ValueError("A strong exact observed link ETag is required for a conditional update")
+        allowed_branches = {"suspend", "filters", "link_style", "show_filters_icon"}
+        if not isinstance(changes, dict) or len(changes) != 1:
+            raise ValueError("A link update must contain exactly one mutating branch")
+        branch, value = next(iter(changes.items()))
+        if branch not in allowed_branches or value is None:
+            raise ValueError("The requested link update branch is not supported")
+        if branch in {"suspend", "show_filters_icon"} and type(value) is not bool:
+            raise ValueError("Boolean link update branches require a boolean value")
+        if branch in {"filters", "link_style"} and not isinstance(value, dict):
+            raise ValueError("Structured link update branches require an object")
+        allowed_style_fields = {
+            "color",
+            "width",
+            "type",
+            "link_type",
+            "bezier_curviness",
+            "flowchart_roundness",
+            "control_offset",
+        }
+        if branch == "link_style" and set(value).difference(allowed_style_fields):
+            raise ValueError("The link style update contains unsupported fields")
+        try:
+            encoded_body = json.dumps(
+                changes, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("The link update is not valid finite JSON") from exc
+        if len(encoded_body.encode("utf-8")) > 64 * 1024:
+            raise ValueError("The bounded link update body exceeds 64 KiB")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 8 * 1024 * 1024:
+            raise ValueError("max_response_bytes is outside the supported range")
+
+        await self._ensure_authenticated()
+        payload, etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/{quote(link_id, safe='')}",
+            headers=self._headers(if_match=if_match),
+            max_response_bytes=max_response_bytes,
+            json_body=changes,
+            expected_status=200,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 link update response must be a JSON object")
+        return payload, etag
 
     @guard_controller_mutation
     async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
