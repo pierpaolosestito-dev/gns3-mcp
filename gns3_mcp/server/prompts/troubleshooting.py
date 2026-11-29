@@ -3,6 +3,8 @@
 Guides users through systematic troubleshooting of network issues in GNS3 labs.
 """
 
+from .rendering import bounded_prompt_output, markdown_text, validate_prompt_text
+
 
 async def render_troubleshooting_prompt(node_name: str = None, issue_type: str = None) -> str:
     """Generate troubleshooting workflow prompt
@@ -15,8 +17,12 @@ async def render_troubleshooting_prompt(node_name: str = None, issue_type: str =
         Formatted workflow instructions as string
     """
 
+    node_name = validate_prompt_text(node_name, "node_name", optional=True)
+    issue_type = validate_prompt_text(issue_type, "issue_type", optional=True)
+
     node_section = (
-        f"**Troubleshooting Node: {node_name}** (use it in place of R1 in the examples)\n"
+        f"**Troubleshooting Node: {markdown_text(node_name)}** "
+        "(use it in place of R1 in the examples)\n"
         if node_name
         else ""
     )
@@ -30,7 +36,7 @@ async def render_troubleshooting_prompt(node_name: str = None, issue_type: str =
             "ssh": ("SSH connection failures", "Step 8"),
             "performance": ("performance degradation", "Step 7"),
         }
-        focus, start = issue_map.get(issue_type, (issue_type, "Step 1"))
+        focus, start = issue_map.get(issue_type, ("general troubleshooting", "Step 1"))
         issue_section = f"\n**Focus Area: {focus}** - start with {start}\n"
 
     workflow = f"""# Network Troubleshooting Workflow
@@ -330,4 +336,4 @@ Issue detected
   export diagrams as a baseline, stop unused nodes and close unused projects
 """
 
-    return workflow
+    return bounded_prompt_output(workflow)

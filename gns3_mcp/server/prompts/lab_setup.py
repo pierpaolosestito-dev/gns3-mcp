@@ -8,6 +8,14 @@ import ipaddress
 import math
 from typing import Dict, List, Tuple
 
+from .rendering import (
+    bounded_prompt_output,
+    markdown_text,
+    python_string_literal,
+    safe_path_component,
+    validate_prompt_text,
+)
+
 _MAX_LOGICAL_LINKS = 64
 _TRANSIT_IPV4_POOL = ipaddress.IPv4Network("172.30.0.0/16")
 
@@ -570,9 +578,18 @@ def render_lab_setup_prompt(
         Formatted workflow prompt
     """
 
+    topology_type = validate_prompt_text(topology_type, "topology_type")
+    template_name = validate_prompt_text(template_name, "template_name")
+    project_name = validate_prompt_text(project_name, "project_name")
+    template_display = markdown_text(template_name)
+    project_display = markdown_text(project_name)
+    template_literal = python_string_literal(template_name)
+    project_literal = python_string_literal(project_name)
+    export_component = safe_path_component(project_name)
+
     request_error = _topology_request_error(topology_type, device_count)
     if request_error:
-        return f"Error: {request_error}."
+        return bounded_prompt_output(f"Error: {request_error}.")
 
     ospf_link_address_plan: List[Dict[str, object]] = []
     ospf_router_id_plan: Dict[str, str] = {}
@@ -624,7 +641,9 @@ def render_lab_setup_prompt(
         total_devices = device_count * 2  # 2 routers per AS
         topology_desc = f"BGP topology with {device_count} Autonomous Systems"
     else:
-        return f"Error: Unknown topology type '{topology_type}'. Supported: star, mesh, linear, ring, ospf, bgp"
+        return bounded_prompt_output(
+            "Error: Unsupported topology type. Supported: star, mesh, linear, ring, ospf, bgp."
+        )
 
     if topology_type != "ospf":
         topology_link_address_plan = generate_topology_link_address_plan(topology_type, links)
@@ -633,7 +652,13 @@ def render_lab_setup_prompt(
     node_commands = []
     for node_name, (x, y) in positions.items():
         node_commands.append(
-            f'node(action="create", template_name="{template_name}", x={x}, y={y}, node_name="{node_name}")'
+            'node(action="create", template_name={template}, x={x}, y={y}, '
+            'node_name={node})'.format(
+                template=template_literal,
+                x=x,
+                y=y,
+                node=python_string_literal(node_name),
+            )
         )
 
     # Emit logical links only; exact port coordinates require a live node inventory.
@@ -745,22 +770,77 @@ def render_lab_setup_prompt(
             "BGP peer, route policy, or BGP configuration is generated."
         )
 
+    readme_section = f"""
+# {project_display}
+
+## Topology Overview
+- **Type**: {topology_type.capitalize()}
+- **Device Count**: {device_count}
+- **Template**: {template_display}
+- **Created**: <date>
+
+## Network Design
+
+### IP Addressing Scheme
+[Document your IP ranges, subnets, management IPs]
+
+Example:
+- Management subnet: 192.168.1.0/24
+- Node IPs: 192.168.1.10 - 192.168.1.{10 + device_count}
+
+### Node List
+| Node Name | IP Address | Non-secret purpose / notes |
+|-----------|------------|----------------------------|
+| [Fill in from your nodes] | | |
+
+### Links and Connectivity
+[Document physical connections between nodes]
+
+Record each link with its stable logical link ID and the exact endpoints/port names observed in GNS3.
+Document guest interface names only after they have been independently matched to the connected ports.
+
+## Configuration Notes
+
+### Routing Protocol
+[Document OSPF link areas, planned router IDs, exact interface names, and BGP AS/peer policy as applicable]
+
+### Known Issues
+[Document any limitations or known problems]
+
+### Troubleshooting Tips
+[Document common issues and solutions]
+
+## Access Information
+
+### Console Access
+- Use `sessions://console/` resource to view active console sessions
+- All nodes use telnet console type
+
+### SSH Access
+[Document after configuring SSH on nodes]
+
+## References
+- Topology diagram: [Path to SVG/PNG files]
+- Configuration backups: [If you create backups]
+"""
+    readme_section_literal = python_string_literal(readme_section)
+
     workflow = f"""# Lab Setup: {topology_desc}
 
 This workflow guides creation of a {topology_type} lab topology with inventory-verified links.
 
 ## What Will Be Created
 
-- **Project**: {project_name}
+- **Project**: {project_display}
 - **Topology**: {topology_desc}
 - **Total Devices**: {total_devices}
 - **Total Links**: {len(links)}
-- **Template**: {template_name}
+- **Template**: {template_display}
 
 ## Prerequisites
 
 - GNS3 server running and authenticated
-- Template "{template_name}" available (check with resource `templates://`)
+- Template "{template_display}" available (check with resource `templates://`)
 - Sufficient system resources for {total_devices} nodes
 
 ## Step 1: Create Project
@@ -768,7 +848,7 @@ This workflow guides creation of a {topology_type} lab topology with inventory-v
 Create a new project for this lab:
 
 ```python
-project(action="create", name="{project_name}")
+project(action="create", name={project_literal})
 ```
 
 This first call is a read-only preview. Review the server, name and effects with the user.
@@ -838,7 +918,7 @@ usable console before attempting configuration.
 Check the topology visually:
 
 ```python
-export_topology_diagram("C:/DOWNLOAD_TEMP/{project_name.replace(" ", "_")}", format="both")
+export_topology_diagram("C:/DOWNLOAD_TEMP/{export_component}", format="both")
 ```
 
 This creates SVG and PNG diagrams of your topology.
@@ -849,59 +929,7 @@ Append the non-secret topology notes without reading the README into the convers
 The append planner preserves the existing README server-side and skips an identical block.
 
 ```python
-section = f\"\"\"
-# {project_name}
-
-## Topology Overview
-- **Type**: {topology_type.capitalize()}
-- **Device Count**: {device_count}
-- **Template**: {template_name}
-- **Created**: <date>
-
-## Network Design
-
-### IP Addressing Scheme
-[Document your IP ranges, subnets, management IPs]
-
-Example:
-- Management subnet: 192.168.1.0/24
-- Node IPs: 192.168.1.10 - 192.168.1.{10 + device_count}
-
-### Node List
-| Node Name | IP Address | Non-secret purpose / notes |
-|-----------|------------|----------------------------|
-| [Fill in from your nodes] | | |
-
-### Links and Connectivity
-[Document physical connections between nodes]
-
-Record each link with its stable logical link ID and the exact endpoints/port names observed in GNS3.
-Document guest interface names only after they have been independently matched to the connected ports.
-
-## Configuration Notes
-
-### Routing Protocol
-[Document OSPF link areas, planned router IDs, exact interface names, and BGP AS/peer policy as applicable]
-
-### Known Issues
-[Document any limitations or known problems]
-
-### Troubleshooting Tips
-[Document common issues and solutions]
-
-## Access Information
-
-### Console Access
-- Use `sessions://console/` resource to view active console sessions
-- All nodes use telnet console type
-
-### SSH Access
-[Document after configuring SSH on nodes]
-
-## References
-- Topology diagram: [Path to SVG/PNG files]
-- Configuration backups: [If you create backups]
-\"\"\"
+section = {readme_section_literal}
 project_docs(action="append", content=section)  # read-only preview
 ```
 
@@ -1015,4 +1043,4 @@ close_project()
 ```
 """
 
-    return workflow
+    return bounded_prompt_output(workflow)

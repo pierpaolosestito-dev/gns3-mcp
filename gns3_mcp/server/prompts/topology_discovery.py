@@ -3,6 +3,8 @@
 Guides users through discovering and visualizing network topology using MCP resources and tools.
 """
 
+from .rendering import bounded_prompt_output, markdown_text, validate_prompt_text
+
 
 async def render_topology_discovery_prompt(
     project_name: str = None, include_export: bool = True
@@ -17,8 +19,10 @@ async def render_topology_discovery_prompt(
         Formatted workflow instructions as string
     """
 
+    project_name = validate_prompt_text(project_name, "project_name", optional=True)
+
     project_section = (
-        f"**Project: {project_name}**"
+        f"**Project: {markdown_text(project_name)}**"
         if project_name
         else """
 ## Step 1: Select Project
@@ -324,4 +328,4 @@ fresh preview and hash before asking to apply it.
 4. Troubleshooting (if issues occur) → Use "Troubleshooting Workflow" prompt
 """
 
-    return workflow
+    return bounded_prompt_output(workflow)

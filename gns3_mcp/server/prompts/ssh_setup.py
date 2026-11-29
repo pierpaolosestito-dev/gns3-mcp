@@ -3,6 +3,13 @@
 Guides users through enabling SSH on network devices with device-specific instructions.
 """
 
+from .rendering import (
+    bounded_prompt_output,
+    markdown_text,
+    python_string_literal,
+    validate_prompt_text,
+)
+
 # Device-specific SSH configuration commands
 DEVICE_CONFIGS = {
     "cisco_ios": """
@@ -11,14 +18,14 @@ DEVICE_CONFIGS = {
 Use console batch operations to configure SSH:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "configure terminal\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "crypto key generate rsa modulus 2048\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "ip ssh version 2\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "line vty 0 4\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "login local\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "transport input ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "end\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "write memory\\n"}}
+    {{"type": "send", "node_name": {node_name}, "data": "configure terminal\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "crypto key generate rsa modulus 2048\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "ip ssh version 2\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "line vty 0 4\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "login local\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "transport input ssh\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "end\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "write memory\\n"}}
 ])
 ```
 Note: If "crypto key generate rsa" prompts "Do you really want to replace them? [yes/no]:", send "yes\\n" in separate operation
@@ -29,11 +36,11 @@ Note: If "crypto key generate rsa" prompts "Do you really want to replace them? 
 Use console batch operations:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "configure terminal\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "feature ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "ssh key rsa 2048\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "end\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "copy running-config startup-config\\n"}}
+    {{"type": "send", "node_name": {node_name}, "data": "configure terminal\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "feature ssh\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "ssh key rsa 2048\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "end\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "copy running-config startup-config\\n"}}
 ])
 ```
 """,
@@ -43,8 +50,8 @@ console(operations=[
 Use console batch operations:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "/ip service enable ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "/ip service set ssh port=22\\n"}}
+    {{"type": "send", "node_name": {node_name}, "data": "/ip service enable ssh\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "/ip service set ssh port=22\\n"}}
 ])
 ```
 """,
@@ -54,9 +61,9 @@ console(operations=[
 Use console batch operations:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "configure\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "set system services ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "commit and-quit\\n"}}
+    {{"type": "send", "node_name": {node_name}, "data": "configure\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "set system services ssh\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "commit and-quit\\n"}}
 ])
 ```
 """,
@@ -66,12 +73,12 @@ console(operations=[
 Use console batch operations:
 ```
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "configure\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "management ssh\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "idle-timeout 0\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "exit\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "end\\n"}},
-    {{"type": "send", "node_name": "{node_name}", "data": "write memory\\n"}}
+    {{"type": "send", "node_name": {node_name}, "data": "configure\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "management ssh\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "idle-timeout 0\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "exit\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "end\\n"}},
+    {{"type": "send", "node_name": {node_name}, "data": "write memory\\n"}}
 ])
 ```
 """,
@@ -101,11 +108,17 @@ async def render_ssh_setup_prompt(
         Formatted workflow instructions as string
     """
 
+    node_name = validate_prompt_text(node_name, "node_name")
+    device_type = validate_prompt_text(device_type, "device_type")
+    node_display = markdown_text(node_name)
+    device_display = markdown_text(device_type)
+    node_literal = python_string_literal(node_name)
+
     # Get device-specific instructions or provide generic guidance
     device_instructions = DEVICE_CONFIGS.get(
         device_type,
         f"""
-**Generic SSH Setup (device_type: {device_type}):**
+**Generic SSH Setup (device_type: {device_display}):**
 
 Device-specific instructions not available. General steps:
 1. Use `console(operations=[...])` to access device configuration mode
@@ -120,16 +133,30 @@ Refer to device documentation for specific commands.
     )
 
     # Format instructions with parameters
-    device_instructions = device_instructions.format(node_name=node_name)
+    device_instructions = device_instructions.format(node_name=node_literal)
+    readme_section = f"""
+## {node_display} - SSH Access
 
-    workflow = f"""# SSH Setup Workflow for {node_name}
+- Management IP: <verified management IP>
+- SSH Port: 22
+- Device Type: {device_display}
+- Console Type: telnet
+- SSH account: provisioned out of band; no credentials stored here
+- Configured: <date>
+- Notes: SSH enabled via console commands
+"""
+    readme_section_literal = python_string_literal(readme_section)
 
-This guided workflow helps you prepare or verify SSH service setup on **{node_name}** ({device_type}). A command being sent is not proof that the service or remote login works; use a registered runner when one is available.
+    workflow = f"""# SSH Setup Workflow for {node_display}
+
+This guided workflow helps you prepare or verify SSH service setup on **{node_display}**
+({device_display}). A command being sent is not proof that the service or remote login works;
+use a registered runner when one is available.
 
 ## Prerequisites
 
 - Node must be running (check with resource `nodes://<project_id>/`)
-- Console access available (check with resource `sessions://console/{node_name}`)
+- Console access available (check the session list at `sessions://console/` and select **{node_display}**)
 - Know the device's management IP address
 - This prompt does not accept or display guest passwords. Provision the account out of band; if console asks for a password, complete that step through GNS3 Desktop and never send credentials through MCP console calls. For an already provisioned account, SSH configure can use a server-mounted `password_secret_ref` (and optional `enable_secret_ref`) without receiving the values in the prompt.
 
@@ -144,7 +171,7 @@ Follow the platform-specific procedure above. If it names `workflow_catalog` and
 For a registered runner, use its structured status and evidence. For an out-of-band procedure, inspect the device through an approved path; a command response alone does not prove SSH is usable. When console reads are allowed by the configured mutation policy, the buffer can provide additional context:
 ```
 console(operations=[
-    {{"type": "read", "node_name": "{node_name}", "mode": "diff"}}
+    {{"type": "read", "node_name": {node_literal}, "mode": "diff"}}
 ])
 ```
 
@@ -156,26 +183,26 @@ Get the device's management interface IP:
 ```
 # Cisco
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "show ip interface brief\\n"}},
-    {{"type": "read", "node_name": "{node_name}", "mode": "last_page"}}
+    {{"type": "send", "node_name": {node_literal}, "data": "show ip interface brief\\n"}},
+    {{"type": "read", "node_name": {node_literal}, "mode": "last_page"}}
 ])
 
 # OR MikroTik
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "/ip address print\\n"}},
-    {{"type": "read", "node_name": "{node_name}", "mode": "last_page"}}
+    {{"type": "send", "node_name": {node_literal}, "data": "/ip address print\\n"}},
+    {{"type": "read", "node_name": {node_literal}, "mode": "last_page"}}
 ])
 
 # OR Juniper
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "show interfaces terse\\n"}},
-    {{"type": "read", "node_name": "{node_name}", "mode": "last_page"}}
+    {{"type": "send", "node_name": {node_literal}, "data": "show interfaces terse\\n"}},
+    {{"type": "read", "node_name": {node_literal}, "mode": "last_page"}}
 ])
 
 # OR Linux
 console(operations=[
-    {{"type": "send", "node_name": "{node_name}", "data": "ip addr\\n"}},
-    {{"type": "read", "node_name": "{node_name}", "mode": "last_page"}}
+    {{"type": "send", "node_name": {node_literal}, "data": "ip addr\\n"}},
+    {{"type": "read", "node_name": {node_literal}, "mode": "last_page"}}
 ])
 ```
 
@@ -186,7 +213,7 @@ Identify the management IP (e.g., 192.168.1.10).
 Before proceeding, check the node's template for device-specific guidance:
 ```
 # View node template usage field
-Resource: nodes://{{project_id}}/{node_name}/template
+Resource: nodes://<project_id>/<node_id>/template  # resolve the node ID for **{node_display}** first
 ```
 
 The **usage** field may contain important information about:
@@ -203,17 +230,7 @@ Append only non-secret management details. Do not read or replace the existing R
 to preserve its contents; project_docs(append) composes the block server-side.
 
 ```python
-section = f\"\"\"
-## {node_name} - SSH Access
-
-- Management IP: <verified management IP>
-- SSH Port: 22
-- Device Type: {device_type}
-- Console Type: telnet
-- SSH account: provisioned out of band; no credentials stored here
-- Configured: <date>
-- Notes: SSH enabled via console commands
-\"\"\"
+section = {readme_section_literal}
 project_docs(action="append", content=section)  # read-only preview
 ```
 
@@ -251,4 +268,4 @@ Guest login creation/password changes still happen out of band through GNS3 Desk
 Guest credentials must be established and managed outside the MCP. This workflow can call SSH `configure` only with a non-secret reference already mounted for the MCP server; do not re-enter credentials through MCP. If the configured reference or protected proxy transport is unavailable, stop and report the missing prerequisite without using a raw password or insecure proxy.
 """
 
-    return workflow
+    return bounded_prompt_output(workflow)

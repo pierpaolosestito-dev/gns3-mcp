@@ -8,6 +8,13 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from .rendering import (
+    bounded_prompt_output,
+    markdown_text,
+    python_string_literal,
+    validate_prompt_text,
+)
+
 
 @dataclass(frozen=True)
 class _Node:
@@ -192,7 +199,7 @@ RouterOS may require a license response or a first-login account change. Complet
 
 
 def _generic(d: _Node) -> str:
-    return f"""**Generic IP Configuration (device_type: {d.device_type}):**
+    return f"""**Generic IP Configuration (device_type: {markdown_text(d.device_type)}):**
 
 No verified server-owned IP/SSH runner is registered for this device type. Inspect `workflow_catalog` for an exact definition and availability. If no executable runner matches, explain that configuration and account provisioning must use an approved out-of-band path; do not invent commands, use a generic CLI placeholder, or claim verification from a console response.
 """
@@ -233,6 +240,14 @@ def render_node_setup_prompt(
     Returns:
         Formatted workflow instructions as string
     """
+    node_name = validate_prompt_text(node_name, "node_name")
+    template_name = validate_prompt_text(template_name, "template_name")
+    ip_address = validate_prompt_text(ip_address, "ip_address")
+    subnet_mask = validate_prompt_text(subnet_mask, "subnet_mask")
+    device_type = validate_prompt_text(device_type, "device_type")
+    node_display = markdown_text(node_name)
+    template_display = markdown_text(template_name)
+    device_display = markdown_text(device_type)
     try:
         address = str(ipaddress.IPv4Address(ip_address))
         network = ipaddress.IPv4Network(f"0.0.0.0/{subnet_mask}", strict=False)
@@ -246,7 +261,7 @@ def render_node_setup_prompt(
     ip_config = _IP_CONFIGS.get(device_type, _generic)(d)
     mgmt_if = _MGMT_INTERFACE.get(device_type, "<mgmt interface>")
 
-    nq, tq = json.dumps(node_name), json.dumps(template_name)
+    nq, tq = python_string_literal(node_name), python_string_literal(template_name)
     first_read = _console({"type": "read", "node_name": node_name, "mode": "last_page"})
     wait_only = _console(_sw(node_name, None, r"[Ll]ogin:|[>#$]\s*$", 300))
     link_batch = _call(
@@ -263,10 +278,18 @@ def render_node_setup_prompt(
             }
         ],
     )
+    readme_section = f"""
+## Node: {node_display}
+- IP Address: {d.ip}/{d.prefix} ({mgmt_if})
+- Template: {template_display}, device_type: {device_display}
+- SSH service/port: <observed state and port, or not verified>
+- Purpose / connected to: <fill in>
+"""
+    readme_section_literal = python_string_literal(readme_section)
 
-    workflow = f"""# Complete Node Setup: {node_name}
+    workflow = f"""# Complete Node Setup: {node_display}
 
-This workflow guides you through setting up **{node_name}** from scratch. For supported management
+This workflow guides you through setting up **{node_display}** from scratch. For supported management
 IPv4, Cisco IOS 15.x data-interface/admin-state/static-route, or Alpine SSH operations,
 use the registered `workflow_run`
 preview/confirmation flow; do not replay those server-owned commands through `console`.
@@ -287,7 +310,7 @@ Where this prompt still uses console for boot/dialog handling, operations in a b
 ## Prerequisites
 
 - The right project is current: `project(action="list")`, then `project(action="open", name="<project>")` if needed
-- Template "{template_name}" exists: `query_resource("templates://")`
+- Template "{template_display}" exists: `query_resource("templates://")`
 
 ## Step 1: Create Node
 
@@ -342,13 +365,7 @@ Append only this non-secret section. The MCP reads and preserves the existing RE
 server; do not call project_docs(get) just to preserve existing content.
 
 ```python
-section = f\"\"\"
-## Node: {node_name}
-- IP Address: {d.ip}/{d.prefix} ({mgmt_if})
-- Template: {template_name}, device_type: {device_type}
-- SSH service/port: <observed state and port, or not verified>
-- Purpose / connected to: <fill in>
-\"\"\"
+section = {readme_section_literal}
 project_docs(action="append", content=section)  # read-only preview
 ```
 
@@ -449,12 +466,7 @@ node(action="set", node_name={nq}, state_action="start", confirm=True,
 
 {first_read}
 
-section = f\"\"\"
-## Node: {node_name}
-- IP Address: {ip_address}/{prefix} ({mgmt_if})
-- Template: {template_name}, device_type: {device_type}
-- Purpose / connected to: <fill in>
-\"\"\"
+section = {readme_section_literal}
 project_docs(action="append", content=section)  # preview
 # If not already_satisfied, repeat with the same section, confirm=True,
 # and expected_plan_sha256 copied from this append preview.
@@ -465,4 +477,4 @@ Configure guest credentials outside the MCP prompt before enabling SSH automatio
 **Prompt complete.** Apply the steps above and mark the checklist only when each result is supported by runner evidence or an approved out-of-band check. Guest credentials remain outside this prompt.
 """
 
-    return workflow
+    return bounded_prompt_output(workflow)
