@@ -44,7 +44,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
 | `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation |
-| `link_markers` | Bounded read-only marker inventory for one link, a project, or project marker definitions |
+| `link_markers` | Bounded marker inventory for one link, a project, or definitions; preview/confirm private per-link marker creation |
 | `link_capture` | Preview and confirm `start` / `stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture; state is read through link detail |
 | `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
@@ -217,6 +217,12 @@ link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonica
 link_markers(action="link", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
 link_markers(action="project", project_id="<canonical-project-uuid>")
 link_markers(action="definitions", project_id="<canonical-project-uuid>")
+# Preview, then confirm one marker on an exact link and explicit marker-capable endpoint.
+link_markers(action="create", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
+             marker_name="dns", bpf="udp port 53", capture_node_id="<canonical-node-uuid>",
+             data_link_type="DLT_EN10MB")
+# Confirm by repeating the same create request with:
+# confirm=True, expected_plan_sha256="<exact plan_sha256 from preview>"
 # Preview an update and then confirm with its exact returned fingerprint.
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
 link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
@@ -246,7 +252,7 @@ A batch first returns a process-local HMAC plan; no link changes happen until th
 
 `detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
 
-`link_markers` reads strict, bounded marker records without capture paths or PCAP bytes. `action="link"` requires canonical project/link UUIDs, an open project, and `Link.Audit`; `action="project"` returns the project-wide marker aggregation and `action="definitions"` returns global marker definitions with current inherited link IDs; those actions require `Project.Audit`. The response and upstream JSON body are capped at 2 MiB. Marker routes provide no ETag; the result declares `snapshot_atomic=false`, and another client can change data around the read. `link(action="detail")` still reports only whether marker data exists. Controller replay is not exposed because v3.1.0a7 scans and merges capture files before applying the `frames` response limit.
+`link_markers` reads strict, bounded marker records without capture paths or PCAP bytes. `action="link"` requires canonical project/link UUIDs, an open project, and `Link.Audit`; `action="project"` returns the project-wide marker aggregation and `action="definitions"` returns global marker definitions with current inherited link IDs; those actions require `Project.Audit`. `action="create"` previews/confirms one private marker and requires canonical project/link/observer UUIDs, an open unlocked project, a marker-capable link endpoint, and a DLT advertised by that endpoint port. Confirmation repeats bounded project/link/node/marker reads, sends one POST, and reads the marker inventory back. The create POST body is capped at 16 KiB, its response at 512 KiB, create output at 64 KiB, and marker inventory JSON/output at 2 MiB. GNS3 v3.1.0a7 provides no marker `If-Match`; another client can race after recheck, and uncertain POSTs are never retried. Active links receive sequential NIO updates at both endpoints, so compute state may be partial; read-back proves only controller configuration, not compute installation or packet matches. Creation is always enabled: the request schema accepts `enabled`, but the route does not pass it to `start_marker`. Disable it when the D5b2c update action is implemented. Ethernet requires `DLT_EN10MB`; serial requires a serial DLT advertised by the selected port. Create requires `Project.Audit`, `Node.Audit`, `Link.Audit`, `Link.Modify`, and `GNS3_MCP_MUTATION_POLICY=allow`. Marker routes provide no ETag; read results declare `snapshot_atomic=false`. `link(action="detail")` only reports whether marker data exists. Controller replay is not exposed because v3.1.0a7 scans and merges capture files before applying the `frames` response limit.
 
 `update` accepts exactly one of `suspend`, `filters`, `link_style`, or `show_filters_icon`. It requires an open, unlocked project, an observed ETag and a preview hash confirmed exactly before one conditional PUT. The MCP rechecks state immediately before sending, then performs a bounded read-back even when the PUT errors or times out. A filter map is a full replacement, so omitted filters are removed; style fields are merged with the observed style. Never retry an uncertain result without inspecting the exact link and requesting a new preview. Reapplying `window_drop` restarts its outage schedule even when the values are unchanged.
 

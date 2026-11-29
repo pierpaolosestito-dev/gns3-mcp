@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Literal, Union
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -939,6 +940,52 @@ class TrafficMarkerSnapshot(BaseModel):
     direction: Literal["tx", "rx", "both"] | None = None
     data_link_type: str | None = Field(default=None, max_length=64)
     inherited_from: str | None = Field(default=None, max_length=32)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TrafficMarkerCreateRequest(BaseModel):
+    """Strict caller request for creating one private per-link traffic marker."""
+
+    marker_name: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    bpf: str = Field(min_length=1, max_length=4096)
+    capture_node_id: str = Field(min_length=36, max_length=36)
+    tag: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_duration: int | None = Field(default=None, ge=1, le=86_400_000)
+    direction: Literal["tx", "rx", "both"] = "both"
+    data_link_type: Literal[
+        "DLT_EN10MB",
+        "DLT_C_HDLC",
+        "DLT_PPP_SERIAL",
+        "DLT_FRELAY",
+        "DLT_ATM_RFC1483",
+    ] = "DLT_EN10MB"
+
+    @field_validator("capture_node_id")
+    @classmethod
+    def validate_capture_node_id(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("capture_node_id must be a canonical UUID") from exc
+        if canonical != value:
+            raise ValueError("capture_node_id must be a canonical UUID")
+        return canonical
+
+    @field_validator("marker_name")
+    @classmethod
+    def reject_reserved_marker_name(cls, value: str) -> str:
+        if value.casefold().startswith("global"):
+            raise ValueError("marker_name cannot use the reserved global prefix")
+        return value
+
+    @field_validator("bpf")
+    @classmethod
+    def validate_bpf_text(cls, value: str) -> str:
+        if not value.strip() or any(ord(char) < 0x20 or ord(char) > 0x7E for char in value):
+            raise ValueError("bpf must be non-empty printable ASCII without control characters")
+        return value
 
     model_config = ConfigDict(extra="forbid", strict=True)
 

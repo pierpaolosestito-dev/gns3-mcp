@@ -22,6 +22,8 @@ from models import (
     ProjectMetadataChanges,
     ProjectMetadataSnapshot,
     ProjectStats,
+    TrafficMarkerCreateRequest,
+    TrafficMarkerSnapshot,
     is_safe_project_name,
 )
 from mutation_policy import guard_controller_mutation
@@ -1055,6 +1057,56 @@ class GNS3Client(IGns3Client):
         ):
             raise ValueError("GNS3 link markers response must be an object of marker records")
         return payload
+
+    @guard_controller_mutation
+    async def create_link_marker(
+        self,
+        project_id: str,
+        link_id: str,
+        marker: TrafficMarkerCreateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Create one private traffic marker on an exact GNS3 link."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if not isinstance(marker, TrafficMarkerCreateRequest):
+            raise ValueError("marker must be a validated TrafficMarkerCreateRequest")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 512 * 1024:
+            raise ValueError("max_response_bytes is outside the supported marker response range")
+        body = {
+            "name": marker.marker_name,
+            "bpf": marker.bpf,
+            "capture_node_id": marker.capture_node_id,
+            "data_link_type": marker.data_link_type,
+        }
+        for field in ("tag", "color", "highlight_duration"):
+            value = getattr(marker, field)
+            if value is not None:
+                body[field] = value
+        if marker.direction != "both":
+            body["direction"] = marker.direction
+        try:
+            encoded_body = json.dumps(body, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("marker request is not valid finite JSON") from exc
+        if len(encoded_body.encode("utf-8")) > 16 * 1024:
+            raise ValueError("marker request exceeds the 16 KiB body limit")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "POST",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+            f"{quote(link_id, safe='')}/markers",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            json_body=body,
+            expected_status=201,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 marker creation response must be an object")
+        return TrafficMarkerSnapshot.model_validate(payload).model_dump(exclude_none=True)
 
     @guard_controller_mutation
     async def update_link_with_etag(

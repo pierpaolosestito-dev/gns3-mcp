@@ -46,6 +46,7 @@ from models import (
     ErrorResponse,
     LinkStylePatch,
     ProjectMetadataChanges,
+    TrafficMarkerCreateRequest,
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
@@ -102,7 +103,7 @@ from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_capture_stream_tools import link_capture_stream_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
-from tools.marker_tools import link_markers_inventory_impl
+from tools.marker_tools import link_markers_create_impl, link_markers_inventory_impl
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
@@ -1988,27 +1989,79 @@ async def link(
 
 @mcp.tool(
     name="link_markers",
-    tags={"network", "packet-inspection", "read-only", "bounded"},
+    tags={"network", "packet-inspection", "bounded", "plan", "requires-confirmation", "mutating"},
 )
 async def link_markers(
     ctx: Context,
     action: Annotated[
-        Literal["link", "project", "definitions"],
-        "Read marker records for one exact link, all markers in one project, or project-level marker definitions and their inherited links",
+        Literal["link", "project", "definitions", "create"],
+        "Read marker records or create one private marker on an exact link using preview and confirmation",
     ],
     project_id: Annotated[str, "Canonical UUID of the project to inspect"],
     link_id: Annotated[
         str | None,
-        "Canonical link UUID required for action='link'; omit for project or definitions",
+        "Canonical link UUID required for action='link' or 'create'; omit for project or definitions",
+    ] = None,
+    marker_name: Annotated[str | None, "For create, explicit private marker name (1-32 safe ASCII characters)"] = None,
+    bpf: Annotated[str | None, "For create, non-empty printable BPF expression up to 4096 characters"] = None,
+    capture_node_id: Annotated[
+        str | None, "For create, exact UUID of a marker-capable endpoint that will host the observer"
+    ] = None,
+    tag: Annotated[int | None, "Optional non-negative correlation tag for packet inspection"] = None,
+    color: Annotated[str | None, "Optional six-digit UI color such as #ff5722"] = None,
+    highlight_duration: Annotated[int | None, "Optional UI highlight duration in milliseconds, 1-86400000"] = None,
+    direction: Annotated[
+        Literal["tx", "rx", "both"] | None,
+        "For create, direction from the selected observer node's perspective; defaults to both",
+    ] = None,
+    data_link_type: Annotated[
+        Literal["DLT_EN10MB", "DLT_C_HDLC", "DLT_PPP_SERIAL", "DLT_FRELAY", "DLT_ATM_RFC1483"] | None,
+        "For create, packet link-layer format; Ethernet uses DLT_EN10MB and serial needs the observer port's advertised DLT",
+    ] = None,
+    confirm: Annotated[bool, "Apply marker creation only after reviewing the exact preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None, "Exact process-local HMAC fingerprint returned by the create preview"
     ] = None,
 ) -> str:
-    """Read the bounded GNS3 traffic-insight marker inventory.
+    """Read marker inventory or preview and create one per-link traffic marker.
 
     `link(action="detail")` intentionally reports only whether marker data exists.
     Use this tool for the separate marker payloads; marker capture file paths and
-    raw PCAP data are never returned.
+    raw PCAP data are never returned. Create requires explicit project, link,
+    private marker name, BPF and observer-node UUID; it previews and requires an
+    exact `expected_plan_sha256` confirmation. GNS3 marker mutations have no
+    If-Match, and creation on active links updates two endpoint NIOs sequentially
+    so compute state can be partial. Creation
+    read-back confirms controller state only, not compute installation or packet
+    matches. The mutation policy must allow writes.
     """
     app: IAppContext = ctx.request_context.lifespan_context
+    if action == "create":
+        if not link_id or not marker_name or not bpf or not capture_node_id:
+            raise ValueError("create requires link_id, marker_name, bpf, and capture_node_id")
+        request = TrafficMarkerCreateRequest(
+            marker_name=marker_name,
+            bpf=bpf,
+            capture_node_id=capture_node_id,
+            tag=tag,
+            color=color,
+            highlight_duration=highlight_duration,
+            direction=direction or "both",
+            data_link_type=data_link_type or "DLT_EN10MB",
+        )
+        return await link_markers_create_impl(
+            app.gns3,
+            project_id,
+            link_id,
+            request,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if any(
+        value is not None
+        for value in (marker_name, bpf, capture_node_id, tag, color, highlight_duration, direction, data_link_type)
+    ) or confirm or expected_plan_sha256 is not None:
+        raise ValueError("marker creation fields and confirmation are accepted only for action='create'")
     return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
 
 
@@ -4452,11 +4505,11 @@ TOOL_REGISTRY = {
         "actions": ["list", "detail", "filters", "batch", "update", "reset"],
     },
     "link_markers": {
-        "categories": ["connection", "packet-inspection", "marker", "inventory"],
-        "capabilities": ["read-only", "bounded", "typed", "project-inventory"],
+        "categories": ["connection", "packet-inspection", "marker", "inventory", "management"],
+        "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "Read bounded typed traffic-insight markers for one exact link or a project, including global definitions and their bound link IDs; capture paths and PCAP bytes are omitted",
-        "actions": ["link", "project", "definitions"],
+        "description": "Read bounded typed marker inventories or preview, confirm, create and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
+        "actions": ["link", "project", "definitions", "create"],
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],

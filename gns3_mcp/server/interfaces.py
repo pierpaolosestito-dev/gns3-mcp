@@ -9,7 +9,12 @@ v0.49.0: Initial interface definitions for architecture refactoring
 from abc import ABC, abstractmethod
 from typing import Any, BinaryIO, Dict, List
 
-from models import ProjectMetadataChanges, ProjectMetadataSnapshot, ProjectStats
+from models import (
+    ProjectMetadataChanges,
+    ProjectMetadataSnapshot,
+    ProjectStats,
+    TrafficMarkerCreateRequest,
+)
 
 
 class IGns3Client(ABC):
@@ -303,6 +308,18 @@ class IGns3Client(ABC):
         max_response_bytes: int,
     ) -> Dict[str, Any]:
         """GET bounded traffic-insight markers for one exact link."""
+        pass
+
+    @abstractmethod
+    async def create_link_marker(
+        self,
+        project_id: str,
+        link_id: str,
+        marker: TrafficMarkerCreateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """POST one typed traffic-insight marker to an exact link."""
         pass
 
     @abstractmethod
