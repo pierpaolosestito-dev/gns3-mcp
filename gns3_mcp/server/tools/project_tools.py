@@ -3,21 +3,32 @@
 Provides tools for listing, opening, creating, closing and deleting GNS3 projects.
 """
 
+import asyncio
 import hashlib
 import json
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from error_utils import create_error_response, project_not_found_error
 from models import ErrorCode, ProjectInfo, is_safe_project_name
+from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.node_tools import _http_error_detail
+from tools.resource_pool_tools import (
+    MAX_RESPONSE_BYTES,
+    MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    _read_pool_membership_snapshot,
+    _require_superadmin,
+    _server_label,
+    _safe_pool,
+)
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
 
 _PROJECT_STATS_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
 _PROJECT_STATS_INVENTORY_MAX_RECORDS = 5_000
+_PROJECT_CREATE_POOL_MAX_RECORDS = 10_000
 
 
 async def _project_status_from_bounded_inventory(
@@ -261,6 +272,9 @@ def _project_create_plan(
     path: str | None,
     current_project_id: str | None,
     projects: list[dict],
+    *,
+    resource_pool: dict[str, str] | None = None,
+    membership_snapshot: dict[str, Any] | None = None,
 ) -> tuple[dict, str]:
     """Build a stable, target-aware fingerprint for create-and-open."""
     project_names = sorted(
@@ -277,9 +291,7 @@ def _project_create_plan(
         ),
         None,
     )
-    server = getattr(gns3, "base_url", None)
-    if not isinstance(server, str):
-        server = None
+    server = _server_label(gns3)
 
     plan = {
         "operation": "project.create_and_open",
@@ -299,6 +311,40 @@ def _project_create_plan(
             "Select it as the current project in this MCP process",
         ],
     }
+    if resource_pool is not None:
+        if membership_snapshot is None:
+            raise ValueError("A complete resource pool membership snapshot is required")
+        target_members = next(
+            (
+                item["members"]
+                for item in membership_snapshot["members_by_pool"]
+                if item["resource_pool_id"] == resource_pool["resource_pool_id"]
+            ),
+            None,
+        )
+        if target_members is None:
+            raise ValueError("The exact resource pool is missing from the complete membership snapshot")
+        project_baseline = [
+            {"project_id": item["project_id"], "name": item["name"]}
+            for item in sorted(projects, key=lambda row: row["project_id"])
+        ]
+        canonical_projects = json.dumps(
+            project_baseline, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        plan["resource_pool"] = resource_pool
+        plan["project_inventory_baseline"] = {
+            "project_count": len(project_baseline),
+            "snapshot_sha256": hashlib.sha256(canonical_projects.encode("utf-8")).hexdigest(),
+        }
+        plan["pool_membership_baseline"] = {
+            "pool_count": membership_snapshot["pool_count"],
+            "member_count": membership_snapshot["member_count"],
+            "target_pool_member_count": len(target_members),
+            "snapshot_sha256": membership_snapshot["snapshot_sha256"],
+        }
+        plan["operator_is_superadmin"] = True
+        plan["required_gns3_privileges"] = ["Project.Allocate", "Pool.Modify"]
+        plan["effects"].insert(1, "Add the created project to the selected resource pool")
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return plan, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -326,13 +372,514 @@ def _project_create_preview(
         "message": message or "No project was created or opened.",
         "next_action": "Review the target and effects, then repeat with confirm=True and this plan_sha256.",
     }
+    if "resource_pool" in plan:
+        response["target"]["resource_pool"] = plan["resource_pool"]
+        response["target"]["project_inventory_baseline"] = plan["project_inventory_baseline"]
+        response["target"]["pool_membership_baseline"] = plan["pool_membership_baseline"]
+        response["required_gns3_privileges"] = plan["required_gns3_privileges"]
+        response["caveats"].extend(
+            [
+                "Project create and pool membership are separate writes; failure can leave a standalone project.",
+                "GNS3 commits Resource metadata and pool association separately; an error may leave partial metadata.",
+                "The MCP will not delete the created project or retry an uncertain membership write automatically.",
+                "After partial, inspect inventories; use resource_pool_manage(action='add_project') for recovery.",
+                "This combined workflow requires a verified GNS3 superadmin identity and a complete bounded inventory.",
+                "GNS3 has no conditional membership token; another client can change state after the final scan.",
+            ]
+        )
+        response["message"] = message or "No project, pool membership, or project open operation was applied."
     return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+async def _read_project_create_pool_context(
+    gns3: "IGns3Client", resource_pool_id: str
+) -> dict[str, Any]:
+    await _require_superadmin(gns3, operation="Creating a project in a resource pool")
+    projects = await _read_project_create_pool_projects(gns3)
+    membership_snapshot = await _read_pool_membership_snapshot(gns3)
+    pool = next(
+        (item for item in membership_snapshot["pools"] if item["resource_pool_id"] == resource_pool_id),
+        None,
+    )
+    if pool is None:
+        raise ValueError("The exact resource pool is not present in the complete controller inventory")
+    raw_pool: Any = await asyncio.wait_for(
+        gns3.get_resource_pool(resource_pool_id, max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    exact_pool = _safe_pool(raw_pool)
+    if exact_pool != pool:
+        raise ValueError("Resource pool list and exact detail are inconsistent; refresh the preview")
+    target_members = next(
+        (
+            item["members"]
+            for item in membership_snapshot["members_by_pool"]
+            if item["resource_pool_id"] == resource_pool_id
+        ),
+        None,
+    )
+    if target_members is None or any(member["resource_type"] != "project" for member in target_members):
+        raise ValueError("The selected pool has an invalid or unsupported membership inventory")
+    return {
+        "projects": projects,
+        "pool": pool,
+        "membership_snapshot": membership_snapshot,
+    }
+
+
+async def _read_project_create_pool_projects(gns3: "IGns3Client") -> list[dict[str, Any]]:
+    raw_projects: Any = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    if (
+        not isinstance(raw_projects, list)
+        or len(raw_projects) > _PROJECT_CREATE_POOL_MAX_RECORDS
+        or any(not isinstance(item, dict) for item in raw_projects)
+    ):
+        raise ValueError("Complete project inventory is invalid or exceeds its record bound")
+
+    projects: list[dict[str, Any]] = []
+    seen_project_ids: set[str] = set()
+    for raw in raw_projects:
+        try:
+            project_id = str(UUID(raw.get("project_id")))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("Project inventory contains an invalid project_id") from exc
+        name = raw.get("name")
+        if project_id in seen_project_ids or not isinstance(name, str):
+            raise ValueError("Project inventory contains duplicate IDs or an invalid name")
+        seen_project_ids.add(project_id)
+        status = raw.get("status")
+        projects.append(
+            {
+                "project_id": project_id,
+                "name": name,
+                "status": status if status in {"opened", "closed"} else "unknown",
+            }
+        )
+    projects.sort(key=lambda item: item["project_id"])
+    return projects
+
+
+def _project_create_pool_readback(
+    context: dict[str, Any], project_id: str, resource_pool_id: str
+) -> dict[str, Any]:
+    project = next(
+        (item for item in context["projects"] if item["project_id"] == project_id),
+        None,
+    )
+    memberships = [
+        row["resource_pool_id"]
+        for row in context["membership_snapshot"]["members_by_pool"]
+        for member in row["members"]
+        if member["resource_id"] == project_id
+    ]
+    pool = next(
+        (item for item in context["membership_snapshot"]["pools"] if item["resource_pool_id"] == resource_pool_id),
+        None,
+    )
+    return {
+        "complete": True,
+        "project_present": project is not None,
+        "project": project,
+        "pool_present": pool is not None,
+        "pool": pool,
+        "project_membership_pool_ids": sorted(memberships),
+        "membership_snapshot_sha256": context["membership_snapshot"]["snapshot_sha256"],
+    }
+
+
+async def _read_project_create_pool_outcome(
+    gns3: "IGns3Client", project_id: str, resource_pool_id: str
+) -> dict[str, Any] | None:
+    try:
+        context = await _read_project_create_pool_context(gns3, resource_pool_id)
+        return _project_create_pool_readback(context, project_id, resource_pool_id)
+    except Exception:
+        return None
+
+
+def _project_create_pool_result(
+    *,
+    status: str,
+    project_id: str,
+    project_name: str,
+    resource_pool: dict[str, str],
+    membership_verified: bool,
+    readback: dict[str, Any] | None,
+    message: str,
+    opened: bool | str = False,
+    phase_error: str | None = None,
+    open_error: str | None = None,
+) -> tuple[str, str]:
+    result = {
+        "status": status,
+        "operation": "project.create_in_pool_and_open",
+        "created": True,
+        "project_id": project_id,
+        "project_name": project_name,
+        "resource_pool": resource_pool,
+        "pool_membership_verified": membership_verified,
+        "opened": opened,
+        "readback": readback,
+        "message": message,
+        "recovery_action": None,
+    }
+    if not membership_verified:
+        result["recovery_action"] = (
+            "Inspect project and pool inventory, then use resource_pool_manage(action='add_project') if appropriate."
+        )
+    elif opened is not True:
+        result["recovery_action"] = (
+            "Inspect project state, then use project(action='open', project_id=...) if appropriate."
+        )
+    if phase_error is not None:
+        result["phase_error"] = phase_error
+    if open_error is not None:
+        result["open_error"] = open_error
+    return json.dumps(result, indent=2, ensure_ascii=False), project_id if opened is True else ""
+
+
+async def _create_project_in_pool_impl(
+    gns3: "IGns3Client",
+    *,
+    name: str,
+    path: str | None,
+    resource_pool_id: str,
+    confirm: bool,
+    expected_plan_sha256: str | None,
+    current_project_id: str | None,
+) -> tuple[str, str]:
+    try:
+        initial = await _read_project_create_pool_context(gns3, resource_pool_id)
+        projects = initial["projects"]
+        existing = next((project for project in projects if project["name"] == name), None)
+        if existing:
+            return (
+                create_error_response(
+                    error=f"Project '{name}' already exists",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details=f"Project with ID {existing['project_id']} already has this name",
+                    suggested_action='Use project(action="open", name=...) or choose a different name',
+                    context={"project_name": name, "existing_project_id": existing["project_id"]},
+                ),
+                "",
+            )
+        plan, plan_sha256 = _project_create_plan(
+            gns3,
+            name,
+            path,
+            current_project_id,
+            projects,
+            resource_pool=initial["pool"],
+            membership_snapshot=initial["membership_snapshot"],
+        )
+    except Exception as exc:
+        return (
+            create_error_response(
+                error="Failed to prepare project-in-pool plan",
+                error_code=ErrorCode.OPERATION_FAILED.value,
+                details=f"{type(exc).__name__}: {exc}",
+                suggested_action="Verify superadmin and bounded project/pool inventories, then preview again",
+                context={"project_name": name, "resource_pool_id": resource_pool_id},
+            ),
+            "",
+        )
+
+    if not confirm:
+        return _project_create_preview(plan, plan_sha256), ""
+    if expected_plan_sha256 is None:
+        return (
+            _project_create_preview(
+                plan,
+                plan_sha256,
+                status="confirmation_required",
+                message="The project-in-pool workflow needs the exact plan hash from its preview.",
+            ),
+            "",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return (
+            create_error_response(
+                error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                context={"project_name": name, "resource_pool_id": resource_pool_id},
+            ),
+            "",
+        )
+    if expected_plan_sha256.casefold() != plan_sha256:
+        return (
+            _project_create_preview(
+                plan,
+                plan_sha256,
+                status="plan_changed",
+                message="Project, pool membership, or selected project state changed; nothing was created.",
+            ),
+            "",
+        )
+
+    try:
+        latest = await _read_project_create_pool_context(gns3, resource_pool_id)
+        latest_existing = next(
+            (project for project in latest["projects"] if project["name"] == name), None
+        )
+        if latest_existing:
+            return (
+                create_error_response(
+                    error=f"Project '{name}' already exists",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details=f"Project with ID {latest_existing['project_id']} appeared after preview",
+                    suggested_action="Choose a new name and create a fresh preview",
+                    context={"project_name": name, "existing_project_id": latest_existing["project_id"]},
+                ),
+                "",
+            )
+        latest_plan, latest_hash = _project_create_plan(
+            gns3,
+            name,
+            path,
+            current_project_id,
+            latest["projects"],
+            resource_pool=latest["pool"],
+            membership_snapshot=latest["membership_snapshot"],
+        )
+        if latest_hash != plan_sha256:
+            return (
+                _project_create_preview(
+                    latest_plan,
+                    latest_hash,
+                    status="plan_changed",
+                    message="Project, pool, membership, or selected project state changed; nothing was created.",
+                ),
+                "",
+            )
+        ensure_mutations_allowed("Creating a GNS3 project and adding it to a resource pool")
+    except MutationPolicyError as exc:
+        return (
+            create_error_response(
+                error="Mutation policy blocked project creation",
+                error_code=ErrorCode.OPERATION_FAILED.value,
+                details=str(exc),
+                context={"project_name": name, "resource_pool_id": resource_pool_id},
+            ),
+            "",
+        )
+    except Exception as exc:
+        return (
+            create_error_response(
+                error="Failed to revalidate project-in-pool plan",
+                error_code=ErrorCode.OPERATION_FAILED.value,
+                details=f"{type(exc).__name__}: {exc}",
+                suggested_action="No write was sent; refresh the project and pool inventories before retrying",
+                context={"project_name": name, "resource_pool_id": resource_pool_id},
+            ),
+            "",
+        )
+
+    try:
+        created: Any = await gns3.create_project(name, path)
+    except MutationPolicyError as exc:
+        return (
+            create_error_response(
+                error="Mutation policy blocked project creation",
+                error_code=ErrorCode.OPERATION_FAILED.value,
+                details=str(exc),
+                context={"project_name": name, "resource_pool_id": resource_pool_id},
+            ),
+            "",
+        )
+    except Exception as exc:
+        return (
+            json.dumps(
+                {
+                    "status": "uncertain",
+                    "operation": "project.create_in_pool",
+                    "created": "unknown",
+                    "pool_membership_attempted": False,
+                    "project_name": name,
+                    "resource_pool": plan["resource_pool"],
+                    "message": "The create request may have reached GNS3; inspect project inventory before retrying.",
+                    "error": _http_error_detail(exc),
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            "",
+        )
+    raw_project_id = created.get("project_id") if isinstance(created, dict) else None
+    try:
+        project_id = str(UUID(raw_project_id))
+    except (ValueError, TypeError, AttributeError):
+        return (
+            json.dumps(
+                {
+                    "status": "uncertain",
+                    "operation": "project.create_in_pool",
+                    "created": "unknown",
+                    "pool_membership_attempted": False,
+                    "project_name": name,
+                    "resource_pool": plan["resource_pool"],
+                    "message": "GNS3 returned no valid project UUID; inspect project inventory before retrying.",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            "",
+        )
+
+    if project_id in {project["project_id"] for project in initial["projects"]}:
+        return (
+            json.dumps(
+                {
+                    "status": "uncertain",
+                    "operation": "project.create_in_pool",
+                    "created": "unknown",
+                    "project_id": project_id,
+                    "project_name": name,
+                    "pool_membership_attempted": False,
+                    "message": "GNS3 returned an existing project UUID; inspect inventories before any recovery.",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            "",
+        )
+
+    try:
+        after_create = await _read_project_create_pool_context(gns3, resource_pool_id)
+        created_project = next(
+            (project for project in after_create["projects"] if project["project_id"] == project_id),
+            None,
+        )
+        same_name_projects = [project for project in after_create["projects"] if project["name"] == name]
+        baseline_hash = plan["pool_membership_baseline"]["snapshot_sha256"]
+        if (
+            created_project is None
+            or created_project["name"] != name
+            or len(same_name_projects) != 1
+            or same_name_projects[0]["project_id"] != project_id
+            or after_create["pool"] != plan["resource_pool"]
+            or after_create["membership_snapshot"]["snapshot_sha256"] != baseline_hash
+        ):
+            return _project_create_pool_result(
+                status="partial_success",
+                project_id=project_id,
+                project_name=name,
+                resource_pool=plan["resource_pool"],
+                membership_verified=False,
+                readback={"project": created_project, "pre_membership_state_verified": False},
+                message="The pool baseline changed; the project was created but membership was not attempted.",
+            )
+        existing_memberships = [
+            row["resource_pool_id"]
+            for row in after_create["membership_snapshot"]["members_by_pool"]
+            for member in row["members"]
+            if member["resource_id"] == project_id
+        ]
+        if existing_memberships:
+            return _project_create_pool_result(
+                status="partial_success",
+                project_id=project_id,
+                project_name=name,
+                resource_pool=plan["resource_pool"],
+                membership_verified=False,
+                readback={"project": created_project, "project_membership_pool_ids": existing_memberships},
+                message="The project appeared in a pool unexpectedly; no membership write or open was attempted.",
+            )
+    except Exception as exc:
+        return _project_create_pool_result(
+            status="partial_success",
+            project_id=project_id,
+            project_name=name,
+            resource_pool=plan["resource_pool"],
+            membership_verified=False,
+            readback=None,
+            message=(
+                f"The project was created, but pre-membership read-back failed ({type(exc).__name__}); "
+                "membership was not attempted."
+            ),
+        )
+
+    membership_error: Exception | None = None
+    try:
+        await gns3.add_project_to_resource_pool(resource_pool_id, project_id)
+    except Exception as exc:
+        membership_error = exc
+    membership_readback = await _read_project_create_pool_outcome(
+        gns3, project_id, resource_pool_id
+    )
+    membership_verified = bool(
+        membership_readback
+        and membership_readback["project_present"]
+        and membership_readback["pool_present"]
+        and membership_readback["pool"] == plan["resource_pool"]
+        and membership_readback["project_membership_pool_ids"] == [resource_pool_id]
+    )
+    if not membership_verified:
+        return _project_create_pool_result(
+            status="partial_success" if membership_readback else "uncertain",
+            project_id=project_id,
+            project_name=name,
+            resource_pool=plan["resource_pool"],
+            membership_verified=False,
+            readback=membership_readback,
+            message=(
+                "Project creation succeeded, but membership is unverified; inspect both inventories."
+            ),
+            phase_error=_http_error_detail(membership_error) if membership_error else None,
+        )
+
+    open_error: Exception | None = None
+    opened: bool | str = False
+    try:
+        open_result: Any = await gns3.open_project(project_id)
+        if isinstance(open_result, dict) and open_result.get("status") == "opened":
+            opened = True
+    except Exception as exc:
+        open_error = exc
+    if opened is not True:
+        try:
+            await _require_superadmin(gns3, operation="Opening a project created in a resource pool")
+            latest_projects = await _read_project_create_pool_projects(gns3)
+            project_state = next(
+                (project for project in latest_projects if project["project_id"] == project_id),
+                None,
+            )
+            opened = project_state["status"] if project_state else "unknown"
+            if opened == "opened":
+                opened = True
+        except Exception:
+            opened = "unknown"
+    return _project_create_pool_result(
+        project_id=project_id,
+        project_name=name,
+        resource_pool=plan["resource_pool"],
+        membership_verified=True,
+        readback=membership_readback,
+        message=(
+            "The project is created, present in the selected pool, and open."
+            if opened is True
+            else "The project is created and present in the selected pool, but opening it was not verified."
+        ),
+        opened=opened,
+        phase_error=_http_error_detail(membership_error) if membership_error else None,
+        open_error=_http_error_detail(open_error) if open_error else None,
+        status=(
+            "success_with_warning"
+            if opened is True and (membership_error is not None or open_error is not None)
+            else "success" if opened is True else "partial_success"
+        ),
+    )
 
 
 async def create_project_impl(
     gns3: "IGns3Client",
     name: str,
     path: str | None = None,
+    resource_pool_id: str | None = None,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
     current_project_id: str | None = None,
@@ -359,6 +906,32 @@ async def create_project_impl(
                 suggested_action="Use 1-128 letters, digits, spaces, dots, underscores or hyphens; start and end with a letter or digit",
             ),
             "",
+        )
+
+    if resource_pool_id is not None:
+        try:
+            normalized_pool_id = str(UUID(resource_pool_id))
+            if normalized_pool_id != resource_pool_id:
+                raise ValueError("resource_pool_id must be a canonical UUID")
+        except (ValueError, TypeError, AttributeError) as exc:
+            return (
+                create_error_response(
+                    error="Invalid resource pool ID",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details=str(exc),
+                    suggested_action="Use the canonical resource_pool_id from resource_pool_inventory(action='list')",
+                    context={"resource_pool_id": resource_pool_id},
+                ),
+                "",
+            )
+        return await _create_project_in_pool_impl(
+            gns3,
+            name=name,
+            path=path,
+            resource_pool_id=normalized_pool_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            current_project_id=current_project_id,
         )
 
     try:

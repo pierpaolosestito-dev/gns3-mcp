@@ -138,7 +138,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
-| `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped) |
+| `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens; optional `resource_pool_id` creates in a pool for superadmins), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped) |
 | `project_stats` | Read-only bounded native object counts for an exact open project; closed projects return unavailable instead of zero counts |
 | `project_metadata` | Read allowlisted project metadata; update safe fields with preview, exact fingerprint, mandatory ETag and read-back. Name changes preflight project-name/file collisions and verify the `.gns3` rename; variable broadcasts block all writes. |
 | `project_lock` | Read lock state or preview and confirm a bulk lock/unlock of every node and drawing; bounded recheck and read-back detect partial outcomes. |
@@ -159,7 +159,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `ssh_file_upload` | Preview and confirm a base64 file upload (max 4 MiB) over an existing Linux-labeled SSH/SFTP session; new basename only, no overwrite or caller-selected remote directory |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities |
 | `resource_pool_inventory` | Read-only resource pool list or exact pool membership in projects |
-| `resource_pool_manage` | Preview and confirm GNS3 pool create/rename or project membership changes |
+| `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
@@ -209,6 +209,10 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `query_resource`, `search_tools`, `export_topology_diagram` | resource access, tool discovery, diagram export |
 
 For standalone `node(action="create")`, the preview now embeds `prerequisite_preflight` for the exact template and `compute_id`, including safe image/VM/Cloud/resource properties that override template defaults. Review every check before confirming: an observed blocker stops creation, while unknown availability stays visible, is bound to the plan fingerprint, and can proceed only with that exact confirmation. To compare placement candidates first, call `lab_preflight` with the same `template_id` and a different `compute_id` for each candidate; its optional `properties` object accepts only bounded readiness overrides, not arbitrary node settings. Select explicitly, since GNS3 does not expose reliable free CPU/RAM for ranking. An absent Docker image is unknown because GNS3 may pull/synchronize it during native node creation; registry access is not guaranteed. Use `docker_image_pull` when you want an explicit pre-pull. `lab_plan` already performs its own batch preflight and reuses that evidence.
+
+### Create a project in a resource pool
+
+`project(action="create", name=..., resource_pool_id=...)` extends the existing create-and-open flow. It requires a verified GNS3 superadmin so the MCP can verify the complete project inventory and both `Project.Allocate` and `Pool.Modify` privileges. Review the project inventory digest, pool and full membership snapshot in the preview, then confirm with the exact `expected_plan_sha256`. GNS3 performs project creation, pool membership, and project opening as separate requests; the create and membership writes are not atomic. The API has no conditional membership token, so another client can still race after the final scan. If membership cannot be verified, the new project is preserved and the result includes its `project_id`; inspect inventories before recovery, and use `resource_pool_manage(action="add_project")` if the project is still outside the pool. MCP never deletes the project or retries an uncertain membership request automatically.
 
 ### Project README updates
 

@@ -1082,6 +1082,10 @@ async def project(
         str | None, "Exact project UUID for open/close/delete, or the source project for duplicate"
     ] = None,
     path: Annotated[str | None, "Optional project directory path (for 'create')"] = None,
+    resource_pool_id: Annotated[
+        str | None,
+        "For 'create': add to this exact resource pool (requires verified superadmin)",
+    ] = None,
     reset_mac_addresses: Annotated[
         bool, "For 'duplicate': reset network adapter MAC addresses in the new project (default false)"
     ] = False,
@@ -1104,7 +1108,7 @@ async def project(
     Actions:
         - list: List all projects
         - open: Open a project by exact UUID or unique exact name
-        - create: Preview creation/opening, then create and auto-open only after plan confirmation
+        - create: Preview creation/opening and optional pool membership; pool mode is non-atomic and superadmin-only
         - close: Close the selected project or an exact project UUID
         - delete: Delete a project by exact UUID or unique exact name with all its nodes, disks and files
           (WARNING: cannot be undone). Preview first, then confirm with the exact expected_plan_sha256;
@@ -1117,6 +1121,7 @@ async def project(
         name: Exact name (create/duplicate destination; unique when used to open/delete)
         project_id: Exact project UUID; duplicate requires the source UUID
         path: Optional project directory path (create only)
+        resource_pool_id: Optional pool UUID; create adds membership, then opens (non-atomic)
         reset_mac_addresses: For duplicate, ask GNS3 to reset adapter MAC addresses
         format: Output format for 'list' action; JSON contains allowlisted project metadata and omits server paths
         confirm: Required (True) for 'create', 'delete', and 'duplicate' to apply their mutations
@@ -1125,7 +1130,7 @@ async def project(
     Returns:
         JSON project list, preview, or operation result. List JSON and ProjectInfo responses omit
         server paths/filenames. Create and delete previews can include the exact target path for review.
-        A partial create/open result preserves the created project ID when the project could not be opened.
+        Partial create, pool membership, or open results preserve the project ID for inspection and recovery.
 
     Examples:
         # List all projects
@@ -1140,6 +1145,7 @@ async def project(
         >>> project(action="create", name="Production Lab")
         >>> project(action="create", name="Production Lab", confirm=True, expected_plan_sha256="<preview hash>")
         >>> project(action="create", name="Test Lab", path="/opt/gns3/projects")
+        >>> project(action="create", name="Pooled Lab", resource_pool_id="a1b2c3d4-e5f6-7890-1234-567890abcdef")
 
         # Close current project
         >>> project(action="close")
@@ -1154,6 +1160,9 @@ async def project(
         >>> project(action="duplicate", project_id="a1b2c3d4-e5f6-7890-1234-567890abcdef", name="Test Lab Copy", reset_mac_addresses=True, confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: AppContext = ctx.request_context.lifespan_context
+
+    if action != "create" and resource_pool_id is not None:
+        raise ValueError("resource_pool_id is only valid for the 'create' action")
 
     if action == "list":
         return await list_projects_impl(app, format)
@@ -1188,6 +1197,7 @@ async def project(
             app.gns3,
             name,
             path,
+            resource_pool_id=resource_pool_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
             current_project_id=app.current_project_id,
@@ -2572,16 +2582,16 @@ async def resource_pool_inventory(
 async def resource_pool_manage(
     ctx: Context,
     action: Annotated[
-        Literal["create", "rename", "add_project", "remove_project"],
-        "Create/rename a resource pool or add/remove one exact existing project",
+        Literal["create", "rename", "add_project", "remove_project", "delete"],
+        "Create, rename or delete a pool; add/remove one exact project membership",
     ],
     name: Annotated[
         str | None,
-        "Required for create/rename; omit for membership actions",
+        "Required for create/rename; omit for delete and membership actions",
     ] = None,
     resource_pool_id: Annotated[
         str | None,
-        "Required for rename/add_project/remove_project: exact pool UUID from resource_pool_inventory(action='list')",
+        "Required for rename/delete/membership actions: exact pool UUID from resource_pool_inventory",
     ] = None,
     project_id: Annotated[
         str | None,
@@ -2593,7 +2603,7 @@ async def resource_pool_manage(
         "Exact plan_sha256 from the latest preview; required with confirm=True",
     ] = None,
 ) -> str:
-    """Preview and confirm resource pool create/rename or project membership changes."""
+    """Preview and confirm resource pool create/rename/delete or membership changes."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await resource_pool_manage_impl(
         app.gns3,
@@ -5225,10 +5235,10 @@ TOOL_REGISTRY = {
     },
     "resource_pool_manage": {
         "categories": ["resource-pool", "project", "admin"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "admin"],
+        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation", "admin"],
         "resources": [],
-        "description": "Preview and confirm resource pool create/rename or adding/removing one project",
-        "actions": ["create", "rename", "add_project", "remove_project"],
+        "description": "Preview and confirm resource pool create/rename/delete or adding/removing one project",
+        "actions": ["create", "rename", "add_project", "remove_project", "delete"],
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],

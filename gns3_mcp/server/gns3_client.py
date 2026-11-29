@@ -1038,7 +1038,12 @@ class GNS3Client(IGns3Client):
             f"{self.base_url}/v3/projects", headers=self._headers(), json=payload
         )
         response.raise_for_status()
-        return response.json()
+        if response.status_code != 201:
+            raise ValueError("GNS3 create project endpoint returned an unexpected status")
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 create project response must be a JSON object")
+        return data
 
     @guard_controller_mutation
     async def duplicate_project(
@@ -2218,6 +2223,14 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
+    async def get_aces(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/acl - list all ACL entries; superadmin bypasses ACE.Audit."""
+        return await self._get_json(
+            f"{self.base_url}/v3/acl",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
     @guard_controller_mutation
     async def create_resource_pool(self, name: str) -> Dict[str, Any]:
         """POST /v3/pools - create one resource pool."""
@@ -2250,6 +2263,18 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise ValueError("GNS3 update resource pool response must be a JSON object")
         return data
+
+    @guard_controller_mutation
+    async def delete_resource_pool(self, resource_pool_id: str) -> None:
+        """DELETE /v3/pools/{resource_pool_id} - delete one resource pool."""
+        encoded_pool_id = quote(resource_pool_id, safe="")
+        response = await self.client.delete(
+            f"{self.base_url}/v3/pools/{encoded_pool_id}",
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+        if response.status_code != 204 or response.content:
+            raise ValueError("GNS3 delete resource pool endpoint returned an unexpected response")
 
     @guard_controller_mutation
     async def add_project_to_resource_pool(self, resource_pool_id: str, project_id: str) -> None:

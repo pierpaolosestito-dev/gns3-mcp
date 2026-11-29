@@ -28,6 +28,11 @@ MEMBERSHIP_READ_TIMEOUT_SECONDS = 20
 MEMBERSHIP_SCAN_TIMEOUT_SECONDS = 90
 MEMBERSHIP_READ_CONCURRENCY = 8
 MAX_PROJECTS = 10000
+MAX_ACL_ENTRIES = 10000
+MAX_ACL_PATH_LENGTH = 2048
+MAX_ACL_PATH_SAMPLES = 32
+MAX_POOL_DELETE_PREVIEW_MEMBERS = 200
+MAX_POOL_DELETE_PROJECT_NAME_LENGTH = 512
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
@@ -37,7 +42,7 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
         error_code=code.value,
         details=details,
         suggested_action=(
-            "Check exact pool/project IDs and the required Pool.Audit, Pool.Allocate or Pool.Modify privilege. "
+            "Check exact pool/project IDs, GNS3 pool/ACE privileges, or verified superadmin identity. "
             "Use pool-management actions only after reviewing the preview and its confirmation hash."
         ),
     )
@@ -250,6 +255,12 @@ class _PoolMembershipConflict(Exception):
         self.memberships = memberships
 
 
+class _PoolDeleteBlocked(Exception):
+    def __init__(self, status: str, details: dict[str, Any]):
+        self.status = status
+        self.details = details
+
+
 async def _read_pool_membership_snapshot(gns3: "IGns3Client") -> dict[str, Any]:
     """Read a complete bounded membership snapshot across every listed pool."""
     pools = await asyncio.wait_for(
@@ -314,6 +325,45 @@ async def _read_pool_membership_snapshot(gns3: "IGns3Client") -> dict[str, Any]:
     }
 
 
+async def _read_pool_acl_snapshot(
+    gns3: "IGns3Client", resource_pool_id: str
+) -> dict[str, Any]:
+    raw_aces: Any = await asyncio.wait_for(
+        gns3.get_aces(max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    if not isinstance(raw_aces, list) or len(raw_aces) > MAX_ACL_ENTRIES:
+        raise ValueError("Complete ACL inventory is invalid or exceeds its record bound")
+
+    pool_path = f"/pools/{resource_pool_id}"
+    paths: list[str] = []
+    matching_paths: list[str] = []
+    for raw in raw_aces:
+        if not isinstance(raw, dict):
+            raise ValueError("ACL inventory contains an invalid record")
+        path = raw.get("path")
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or len(path) > MAX_ACL_PATH_LENGTH
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        ):
+            raise ValueError("ACL inventory contains an invalid path")
+        paths.append(path)
+        if path == pool_path or path.startswith(pool_path + "/"):
+            matching_paths.append(path)
+
+    canonical_paths = json.dumps(sorted(paths), separators=(",", ":"), ensure_ascii=False)
+    return {
+        "complete": True,
+        "entry_count": len(raw_aces),
+        "pool_path_entry_count": len(matching_paths),
+        "pool_path_entries": sorted(matching_paths)[:MAX_ACL_PATH_SAMPLES],
+        "pool_path_entries_truncated": len(matching_paths) > MAX_ACL_PATH_SAMPLES,
+        "snapshot_sha256": hashlib.sha256(canonical_paths.encode("utf-8")).hexdigest(),
+    }
+
+
 async def _read_project_inventory(gns3: "IGns3Client") -> dict[str, dict[str, str]]:
     raw_projects: Any = await asyncio.wait_for(
         gns3.get_projects(max_response_bytes=MAX_RESPONSE_BYTES),
@@ -343,19 +393,19 @@ async def _read_project_snapshot(gns3: "IGns3Client", project_id: str) -> dict[s
     return project
 
 
-async def _require_superadmin(gns3: "IGns3Client") -> None:
+async def _require_superadmin(gns3: "IGns3Client", *, operation: str) -> None:
     current_user: Any = await asyncio.wait_for(
         gns3.get_current_user(), timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS
     )
     if not isinstance(current_user, dict) or current_user.get("is_superadmin") is not True:
-        raise ValueError("Removing the last pool membership requires a verified GNS3 superadmin identity")
+        raise ValueError(f"{operation} requires a verified GNS3 superadmin identity")
 
 
 async def _build_pool_membership_plan(
     gns3: "IGns3Client", *, action: str, resource_pool_id: str, project_id: str
 ) -> dict[str, Any]:
     if action == "remove_project":
-        await _require_superadmin(gns3)
+        await _require_superadmin(gns3, operation="Removing the last pool membership")
     snapshot = await _read_pool_membership_snapshot(gns3)
     listed_pool = next(
         (pool for pool in snapshot["pools"] if pool["resource_pool_id"] == resource_pool_id),
@@ -434,6 +484,109 @@ async def _build_pool_membership_plan(
     return plan
 
 
+async def _build_pool_delete_plan(
+    gns3: "IGns3Client", *, resource_pool_id: str
+) -> dict[str, Any]:
+    await _require_superadmin(gns3, operation="Deleting a resource pool")
+    snapshot = await _read_pool_membership_snapshot(gns3)
+    pool = next(
+        (item for item in snapshot["pools"] if item["resource_pool_id"] == resource_pool_id),
+        None,
+    )
+    if pool is None:
+        raise ValueError("The exact resource pool is not present in the controller inventory")
+    raw_pool: Any = await asyncio.wait_for(
+        gns3.get_resource_pool(resource_pool_id, max_response_bytes=MAX_RESPONSE_BYTES),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
+    )
+    exact_pool = _safe_pool(raw_pool)
+    if exact_pool != pool:
+        raise ValueError("Resource pool list and exact detail are inconsistent; refresh the preview")
+
+    members_by_pool = {
+        item["resource_pool_id"]: item["members"] for item in snapshot["members_by_pool"]
+    }
+    target_members = members_by_pool[resource_pool_id]
+    if len(target_members) > MAX_POOL_DELETE_PREVIEW_MEMBERS:
+        raise _PoolDeleteBlocked(
+            "project_preview_limit",
+            {
+                "project_count": len(target_members),
+                "maximum_project_count": MAX_POOL_DELETE_PREVIEW_MEMBERS,
+            },
+        )
+
+    acl_scan = await _read_pool_acl_snapshot(gns3, resource_pool_id)
+    if acl_scan["pool_path_entry_count"]:
+        raise _PoolDeleteBlocked("pool_acl_present", {"acl_scan": acl_scan})
+
+    projects = await _read_project_inventory(gns3)
+    membership_pool_ids: dict[str, list[str]] = {}
+    for row in snapshot["members_by_pool"]:
+        for member in row["members"]:
+            membership_pool_ids.setdefault(member["resource_id"], []).append(row["resource_pool_id"])
+
+    missing_project_ids: list[str] = []
+    shared_memberships: list[dict[str, Any]] = []
+    target_projects: list[dict[str, str]] = []
+    for member in target_members:
+        project_id = member["resource_id"]
+        project = projects.get(project_id)
+        if project is None:
+            missing_project_ids.append(project_id)
+            continue
+        if len(project["name"]) > MAX_POOL_DELETE_PROJECT_NAME_LENGTH:
+            raise ValueError("A target project name exceeds the preview display bound")
+        target_projects.append(project)
+        memberships = membership_pool_ids.get(project_id, [])
+        if memberships != [resource_pool_id]:
+            shared_memberships.append(
+                {
+                    "project": project,
+                    "resource_pool_ids": sorted(memberships),
+                }
+            )
+    if missing_project_ids:
+        raise _PoolDeleteBlocked(
+            "pool_project_inventory_incomplete",
+            {"missing_project_ids": missing_project_ids[:MAX_POOL_DELETE_PREVIEW_MEMBERS]},
+        )
+    if shared_memberships:
+        raise _PoolDeleteBlocked(
+            "shared_project_membership",
+            {"shared_memberships": shared_memberships[:MAX_POOL_DELETE_PREVIEW_MEMBERS]},
+        )
+    target_projects.sort(key=lambda item: item["project_id"])
+
+    plan = {
+        "controller": _server_label(gns3),
+        "action": "delete",
+        "resource_pool_id": resource_pool_id,
+        "pool": pool,
+        "target_projects": target_projects,
+        "membership_baseline": snapshot,
+        "membership_scan": {
+            "complete": True,
+            "pool_count": snapshot["pool_count"],
+            "member_count": snapshot["member_count"],
+            "snapshot_sha256": snapshot["snapshot_sha256"],
+        },
+        "acl_scan": acl_scan,
+        "operator_is_superadmin": True,
+        "no_change": False,
+        "required_gns3_privilege": "Pool.Allocate",
+        "effects": [
+            "Delete the selected resource pool and its project membership metadata",
+            "GNS3 deletes the global Resource records for the pool members; their projects and files remain",
+            "Project visibility may change for users whose access came through this pool",
+            "No ACL entry currently targets the pool path; GNS3 also checks the path before deletion",
+        ],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return plan
+
+
 async def _read_pool_membership_after_change(
     gns3: "IGns3Client", *, action: str, resource_pool_id: str, project_id: str
 ) -> dict[str, Any] | None:
@@ -441,7 +594,7 @@ async def _read_pool_membership_after_change(
         snapshot = await _read_pool_membership_snapshot(gns3)
         project_exists: bool | None = None
         if action == "remove_project":
-            await _require_superadmin(gns3)
+            await _require_superadmin(gns3, operation="Removing the last pool membership")
             projects = await _read_project_inventory(gns3)
             project_exists = project_id in projects
         pools = {pool["resource_pool_id"]: pool for pool in snapshot["pools"]}
@@ -471,8 +624,93 @@ async def _read_pool_membership_after_change(
         return None
 
 
+async def _read_pool_delete_after_change(
+    gns3: "IGns3Client", plan: dict[str, Any]
+) -> dict[str, Any] | None:
+    try:
+        await _require_superadmin(gns3, operation="Deleting a resource pool")
+        resource_pool_id = plan["resource_pool_id"]
+        snapshot = await _read_pool_membership_snapshot(gns3)
+        projects = await _read_project_inventory(gns3)
+        acl_scan = await _read_pool_acl_snapshot(gns3, resource_pool_id)
+
+        expected_pools = [
+            pool
+            for pool in plan["membership_baseline"]["pools"]
+            if pool["resource_pool_id"] != resource_pool_id
+        ]
+        expected_memberships = [
+            row
+            for row in plan["membership_baseline"]["members_by_pool"]
+            if row["resource_pool_id"] != resource_pool_id
+        ]
+        target_project_ids = {project["project_id"] for project in plan["target_projects"]}
+        current_target_memberships = [
+            {
+                "resource_pool_id": row["resource_pool_id"],
+                "resource_id": member["resource_id"],
+            }
+            for row in snapshot["members_by_pool"]
+            for member in row["members"]
+            if member["resource_id"] in target_project_ids
+        ]
+        pool_absent = all(pool["resource_pool_id"] != resource_pool_id for pool in snapshot["pools"])
+        projects_present = all(project_id in projects for project_id in target_project_ids)
+        memberships_absent = not current_target_memberships
+        acl_path_clear = acl_scan["pool_path_entry_count"] == 0
+        other_pool_state_unchanged = (
+            snapshot["pools"] == expected_pools
+            and snapshot["members_by_pool"] == expected_memberships
+        )
+        return {
+            "complete": True,
+            "pool_count": snapshot["pool_count"],
+            "member_count": snapshot["member_count"],
+            "membership_snapshot_sha256": snapshot["snapshot_sha256"],
+            "acl_scan": acl_scan,
+            "pool_absent_verified": pool_absent,
+            "projects_present_verified": projects_present,
+            "target_memberships_absent_verified": memberships_absent,
+            "other_pool_state_unchanged_verified": other_pool_state_unchanged,
+            "pool_path_acl_clear_verified": acl_path_clear,
+            "remaining_target_memberships": current_target_memberships[:MAX_POOL_DELETE_PREVIEW_MEMBERS],
+        }
+    except Exception:
+        return None
+
+
+def _pool_delete_blocked(exc: _PoolDeleteBlocked) -> str:
+    return json.dumps(
+        {
+            "status": exc.status,
+            "operation": "resource_pool.delete",
+            "mutation_attempted": False,
+            "details": exc.details,
+            "message": "The pool deletion preconditions are not satisfied; no mutation was attempted.",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
 def _pool_manage_preview(plan: dict[str, Any], *, status: str = "preview", message: str | None = None) -> str:
-    if plan["action"] in {"add_project", "remove_project"}:
+    if plan["action"] == "delete":
+        target = {
+            "resource_pool": plan["pool"],
+            "project_count": len(plan["target_projects"]),
+            "projects": plan["target_projects"],
+        }
+        caveats = [
+            "Pool deletion requires a verified superadmin and a complete bounded ACL and membership scan.",
+            "GNS3 deletes global Resource metadata for the pool's projects; their project files and topology remain.",
+            "Projects may become invisible to users whose access came only through this pool.",
+            "The server rechecks ACEs, but membership/ACE changes can race with the route; it has no If-Match.",
+            "The server commits each global Resource deletion separately; a failed request can leave partial cleanup.",
+            "A timeout after dispatch is never retried automatically; inspect pool and project inventories first.",
+            f"The preview is limited to {MAX_POOL_DELETE_PREVIEW_MEMBERS} pool members.",
+        ]
+        membership_scan = plan["membership_scan"]
+    elif plan["action"] in {"add_project", "remove_project"}:
         target = {
             "resource_pool_id": plan["resource_pool_id"],
             "pool_name": plan["pool_name"],
@@ -530,6 +768,8 @@ def _pool_manage_preview(plan: dict[str, Any], *, status: str = "preview", messa
         "message": message or "No resource pool was changed.",
         "next_action": "Review the target and repeat with confirm=True and this exact plan_sha256.",
     }
+    if "acl_scan" in plan:
+        response["acl_scan"] = plan["acl_scan"]
     return json.dumps(response, indent=2, ensure_ascii=False)
 
 
@@ -593,10 +833,10 @@ async def resource_pool_manage_impl(
     expected_plan_sha256: str | None = None,
 ) -> str:
     """Preview or confirm bounded resource pool and project membership changes."""
-    if action not in {"create", "rename", "add_project", "remove_project"}:
+    if action not in {"create", "rename", "add_project", "remove_project", "delete"}:
         return _error(
             "Invalid resource pool action",
-            "This operation supports create, rename, add_project and remove_project; "
+            "This operation supports create, rename, add_project, remove_project and delete; "
             "use resource_pool_inventory for reads.",
             ErrorCode.INVALID_PARAMETER,
         )
@@ -618,7 +858,7 @@ async def resource_pool_manage_impl(
     elif name is not None:
         return _error(
             "Unexpected pool name",
-            "Membership actions accept resource_pool_id and project_id; they do not rename the pool.",
+            "Delete accepts resource_pool_id only; membership actions accept resource_pool_id and project_id.",
             ErrorCode.INVALID_PARAMETER,
         )
 
@@ -646,6 +886,19 @@ async def resource_pool_manage_impl(
             return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
         if project_id is not None:
             return _error("Unexpected project ID", "Rename accepts no project ID.", ErrorCode.INVALID_PARAMETER)
+    elif action == "delete":
+        if not isinstance(resource_pool_id, str) or not resource_pool_id.strip():
+            return _error(
+                "Missing resource pool ID",
+                "delete requires the exact resource_pool_id returned by resource_pool_inventory(action='list').",
+                ErrorCode.MISSING_PARAMETER,
+            )
+        try:
+            pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
+        except ValueError as exc:
+            return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
+        if project_id is not None:
+            return _error("Unexpected project ID", "Delete accepts no project ID.", ErrorCode.INVALID_PARAMETER)
     else:
         if not isinstance(resource_pool_id, str) or not resource_pool_id.strip():
             return _error(
@@ -681,6 +934,9 @@ async def resource_pool_manage_impl(
         )
 
     async def build_plan() -> dict[str, Any]:
+        if action == "delete":
+            assert pool_id is not None
+            return await _build_pool_delete_plan(gns3, resource_pool_id=pool_id)
         if action in {"add_project", "remove_project"}:
             assert pool_id is not None and target_project_id is not None
             return await _build_pool_membership_plan(
@@ -698,6 +954,8 @@ async def resource_pool_manage_impl(
         return _pool_name_conflict(action, pool_name, exc.existing_pool)
     except _PoolMembershipConflict as exc:
         return _pool_membership_conflict(exc.action, exc.memberships)
+    except _PoolDeleteBlocked as exc:
+        return _pool_delete_blocked(exc)
     except Exception as exc:
         return _error("Failed to prepare resource pool plan", f"{type(exc).__name__}: {exc}")
 
@@ -746,6 +1004,8 @@ async def resource_pool_manage_impl(
         return _pool_name_conflict(action, pool_name, exc.existing_pool)
     except _PoolMembershipConflict as exc:
         return _pool_membership_conflict(exc.action, exc.memberships)
+    except _PoolDeleteBlocked as exc:
+        return _pool_delete_blocked(exc)
     except Exception as exc:
         return _pool_manage_preview(
             plan,
@@ -760,7 +1020,11 @@ async def resource_pool_manage_impl(
         )
 
     try:
-        if action in {"add_project", "remove_project"}:
+        if action == "delete":
+            assert pool_id is not None
+            await gns3.delete_resource_pool(pool_id)
+            response: Any = None
+        elif action in {"add_project", "remove_project"}:
             assert pool_id is not None and target_project_id is not None
             if action == "add_project":
                 await gns3.add_project_to_resource_pool(pool_id, target_project_id)
@@ -781,7 +1045,9 @@ async def resource_pool_manage_impl(
             message="Mutation policy blocked the request at the client boundary; no request was sent.",
         )
     except Exception as exc:
-        if action in {"add_project", "remove_project"}:
+        if action == "delete":
+            observed = await _read_pool_delete_after_change(gns3, plan)
+        elif action in {"add_project", "remove_project"}:
             assert pool_id is not None and target_project_id is not None
             observed = await _read_pool_membership_after_change(
                 gns3,
@@ -802,6 +1068,48 @@ async def resource_pool_manage_impl(
                 "readback_observed": observed,
                 "error_type": type(exc).__name__,
                 "message": "The request may have reached GNS3; inspect this read-back and do not retry blindly.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    if action == "delete":
+        observed_delete = await _read_pool_delete_after_change(gns3, plan)
+        verified_delete = bool(
+            observed_delete
+            and observed_delete["pool_absent_verified"]
+            and observed_delete["projects_present_verified"]
+            and observed_delete["target_memberships_absent_verified"]
+            and observed_delete["other_pool_state_unchanged_verified"]
+            and observed_delete["pool_path_acl_clear_verified"]
+        )
+        if verified_delete:
+            return json.dumps(
+                {
+                    "status": "succeeded",
+                    "operation": "resource_pool.delete",
+                    "mutation_acknowledged": True,
+                    "readback_verified": True,
+                    "readback": observed_delete,
+                    "message": (
+                        "The pool is absent, its projects remain, target memberships are gone, "
+                        "and other pool state is unchanged."
+                    ),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "status": "partial",
+                "operation": "resource_pool.delete",
+                "mutation_acknowledged": True,
+                "readback_verified": False,
+                "readback": observed_delete,
+                "message": (
+                    "GNS3 acknowledged pool deletion, but the pool, project, membership, ACL, or "
+                    "other-pool postconditions could not all be verified. Inspect before retrying."
+                ),
             },
             indent=2,
             ensure_ascii=False,

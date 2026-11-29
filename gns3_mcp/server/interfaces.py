@@ -666,6 +666,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_aces(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/acl - list all ACL entries (ACE.Audit)"""
+        pass
+
+    @abstractmethod
     async def create_resource_pool(self, name: str) -> Dict[str, Any]:
         """POST /v3/pools - create one resource pool"""
         pass
@@ -673,6 +678,11 @@ class IGns3Client(ABC):
     @abstractmethod
     async def update_resource_pool(self, resource_pool_id: str, name: str) -> Dict[str, Any]:
         """PUT /v3/pools/{resource_pool_id} - rename one resource pool"""
+        pass
+
+    @abstractmethod
+    async def delete_resource_pool(self, resource_pool_id: str) -> None:
+        """DELETE /v3/pools/{resource_pool_id} - delete one resource pool"""
         pass
 
     @abstractmethod
