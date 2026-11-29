@@ -103,6 +103,7 @@ from tools.node_tools import (
     get_node_file_impl,
     node_create_plan_impl,
     node_wait_impl,
+    duplicate_node_plan_impl,
     reset_node_console_plan_impl,
     set_node_plan_impl,
     write_node_file_impl,
@@ -1301,13 +1302,13 @@ async def project_lock(
 async def node(
     ctx: Context,
     action: Annotated[
-        Literal["list", "create", "delete", "set", "reset_console"],
-        "Action: 'list' (list nodes), 'create' (new node), 'delete' (remove node), 'set' (configure/control node), or 'reset_console' (reset one exact node console)",
+        Literal["list", "create", "delete", "set", "reset_console", "duplicate"],
+        "Action: 'list' (list nodes), 'create' (new node), 'delete' (remove node), 'set' (configure/control node), or 'reset_console' (reset one exact node console), or 'duplicate' (duplicate one exact stopped node)",
     ],
-    project_id: Annotated[str | None, "Project ID (required for 'list'; reset_console uses the selected project unless supplied explicitly)"] = None,
+    project_id: Annotated[str | None, "Project ID (required for 'list'; reset_console and duplicate use the selected project unless supplied explicitly)"] = None,
     node_name: Annotated[
         str | None,
-        "Node name, wildcard pattern ('*', 'Router*', 'R[123]'), or JSON array ('[\"R1\",\"R2\"]'). Required for 'delete' and 'set'; reset_console requires one exact name",
+        "Node name, wildcard pattern ('*', 'Router*', 'R[123]'), or JSON array ('[\"R1\",\"R2\"]'). Required for 'delete' and 'set'; reset_console and duplicate require one exact name",
     ] = None,
     template_name: Annotated[
         str | None, "Exact template name for 'create'; must be unique unless template_id is supplied"
@@ -1355,11 +1356,11 @@ async def node(
     ] = True,
     confirm: Annotated[
         bool,
-        "Required for 'create', every 'delete' and 'set', and 'reset_console'. Copy expected_plan_sha256 from the latest preview.",
+        "Required for 'create', every 'delete' and 'set', and 'reset_console' and 'duplicate'. Copy expected_plan_sha256 from the latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
-        "Fingerprint from the latest 'create', 'delete', 'set', or 'reset_console' preview; required with confirm=True for those actions",
+        "Fingerprint from the latest 'create', 'delete', 'set', 'reset_console', or 'duplicate' preview; required with confirm=True for those actions",
     ] = None,
 ) -> str:
     """Manage GNS3 nodes (CRUD operations)
@@ -1373,6 +1374,7 @@ async def node(
         - delete: Delete node(s) from project (WARNING: destructive, cannot be undone)
         - set: Configure node properties and/or control state (supports wildcards/bulk)
         - reset_console: Preview and reset one exact node console; any active MCP console session is disconnected
+        - duplicate: Preview and duplicate one exact stopped node on its source compute; links are not copied
 
     Wildcard Patterns (for 'set' and 'delete'):
         - Single node: "Router1"
@@ -1445,6 +1447,10 @@ async def node(
         # Reset one exact node console after reviewing the plan
         >>> node(action="reset_console", node_name="R1")
         >>> node(action="reset_console", node_name="R1", confirm=True, expected_plan_sha256="<preview hash>")
+
+        # Duplicate one stopped node at the previewed position (defaults to x+100, same y, z+1)
+        >>> node(action="duplicate", node_name="R1")
+        >>> node(action="duplicate", node_name="R1", confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
@@ -1465,6 +1471,20 @@ async def node(
         if not project_id:
             raise ValueError("project_id is required for 'list' action")
         return await list_nodes_impl(app, project_id, format)
+
+    elif action == "duplicate":
+        if not node_name:
+            raise ValueError("node_name is required for 'duplicate' action")
+        return await duplicate_node_plan_impl(
+            app,
+            node_name,
+            project_id=project_id,
+            x=x,
+            y=y,
+            z=z,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
 
     elif action == "reset_console":
         if not node_name:

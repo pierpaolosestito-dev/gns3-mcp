@@ -1012,6 +1012,54 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 console reset returned an unexpected status")
 
     @guard_controller_mutation
+    async def duplicate_node(
+        self, project_id: str, node_id: str, *, x: int, y: int, z: int
+    ) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/nodes/{node_id}/duplicate with bounded response.
+
+        The compute can copy a node working directory, so allow a longer read
+        timeout. The request is deliberately sent once; callers reconcile the
+        node inventory if the response is lost or malformed.
+        """
+        response_cap = 2 * 1024 * 1024
+        headers = self._headers()
+        headers["Accept-Encoding"] = "identity"
+        async with self.client.stream(
+            "POST",
+            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/duplicate",
+            headers=headers,
+            json={"x": x, "y": y, "z": z},
+            timeout=httpx.Timeout(300.0, connect=10.0),
+        ) as response:
+            if response.status_code != 201:
+                response.raise_for_status()
+                raise ValueError("GNS3 node duplicate returned an unexpected status")
+            encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if encoding not in {"", "identity"}:
+                raise ValueError("GNS3 returned a compressed node duplicate response")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError:
+                    declared_length = -1
+                if declared_length > response_cap:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 node duplicate response exceeded the configured byte limit"
+                    )
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > response_cap:
+                    raise GNS3ResponseTooLargeError(
+                        "GNS3 node duplicate response exceeded the configured byte limit"
+                    )
+                body.extend(chunk)
+        result = json.loads(body.decode("utf-8"))
+        if not isinstance(result, dict):
+            raise ValueError("GNS3 node duplicate response is not an object")
+        return result
+
+    @guard_controller_mutation
     async def update_node(
         self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:

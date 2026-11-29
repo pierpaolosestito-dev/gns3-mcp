@@ -4344,3 +4344,656 @@ async def reset_node_console_plan_impl(
         session_cleanup_error_type=cleanup_error,
         readback=readback,
     )
+
+
+_NODE_DUPLICATE_INVENTORY_CAP = 8 * 1024 * 1024
+_NODE_DUPLICATE_SUPPORTED_TYPES = frozenset(
+    {
+        "qemu",
+        "dynamips",
+        "iou",
+        "docker",
+        "vpcs",
+        "ethernet_switch",
+        "ethernet_hub",
+        "frame_relay_switch",
+        "atm_switch",
+    }
+)
+
+
+def _node_duplicate_uuid(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a UUID")
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{field} must be a UUID") from exc
+
+
+def _node_duplicate_coordinate(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be an integer")
+    return value
+
+
+async def _build_node_duplicate_plan(
+    app: "IAppContext",
+    node_name: str,
+    project_id: str | None,
+    x: int | None,
+    y: int | None,
+    z: int | None,
+) -> tuple[Dict[str, Any], list[str]]:
+    selected_project_id = project_id or app.current_project_id
+    if not selected_project_id or not app.current_project_id:
+        raise LookupError("No project is selected")
+    target_project_id = _node_duplicate_uuid(selected_project_id, "project_id")
+    current_project_id = _node_duplicate_uuid(app.current_project_id, "current_project_id")
+    if target_project_id != current_project_id:
+        raise PermissionError("project_id must match the currently selected project")
+
+    raw_projects = await app.gns3.get_projects(
+        max_response_bytes=_NODE_DUPLICATE_INVENTORY_CAP
+    )
+    if not isinstance(raw_projects, list):
+        raise ValueError("Project inventory is incomplete")
+    projects_by_id: dict[str, dict[str, Any]] = {}
+    for record in raw_projects:
+        if not isinstance(record, dict):
+            raise ValueError("Project inventory contains an invalid record")
+        record_id = _node_duplicate_uuid(record.get("project_id"), "inventory project_id")
+        if record_id in projects_by_id:
+            raise ValueError("Project inventory contains duplicate IDs")
+        if not isinstance(record.get("name"), str) or not isinstance(record.get("status"), str):
+            raise ValueError("Project inventory is incomplete")
+        projects_by_id[record_id] = record
+    project = projects_by_id.get(target_project_id)
+    if project is None:
+        raise FileNotFoundError("Selected project is not present in the controller inventory")
+    project_open = project["status"].casefold() in {"opened", "open"}
+    project_locked: bool | None = None
+    if project_open:
+        project_locked = await app.gns3.get_project_locked(
+            target_project_id, max_response_bytes=4 * 1024
+        )
+        if type(project_locked) is not bool:
+            raise ValueError("Project lock state is incomplete")
+
+    raw_nodes = await app.gns3.get_nodes(
+        target_project_id, max_response_bytes=_NODE_DUPLICATE_INVENTORY_CAP
+    )
+    if not isinstance(raw_nodes, list):
+        raise ValueError("Node inventory is incomplete")
+    node_ids: set[str] = set()
+    exact_name_matches: list[dict[str, Any]] = []
+    available_names: list[str] = []
+    normalized_nodes: list[tuple[str, dict[str, Any]]] = []
+    for record in raw_nodes:
+        if not isinstance(record, dict):
+            raise ValueError("Node inventory contains an invalid record")
+        record_id = _node_duplicate_uuid(record.get("node_id"), "inventory node_id")
+        if record_id in node_ids:
+            raise ValueError("Node inventory contains duplicate IDs")
+        node_ids.add(record_id)
+        if (
+            not isinstance(record.get("name"), str)
+            or not isinstance(record.get("node_type"), str)
+            or not isinstance(record.get("status"), str)
+            or not isinstance(record.get("compute_id"), str)
+        ):
+            raise ValueError("Node inventory is incomplete")
+        available_names.append(record["name"])
+        normalized_nodes.append((record_id, record))
+        if record["name"] == node_name:
+            exact_name_matches.append(record)
+    if not exact_name_matches:
+        raise KeyError(json.dumps(sorted(set(available_names)), ensure_ascii=False))
+    if len(exact_name_matches) != 1:
+        raise ValueError("Exact source node name is ambiguous in the project inventory")
+
+    source = exact_name_matches[0]
+    source_id = _node_duplicate_uuid(source.get("node_id"), "node_id")
+    source_type = source["node_type"]
+    source_compute_id = source["compute_id"]
+    source_x = _node_duplicate_coordinate(source.get("x"), "source x")
+    source_y = _node_duplicate_coordinate(source.get("y"), "source y")
+    source_z = _node_duplicate_coordinate(source.get("z"), "source z")
+    target_x = source_x + 100 if x is None else _node_duplicate_coordinate(x, "x")
+    target_y = source_y if y is None else _node_duplicate_coordinate(y, "y")
+    target_z = source_z + 1 if z is None else _node_duplicate_coordinate(z, "z")
+
+    compute = await app.gns3.get_compute(
+        source_compute_id, max_response_bytes=64 * 1024
+    )
+    if not isinstance(compute, dict):
+        raise ValueError("Source compute record is incomplete")
+    if compute.get("compute_id") != source_compute_id:
+        raise ValueError("Source compute identity changed or is incomplete")
+
+    blockers: list[str] = []
+    if not project_open:
+        blockers.append("The selected project is not confirmed open.")
+    elif project_locked is True:
+        blockers.append("The project is locked; unlock it before duplicating a node.")
+    if source.get("locked") is True:
+        blockers.append("The source node is locked; unlock it before duplicating the node.")
+    elif source.get("locked") is not False:
+        blockers.append("The source node lock state is unknown; duplication is blocked until it can be verified.")
+    if source.get("status") != "stopped":
+        blockers.append("The source node must be confirmed stopped before duplication.")
+    if source_type not in _NODE_DUPLICATE_SUPPORTED_TYPES:
+        blockers.append(
+            f"Node type '{source_type}' has no verified duplicate route in GNS3 v3.1.0a7."
+        )
+    if compute.get("connected") is not True:
+        blockers.append("The source compute is disconnected or its connection state is unknown.")
+    if source.get("missing_image") is not False:
+        if source.get("missing_image") is True:
+            blockers.append("The source node reports a missing image and cannot be duplicated safely.")
+        else:
+            blockers.append("The source image availability is unknown; duplication is blocked until it is verified.")
+
+    properties = source.get("properties")
+    if properties is not None and not isinstance(properties, dict):
+        raise ValueError("Source node properties are incomplete")
+    property_keys = _node_property_keys(properties)
+    project_summary = {
+        "project_id": target_project_id,
+        "name": project["name"],
+        "status": project["status"],
+        "locked": project_locked if project_locked is not None else "unknown",
+    }
+    source_summary = {
+        "node_id": source_id,
+        "name": source["name"],
+        "node_type": source_type,
+        "status": source["status"],
+        "coordinates": {"x": source_x, "y": source_y, "z": source_z},
+        "locked": source.get("locked") if isinstance(source.get("locked"), bool) else "unknown",
+        "compute_id": source_compute_id,
+        "compute_name": compute.get("name") if isinstance(compute.get("name"), str) else "unknown",
+        "property_key_count": len(property_keys),
+        "property_key_sample": property_keys[:40],
+    }
+    plan = {
+        "operation": "node.duplicate",
+        "server": getattr(app.gns3, "base_url", None),
+        "selected_project_id": current_project_id,
+        "project": project_summary,
+        "project_record_fingerprint": _node_plan_fingerprint(_node_project_state(project)),
+        "source": source_summary,
+        "source_record_fingerprint": _node_plan_fingerprint(source),
+        "node_inventory_fingerprint": _node_plan_fingerprint(
+            [record for _, record in sorted(normalized_nodes, key=lambda item: item[0])]
+        ),
+        "existing_node_ids": sorted(node_ids),
+        "compute": {
+            "compute_id": source_compute_id,
+            "name": source_summary["compute_name"],
+            "connected": compute.get("connected"),
+            "record_fingerprint": _node_plan_fingerprint(_node_compute_state(compute)),
+        },
+        "request": {"x": target_x, "y": target_y, "z": target_z},
+        "name_assignment": "GNS3 assigns the first available name derived from the source name.",
+        "links_copied": False,
+    }
+    return plan, blockers
+
+
+def _node_duplicate_preview(
+    plan: Dict[str, Any],
+    plan_sha256: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "operation": "node.duplicate",
+            "status": status,
+            "message": message,
+            "plan_sha256": plan_sha256,
+            "confirmation_required": status in {"preview", "confirmation_required"},
+            "project": plan["project"],
+            "source": plan["source"],
+            "project_lock_state": plan["project"].get("locked", "unknown"),
+            "compute": {
+                key: plan["compute"][key]
+                for key in ("compute_id", "name", "connected")
+            },
+            "request": plan["request"],
+            "copy": {
+                "node_settings": "The source controller topology record and emulator properties are copied; property values are not returned.",
+                "property_keys_only": True,
+                "new_identifiers": [
+                    "node UUID",
+                    "unique node name",
+                    "MAC/application/Dynamips identifiers where applicable",
+                ],
+                "locked": False,
+                "links_copied": False,
+                "compute_files": "The compute may copy the stopped source working directory or emulator-specific configuration.",
+                "name_assignment": plan["name_assignment"],
+            },
+            "blockers": blockers or [],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _node_duplicate_summary(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_id": record.get("node_id"),
+        "name": record.get("name") if isinstance(record.get("name"), str) else "unknown",
+        "node_type": record.get("node_type") if isinstance(record.get("node_type"), str) else "unknown",
+        "status": record.get("status") if isinstance(record.get("status"), str) else "unknown",
+        "coordinates": {
+            key: record.get(key)
+            for key in ("x", "y", "z")
+            if isinstance(record.get(key), int) and not isinstance(record.get(key), bool)
+        },
+        "compute_id": record.get("compute_id") if isinstance(record.get("compute_id"), str) else "unknown",
+        "locked": record.get("locked") if isinstance(record.get("locked"), bool) else "unknown",
+    }
+
+
+async def _read_node_duplicate_candidates(
+    app: "IAppContext",
+    plan: Dict[str, Any],
+    response_node_id: str | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    nodes = await asyncio.wait_for(
+        app.gns3.get_nodes(
+            plan["project"]["project_id"],
+            max_response_bytes=_NODE_DUPLICATE_INVENTORY_CAP,
+        ),
+        timeout=20.0,
+    )
+    if not isinstance(nodes, list):
+        raise ValueError("Node inventory is incomplete during duplicate reconciliation")
+    known_ids = set(plan["existing_node_ids"])
+    if response_node_id is not None and response_node_id in known_ids:
+        raise ValueError("Returned node ID already existed before duplication")
+    seen_ids: set[str] = set()
+    exact_matches: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    request = plan["request"]
+    source = plan["source"]
+    for record in nodes:
+        if not isinstance(record, dict):
+            raise ValueError("Node inventory contains an invalid record during reconciliation")
+        node_id = _node_duplicate_uuid(record.get("node_id"), "read-back node_id")
+        if node_id in seen_ids:
+            raise ValueError("Node inventory contains duplicate IDs during reconciliation")
+        seen_ids.add(node_id)
+        if response_node_id is not None and node_id == response_node_id:
+            exact_matches.append(record)
+        if node_id in known_ids:
+            continue
+        if (
+            record.get("node_type") == source["node_type"]
+            and record.get("compute_id") == source["compute_id"]
+            and record.get("x") == request["x"]
+            and record.get("y") == request["y"]
+            and record.get("z") == request["z"]
+            and record.get("status") == "stopped"
+            and record.get("locked") is False
+            and isinstance(record.get("name"), str)
+        ):
+            candidates.append(record)
+    if len(exact_matches) > 1:
+        raise ValueError("Returned node ID is ambiguous during reconciliation")
+    exact = exact_matches[0] if exact_matches else None
+    return exact, candidates
+
+
+def _node_duplicate_result(
+    *,
+    status: str,
+    message: str,
+    plan: Dict[str, Any],
+    controller_acknowledged: bool,
+    duplicated_node: dict[str, Any] | None = None,
+    candidate_nodes: list[dict[str, Any]] | None = None,
+    error_type: str | None = None,
+    http_status: int | None = None,
+    readback_error_type: str | None = None,
+) -> str:
+    candidates = candidate_nodes or []
+    return json.dumps(
+        {
+            "operation": "node.duplicate",
+            "status": status,
+            "message": message,
+            "controller_acknowledged": controller_acknowledged,
+            "project": plan["project"],
+            "source": plan["source"],
+            "request": plan["request"],
+            "duplicated_node": duplicated_node,
+            "candidate_nodes": candidates[:20],
+            "candidate_count": len(candidates),
+            "error_type": error_type,
+            "http_status": http_status,
+            "readback_error_type": readback_error_type,
+            "retry_safe": False,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+async def duplicate_node_plan_impl(
+    app: "IAppContext",
+    node_name: str,
+    *,
+    project_id: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    z: int | None = None,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview/confirm a native single-node duplication and reconcile uncertain outcomes."""
+    if not isinstance(node_name, str) or not node_name or node_name != node_name.strip():
+        return create_error_response(
+            error="node_name must be an exact, non-empty source node name",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": project_id},
+        )
+    for field, coordinate in (("x", x), ("y", y), ("z", z)):
+        if coordinate is not None:
+            try:
+                _node_duplicate_coordinate(coordinate, field)
+            except ValueError as exc:
+                return create_error_response(
+                    error="Invalid node duplicate coordinates",
+                    error_code=ErrorCode.INVALID_PARAMETER.value,
+                    details=str(exc),
+                    context={"project_id": project_id},
+                )
+    if not project_id and not app.current_project_id:
+        return project_not_found_error()
+    try:
+        plan, blockers = await _build_node_duplicate_plan(
+            app, node_name, project_id, x, y, z
+        )
+        plan_sha256 = _node_plan_fingerprint(plan)
+    except PermissionError as exc:
+        return create_error_response(
+            error="Node duplication must target the currently selected project",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            details=str(exc),
+            suggested_action="Select the target project and request a fresh duplicate preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except FileNotFoundError:
+        return create_error_response(
+            error="Selected project was not found",
+            error_code=ErrorCode.PROJECT_NOT_FOUND.value,
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except KeyError as exc:
+        try:
+            available_names = json.loads(str(exc).strip("'"))
+        except (json.JSONDecodeError, TypeError):
+            available_names = []
+        return node_not_found_error(
+            node_name=node_name,
+            project_id=project_id or app.current_project_id or "",
+            available_nodes=(available_names[:100] if isinstance(available_names, list) else []),
+        )
+    except LookupError:
+        return project_not_found_error()
+    except ValueError as exc:
+        if "project_id must be a UUID" in str(exc):
+            return create_error_response(
+                error="project_id must be a valid UUID",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                context={"project_id": project_id},
+            )
+        return create_error_response(
+            error="Failed to prepare node duplicate plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project, node, or compute state is invalid or incomplete ({type(exc).__name__}).",
+            suggested_action="Refresh project/node/compute inventories, then request a new preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+    except Exception as exc:
+        return create_error_response(
+            error="Failed to prepare node duplicate plan",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"Required project, node, or compute inventories could not be read ({type(exc).__name__}).",
+            suggested_action="Check the controller connection and request a fresh preview.",
+            context={"project_id": project_id or app.current_project_id},
+        )
+
+    if blockers:
+        return _node_duplicate_preview(
+            plan,
+            plan_sha256,
+            status="blocked",
+            message="No duplicate was requested. Resolve the listed blocker first.",
+            blockers=blockers,
+        )
+    if not confirm:
+        return _node_duplicate_preview(
+            plan,
+            plan_sha256,
+            status="preview",
+            message="Review the source, compute, copied settings and destination position, then confirm with this plan hash.",
+        )
+    if expected_plan_sha256 is None:
+        return _node_duplicate_preview(
+            plan,
+            plan_sha256,
+            status="confirmation_required",
+            message="Node duplication requires the exact fingerprint from the latest preview.",
+        )
+    if re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None:
+        return create_error_response(
+            error="expected_plan_sha256 must be a 64-character SHA-256 hex value",
+            error_code=ErrorCode.INVALID_PARAMETER.value,
+            context={"project_id": plan["project"]["project_id"], "node_id": plan["source"]["node_id"]},
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan_sha256):
+        return _node_duplicate_preview(
+            plan,
+            plan_sha256,
+            status="plan_changed",
+            message="Project, source node, compute, inventory or destination coordinates changed; no duplicate was requested.",
+        )
+
+    try:
+        fresh_plan, fresh_blockers = await _build_node_duplicate_plan(
+            app, node_name, plan["project"]["project_id"], x, y, z
+        )
+        fresh_sha256 = _node_plan_fingerprint(fresh_plan)
+    except Exception as exc:
+        return create_error_response(
+            error="Could not recheck node duplicate source",
+            error_code=ErrorCode.OPERATION_FAILED.value,
+            details=f"No duplicate request was sent because preflight failed ({type(exc).__name__}).",
+            suggested_action="Refresh the project/node/compute inventories, then request a new preview.",
+            context={"project_id": plan["project"]["project_id"], "node_id": plan["source"]["node_id"]},
+        )
+    if fresh_blockers:
+        return _node_duplicate_preview(
+            fresh_plan,
+            fresh_sha256,
+            status="blocked",
+            message="No duplicate was requested because the source is no longer eligible.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_sha256, expected_plan_sha256.casefold()):
+        return _node_duplicate_preview(
+            fresh_plan,
+            fresh_sha256,
+            status="plan_changed",
+            message="Project, source node, compute, inventory or destination coordinates changed during recheck; no duplicate was requested.",
+        )
+
+    from mutation_policy import ensure_mutations_allowed
+
+    try:
+        ensure_mutations_allowed("node duplicate")
+    except MutationPolicyError:
+        return _node_duplicate_result(
+            status="blocked",
+            message="The server mutation policy blocked node duplication before dispatch.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+        )
+    except ValueError:
+        return _node_duplicate_result(
+            status="blocked",
+            message="The configured mutation policy is invalid; node duplication was blocked before dispatch.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+            error_type="InvalidMutationPolicy",
+        )
+
+    request_error_type: str | None = None
+    response_status: int | None = None
+    response_node_id: str | None = None
+    controller_acknowledged = False
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        result = await asyncio.wait_for(
+            app.gns3.duplicate_node(
+                fresh_plan["project"]["project_id"],
+                fresh_plan["source"]["node_id"],
+                x=fresh_plan["request"]["x"],
+                y=fresh_plan["request"]["y"],
+                z=fresh_plan["request"]["z"],
+            ),
+            timeout=305.0,
+        )
+        controller_acknowledged = True
+        if isinstance(result, dict):
+            try:
+                raw_response_id = result.get("node_id")
+                if isinstance(raw_response_id, str):
+                    response_node_id = _node_duplicate_uuid(raw_response_id, "response node_id")
+            except ValueError:
+                request_error_type = "InvalidNodeIdentityInResponse"
+        else:
+            request_error_type = "InvalidDuplicateResponse"
+    except MutationPolicyError:
+        return _node_duplicate_result(
+            status="blocked",
+            message="The server mutation policy blocked node duplication before dispatch.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+        )
+    except asyncio.CancelledError as exc:
+        # The POST may have reached the controller. Reconcile once before
+        # propagating cancellation; never repeat the mutation.
+        request_error_type = type(exc).__name__
+        request_cancelled = exc
+    except httpx.HTTPStatusError as exc:
+        request_error_type = type(exc).__name__
+        response_status = exc.response.status_code
+    except Exception as exc:
+        request_error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        _read_node_duplicate_candidates(app, fresh_plan, response_node_id)
+    )
+    try:
+        exact_record, candidates = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=25.0
+        )
+    except asyncio.CancelledError as exc:
+        # Preserve a read-back already in progress if the caller cancels while
+        # reconciliation is running. A second cancellation still propagates.
+        try:
+            await asyncio.wait_for(asyncio.shield(readback_task), timeout=25.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _node_duplicate_result(
+            status="partial_or_uncertain",
+            message="The duplicate request may have created a node, but the bounded read-back failed. Inspect the project before retrying.",
+            plan=fresh_plan,
+            controller_acknowledged=controller_acknowledged,
+            duplicated_node=(
+                {"node_id": response_node_id, "verification": "unavailable"}
+                if response_node_id is not None
+                else None
+            ),
+            error_type=request_error_type,
+            http_status=response_status,
+            readback_error_type=type(exc).__name__,
+        )
+
+    if request_cancelled is not None:
+        raise request_cancelled
+
+    if controller_acknowledged and response_node_id is not None:
+        if exact_record is None:
+            return _node_duplicate_result(
+                status="partial_or_uncertain",
+                message="GNS3 returned a duplicate node ID, but the node was not present in the bounded read-back. Inspect the project before retrying.",
+                plan=fresh_plan,
+                controller_acknowledged=True,
+                duplicated_node={"node_id": response_node_id, "verification": "not_found"},
+                error_type=request_error_type,
+            )
+        summary = _node_duplicate_summary(exact_record)
+        matches_request = (
+            exact_record.get("node_type") == fresh_plan["source"]["node_type"]
+            and exact_record.get("compute_id") == fresh_plan["source"]["compute_id"]
+            and exact_record.get("status") == "stopped"
+            and exact_record.get("x") == fresh_plan["request"]["x"]
+            and exact_record.get("y") == fresh_plan["request"]["y"]
+            and exact_record.get("z") == fresh_plan["request"]["z"]
+            and exact_record.get("locked") is False
+        )
+        return _node_duplicate_result(
+            status="completed" if matches_request else "partial_or_uncertain",
+            message=(
+                "GNS3 acknowledged the duplicate and the new node ID, type, compute, coordinates and unlocked state were verified. No links were copied."
+                if matches_request
+                else "GNS3 acknowledged a duplicate node, but its read-back differs from the requested target. Inspect it before making further changes."
+            ),
+            plan=fresh_plan,
+            controller_acknowledged=True,
+            duplicated_node=summary,
+            error_type=request_error_type,
+        )
+
+    if candidates:
+        return _node_duplicate_result(
+            status="partial_or_uncertain",
+            message="The request did not return a verifiable node ID, but new nodes matching the requested type, compute and position appeared. Their causal link to this request cannot be proven; inspect them before retrying.",
+            plan=fresh_plan,
+            controller_acknowledged=controller_acknowledged,
+            candidate_nodes=[_node_duplicate_summary(record) for record in candidates],
+            error_type=request_error_type,
+            http_status=response_status,
+        )
+    if response_status is not None and 400 <= response_status < 500:
+        return _node_duplicate_result(
+            status="failed",
+            message="GNS3 rejected the duplicate request and no matching new node was visible in the read-back. Inspect compute storage if the server reported an internal copy error.",
+            plan=fresh_plan,
+            controller_acknowledged=False,
+            error_type=request_error_type,
+            http_status=response_status,
+        )
+    return _node_duplicate_result(
+        status="partial_or_uncertain",
+        message="The duplicate request may have reached GNS3, but no matching new node was verified. Inspect the project before retrying.",
+        plan=fresh_plan,
+        controller_acknowledged=controller_acknowledged,
+        error_type=request_error_type,
+        http_status=response_status,
+    )

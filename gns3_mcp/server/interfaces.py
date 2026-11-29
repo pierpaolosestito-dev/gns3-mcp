@@ -225,6 +225,13 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def duplicate_node(
+        self, project_id: str, node_id: str, *, x: int, y: int, z: int
+    ) -> Dict[str, Any]:
+        """POST /v3/projects/{id}/nodes/{node_id}/duplicate - duplicate one node"""
+        pass
+
+    @abstractmethod
     async def update_node(
         self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
     ) -> Dict[str, Any]:
