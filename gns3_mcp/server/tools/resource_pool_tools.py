@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_INVENTORY_OUTPUT_BYTES = 4 * 1024 * 1024
+INVENTORY_READ_DEADLINE_SECONDS = 45
 MAX_POOLS = 500
 MAX_POOL_MEMBERS = 1000
 MAX_POOL_NAME_LENGTH = 255
@@ -89,7 +91,11 @@ async def resource_pool_inventory_impl(
 ) -> str:
     """List resource pools or inspect one pool's project membership."""
     if action not in {"list", "get"}:
-        return _error("Invalid resource pool inventory action", action, ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid resource pool inventory action",
+            "action must be 'list' or 'get'.",
+            ErrorCode.INVALID_PARAMETER,
+        )
 
     if action == "list":
         if resource_pool_id is not None:
@@ -99,26 +105,32 @@ async def resource_pool_inventory_impl(
                 ErrorCode.INVALID_PARAMETER,
             )
         try:
-            raw_pools: Any = await gns3.get_resource_pools(max_response_bytes=MAX_RESPONSE_BYTES)
+            raw_pools: Any = await asyncio.wait_for(
+                gns3.get_resource_pools(max_response_bytes=MAX_RESPONSE_BYTES),
+                timeout=INVENTORY_READ_DEADLINE_SECONDS,
+            )
             if not isinstance(raw_pools, list):
                 raise ValueError("GNS3 resource pool inventory response must be a JSON array")
             pools = [_safe_pool(item) for item in raw_pools[:MAX_POOLS]]
-            return json.dumps(
+            return _bounded_pool_inventory_json(
                 {
                     "action": "list",
-                    "count": len(pools),
-                    "resource_pools": pools,
-                    "truncated": len(raw_pools) > MAX_POOLS,
                     "scope_note": (
                         "GNS3 grants this route through Pool.Audit. Pool membership details are returned "
                         "separately by action='get'; project duplication already preserves existing memberships."
                     ),
                 },
-                indent=2,
-                ensure_ascii=False,
+                records=pools,
+                total_count=len(raw_pools),
+                records_key="resource_pools",
+                count_key="count",
+                total_key="total_count",
             )
         except Exception as exc:
-            return _error("Failed to list GNS3 resource pools", str(exc))
+            return _error(
+                "Failed to list GNS3 resource pools",
+                f"The bounded controller read failed ({type(exc).__name__}); raw details are omitted.",
+            )
 
     if not isinstance(resource_pool_id, str) or not resource_pool_id.strip():
         return _error(
@@ -132,29 +144,90 @@ async def resource_pool_inventory_impl(
         return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
 
     try:
-        raw_pool: Any = await gns3.get_resource_pool(pool_id, max_response_bytes=MAX_RESPONSE_BYTES)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + INVENTORY_READ_DEADLINE_SECONDS
+        raw_pool: Any = await asyncio.wait_for(
+            gns3.get_resource_pool(pool_id, max_response_bytes=MAX_RESPONSE_BYTES),
+            timeout=deadline - loop.time(),
+        )
         pool = _safe_pool(raw_pool)
-        raw_members: Any = await gns3.get_pool_resources(pool_id, max_response_bytes=MAX_RESPONSE_BYTES)
+        if pool["resource_pool_id"] != pool_id:
+            raise ValueError("GNS3 resource pool response ID did not match the requested ID")
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        raw_members: Any = await asyncio.wait_for(
+            gns3.get_pool_resources(pool_id, max_response_bytes=MAX_RESPONSE_BYTES),
+            timeout=remaining,
+        )
         if not isinstance(raw_members, list):
             raise ValueError("GNS3 resource pool members response must be a JSON array")
         members = [_safe_member(item) for item in raw_members[:MAX_POOL_MEMBERS]]
-        return json.dumps(
+        return _bounded_pool_inventory_json(
             {
                 "action": "get",
                 "resource_pool": pool,
-                "member_count": len(members),
-                "members": members,
-                "truncated": len(raw_members) > MAX_POOL_MEMBERS,
                 "scope_note": (
                     "GNS3 v3.1 resource pools contain project resources. This inventory does not expose or "
                     "modify ACEs, compute placement, or project topology."
                 ),
             },
-            indent=2,
-            ensure_ascii=False,
+            records=members,
+            total_count=len(raw_members),
+            records_key="members",
+            count_key="member_count",
+            total_key="total_member_count",
         )
     except Exception as exc:
-        return _error("Failed to inspect GNS3 resource pool", str(exc))
+        return _error(
+            "Failed to inspect GNS3 resource pool",
+            f"The bounded controller read failed ({type(exc).__name__}); raw details are omitted.",
+        )
+
+
+def _bounded_pool_inventory_json(
+    fixed: dict[str, Any],
+    *,
+    records: list[dict[str, Any]],
+    total_count: int,
+    records_key: str,
+    count_key: str,
+    total_key: str,
+) -> str:
+    """Serialize a pool inventory within the output budget and report any omitted rows."""
+
+    def encode(returned_count: int) -> str:
+        omitted_count = total_count - returned_count
+        payload = {
+            **fixed,
+            "status": "partial" if omitted_count else "ok",
+            count_key: returned_count,
+            total_key: total_count,
+            "returned_count": returned_count,
+            "omitted_count": omitted_count,
+            "truncated": omitted_count > 0,
+            "output_byte_limit": MAX_INVENTORY_OUTPUT_BYTES,
+            records_key: records[:returned_count],
+        }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+    complete = encode(len(records))
+    if len(complete.encode("utf-8")) <= MAX_INVENTORY_OUTPUT_BYTES:
+        return complete
+
+    low, high = 0, len(records) - 1
+    best: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = encode(middle)
+        if len(candidate.encode("utf-8")) <= MAX_INVENTORY_OUTPUT_BYTES:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best is not None:
+        return best
+    return json.dumps({"status": "error", "reason": "resource_pool_output_exceeds_limit"})
 
 
 class _PoolNameConflict(Exception):

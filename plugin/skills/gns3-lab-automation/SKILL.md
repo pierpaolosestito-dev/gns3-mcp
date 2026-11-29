@@ -61,7 +61,7 @@ query_resource("templates://")                           # template names for no
 link(action="list", project_id="<id>")                   # port names and link ids
 ```
 
-Other URIs: `images://`, `appliances://`, `appliances://<appliance_id>`, `computes://`, `computes://<compute_id>`, `projects://<pid>/stats`, `projects://<pid>/manifest`, `projects://<pid>/snapshots/`, `projects://<pid>/snapshots/<snapshot_id>`, `links://<pid>/`, `drawings://<pid>/`, `projects://<pid>/readme`, `templates://<tid>`, `nodes://<pid>/<nid>/template`, `sessions://console/`, `sessions://ssh/<node>/history`, `proxies:///status`, `diagrams://<pid>/topology`.
+Other URIs: `images://`, `appliances://`, `appliances://<appliance_id>`, `computes://`, `computes://<compute_id>`, `pools://`, `pools://<pool_id>`, `projects://<pid>/stats`, `projects://<pid>/manifest`, `projects://<pid>/snapshots/`, `projects://<pid>/snapshots/<snapshot_id>`, `links://<pid>/`, `drawings://<pid>/`, `projects://<pid>/readme`, `templates://<tid>`, `nodes://<pid>/<nid>/template`, `sessions://console/`, `sessions://ssh/<node>/history`, `proxies:///status`, `diagrams://<pid>/topology`.
 
 ## Build a topology
 

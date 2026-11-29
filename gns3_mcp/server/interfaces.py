@@ -1205,6 +1205,16 @@ class IResourceManager(ABC):
         pass
 
     @abstractmethod
+    async def list_resource_pools(self) -> str:
+        """Read the bounded controller resource-pool catalog."""
+        pass
+
+    @abstractmethod
+    async def get_resource_pool_details(self, pool_id: str) -> str:
+        """Read one exact pool and its bounded project membership."""
+        pass
+
+    @abstractmethod
     async def get_compute_details(self, compute_id: str) -> str:
         """Read one bounded controller-known compute and its safe capabilities."""
         pass

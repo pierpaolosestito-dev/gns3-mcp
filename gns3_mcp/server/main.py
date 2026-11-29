@@ -304,6 +304,28 @@ async def resource_compute(compute_id: str) -> str:
 
 
 @mcp.resource(
+    "pools://",
+    name="Resource pool catalog",
+    title="GNS3 resource pools",
+    description="Bounded read-only pool catalog; membership is available in the exact pool detail resource",
+    mime_type="application/json",
+)
+async def resource_pools() -> str:
+    return await get_app().resource_manager.list_resource_pools()
+
+
+@mcp.resource(
+    "pools://{pool_id}",
+    name="Resource pool details",
+    title="GNS3 resource pool and project members",
+    description="Read one exact pool and its bounded project membership; no ACL or topology data",
+    mime_type="application/json",
+)
+async def resource_pool(pool_id: str) -> str:
+    return await get_app().resource_manager.get_resource_pool_details(pool_id)
+
+
+@mcp.resource(
     "projects://{project_id}/stats",
     name="Project statistics",
     title="GNS3 project statistics",
@@ -5470,7 +5492,7 @@ TOOL_REGISTRY = {
     "resource_pool_inventory": {
         "categories": ["resource-pool", "project", "inventory"],
         "capabilities": ["read-only", "bounded"],
-        "resources": [],
+        "resources": ["pools://", "pools://{pool_id}"],
         "description": "List controller resource pools or read exact project memberships for one pool",
         "actions": ["list", "get"],
     },
@@ -5808,6 +5830,8 @@ async def search_tools(
     - **appliances://{appliance_id}**: appliance, query_resource
     - **computes://**: compute_inventory, query_resource
     - **computes://{compute_id}**: compute_inventory, query_resource
+    - **pools://**: resource_pool_inventory, query_resource
+    - **pools://{pool_id}**: resource_pool_inventory, query_resource
     - **projects://{project_id}/stats**: project_stats, query_resource
     - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource

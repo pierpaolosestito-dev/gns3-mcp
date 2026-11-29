@@ -11,7 +11,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **One-command setup**: `uvx gns3-mcp configure <agent>` for Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Cline, Kiro, OpenCode, Codex and Gemini CLI - or ask your agent to install it from the [install page](https://chistokhinsv.github.io/gns3-mcp)
 - **Claude plugin**: one install for Claude Code and Cowork - the server plus a skill with lab workflows
 - **Tools**: project, node and topology operations plus compute and Docker image inventory, image compatibility/upload, and appliance/template workflows
-- **30 Resources**: Read-only data including images, project stats/manifests, snapshots, nodes, links, templates, sessions, proxies, and topology reports
+- **36 Resources**: Read-only data including images, appliances, computes, pools, GNS3 VM, project stats/manifests, snapshots, nodes, links, templates, sessions, proxies, and topology reports
 - **5 Prompts**: Guided workflows (SSH setup, topology discovery, troubleshooting, lab setup, node setup)
 - **Node Control**: Create from templates, start/stop/restart with wildcards (`*`, `Router*`, `R[123]`, JSON arrays) and parallel execution
 - **Node Hardware**: RAM, CPUs, adapters, QEMU disks (`hda`/`hdb`/`hdd`), CD-ROM image, QEMU options (e.g. `-cpu host`) on create and set; unapplied fields are named, while arbitrary set values and credentials stay redacted
@@ -158,7 +158,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `node_file_inventory` | Read-only bounded top-level metadata for an exact project/node UUID on supported node types; lists GNS3 working-directory files, not guest files or VM disks |
 | `ssh_file_upload` | Preview and confirm a base64 file upload (max 4 MiB) over an existing Linux-labeled SSH/SFTP session; new basename only, no overwrite or caller-selected remote directory |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; bounded resource views at `computes://` and `computes://{compute_id}` |
-| `resource_pool_inventory` | Read-only resource pool list or exact pool membership in projects |
+| `resource_pool_inventory` | Read-only pool list or exact pool membership; resource URIs at `pools://` and `pools://{pool_id}` |
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine |
@@ -219,6 +219,10 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 ### Create a project in a resource pool
 
 `project(action="create", name=..., resource_pool_id=...)` extends the existing create-and-open flow. It requires a verified GNS3 superadmin so the MCP can verify the complete project inventory and both `Project.Allocate` and `Pool.Modify` privileges. Review the project inventory digest, pool and full membership snapshot in the preview, then confirm with the exact `expected_plan_sha256`. GNS3 performs project creation, pool membership, and project opening as separate requests; the create and membership writes are not atomic. The API has no conditional membership token, so another client can still race after the final scan. If membership cannot be verified, the new project is preserved and the result includes its `project_id`; inspect inventories before recovery, and use `resource_pool_manage(action="add_project")` if the project is still outside the pool. MCP never deletes the project or retries an uncertain membership request automatically.
+
+### Resource pool inventory
+
+`query_resource("pools://")` lists bounded pool IDs and names; `query_resource("pools://<pool_id>")` reads one exact pool and its project members. Both use `Pool.Audit`. Each upstream JSON body is capped at 2 MiB, the combined detail read has a 45 second deadline, and MCP output is capped at 4 MiB. The list returns at most 500 pools and the detail at most 1,000 members; output truncation is reported with total, returned, and omitted counts. These resources do not expose ACLs, compute placement, or project topology.
 
 ### Project README updates
 

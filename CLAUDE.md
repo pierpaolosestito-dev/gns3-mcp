@@ -129,7 +129,7 @@ MCP server providing programmatic access to GNS3 network simulation labs. Includ
   - Batch-only console/SSH operations
   - Tool discovery with `search_tools()`
   - 3 additional tools (query_resource, export_topology_diagram)
-- **30 Resources**: Read-only image, project, stats, manifest, snapshot, node, link, template, session, proxy, and topology data
+- **36 Resources**: Read-only image, appliance, compute, pool, GNS3 VM, project, stats, manifest, snapshot, node, link, template, session, proxy, and topology data
 - **5 Prompts**: Guided workflows for SSH setup, topology discovery, troubleshooting, lab setup, node setup
   - All prompts updated with CRUD-style examples (v0.47.0)
 - **Code Quality**: Ruff, Mypy, Black linting with pre-commit hooks
