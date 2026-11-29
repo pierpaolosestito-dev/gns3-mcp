@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import unicodedata
@@ -22,6 +23,7 @@ from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.project_archive_tools import (
     _ArchiveFailure,
+    _MAX_CENTRAL_DIRECTORY_BYTES,
     _Limits,
     _inspect_archive,
     _load_limits,
@@ -93,7 +95,7 @@ def _archive_path(file_path: str, limits: _Limits) -> Path:
 async def _inspect_source(candidate: Path, limits: _Limits) -> dict[str, Any]:
     stop = threading.Event()
     worker = asyncio.create_task(
-        asyncio.to_thread(_inspect_archive, str(candidate), limits, stop)
+        asyncio.to_thread(_inspect_archive_with_snapshots, str(candidate), limits, stop)
     )
     try:
         return await asyncio.wait_for(
@@ -116,6 +118,190 @@ async def _inspect_source(candidate: Path, limits: _Limits) -> dict[str, Any]:
         except Exception:
             pass
         raise
+
+
+def _aggregate_dependencies(manifests: list[dict[str, Any]]) -> dict[str, Any]:
+    template_ids: set[str] = set()
+    compute_ids: set[str] = set()
+    assets: set[tuple[str, str]] = set()
+    template_omitted = 0
+    compute_omitted = 0
+    asset_omitted = 0
+    unknown_template_refs = 0
+    unknown_compute_refs = 0
+    for manifest in manifests:
+        dependencies = manifest["dependencies"]
+        template_ids.update(dependencies["template_ids"])
+        compute_ids.update(dependencies["compute_ids"])
+        template_omitted += dependencies["template_ids_omitted"]
+        compute_omitted += dependencies["compute_ids_omitted"]
+        asset_omitted += dependencies["asset_references_omitted"]
+        unknown_template_refs += dependencies["unknown_template_reference_count"]
+        unknown_compute_refs += dependencies["unknown_compute_reference_count"]
+        assets.update(
+            (item["field"], item["basename"])
+            for item in dependencies["asset_basename_references"]
+        )
+    sorted_templates = sorted(template_ids)
+    sorted_computes = sorted(compute_ids)
+    sorted_assets = sorted(assets)
+    template_omitted += max(0, len(sorted_templates) - 1_000)
+    compute_omitted += max(0, len(sorted_computes) - 1_000)
+    asset_omitted += max(0, len(sorted_assets) - 1_000)
+    return {
+        "template_ids": sorted_templates[:1_000],
+        "template_ids_omitted": template_omitted,
+        "compute_ids": sorted_computes[:1_000],
+        "compute_ids_omitted": compute_omitted,
+        "asset_basename_references": [
+            {"field": field, "basename": basename, "availability": "not_proven_by_archive"}
+            for field, basename in sorted_assets[:1_000]
+        ],
+        "asset_references_omitted": asset_omitted,
+        "unknown_template_reference_count": unknown_template_refs,
+        "unknown_compute_reference_count": unknown_compute_refs,
+        "coverage": "outer project and bounded direct snapshot metadata only",
+    }
+
+
+def _inspect_archive_with_snapshots(
+    file_path: str, limits: _Limits, stop: threading.Event
+) -> dict[str, Any]:
+    """Inspect root plus GNS3-supported direct snapshots under one aggregate budget."""
+    deadline = time.monotonic() + limits.timeout_seconds
+    with tempfile.TemporaryDirectory(prefix="gns3-mcp-snapshot-scan-") as temporary_dir:
+        staging_root = Path(temporary_dir).resolve(strict=True)
+        archive = _inspect_archive(
+            file_path,
+            limits,
+            stop,
+            deadline=deadline,
+            snapshot_stage_dir=staging_root,
+        )
+        compressed_scanned = archive["archive"]["compressed_bytes"]
+        uncompressed_scanned = archive["member_summary"]["total_uncompressed_bytes"]
+        entries_scanned = archive["member_summary"]["entry_count"]
+        central_directory_bytes_scanned = archive["member_summary"][
+            "central_directory_bytes"
+        ]
+        snapshot_manifests = [archive["project"]]
+        snapshot_reports: list[dict[str, Any]] = []
+        deeper_snapshot_entry_count = 0
+        nested_image_files = 0
+        nested_symlink_count = 0
+        snapshot_project_id_mismatches = 0
+        for staged_snapshot in archive["snapshot_archives"]:
+            if stop.is_set() or time.monotonic() >= deadline:
+                raise _ArchiveFailure(
+                    "Snapshot archive inspection exceeded its aggregate deadline",
+                    ErrorCode.TIMEOUT,
+                )
+            snapshot_size = staged_snapshot["compressed_bytes"]
+            if compressed_scanned + snapshot_size > limits.max_archive_bytes:
+                raise _ArchiveFailure(
+                    "Outer and nested snapshot archives exceed the shared compressed-byte budget"
+                )
+            remaining_entries = limits.max_entries - entries_scanned
+            remaining_uncompressed = limits.max_total_bytes - uncompressed_scanned
+            if remaining_entries <= 0 or remaining_uncompressed < 0:
+                raise _ArchiveFailure(
+                    "Outer and nested snapshot archives exceed the shared entry or uncompressed-byte budget"
+                )
+            remaining_seconds = deadline - time.monotonic()
+            if remaining_seconds <= 0:
+                raise _ArchiveFailure(
+                    "Snapshot archive inspection exceeded its aggregate deadline",
+                    ErrorCode.TIMEOUT,
+                )
+            nested_limits = _Limits(
+                allowed_roots=(staging_root,),
+                allowed_dirs_env=limits.allowed_dirs_env,
+                max_archive_bytes=snapshot_size,
+                max_member_bytes=limits.max_member_bytes,
+                max_total_bytes=remaining_uncompressed,
+                max_entries=remaining_entries,
+                timeout_seconds=remaining_seconds,
+            )
+            nested = _inspect_archive(
+                staged_snapshot["staged_path"],
+                nested_limits,
+                stop,
+                deadline=deadline,
+            )
+            if (
+                nested["archive"]["sha256"] != staged_snapshot["sha256"]
+                or nested["archive"]["compressed_bytes"] != snapshot_size
+            ):
+                raise _ArchiveFailure("A staged snapshot archive changed during validation")
+            nested_central_directory_bytes = nested["member_summary"][
+                "central_directory_bytes"
+            ]
+            if (
+                central_directory_bytes_scanned + nested_central_directory_bytes
+                > _MAX_CENTRAL_DIRECTORY_BYTES
+            ):
+                raise _ArchiveFailure(
+                    "Outer and nested snapshot archives exceed the shared 64 MiB central-directory budget"
+                )
+            compressed_scanned += snapshot_size
+            uncompressed_scanned += nested["member_summary"]["total_uncompressed_bytes"]
+            entries_scanned += nested["member_summary"]["entry_count"]
+            central_directory_bytes_scanned += nested_central_directory_bytes
+            snapshot_manifests.append(nested["project"])
+            snapshot_project_id_mismatches += int(
+                nested["project"]["project_id"] != archive["project"]["project_id"]
+            )
+            categories = nested["member_summary"]["categories"]
+            nested_snapshot_entries = categories["snapshots"]["files"] + categories[
+                "snapshots"
+            ]["directories"]
+            deeper_snapshot_entry_count += nested_snapshot_entries
+            nested_image_files += categories["images"]["files"]
+            nested_symlink_count += nested["member_summary"]["symlink_count"]
+            snapshot_reports.append(
+                {
+                    "member_path": staged_snapshot["member_path"],
+                    "sha256": staged_snapshot["sha256"],
+                    "compressed_bytes": snapshot_size,
+                    "project": {
+                        "project_id": nested["project"]["project_id"],
+                        "name": nested["project"]["name"],
+                        "gns3_version": nested["project"]["gns3_version"],
+                        "format_revision": nested["project"]["format_revision"],
+                        "topology_counts": nested["project"]["topology_counts"],
+                    },
+                    "source_project_id_matches": nested["project"]["project_id"]
+                    == archive["project"]["project_id"],
+                    "member_summary": nested["member_summary"],
+                    "deeper_snapshot_entry_count": nested_snapshot_entries,
+                }
+            )
+        archive["snapshot_import"] = {
+            "supported_direct_snapshot_count": len(snapshot_reports),
+            "unsupported_outer_snapshot_entry_count": archive[
+                "unsupported_snapshot_entry_count"
+            ],
+            "unsupported_outer_snapshot_entries": archive[
+                "unsupported_snapshot_entries"
+            ],
+            "deeper_snapshot_entry_count": deeper_snapshot_entry_count,
+            "nested_symlink_count": nested_symlink_count,
+            "source_project_id_mismatch_count": snapshot_project_id_mismatches,
+            "compressed_bytes_scanned_aggregate": compressed_scanned,
+            "uncompressed_bytes_scanned_aggregate": uncompressed_scanned,
+            "entry_count_scanned_aggregate": entries_scanned,
+            "central_directory_bytes_scanned_aggregate": central_directory_bytes_scanned,
+            "image_file_count_aggregate": archive["member_summary"]["categories"]["images"][
+                "files"
+            ]
+            + nested_image_files,
+            "archives": snapshot_reports,
+        }
+        archive["all_dependencies"] = _aggregate_dependencies(snapshot_manifests)
+        archive.pop("snapshot_archives", None)
+        archive.pop("unsupported_snapshot_entries", None)
+        archive.pop("unsupported_snapshot_entry_count", None)
+        return archive
 
 
 def _validate_records(value: Any, label: str, maximum: int) -> list[dict[str, Any]]:
@@ -322,31 +508,42 @@ def _build_plan(
 ) -> tuple[dict[str, Any], str, list[str]]:
     manifest = archive["project"]
     member_summary = archive["member_summary"]
-    dependencies = manifest["dependencies"]
-    categories = member_summary["categories"]
+    dependencies = archive["all_dependencies"]
     template_ids = dependencies["template_ids"]
     missing_templates = [
         template_id
         for template_id in template_ids
         if template_id not in target_state["template_ids"]
     ]
-    image_files = categories["images"]["files"]
-    snapshot_entries = categories["snapshots"]["files"] + categories["snapshots"]["directories"]
+    snapshot_import = archive["snapshot_import"]
     blockers: list[str] = []
 
     def block(reason: str) -> None:
         if reason not in blockers:
             blockers.append(reason)
 
-    if member_summary["symlink_count"]:
+    if member_summary["symlink_count"] or snapshot_import["nested_symlink_count"]:
         block("The archive contains symbolic links; import is disabled for archives with symlinks.")
-    if snapshot_entries:
+    if snapshot_import["unsupported_outer_snapshot_entry_count"]:
         block(
-            "The archive contains snapshot entries; import is disabled until nested snapshots receive recursive bounded validation."
+            "The archive contains snapshot paths that GNS3 does not process as a direct snapshot archive."
         )
+    if snapshot_import["deeper_snapshot_entry_count"]:
+        block(
+            "A direct snapshot archive contains further snapshot entries; GNS3 does not recursively normalize their project and topology IDs."
+        )
+    if snapshot_import["source_project_id_mismatch_count"]:
+        block("A snapshot archive belongs to a different source project UUID than the outer archive.")
     if manifest["format_revision"] > _SUPPORTED_FORMAT_REVISION:
         block(
             f"Archive format revision {manifest['format_revision']} is newer than the validated revision {_SUPPORTED_FORMAT_REVISION}."
+        )
+    if any(
+        item["project"]["format_revision"] > _SUPPORTED_FORMAT_REVISION
+        for item in snapshot_import["archives"]
+    ):
+        block(
+            f"A snapshot format revision is newer than the validated revision {_SUPPORTED_FORMAT_REVISION}."
         )
     if manifest["project_id"] == new_project_id:
         block("The new project UUID must differ from the source archive project UUID.")
@@ -364,9 +561,11 @@ def _build_plan(
         block("One or more exact template UUIDs referenced by the archive are missing on the target.")
     if dependencies["unknown_compute_reference_count"]:
         block("The archive contains compute references that could not be resolved safely.")
-    if image_files and not allow_image_import:
+    if snapshot_import["image_file_count_aggregate"] and not allow_image_import:
         block("The archive contains image files; explicitly set allow_image_import=true to accept controller-wide image side effects.")
-    node_count = manifest["topology_counts"]["nodes"]
+    node_count = manifest["topology_counts"]["nodes"] + sum(
+        item["project"]["topology_counts"]["nodes"] for item in snapshot_import["archives"]
+    )
     if node_count and not target_state["connected_computes"]:
         block("The target controller reports no connected compute for the imported nodes.")
 
@@ -383,6 +582,8 @@ def _build_plan(
             "compressed_bytes": archive["archive"]["compressed_bytes"],
             "project": manifest,
             "member_summary": member_summary,
+            "dependencies": dependencies,
+            "snapshot_import": snapshot_import,
         },
         "target_state_fingerprint": target_state["state_fingerprint"],
         "new_project_id": new_project_id,
@@ -405,7 +606,7 @@ def _preview(
 ) -> str:
     archive = plan["archive"]
     manifest = archive["project"]
-    dependencies = manifest["dependencies"]
+    dependencies = archive["dependencies"]
     target_templates = {
         record["template_id"]: record for record in target_state["templates"]
     }
@@ -437,6 +638,7 @@ def _preview(
             "format_revision": manifest["format_revision"],
             "topology_counts": manifest["topology_counts"],
             "member_summary": archive["member_summary"],
+            "snapshot_import": archive["snapshot_import"],
             "local_path_exposed": False,
         },
         "proposed_project": {
@@ -488,7 +690,7 @@ def _preview(
             },
         },
         "image_import": {
-            "archive_file_count": archive["member_summary"]["categories"]["images"]["files"],
+            "archive_file_count": archive["snapshot_import"]["image_file_count_aggregate"],
             "explicit_opt_in": plan["allow_image_import"],
             "target_catalog_inventory_count": target_state["image_inventory_count"],
             "target_catalog_inventory_status": target_state["image_inventory_status"],
@@ -501,6 +703,7 @@ def _preview(
         "effects": [
             "Send one ZIP archive to POST /v3/projects/{new_project_id}/import after explicit confirmation.",
             "GNS3 creates a new project, regenerates topology object IDs and leaves the project closed with auto-open/auto-start disabled.",
+            "GNS3 rewrites each validated direct snapshot archive for the new project; nested snapshot trees are blocked.",
             "GNS3 assigns compute targets automatically and may create remote compute project directories or transfer project files.",
             "Image members are included only after allow_image_import=true; imported files can affect the controller-wide image catalog.",
             "No project is opened, no node is started, and the current MCP project selection is not changed.",
@@ -640,7 +843,7 @@ async def project_archive_import_impl(
             name=requested_name,
             inspect_images=(
                 allow_image_import
-                and archive["member_summary"]["categories"]["images"]["files"] > 0
+                and archive["snapshot_import"]["image_file_count_aggregate"] > 0
             ),
         )
         plan, plan_hmac, blockers = _build_plan(
@@ -757,7 +960,7 @@ async def project_archive_import_impl(
             name=requested_name,
             inspect_images=(
                 allow_image_import
-                and archive["member_summary"]["categories"]["images"]["files"] > 0
+                and archive["snapshot_import"]["image_file_count_aggregate"] > 0
             ),
         )
     except Exception as exc:

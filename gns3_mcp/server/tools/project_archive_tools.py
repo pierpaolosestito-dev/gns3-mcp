@@ -9,6 +9,7 @@ import os
 import posixpath
 import stat
 import struct
+import tempfile
 import threading
 import time
 import unicodedata
@@ -41,6 +42,7 @@ _CHUNK_BYTES = 64 * 1024
 _MAX_ZSTD_WINDOW_KIB = 64 * 1024
 _MAX_TOPOLOGY_RECORDS = 20_000
 _MAX_DEPENDENCY_REFERENCES = 1_000
+_MAX_NESTED_SNAPSHOT_ARCHIVES = 100
 
 _EOCD = struct.Struct("<4s4H2LH")
 _ZIP64_LOCATOR = struct.Struct("<4sLQL")
@@ -346,8 +348,12 @@ def _resolve_zip64_sizes(
 
 
 def _central_directory(
-    handle: BinaryIO, file_size: int, limits: _Limits
-) -> tuple[list[_Member], int, int]:
+    handle: BinaryIO,
+    file_size: int,
+    limits: _Limits,
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
+) -> tuple[list[_Member], int, int, int]:
     eocd_offset, eocd = _find_eocd(handle, file_size)
     _, disk, cd_disk, entries_on_disk, entries_total, cd_size32, cd_offset32, _ = eocd
     zip64 = _zip64_values(handle, eocd_offset, file_size)
@@ -372,7 +378,9 @@ def _central_directory(
 
     members: list[_Member] = []
     offset = 0
-    for _ in range(entries_total):
+    for entry_index in range(entries_total):
+        if deadline is not None and stop is not None and entry_index % 256 == 0:
+            _check_running(deadline, stop)
         if offset + _CENTRAL_HEADER.size > len(directory):
             raise _ArchiveFailure("A central directory entry is truncated")
         values = _CENTRAL_HEADER.unpack_from(directory, offset)
@@ -439,15 +447,21 @@ def _central_directory(
         offset = record_end
     if offset != len(directory):
         raise _ArchiveFailure("The central directory contains unrecognized trailing data")
-    return members, cd_offset, entries_total
+    return members, cd_offset, entries_total, cd_size
 
 
-def _validate_member_set(members: list[_Member]) -> _Member:
+def _validate_member_set(
+    members: list[_Member],
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
+) -> _Member:
     folded: dict[str, _Member] = {}
     file_names: set[str] = set()
     prefix_spelling: dict[str, str] = {}
     project_files: list[_Member] = []
-    for member in members:
+    for member_index, member in enumerate(members):
+        if deadline is not None and stop is not None and member_index % 256 == 0:
+            _check_running(deadline, stop)
         key = unicodedata.normalize("NFC", member.name).casefold()
         if key in folded:
             raise _ArchiveFailure("The archive contains duplicate or case-colliding member paths")
@@ -564,11 +578,17 @@ def _descriptor_end(handle: BinaryIO, member: _Member, data_end: int) -> int:
 
 
 def _validate_local_layout(
-    handle: BinaryIO, members: list[_Member], directory_offset: int
+    handle: BinaryIO,
+    members: list[_Member],
+    directory_offset: int,
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
 ) -> dict[str, tuple[int, int]]:
     spans: list[tuple[int, int, str]] = []
     bounds: dict[str, tuple[int, int]] = {}
-    for member in members:
+    for member_index, member in enumerate(members):
+        if deadline is not None and stop is not None and member_index % 256 == 0:
+            _check_running(deadline, stop)
         data_offset, data_end = _local_data_bounds(handle, member, directory_offset)
         record_end = _descriptor_end(handle, member, data_end) if member.flags & 0x8 else data_end
         if record_end > directory_offset:
@@ -612,6 +632,8 @@ def _scan_zstandard_member(
     deadline: float,
     stop: threading.Event,
     collect_limit: int,
+    output: BinaryIO | None = None,
+    digest: Any | None = None,
 ) -> bytes | None:
     source = _LimitedReader(handle, data_offset, member.compressed_size)
     try:
@@ -635,6 +657,10 @@ def _scan_zstandard_member(
                 checksum = zipfile.crc32(chunk, checksum)
                 if result is not None:
                     result.extend(chunk)
+                if output is not None:
+                    output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
             if source.remaining != 0:
                 raise _ArchiveFailure("A Zstandard member contains unread compressed data")
     except zstandard.ZstdError as exc:
@@ -651,6 +677,8 @@ def _scan_standard_member(
     deadline: float,
     stop: threading.Event,
     collect_limit: int,
+    output: BinaryIO | None = None,
+    digest: Any | None = None,
 ) -> bytes | None:
     result = bytearray() if collect_limit else None
     total = 0
@@ -668,6 +696,10 @@ def _scan_standard_member(
                     )
                 if result is not None:
                     result.extend(chunk)
+                if output is not None:
+                    output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
     except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, NotImplementedError) as exc:
         raise _ArchiveFailure("An archive member failed decompression or CRC verification") from exc
     if total != member.uncompressed_size:
@@ -683,6 +715,7 @@ def _scan_members(
     limits: _Limits,
     deadline: float,
     stop: threading.Event,
+    staged_members: dict[str, Path] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     handle.seek(0)
     try:
@@ -721,6 +754,7 @@ def _scan_members(
         }
         listed: list[dict[str, Any]] = []
         omitted = 0
+        staged_hashes: dict[str, str] = {}
         for member in members:
             _check_running(deadline, stop)
             if not member.is_directory:
@@ -748,15 +782,39 @@ def _scan_members(
                     raise _ArchiveFailure("ZIP directory entries must have an empty payload")
             if member.is_directory and member.compressed_size == 0:
                 data = b""
-            elif member.method == 93:
-                data_offset, _ = local_bounds[member.name]
-                data = _scan_zstandard_member(
-                    handle, member, data_offset, deadline, stop, collect_limit
-                )
             else:
-                data = _scan_standard_member(
-                    archive, by_name[member.name], member, deadline, stop, collect_limit
-                )
+                staged_path = (staged_members or {}).get(member.name)
+                staged_output = staged_path.open("xb") if staged_path is not None else None
+                staged_digest = hashlib.sha256() if staged_path is not None else None
+                try:
+                    if member.method == 93:
+                        data_offset, _ = local_bounds[member.name]
+                        data = _scan_zstandard_member(
+                            handle,
+                            member,
+                            data_offset,
+                            deadline,
+                            stop,
+                            collect_limit,
+                            staged_output,
+                            staged_digest,
+                        )
+                    else:
+                        data = _scan_standard_member(
+                            archive,
+                            by_name[member.name],
+                            member,
+                            deadline,
+                            stop,
+                            collect_limit,
+                            staged_output,
+                            staged_digest,
+                        )
+                finally:
+                    if staged_output is not None:
+                        staged_output.close()
+                if staged_path is not None and staged_digest is not None:
+                    staged_hashes[member.name] = staged_digest.hexdigest()
             if member.name == project_file.name:
                 project_data = data
             if member.is_symlink:
@@ -788,6 +846,7 @@ def _scan_members(
             "member_paths_omitted": omitted,
             "symlink_count": symlink_count,
             "total_uncompressed_bytes": total,
+            "staged_sha256": staged_hashes,
         }
 
 
@@ -809,6 +868,17 @@ def _member_category(name: str) -> str:
     if first == "project-files":
         return "project_files"
     return "other"
+
+
+def _is_direct_snapshot_archive(member: _Member) -> bool:
+    parts = member.name.split("/")
+    return (
+        not member.is_directory
+        and not member.is_symlink
+        and len(parts) == 2
+        and parts[0] == "snapshots"
+        and (parts[1].endswith(".gns3snapshot") or parts[1].endswith(".gns3project"))
+    )
 
 
 def _validate_symlink(name: str, target_bytes: bytes) -> None:
@@ -873,7 +943,11 @@ def _safe_asset_basename(value: Any) -> str | None:
     return basename
 
 
-def _project_manifest(project_data: bytes) -> dict[str, Any]:
+def _project_manifest(
+    project_data: bytes,
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
+) -> dict[str, Any]:
     try:
         document = json.loads(
             project_data.decode("utf-8-sig", errors="strict"),
@@ -931,7 +1005,9 @@ def _project_manifest(project_data: bytes) -> dict[str, Any]:
     unknown_template_refs = 0
     unknown_compute_refs = 0
     asset_refs: set[tuple[str, str]] = set()
-    for node in arrays["nodes"]:
+    for node_index, node in enumerate(arrays["nodes"]):
+        if deadline is not None and stop is not None and node_index % 256 == 0:
+            _check_running(deadline, stop)
         node_id = _canonical_uuid(node.get("node_id"))
         node_type = node.get("node_type")
         if (
@@ -982,7 +1058,9 @@ def _project_manifest(project_data: bytes) -> dict[str, Any]:
                 basename = _safe_asset_basename(properties.get(key))
                 if basename:
                     asset_refs.add((key, basename))
-    for compute in arrays["computes"]:
+    for compute_index, compute in enumerate(arrays["computes"]):
+        if deadline is not None and stop is not None and compute_index % 256 == 0:
+            _check_running(deadline, stop)
         if not isinstance(compute, dict):
             continue
         compute_id = compute.get("compute_id")
@@ -1045,9 +1123,16 @@ def _json_output(payload: dict[str, Any]) -> str:
     return json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False)
 
 
-def _inspect_archive(file_path: str, limits: _Limits, stop: threading.Event) -> dict[str, Any]:
+def _inspect_archive(
+    file_path: str,
+    limits: _Limits,
+    stop: threading.Event,
+    *,
+    deadline: float | None = None,
+    snapshot_stage_dir: Path | None = None,
+) -> dict[str, Any]:
     started = time.monotonic()
-    deadline = started + limits.timeout_seconds
+    effective_deadline = deadline if deadline is not None else started + limits.timeout_seconds
     acquired = _SCAN_LOCK.acquire(timeout=min(limits.timeout_seconds, 5.0))
     if not acquired:
         raise _ArchiveFailure(
@@ -1056,23 +1141,63 @@ def _inspect_archive(file_path: str, limits: _Limits, stop: threading.Event) -> 
     handle: BinaryIO | None = None
     try:
         candidate, handle, initial_stat = _open_allowed_file(file_path, limits)
-        sha256 = _hash_archive(handle, initial_stat.st_size, deadline, stop)
-        members, directory_offset, entry_count = _central_directory(
-            handle, initial_stat.st_size, limits
+        sha256 = _hash_archive(handle, initial_stat.st_size, effective_deadline, stop)
+        members, directory_offset, entry_count, central_directory_bytes = _central_directory(
+            handle, initial_stat.st_size, limits, effective_deadline, stop
         )
-        project_file = _validate_member_set(members)
+        project_file = _validate_member_set(members, effective_deadline, stop)
         total_size = sum(member.uncompressed_size for member in members if not member.is_directory)
         if total_size > limits.max_total_bytes:
             raise _ArchiveFailure("The archive exceeds GNS3_PROJECT_ARCHIVE_MAX_UNCOMPRESSED_BYTES")
-        local_bounds = _validate_local_layout(handle, members, directory_offset)
-        project_data, inventory = _scan_members(
-            handle, members, project_file, local_bounds, limits, deadline, stop
+        local_bounds = _validate_local_layout(
+            handle, members, directory_offset, effective_deadline, stop
         )
-        manifest = _project_manifest(project_data)
+
+        snapshot_archives: list[dict[str, Any]] = []
+        unsupported_snapshot_entries: list[str] = []
+        staged_members: dict[str, Path] = {}
+        if snapshot_stage_dir is not None:
+            snapshot_stage_dir.mkdir(parents=True, exist_ok=True)
+            for member in members:
+                if _member_category(member.name) != "snapshots":
+                    continue
+                if member.is_directory and member.name == "snapshots":
+                    continue
+                if _is_direct_snapshot_archive(member):
+                    if len(snapshot_archives) >= _MAX_NESTED_SNAPSHOT_ARCHIVES:
+                        raise _ArchiveFailure(
+                            "The archive exceeds the fixed 100 direct snapshot archive limit"
+                        )
+                    staged_path = snapshot_stage_dir / f"snapshot-{len(snapshot_archives):04d}.gns3project"
+                    staged_members[member.name] = staged_path
+                    snapshot_archives.append(
+                        {
+                            "member_path": member.name,
+                            "compressed_bytes": member.uncompressed_size,
+                            "staged_path": str(staged_path),
+                        }
+                    )
+                else:
+                    if len(unsupported_snapshot_entries) < 100:
+                        unsupported_snapshot_entries.append(member.name[:_MAX_MEMBER_NAME_CHARS])
+                    else:
+                        unsupported_snapshot_entries.append("<additional entries omitted>")
+                        break
+        project_data, inventory = _scan_members(
+            handle,
+            members,
+            project_file,
+            local_bounds,
+            limits,
+            effective_deadline,
+            stop,
+            staged_members,
+        )
+        manifest = _project_manifest(project_data, effective_deadline, stop)
         after_stat = os.fstat(handle.fileno())
         if not _same_file_state(initial_stat, after_stat):
             raise _ArchiveFailure("The archive changed while it was being inspected")
-        return {
+        result = {
             "status": "inspected",
             "archive": {
                 "file_name": candidate.name[:255],
@@ -1090,6 +1215,7 @@ def _inspect_archive(file_path: str, limits: _Limits, stop: threading.Event) -> 
             "project": manifest,
             "member_summary": {
                 "entry_count": entry_count,
+                "central_directory_bytes": central_directory_bytes,
                 "file_count": sum(1 for item in members if not item.is_directory),
                 "directory_count": sum(1 for item in members if item.is_directory),
                 "symlink_count": inventory["symlink_count"],
@@ -1102,6 +1228,21 @@ def _inspect_archive(file_path: str, limits: _Limits, stop: threading.Event) -> 
             "extraction_performed": False,
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
+        if snapshot_stage_dir is not None:
+            staged_hashes = inventory["staged_sha256"]
+            for snapshot in snapshot_archives:
+                snapshot["sha256"] = staged_hashes[snapshot["member_path"]]
+            result["snapshot_archives"] = snapshot_archives
+            result["unsupported_snapshot_entries"] = unsupported_snapshot_entries
+            result["unsupported_snapshot_entry_count"] = sum(
+                1 for member in members
+                if _member_category(member.name) == "snapshots"
+                and not (
+                    member.is_directory and member.name == "snapshots"
+                )
+                and not _is_direct_snapshot_archive(member)
+            )
+        return result
     finally:
         if handle is not None:
             handle.close()
