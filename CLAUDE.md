@@ -707,6 +707,8 @@ MCP resources use semantic URI schemes for different resource types:
 - `appliances://{appliance_id}` - Exact bounded schema-filtered definition; download URLs removed
 - `computes://` - Bounded summaries of computes known to the controller
 - `computes://{compute_id}` - Exact compute details and safe capabilities; host and credentials omitted
+- `pools://` and `pools://{pool_id}` - Bounded resource pool catalog and exact project membership
+- `gns3vm://` - Bounded controller GNS3 VM settings, engines, and per-engine VM names
 
 **Project-centric resources:**
 - `projects://` - List all projects

@@ -1862,3 +1862,12 @@ Each upstream body is streamed with a 2 MiB cap. Detail's pool and membership GE
 Updated IResourceManager, ResourceManager.ROUTES, MCP resource decorators, TOOL_REGISTRY/search_tools, README, instructions, Docker Hub description, Claude project notes, lab automation skill, and backlog. Static verification: AST matched all 36 MCP resource decorators one-to-one with 36 ResourceManager routes and checked registry wiring, source/output caps, deadline, and exact pool identity; python -m compileall -q gns3_mcp/server, added Python line length <=120, and git diff --check passed. No automated tests, runtime imports, or live GNS3 controller were used.
 
 Upstream contract: GET /v3/pools, GET /v3/pools/{resource_pool_id}, and GET /v3/pools/{resource_pool_id}/resources return unpaginated catalogs/members and each route declares Pool.Audit. Source: [GNS3 controller pool routes v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/pools.py).
+
+
+## I2c2 - Resource GNS3 VM inventory (2026-11-29)
+
+Added `gns3vm://` as a read-only MCP resource that delegates to the existing `gns3vm_inventory_impl`; no duplicate reader or controller endpoint was introduced. The shared reader uses a 64 KiB settings body cap, 128 KiB engine-list cap, and 512 KiB per-engine VM-list cap, with at most eight engines, 2,000 VM names per engine, four concurrent reads, 20 seconds per request, and a 90-second aggregate deadline.
+
+Serialized output is compact JSON capped at 4 MiB. If all VM names do not fit, a deterministic prefix is retained and the affected engine plus top-level result report `partial`, returned/omitted counts, and truncation. Existing settings/engine allowlists, HTML description sanitization, ambiguous-empty handling, and per-engine error isolation remain in force. The tool descriptor and `search_tools` map the new resource URI to `gns3vm_inventory`.
+
+Updated `IResourceManager`, `ResourceManager.ROUTES`, resource decorator, tool metadata/discovery, README, server instructions, CLAUDE notes, lab-automation skill, Docker Hub resource count, and `backlog.md`. The resource surface now has 37 URIs. Static verification: AST matched all 37 MCP resource decorators one-to-one with 37 manager routes; registry/handler mapping and bounds were checked; `python -m compileall -q gns3_mcp/server`, added-Python-line length <=120, and `git diff --check` passed. No automated tests, runtime imports, or live GNS3 controller were used.

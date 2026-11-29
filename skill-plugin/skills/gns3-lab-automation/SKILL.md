@@ -61,7 +61,7 @@ query_resource("templates://")                           # template names for no
 link(action="list", project_id="<id>")                   # port names and link ids
 ```
 
-Other URIs: `links://<pid>/`, `drawings://<pid>/`, `projects://<pid>/readme`, `templates://<tid>`, `nodes://<pid>/<nid>/template`, `sessions://console/`, `sessions://ssh/<node>/history`, `proxies:///status`, `diagrams://<pid>/topology`.
+Other URIs: `gns3vm://`, `links://<pid>/`, `drawings://<pid>/`, `projects://<pid>/readme`, `templates://<tid>`, `nodes://<pid>/<nid>/template`, `sessions://console/`, `sessions://ssh/<node>/history`, `proxies:///status`, `diagrams://<pid>/topology`.
 
 ## Build a topology
 

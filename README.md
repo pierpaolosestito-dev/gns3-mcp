@@ -161,7 +161,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `resource_pool_inventory` | Read-only pool list or exact pool membership; resource URIs at `pools://` and `pools://{pool_id}` |
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute |
-| `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine |
+| `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine; resource URI at `gns3vm://` |
 | `gns3vm_settings_update` | Preview and confirm a superadmin-only full-state GNS3 VM settings update |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute |
 | `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
@@ -223,6 +223,8 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 ### Resource pool inventory
 
 `query_resource("pools://")` lists bounded pool IDs and names; `query_resource("pools://<pool_id>")` reads one exact pool and its project members. Both use `Pool.Audit`. Each upstream JSON body is capped at 2 MiB, the combined detail read has a 45 second deadline, and MCP output is capped at 4 MiB. The list returns at most 500 pools and the detail at most 1,000 members; output truncation is reported with total, returned, and omitted counts. These resources do not expose ACLs, compute placement, or project topology.
+
+`query_resource("gns3vm://")` returns the same bounded, read-only controller GNS3 VM inventory as `gns3vm_inventory`. Source responses are capped at 64 KiB for settings, 128 KiB for engines, and 512 KiB per engine VM list; reads share a 90-second deadline, with at most 8 engines and 2,000 VMs per engine. Output is capped at 4 MiB and returns a deterministic prefix with explicit partial counts if necessary.
 
 ### Project README updates
 

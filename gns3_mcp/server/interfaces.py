@@ -1215,6 +1215,11 @@ class IResourceManager(ABC):
         pass
 
     @abstractmethod
+    async def get_gns3vm_inventory(self) -> str:
+        """Read the bounded controller-managed GNS3 VM inventory."""
+        pass
+
+    @abstractmethod
     async def get_compute_details(self, compute_id: str) -> str:
         """Read one bounded controller-known compute and its safe capabilities."""
         pass

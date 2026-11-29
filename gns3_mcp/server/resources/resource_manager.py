@@ -42,6 +42,7 @@ class ResourceManager(IResourceManager):
         ("computes://{compute_id}", "get_compute_details"),
         ("pools://", "list_resource_pools"),
         ("pools://{pool_id}", "get_resource_pool_details"),
+        ("gns3vm://", "get_gns3vm_inventory"),
         ("projects://{project_id}/stats", "get_project_stats"),
         ("projects://{project_id}/manifest", "get_project_manifest"),
         ("projects://{project_id}", "get_project"),
@@ -209,6 +210,12 @@ class ResourceManager(IResourceManager):
         return await resource_pool_inventory_impl(
             self.app.gns3, action="get", resource_pool_id=pool_id
         )
+
+    async def get_gns3vm_inventory(self) -> str:
+        """Read the bounded controller-managed GNS3 VM inventory."""
+        from tools.gns3vm_tools import gns3vm_inventory_impl
+
+        return await gns3vm_inventory_impl(self.app.gns3)
 
     async def get_compute_details(self, compute_id: str) -> str:
         """Read one bounded controller-known compute and its safe capabilities."""

@@ -22,6 +22,8 @@ _MAX_ENGINE_NAME_LENGTH = 256
 _MAX_DESCRIPTION_LENGTH = 8192
 _MAX_VM_NAME_LENGTH = 512
 _READ_TIMEOUT_SECONDS = 20
+_READ_DEADLINE_SECONDS = 90
+_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_CONCURRENT_ENGINE_READS = 4
 _SETTING_BOOL_FIELDS = {"enable", "headless", "allocate_vcpus_ram"}
 _SETTING_INT_FIELDS = {"vcpus", "ram", "port"}
@@ -188,7 +190,116 @@ def _engine_error_code(exc: Exception) -> str:
     return "upstream_error"
 
 
+def _gns3vm_inventory_payload(
+    settings: dict[str, Any], engines: list[dict[str, Any]], max_vm_names: int
+) -> tuple[dict[str, Any], int]:
+    remaining_names = max_vm_names
+    omitted_names = 0
+    projected_engines: list[dict[str, Any]] = []
+    for engine in engines:
+        vm_inventory = engine["vm_inventory"]
+        names = vm_inventory.get("vms")
+        if vm_inventory.get("status") != "ok" or not isinstance(names, list):
+            projected_engines.append(engine)
+            continue
+        returned_count = min(len(names), remaining_names)
+        omitted_count = len(names) - returned_count
+        remaining_names -= returned_count
+        omitted_names += omitted_count
+        if omitted_count:
+            projected_engines.append(
+                {
+                    **engine,
+                    "vm_inventory": {
+                        **vm_inventory,
+                        "status": "partial",
+                        "returned_count": returned_count,
+                        "omitted_count": omitted_count,
+                        "truncated": True,
+                        "vms": names[:returned_count],
+                    },
+                }
+            )
+        else:
+            projected_engines.append(engine)
+
+    partial = omitted_names > 0 or any(
+        item["vm_inventory"]["status"] != "ok" for item in projected_engines
+    )
+    return (
+        {
+            "status": "partial" if partial else "ok",
+            "settings": settings,
+            "engine_count": len(projected_engines),
+            "engines": projected_engines,
+            "output_truncated": omitted_names > 0,
+            "output_byte_limit": _MAX_OUTPUT_BYTES,
+            "limits": {
+                "response_bytes": {
+                    "settings": _SETTINGS_RESPONSE_BYTES,
+                    "engines": _ENGINES_RESPONSE_BYTES,
+                    "vms_per_engine": _VM_RESPONSE_BYTES,
+                },
+                "max_engines": _MAX_ENGINES,
+                "max_vms_per_engine": _MAX_VMS_PER_ENGINE,
+                "response_bytes_per_engine": _VM_RESPONSE_BYTES,
+                "concurrent_engine_reads": _MAX_CONCURRENT_ENGINE_READS,
+                "read_timeout_seconds": _READ_TIMEOUT_SECONDS,
+                "aggregate_deadline_seconds": _READ_DEADLINE_SECONDS,
+                "output_byte_limit": _MAX_OUTPUT_BYTES,
+            },
+        },
+        omitted_names,
+    )
+
+
+def _bounded_gns3vm_inventory_json(settings: dict[str, Any], engines: list[dict[str, Any]]) -> str:
+    """Keep the GNS3 VM inventory response under the MCP output budget."""
+    all_vm_names = sum(
+        len(item["vm_inventory"]["vms"])
+        for item in engines
+        if item["vm_inventory"].get("status") == "ok"
+        and isinstance(item["vm_inventory"].get("vms"), list)
+    )
+
+    def encode(max_vm_names: int) -> tuple[str, int]:
+        payload, omitted_names = _gns3vm_inventory_payload(settings, engines, max_vm_names)
+        return (
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False),
+            omitted_names,
+        )
+
+    complete, _omitted_names = encode(all_vm_names)
+    if len(complete.encode("utf-8")) <= _MAX_OUTPUT_BYTES:
+        return complete
+
+    low, high = 0, all_vm_names - 1
+    best: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate, _omitted_names = encode(middle)
+        if len(candidate.encode("utf-8")) <= _MAX_OUTPUT_BYTES:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best is not None:
+        return best
+    return json.dumps({"status": "error", "reason": "gns3vm_inventory_output_exceeds_limit"})
+
+
 async def gns3vm_inventory_impl(gns3: "IGns3Client") -> str:
+    """Read the bounded GNS3 VM inventory under one aggregate deadline."""
+    try:
+        return await asyncio.wait_for(_read_gns3vm_inventory(gns3), timeout=_READ_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        return _error(
+            "Unable to read GNS3 VM inventory",
+            "The aggregate read deadline expired before a complete bounded inventory was available.",
+        )
+
+
+async def _read_gns3vm_inventory(gns3: "IGns3Client") -> str:
     """Read settings, supported engines and per-engine VM names without mutations."""
     try:
         raw_settings = await asyncio.wait_for(
@@ -250,26 +361,4 @@ async def gns3vm_inventory_impl(gns3: "IGns3Client") -> str:
                 }
 
     results = await asyncio.gather(*(read_engine(engine) for engine in engines))
-    partial = any(item["vm_inventory"]["status"] != "ok" for item in results)
-    return json.dumps(
-        {
-            "status": "partial" if partial else "ok",
-            "settings": settings,
-            "engine_count": len(results),
-            "engines": results,
-            "limits": {
-                "response_bytes": {
-                    "settings": _SETTINGS_RESPONSE_BYTES,
-                    "engines": _ENGINES_RESPONSE_BYTES,
-                    "vms_per_engine": _VM_RESPONSE_BYTES,
-                },
-                "max_engines": _MAX_ENGINES,
-                "max_vms_per_engine": _MAX_VMS_PER_ENGINE,
-                "response_bytes_per_engine": _VM_RESPONSE_BYTES,
-                "concurrent_engine_reads": _MAX_CONCURRENT_ENGINE_READS,
-                "read_timeout_seconds": _READ_TIMEOUT_SECONDS,
-            },
-        },
-        indent=2,
-        ensure_ascii=False,
-    )
+    return _bounded_gns3vm_inventory_json(settings, results)

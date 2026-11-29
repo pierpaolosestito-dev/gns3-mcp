@@ -326,6 +326,17 @@ async def resource_pool(pool_id: str) -> str:
 
 
 @mcp.resource(
+    "gns3vm://",
+    name="GNS3 VM inventory",
+    title="Controller GNS3 VM settings and virtual machines",
+    description="Bounded read-only settings, engine metadata, and per-engine VM names",
+    mime_type="application/json",
+)
+async def resource_gns3vm_inventory() -> str:
+    return await get_app().resource_manager.get_gns3vm_inventory()
+
+
+@mcp.resource(
     "projects://{project_id}/stats",
     name="Project statistics",
     title="GNS3 project statistics",
@@ -5478,7 +5489,7 @@ TOOL_REGISTRY = {
     "gns3vm_inventory": {
         "categories": ["gns3vm", "virtualization", "inventory"],
         "capabilities": ["read-only", "bounded", "partial-results"],
-        "resources": [],
+        "resources": ["gns3vm://"],
         "description": "Read GNS3 VM settings, supported engines, and per-engine VM inventories",
         "actions": ["list"],
     },
@@ -5832,6 +5843,7 @@ async def search_tools(
     - **computes://{compute_id}**: compute_inventory, query_resource
     - **pools://**: resource_pool_inventory, query_resource
     - **pools://{pool_id}**: resource_pool_inventory, query_resource
+    - **gns3vm://**: gns3vm_inventory, query_resource
     - **projects://{project_id}/stats**: project_stats, query_resource
     - **projects://{project_id}/manifest**: project_manifest, query_resource
     - **projects://{project_id}/topology_report**: query_resource

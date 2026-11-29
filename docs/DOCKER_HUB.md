@@ -9,7 +9,7 @@ MCP (Model Context Protocol) server providing programmatic access to GNS3 networ
 ## Features
 
 - **12 CRUD-style MCP tools** for GNS3 lab management
-- **36 resources** for image, appliance, compute, pool, GNS3 VM, project, node, link, snapshot, session, proxy, and dependency inventory data
+- **37 resources** for image, appliance, compute, pool, GNS3 VM, project, node, link, snapshot, session, proxy, and dependency inventory data
 - **Console access** - Telnet to device consoles for configuration
 - **SSH access** - Execute commands on network devices (via companion ssh-proxy)
 - **Topology management** - Create, modify, and visualize network diagrams
