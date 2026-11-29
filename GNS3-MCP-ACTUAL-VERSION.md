@@ -1065,6 +1065,12 @@ Aggiornati `workflow_catalog.py` (validatore condiviso di attestazioni), `workfl
 
 L'inventario richiede il project UUID canonico, identifica una singola corrispondenza nella lista progetti e verifica i record snapshot contro il progetto. I risultati non includono URL archive o errori grezzi. `list/get` dichiarano `Snapshot.Audit`; create/delete dichiarano `Snapshot.Allocate`; restore dichiara `Snapshot.Restore` e richiede anche `Snapshot.Allocate` quando deve creare il checkpoint.
 
+### Aggiornamento I2b5 — hardening delle resource snapshot (2026-11-29, verifica statica)
+
+Il reader limita entrambe le GET (lista progetti e snapshot del progetto) a 8 MiB durante lo streaming e applica una deadline aggregata di 45 secondi. L'output list è massimo 4 MiB: se le descrizioni fanno superare il budget, restituisce un prefisso deterministico con `status=partial`, `snapshot_count`, `returned_count`, `omitted_count` e `truncated=true`; il limite upstream locale resta 500 record. L'azione `get` cerca l'UUID esatto nell'intero inventario validato, anche quando una lista mostrata all'utente è parziale.
+
+Aggiornato `snapshot_tools.py`, README, instructions e backlog. Verifica statica I2b5: AST/source assertions per cap, deadline, selezione ID e output, `python -m compileall -q gns3_mcp/server`, righe Python aggiunte <=120 e `git diff --check`; nessun test automatico, import runtime o controller live.
+
 ### Create e delete
 
 Le mutazioni sono preview/confirm: il piano è canonicalizzato, firmato con HMAC-SHA-256 e chiave effimera del processo; l'utente ripete gli stessi argomenti con `confirm=true` e il valore esatto `plan_sha256` come `expected_plan_sha256`. Un hash assente o diverso non muta. Prima dell'applicazione si rilegge il progetto, il lock e l'inventario snapshot; create legge anche lo stato dei nodi. Entrambe le azioni richiedono progetto aperto, non locked e `GNS3_MCP_MUTATION_POLICY` permissiva. Create richiede node type/runtime noti e VM/emulatori fermati; i tipi noti always-running sono trattati separatamente, i tipi o stati ignoti bloccano. Il nome è un basename ASCII conservativo perché il server deriva da esso il path dell'archivio.

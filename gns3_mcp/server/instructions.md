@@ -407,7 +407,7 @@ Before an event enters the MCP buffer, every nested field named `variables` is r
 
 Project detail resources return allowlisted metadata. They omit the server filesystem path, creator, supplier logo path, and project variable values; variable output contains only counts and explicitly reports that values are redacted. `project(action="list", format="json")` and the `ProjectInfo` responses from open/create also omit server `path` and `filename`. The explicit project-delete preview retains `path` for review of the destructive target.
 
-Snapshot resources return bounded allowlisted metadata for the exact project. The detail URI resolves the UUID from the project snapshot list; GNS3 v3.1.0a7 does not expose an item-read endpoint.
+Snapshot resources return bounded allowlisted metadata for the exact project. The detail URI resolves the UUID from the project snapshot list; GNS3 v3.1.0a7 does not expose an item-read endpoint. Project and snapshot GET bodies are capped at 8 MiB each within one 45-second inventory deadline, and the source list is limited to 500 records. List output is capped at 4 MiB; a shortened list reports `status=partial` plus total/returned/omitted counts. Detail lookup still checks the exact UUID against the complete validated source list.
 
 ## Connection
 

@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 _MAX_SNAPSHOTS = 500
 _MAX_TEXT_LENGTH = 4096
+_MAX_SNAPSHOT_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_SNAPSHOT_OUTPUT_BYTES = 4 * 1024 * 1024
+_SNAPSHOT_INVENTORY_DEADLINE_SECONDS = 45
 _MAX_PROJECT_INVENTORY_BYTES = 16 * 1024 * 1024
 _PLAN_KEY = secrets.token_bytes(32)
 _ACTIVE_NODE_TYPES = {"qemu", "docker", "dynamips", "vpcs", "vmware", "virtualbox", "iou"}
@@ -94,8 +97,16 @@ def _snapshot_record(raw: dict[str, Any], project_id: str) -> dict[str, Any]:
 async def _read_snapshot_inventory(
     app: "IAppContext", project_id: str
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, str | None]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _SNAPSHOT_INVENTORY_DEADLINE_SECONDS
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        return None, None, "project_inventory_timeout"
     try:
-        projects = await app.gns3.get_projects()
+        projects = await asyncio.wait_for(
+            app.gns3.get_projects(max_response_bytes=_MAX_SNAPSHOT_RESPONSE_BYTES),
+            timeout=remaining,
+        )
     except asyncio.TimeoutError:
         return None, None, "project_inventory_timeout"
     except Exception:
@@ -118,8 +129,16 @@ async def _read_snapshot_inventory(
         "auto_start": raw_project.get("auto_start") if type(raw_project.get("auto_start")) is bool else None,
     }
 
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        return project, None, "snapshot_inventory_timeout"
     try:
-        snapshots = await app.gns3.get_snapshots(project_id)
+        snapshots = await asyncio.wait_for(
+            app.gns3.get_snapshots(
+                project_id, max_response_bytes=_MAX_SNAPSHOT_RESPONSE_BYTES
+            ),
+            timeout=remaining,
+        )
     except asyncio.TimeoutError:
         return project, None, "snapshot_inventory_timeout"
     except Exception:
@@ -141,6 +160,45 @@ async def _read_snapshot_inventory(
 
 def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _snapshot_list_json(project: dict[str, Any], snapshots: list[dict[str, Any]]) -> str:
+    """Serialize the full snapshot inventory when it fits, otherwise return a marked prefix."""
+
+    def encode(returned_count: int) -> str:
+        omitted_count = len(snapshots) - returned_count
+        payload = {
+            "status": "partial" if omitted_count else "ok",
+            "api_scope": "GET /v3/projects/{project_id}/snapshots",
+            "required_privilege": "Snapshot.Audit",
+            "project": project,
+            "snapshot_count": len(snapshots),
+            "returned_count": returned_count,
+            "omitted_count": omitted_count,
+            "truncated": omitted_count > 0,
+            "snapshot_limit": _MAX_SNAPSHOTS,
+            "output_byte_limit": _MAX_SNAPSHOT_OUTPUT_BYTES,
+            "snapshots": snapshots[:returned_count],
+        }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+    complete = encode(len(snapshots))
+    if len(complete.encode("utf-8")) <= _MAX_SNAPSHOT_OUTPUT_BYTES:
+        return complete
+
+    low, high = 0, len(snapshots) - 1
+    best: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = encode(middle)
+        if len(candidate.encode("utf-8")) <= _MAX_SNAPSHOT_OUTPUT_BYTES:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best is not None:
+        return best
+    return _json({"status": "error", "reason": "snapshot_output_exceeds_limit"})
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -990,16 +1048,7 @@ async def snapshot_impl(
     assert project is not None and snapshots is not None
 
     if action == "list":
-        return _json(
-            {
-                "status": "ok",
-                "api_scope": "GET /v3/projects/{project_id}/snapshots",
-                "required_privilege": "Snapshot.Audit",
-                "project": project,
-                "snapshot_count": len(snapshots),
-                "snapshots": snapshots,
-            }
-        )
+        return _snapshot_list_json(project, snapshots)
 
     selected = next(
         (record for record in snapshots if record["snapshot_id"] == normalized_snapshot_id), None

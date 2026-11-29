@@ -226,7 +226,7 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 
 ### Project snapshots
 
-Use `snapshot(action="list", project_id=...)` to read the snapshot inventory and `get` with an exact snapshot UUID for one record. The controller has no snapshot-item GET route, so `get` selects from the project list. Resources are available at `projects://{project_id}/snapshots/` and `projects://{project_id}/snapshots/{snapshot_id}`. Read access requires `Snapshot.Audit`.
+Use `snapshot(action="list", project_id=...)` to read the snapshot inventory and `get` with an exact snapshot UUID for one record. The controller has no snapshot-item GET route, so `get` selects from the project list. Resources are available at `projects://{project_id}/snapshots/` and `projects://{project_id}/snapshots/{snapshot_id}`. Read access requires `Snapshot.Audit`. Project and snapshot GET responses are streamed with an 8 MiB cap and share a 45 second inventory deadline; the source inventory is limited to 500 snapshots. List output is capped at 4 MiB; when needed it returns a `partial` prefix with total, returned, and omitted counts. Exact-ID `get` still searches the complete validated source inventory.
 
 `create`, `delete`, and `restore` first return a preview; repeat the same exact project/action/arguments with `confirm=True` and the preview's `plan_sha256` (as `expected_plan_sha256`) to apply. Confirmations are process-local HMACs and expire when the MCP server restarts. Mutations require the project open, unlocked, and `GNS3_MCP_MUTATION_POLICY` to permit writes. Create additionally requires known runtime state and stopped emulated nodes; snapshot names are safe ASCII basenames.
 
