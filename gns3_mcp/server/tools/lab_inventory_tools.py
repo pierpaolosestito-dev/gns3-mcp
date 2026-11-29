@@ -67,6 +67,7 @@ _SAFE_PORT_KEYS = (
     "port_number",
     "name",
     "adapter_type",
+    "link_type",
     "is_connected",
 )
 _SAFE_MAPPING_KEYS = (
@@ -199,12 +200,50 @@ def _safe_node(raw: dict[str, Any]) -> dict[str, Any]:
     properties = _safe_properties(raw.get("properties"))
     ports = raw.get("ports")
     safe_ports = None
+    ports_complete = isinstance(ports, list)
     if isinstance(ports, list):
-        safe_ports = [
-            {key: port[key] for key in _SAFE_PORT_KEYS if key in port}
-            for port in ports
-            if isinstance(port, dict)
+        safe_ports = []
+        required = {"adapter_number", "port_number", "name", "link_type"}
+        for port in ports:
+            if not isinstance(port, dict):
+                ports_complete = False
+                continue
+            safe_port: dict[str, Any] = {}
+            for key in _SAFE_PORT_KEYS:
+                if key not in port:
+                    continue
+                value = port[key]
+                if key in {"adapter_number", "port_number"}:
+                    if type(value) is int and 0 <= value <= 65535:
+                        safe_port[key] = value
+                    else:
+                        ports_complete = False
+                elif key in {"name", "adapter_type", "link_type"}:
+                    maximum = 32 if key == "link_type" else 128
+                    if (
+                        isinstance(value, str)
+                        and 1 <= len(value) <= maximum
+                        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+                    ):
+                        safe_port[key] = value
+                    elif key in required:
+                        ports_complete = False
+                elif key == "is_connected":
+                    if type(value) is bool:
+                        safe_port[key] = value
+                    elif value is not None:
+                        ports_complete = False
+            if not required.issubset(safe_port):
+                ports_complete = False
+            safe_ports.append(safe_port)
+        coordinates = [
+            (port.get("adapter_number"), port.get("port_number"))
+            for port in safe_ports
+            if "adapter_number" in port and "port_number" in port
         ]
+        names = [port.get("name") for port in safe_ports if isinstance(port.get("name"), str)]
+        if len(coordinates) != len(set(coordinates)) or len(names) != len(set(names)):
+            ports_complete = False
     return {
         key: raw.get(key)
         for key in (
@@ -221,28 +260,39 @@ def _safe_node(raw: dict[str, Any]) -> dict[str, Any]:
         "safe_properties": properties,
         "asset_references": _image_refs(properties),
         "ports": safe_ports,
+        "ports_complete": ports_complete,
     }
 
 
 def _safe_link(raw: dict[str, Any]) -> dict[str, Any]:
     endpoints: list[dict[str, Any]] = []
     raw_endpoints = raw.get("nodes")
+    endpoints_complete = isinstance(raw_endpoints, list) and len(raw_endpoints) == 2
     if isinstance(raw_endpoints, list):
         for endpoint in raw_endpoints:
             if not isinstance(endpoint, dict):
+                endpoints_complete = False
                 continue
-            endpoints.append(
-                {
-                    key: endpoint[key]
-                    for key in ("node_id", "adapter_number", "port_number", "name", "adapter_type")
-                    if key in endpoint
-                }
-            )
+            safe_endpoint = {
+                key: endpoint[key]
+                for key in ("node_id", "adapter_number", "port_number", "name", "adapter_type")
+                if key in endpoint
+            }
+            if (
+                not isinstance(safe_endpoint.get("node_id"), str)
+                or not safe_endpoint["node_id"]
+                or type(safe_endpoint.get("adapter_number")) is not int
+                or safe_endpoint["adapter_number"] < 0
+                or type(safe_endpoint.get("port_number")) is not int
+                or safe_endpoint["port_number"] < 0
+            ):
+                endpoints_complete = False
+            endpoints.append(safe_endpoint)
     return {
         key: raw.get(key)
         for key in ("link_id", "link_type", "capturing", "suspend")
         if key in raw
-    } | {"nodes": endpoints}
+    } | {"nodes": endpoints, "endpoints_complete": endpoints_complete}
 
 
 def _safe_image(raw: dict[str, Any]) -> dict[str, Any]:
@@ -349,21 +399,47 @@ def _evidence_port_occupancy(
     nodes: list[dict[str, Any]], links: list[dict[str, Any]]
 ) -> None:
     used = set()
+    known_node_ids = {
+        node.get("node_id") for node in nodes if isinstance(node.get("node_id"), str)
+    }
+    occupancy_unknown = any(link.get("endpoints_complete") is not True for link in links)
     for link in links:
         for endpoint in link["nodes"]:
             node_id = endpoint.get("node_id")
-            adapter = endpoint.get("adapter_number", 0)
+            adapter = endpoint.get("adapter_number")
             port = endpoint.get("port_number")
-            if node_id is not None and port is not None:
+            if (
+                node_id not in known_node_ids
+                or type(adapter) is not int
+                or adapter < 0
+                or type(port) is not int
+                or port < 0
+            ):
+                occupancy_unknown = True
+            else:
                 used.add((node_id, adapter, port))
     for node in nodes:
-        if node["ports"] is None:
+        if (
+            occupancy_unknown
+            or node["ports"] is None
+            or node.get("ports_complete") is not True
+        ):
             node["port_occupancy_evidence"] = "unknown"
+            if isinstance(node.get("ports"), list):
+                for port in node["ports"]:
+                    port["occupied"] = None
+                    port["occupancy_evidence"] = "unknown"
             continue
         for port in node["ports"]:
-            adapter = port.get("adapter_number", 0)
+            adapter = port.get("adapter_number")
             number = port.get("port_number")
-            if number is None or not node.get("node_id"):
+            if (
+                type(adapter) is not int
+                or adapter < 0
+                or type(number) is not int
+                or number < 0
+                or not node.get("node_id")
+            ):
                 port["occupied"] = None
                 port["occupancy_evidence"] = "unknown"
             else:

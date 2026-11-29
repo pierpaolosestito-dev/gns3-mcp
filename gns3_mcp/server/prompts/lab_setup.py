@@ -4,6 +4,7 @@ Guides users through creating complete lab topologies with automated node placem
 link configuration, and IP addressing.
 """
 
+import ipaddress
 import math
 from typing import Dict, List, Tuple
 
@@ -391,12 +392,11 @@ def generate_ospf_ips(area_count: int, routers_per_area: int) -> Dict[str, Dict[
         Dict mapping node names to interface IP configs
     """
     ips = {}
-    subnet = 1
 
     # Area 0 backbone - 10.0.x.x range
     for i in range(routers_per_area):
         ips[f"ABR0-{i + 1}"] = {"Loopback0": f"10.0.0.{i + 1}/32"}
-        # Interfaces will be added when creating mesh links
+        # Transit addresses are planned separately without guessed interface names.
 
     # Other areas - 10.{area}.x.x range
     for area_idx in range(1, area_count):
@@ -404,6 +404,71 @@ def generate_ospf_ips(area_count: int, routers_per_area: int) -> Dict[str, Dict[
             ips[f"R{area_idx}-{i + 1}"] = {"Loopback0": f"10.{area_idx}.0.{i + 1}/32"}
 
     return ips
+
+
+def _ospf_node_area_id(node_name: str) -> int | None:
+    prefix, separator, router_number = node_name.partition("-")
+    if not separator or not router_number.isdigit():
+        return None
+    if prefix == "ABR0":
+        return 0
+    if prefix.startswith("R") and prefix[1:].isdigit():
+        return int(prefix[1:])
+    return None
+
+
+def _ospf_link_area_id(node_a: str, node_b: str) -> int:
+    area_a = _ospf_node_area_id(node_a)
+    area_b = _ospf_node_area_id(node_b)
+    if area_a is None or area_b is None:
+        raise ValueError("OSPF link endpoints do not identify a known area")
+    if area_a == area_b:
+        return area_a
+    if area_a == 0:
+        return area_b
+    if area_b == 0:
+        return area_a
+    raise ValueError("OSPF link crosses two non-backbone areas")
+
+
+def generate_ospf_link_address_plan(
+    area_count: int, routers_per_area: int = 3
+) -> List[Dict[str, object]]:
+    """Return stable OSPF transit subnets without guessing port or guest names."""
+    if type(area_count) is not int or not 1 <= area_count <= 16:
+        raise ValueError("area_count must be between 1 and 16")
+    if type(routers_per_area) is not int or routers_per_area != 3:
+        raise ValueError("the current OSPF link generator requires exactly 3 routers per area")
+
+    links = generate_ospf_links(area_count, routers_per_area)
+    normalized = [tuple(sorted(link)) for link in links]
+    if len(links) > 64 or len(normalized) != len(set(normalized)):
+        raise ValueError("OSPF links exceed the batch limit or contain duplicates")
+
+    pool = ipaddress.IPv4Network("172.31.0.0/16")
+    plan: List[Dict[str, object]] = []
+    for index, (node_a, node_b) in enumerate(links):
+        subnet = ipaddress.IPv4Network(
+            (int(pool.network_address) + index * 4, 30)
+        )
+        if not subnet.subnet_of(pool):
+            raise ValueError("OSPF transit address pool is exhausted")
+        plan.append(
+            {
+                "link_key": f"OSPF-LINK-{index + 1:04d}",
+                "area_id": _ospf_link_area_id(node_a, node_b),
+                "subnet_cidr": str(subnet),
+                "endpoint_a": {
+                    "node_name": node_a,
+                    "ipv4_cidr": f"{subnet.network_address + 1}/30",
+                },
+                "endpoint_b": {
+                    "node_name": node_b,
+                    "ipv4_cidr": f"{subnet.network_address + 2}/30",
+                },
+            }
+        )
+    return plan
 
 
 def generate_bgp_ips(as_count: int) -> Dict[str, Dict[str, str]]:
@@ -466,29 +531,32 @@ def render_lab_setup_prompt(
         Formatted workflow prompt
     """
 
+    if topology_type == "ospf" and (
+        type(device_count) is not int or not 1 <= device_count <= 16
+    ):
+        return "Error: OSPF area count must be an integer from 1 through 16."
+
+    ospf_link_address_plan: List[Dict[str, object]] = []
+
     # Calculate layout based on topology type
     if topology_type == "star":
         positions = calculate_star_layout(device_count)
         links = generate_star_links(device_count)
-        ips = generate_star_ips(device_count)
         total_devices = device_count + 1  # spokes + hub
         topology_desc = f"Star topology with 1 hub and {device_count} spokes"
     elif topology_type == "mesh":
         positions = calculate_mesh_layout(device_count)
         links = generate_mesh_links(device_count)
-        ips = generate_mesh_ips(device_count)
         total_devices = device_count
         topology_desc = f"Full mesh topology with {device_count} routers"
     elif topology_type == "linear":
         positions = calculate_linear_layout(device_count)
         links = generate_linear_links(device_count)
-        ips = generate_linear_ips(device_count)
         total_devices = device_count
         topology_desc = f"Linear topology with {device_count} routers in a chain"
     elif topology_type == "ring":
         positions = calculate_ring_layout(device_count)
         links = generate_ring_links(device_count)
-        ips = generate_mesh_ips(device_count)  # Use mesh IPs for simplicity
         total_devices = device_count
         topology_desc = f"Ring topology with {device_count} routers"
     elif topology_type == "ospf":
@@ -496,7 +564,9 @@ def render_lab_setup_prompt(
         routers_per_area = 3
         positions = calculate_ospf_layout(device_count, routers_per_area)
         links = generate_ospf_links(device_count, routers_per_area)
-        ips = generate_ospf_ips(device_count, routers_per_area)
+        ospf_link_address_plan = generate_ospf_link_address_plan(
+            device_count, routers_per_area
+        )
         total_devices = device_count * routers_per_area
         topology_desc = (
             f"OSPF topology with {device_count} areas, {routers_per_area} routers per area"
@@ -505,7 +575,6 @@ def render_lab_setup_prompt(
         # device_count represents number of AS
         positions = calculate_bgp_layout(device_count)
         links = generate_bgp_links(device_count)
-        ips = generate_bgp_ips(device_count)
         total_devices = device_count * 2  # 2 routers per AS
         topology_desc = f"BGP topology with {device_count} Autonomous Systems"
     else:
@@ -518,38 +587,52 @@ def render_lab_setup_prompt(
             f'node(action="create", template_name="{template_name}", x={x}, y={y}, node_name="{node_name}")'
         )
 
-    # Generate ordered link preview batches; the MCP caps each batch at 64 operations.
-    link_commands = []
-    link_confirm_commands = []
-    for offset in range(0, len(links), 64):
-        batch = links[offset : offset + 64]
-        operations = [
-            f'    {{"action": "connect", "node_a": "{node_a}", "node_b": "{node_b}", "adapter_a": 0, "adapter_b": 0, "port_a": 0, "port_b": 0}}'
-            for node_a, node_b in batch
+    # Emit logical links only; exact port coordinates require a live node inventory.
+    if topology_type == "ospf":
+        link_plan_lines = [
+            f"- {item['link_key']}: {item['endpoint_a']['node_name']} <-> "
+            f"{item['endpoint_b']['node_name']}"
+            for item in ospf_link_address_plan
         ]
-        connections = ",\n".join(operations)
-        link_commands.append(
-            'link(action="batch", connections=[\n' + connections + "\n])"
+    else:
+        link_plan_lines = [
+            f"- LINK-{index + 1:04d}: {node_a} <-> {node_b}"
+            for index, (node_a, node_b) in enumerate(links)
+        ]
+    ospf_link_plan_lines = [
+        (
+            f"- {item['link_key']} | area {item['area_id']} | subnet {item['subnet_cidr']} | "
+            f"{item['endpoint_a']['node_name']}={item['endpoint_a']['ipv4_cidr']} | "
+            f"{item['endpoint_b']['node_name']}={item['endpoint_b']['ipv4_cidr']} | "
+            "GNS3/IOS interface mapping: pending exact inventory"
         )
-        link_confirm_commands.append(
-            'link(action="batch", connections=[\n'
-            + connections
-            + '\n], confirm=True, expected_plan_sha256="<hash from this batch preview>")'
+        for item in ospf_link_address_plan
+    ]
+    if topology_type == "ospf":
+        address_configuration_instructions = (
+            "For OSPF, use the deterministic transit plan below. It assigns a /30 per logical link "
+            "in 172.31.0.0/16 and one host address per endpoint; the range is disjoint from the "
+            "generated 10/8 loopbacks. Port names remain unresolved until exact node inventory is read.\n\n"
+            + "\n".join(ospf_link_plan_lines)
+            + "\n\nAfter nodes start, configure one endpoint at a time only with the exact IOS 15.x "
+            "data-interface workflow from workflow_catalog. Use the observed GNS3 Ethernet port "
+            "name as the candidate interface name; the runner requires the same unique name in the "
+            "guest, checks the observed release and existing subnet overlap, and blocks if any "
+            "evidence differs. Preview and confirm each address separately. If the template, release, "
+            "or interface is not verified, leave the endpoint unconfigured. This workflow does not "
+            "configure OSPF itself; OSPF routing remains unavailable until its separate bounded "
+            "runner is implemented."
         )
-
-    # Generate IP configuration examples
-    ip_examples = []
-    for node_name, interfaces in list(ips.items())[:3]:  # Show first 3 nodes
-        ip_examples.append(f"\n**{node_name}:**")
-        for interface, ip_addr in interfaces.items():
-            ip_examples.append(f"- {interface}: {ip_addr}")
-
-    if len(ips) > 3:
-        ip_examples.append(f"\n*(... {len(ips) - 3} more nodes)*")
+    else:
+        address_configuration_instructions = (
+            "This prompt does not provide an executable address-to-interface mapping for this "
+            "topology. Treat legacy Gi0/x helper values as placeholders; do not configure them "
+            "until exact GNS3 and guest interfaces are observed and matched."
+        )
 
     workflow = f"""# Lab Setup: {topology_desc}
 
-This workflow automates creation of a complete {topology_type} lab topology.
+This workflow guides creation of a {topology_type} lab topology with inventory-verified links.
 
 ## What Will Be Created
 
@@ -591,34 +674,36 @@ the exact same call with `confirm=True` and that call's own `plan_sha256` as
 
 **Layout**: Nodes are positioned using {topology_type} layout algorithm for optimal visualization.
 
-## Step 3: Create Links
+## Step 3: Resolve and Create Links
 
-Preview the link batches after all node creates have been confirmed. Each batch contains at
-most 64 operations; preview makes no changes. Review the endpoints and order, then repeat
-each exact batch with `confirm=True` and its own preview `plan_sha256`. The planner applies
-operations sequentially without rollback, so inspect per-operation results before retrying.
+Logical links (stable order; the IDs are local to this generated plan):
+{chr(10).join(link_plan_lines)}
 
-```python
-# Link batch preview(s) (each call has its own hash)
-{chr(10).join(link_commands)}
-```
+Do not connect every node on adapter 0/port 0. After all node creates are confirmed, call
+`lab_inventory(project_id=<exact UUID returned by project creation>)`. Require
+`project_topology.status="observed"` and both nested `nodes.status` and `links.status` to be
+`observed`; never treat a partial or failed read as a free-port inventory. Resolve every
+generated node name to one exact node UUID. For each node, require `ports_complete=true`
+and `port_occupancy_evidence="derived_from_observed_links"`. Use only ports with
+`link_type="ethernet"`, valid adapter/port coordinates, `occupied=false`, and
+`occupancy_evidence="derived_from_observed_links"`. Sort eligible ports by
+`(adapter_number, port_number)` and allocate one new port per endpoint in logical-link
+order, consuming each coordinate once. If names/IDs are ambiguous, inventory is incomplete,
+occupancy is unknown, or a node lacks enough free Ethernet ports, stop without linking.
 
-After reviewing a batch, repeat its matching call below with the plan_sha256 from that batch's preview. Confirm batches individually:
+Build explicit numeric endpoint pairs using the observed node UUIDs and coordinates. Include
+`expected_link_type="ethernet"` on both endpoints in each candidate to make
+`lab_link_preflight(project_id=..., links=[...])` recheck the type against its fresh node
+inventory. Send at most 64 links per call. Continue only when the overall `status` is
+`completed`, every candidate has `status="preconditions_observed"`, and every check has
+`status="pass"`. For each verified batch, preview `link(action="batch")` using the exact
+node names and observed adapter/port coordinates; review the result and confirm with that
+preview's `plan_sha256`. Re-read inventory and preflight after every confirmed batch because
+the reads are not reservations. An uncertain outcome must be inspected before retrying.
 
-```python
-{chr(10).join(link_confirm_commands)}
-```
+## Step 4: Start Nodes
 
-## Step 4: Configure IP Addressing (Optional)
-
-Suggested IP addressing scheme:
-{chr(10).join(ip_examples)}
-
-Use SSH or console tools to configure IP addresses on each node's interfaces.
-
-## Step 5: Start Nodes
-
-Start all nodes in the project:
+Start all nodes in the project only after the link batches are confirmed:
 
 ```python
 node(action="set", node_name="*", state_action="start")  # read-only preview
@@ -626,7 +711,12 @@ node(action="set", node_name="*", state_action="start")  # read-only preview
 
 Review the selected node IDs and states, then repeat this exact request with
 `confirm=True` and the preview's `plan_sha256` as `expected_plan_sha256`. If the plan
-changes, discard the old hash and review a fresh preview.
+changes, discard the old hash and review a fresh preview. Wait for each guest to reach a
+usable console before attempting configuration.
+
+## Step 5: Configure IP Addressing
+
+{address_configuration_instructions}
 
 ## Step 6: Verify Topology
 
@@ -751,7 +841,8 @@ request with the identical `section`, `confirm=True`, and the returned
 - {device_count - 1} additional areas radiating outward
 - ABRs connect areas to backbone
 - Good for: OSPF learning, hierarchical routing
-- Configure: OSPF process, area assignments, network statements
+- Transit /30 plan is generated; configure interface addresses only through the exact IOS workflow
+- OSPF process/area configuration remains unavailable until a verified runner exists
 """
     elif topology_type == "bgp":
         workflow += f"""**BGP Topology:**
@@ -759,7 +850,7 @@ request with the identical `section`, `confirm=True`, and the returned
 - 2 routers per AS (iBGP peering)
 - eBGP between adjacent AS
 - Good for: BGP learning, AS path manipulation
-- Configure: BGP process, AS numbers, neighbor statements
+- BGP process, AS numbers, peers, and routing policy remain unavailable until a verified runner exists
 """
 
     workflow += """

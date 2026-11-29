@@ -6,7 +6,15 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    model_validator,
+)
 
 from error_utils import create_error_response
 from link_validator import LinkValidator
@@ -24,6 +32,7 @@ class LabLinkEndpointCandidate(BaseModel):
     adapter_number: StrictInt | None = Field(default=None, ge=0)
     port_number: StrictInt | None = Field(default=None, ge=0)
     port_name: str | None = Field(default=None, min_length=1, max_length=128)
+    expected_link_type: StrictStr | None = Field(default=None, min_length=1, max_length=32)
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -34,6 +43,8 @@ class LabLinkEndpointCandidate(BaseModel):
             raise ValueError("adapter_number and port_number must be supplied together")
         if numeric_selector == (self.port_name is not None):
             raise ValueError("supply either port_name or both numeric port fields")
+        if self.expected_link_type is not None and not _is_printable(self.expected_link_type):
+            raise ValueError("expected_link_type must contain printable characters only")
         return self
 
 
@@ -112,6 +123,7 @@ def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
                 adapter_number = port.get("adapter_number", 0)
                 port_number = port.get("port_number")
                 port_name = _safe_text(port.get("name"))
+                link_type = _safe_text(port.get("link_type"))
                 if (
                     not _nonnegative_int(adapter_number)
                     or not _nonnegative_int(port_number)
@@ -119,13 +131,14 @@ def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
                 ):
                     ports_complete = False
                     continue
-                ports.append(
-                    {
-                        "adapter_number": adapter_number,
-                        "port_number": port_number,
-                        "name": port_name,
-                    }
-                )
+                safe_port = {
+                    "adapter_number": adapter_number,
+                    "port_number": port_number,
+                    "name": port_name,
+                }
+                if link_type and len(link_type) <= 32:
+                    safe_port["link_type"] = link_type
+                ports.append(safe_port)
 
         port_keys = [(port["adapter_number"], port["port_number"]) for port in ports]
         port_names = [port["name"] for port in ports]
@@ -648,6 +661,27 @@ async def lab_link_preflight_impl(
                             port_name=resolved_port_name,
                         )
                     )
+                    if endpoint.expected_link_type is not None and len(port_matches) == 1:
+                        observed_link_type = port_matches[0].get("link_type")
+                        if not isinstance(observed_link_type, str):
+                            link_type_status, link_type_evidence = "unknown", "unknown"
+                            link_type_message = "The exact port does not expose a verifiable link type."
+                        elif observed_link_type.casefold() != endpoint.expected_link_type.casefold():
+                            link_type_status, link_type_evidence = "blocked", "observed"
+                            link_type_message = "The exact port link type differs from the requested type."
+                        else:
+                            link_type_status, link_type_evidence = "pass", "observed"
+                            link_type_message = "The exact port link type matches the requested type."
+                        endpoint_checks.append(
+                            _check(
+                                f"endpoint_{side}_link_type",
+                                link_type_status,
+                                link_type_evidence,
+                                link_type_message,
+                                expected_link_type=endpoint.expected_link_type,
+                                observed_link_type=observed_link_type,
+                            )
+                        )
 
                 if resolved_key is None:
                     endpoint_checks.append(

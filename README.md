@@ -164,7 +164,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine; resource URI at `gns3vm://` |
 | `gns3vm_settings_update` | Preview and confirm a superadmin-only full-state GNS3 VM settings update |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
-| `lab_inventory` | Read-only aggregate project/topology, template, image, local appliance, and compute snapshot; optional explicit compute adds Docker, VM, and safe interface inventories |
+| `lab_inventory` | Read-only aggregate snapshot; project nodes include sanitized port type/name/coordinates, completeness and observed occupancy; explicit compute adds per-compute inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |
 | `lab_report` | Bounded, redacted operational JSON report with topology, snapshot IDs, prerequisite evidence, and explicit coverage limits |
 | `lab_report_export` | Preview and confirm the exact bounded report as a new local JSON file beneath a dedicated allowlist |
@@ -173,7 +173,7 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; includes Cisco IOS 15.x routed-interface IPv4 and static routes, RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. IOS workflows check the observed release; changes stay in running configuration |
 | `lab_preflight` | Read-only template/compute/asset preflight for up to 32 candidate nodes, with optional bounded asset/resource overrides; compare a template across explicit compute targets |
-| `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied ports and conflicts across proposed links without creating links |
+| `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied/conflicting ports and can recheck an endpoint's expected link type without creating links |
 | `docker_image_inventory` | Read-only bounded Docker image list on an explicit compute; resource at `computes://{compute_id}/docker/images` |
 | `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
 | `docker_image_pull_status` | Compare inventory with a local pre-pull snapshot; notifications are advisory and completion is not causally verified |

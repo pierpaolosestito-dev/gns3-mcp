@@ -942,19 +942,22 @@ async def troubleshooting(
 @mcp.prompt(
     name="Lab Setup Workflow",
     title="Automated lab topology creation",
-    description="Create complete topologies (star/mesh/linear/ring/ospf/bgp) with nodes, links, IPs, and README documentation",
+    description=(
+        "Plan topologies with nodes, logical links, inventory-verified ports, deterministic OSPF "
+        "transit IPv4, and README guidance"
+    ),
     tags={"workflow", "topology", "automation", "creates-resource", "guided"},
 )
 async def lab_setup(
-    topology_type: Annotated[str, "Topology type (star, mesh, linear, ring, ospf, bgp)"],
-    device_count: Annotated[int, "Number of devices (spokes for star, areas for OSPF, AS for BGP)"],
+    topology_type: Annotated[str, "Topology type (star, mesh, linear, ring, ospf, bgp); OSPF uses 1-16 areas"],
+    device_count: Annotated[int, "Number of devices (spokes for star, areas 1-16 for OSPF, AS for BGP)"],
     template_name: Annotated[str, "GNS3 template to use"] = "Alpine Linux",
     project_name: Annotated[str, "Name for the new project"] = "Lab Topology",
 ) -> str:
     """Lab Setup Workflow - Automated lab topology creation
 
-    Generates complete lab topologies with automated node placement, link
-    configuration, IP addressing schemes, and README documentation. Supports 6 topology types.
+    Generates node placement and logical-link plans, with bounded OSPF transit IP plans.
+    Exact ports come from inventory after node creation; guest addressing follows node startup.
 
     Topology Types:
         - star: Hub-and-spoke with central hub
@@ -965,8 +968,8 @@ async def lab_setup(
         - bgp: Multiple AS with iBGP and eBGP peering
 
     Returns:
-        Complete workflow with node creation, link setup, IP addressing,
-        README documentation, and topology-specific configuration guidance
+        Guided workflow with node creation, inventory-verified link setup, startup, and
+        topology-specific address and configuration guidance
     """
     return render_lab_setup_prompt(topology_type, device_count, template_name, project_name)
 
@@ -3231,10 +3234,13 @@ async def lab_link_preflight(
     ],
     links: Annotated[
         list[LabLinkCandidate],
-        "One to 64 proposed links between exact existing node IDs; each endpoint needs port_name or adapter_number and port_number.",
+        (
+            "One to 64 links between exact node IDs. Endpoints need port_name or numeric "
+            "adapter/port; optional expected_link_type is rechecked."
+        ),
     ],
 ) -> str:
-    """Preflight explicit link endpoints and batch port conflicts without mutations."""
+    """Preflight explicit link endpoints, optional types, and batch port conflicts without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
     return await lab_link_preflight_impl(app, project_id=project_id, links=links)
 
