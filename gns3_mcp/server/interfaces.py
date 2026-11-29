@@ -14,6 +14,7 @@ from models import (
     ProjectMetadataSnapshot,
     ProjectStats,
     TrafficMarkerCreateRequest,
+    TrafficMarkerUpdateRequest,
 )
 
 
@@ -320,6 +321,19 @@ class IGns3Client(ABC):
         max_response_bytes: int,
     ) -> Dict[str, Any]:
         """POST one typed traffic-insight marker to an exact link."""
+        pass
+
+    @abstractmethod
+    async def update_link_marker(
+        self,
+        project_id: str,
+        link_id: str,
+        marker_name: str,
+        changes: TrafficMarkerUpdateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """PUT one typed partial update to an exact private link marker."""
         pass
 
     @abstractmethod

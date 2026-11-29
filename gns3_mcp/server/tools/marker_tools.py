@@ -17,6 +17,7 @@ from models import (
     ProjectTrafficMarkerSnapshot,
     TrafficMarkerCreateRequest,
     TrafficMarkerSnapshot,
+    TrafficMarkerUpdateRequest,
 )
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 
@@ -30,6 +31,7 @@ _DEFINITION_MAX_RECORDS = 256
 _MARKER_OUTPUT_MAX_BYTES = 2 * 1024 * 1024
 _READ_TIMEOUT_SECONDS = 20.0
 _CREATE_PLAN_KEY = secrets.token_bytes(32)
+_UPDATE_PLAN_KEY = secrets.token_bytes(32)
 _CREATE_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_NODES_MAX_BYTES = 8 * 1024 * 1024
 _CREATE_LINK_MAX_BYTES = 512 * 1024
@@ -38,6 +40,13 @@ _CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _CREATE_OUTPUT_MAX_BYTES = 64 * 1024
 _CREATE_DISPATCH_TIMEOUT_SECONDS = 62.0
 _CREATE_OPERATION_TIMEOUT_SECONDS = 120.0
+_UPDATE_PROJECTS_MAX_BYTES = 8 * 1024 * 1024
+_UPDATE_LINK_MAX_BYTES = 512 * 1024
+_UPDATE_MARKERS_MAX_BYTES = 2 * 1024 * 1024
+_UPDATE_RESPONSE_MAX_BYTES = 512 * 1024
+_UPDATE_OUTPUT_MAX_BYTES = 64 * 1024
+_UPDATE_DISPATCH_TIMEOUT_SECONDS = 62.0
+_UPDATE_OPERATION_TIMEOUT_SECONDS = 120.0
 _MARKER_CAPABLE_TYPES = frozenset(
     {"vpcs", "qemu", "docker", "iou", "dynamips", "cloud", "ethernet_switch"}
 )
@@ -216,7 +225,7 @@ def _safe_server_identity(gns3: Any) -> str:
     return f"{parsed.scheme.casefold()}://{host}{f':{port}' if port is not None else ''}"
 
 
-def _link_detail_for_create(raw: Any, project_id: str, link_id: str) -> tuple[LinkDetailSnapshot, str | None]:
+def _link_detail_snapshot(raw: Any, project_id: str, link_id: str) -> tuple[LinkDetailSnapshot, str | None]:
     if not isinstance(raw, dict) or set(raw).difference(_LINK_CONTROLLER_FIELDS):
         raise ValueError("link detail schema mismatch")
     if _canonical_uuid(raw.get("link_id"), "link_id") != link_id:
@@ -375,7 +384,7 @@ async def _read_marker_create_snapshot(
         gns3.get_link_with_etag(project_id, link_id, max_response_bytes=_CREATE_LINK_MAX_BYTES),
         timeout=_READ_TIMEOUT_SECONDS,
     )
-    detail, _markers_field_present = _link_detail_for_create(raw_link, project_id, link_id)
+    detail, _markers_field_present = _link_detail_snapshot(raw_link, project_id, link_id)
     raw_nodes = await asyncio.wait_for(
         gns3.get_nodes(project_id, max_response_bytes=_CREATE_NODES_MAX_BYTES), timeout=_READ_TIMEOUT_SECONDS
     )
@@ -750,6 +759,482 @@ async def link_markers_create_impl(
     if request_cancelled is not None:
         raise request_cancelled
     return _create_outcome(
+        plan=fresh,
+        fingerprint=fresh_fingerprint,
+        controller_acknowledged=controller_acknowledged,
+        response_status=response_status,
+        error_type=error_type,
+        observed=observed,
+    )
+
+
+def _update_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(_UPDATE_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _normalized_direction(value: Any) -> Any:
+    return None if value in {None, "both"} else value
+
+
+def _effective_marker_update(
+    current: dict[str, Any], request: TrafficMarkerUpdateRequest
+) -> dict[str, Any]:
+    requested = request.model_dump(mode="json", exclude_unset=True)
+    effective: dict[str, Any] = {}
+    for field, value in requested.items():
+        if field == "direction":
+            if _normalized_direction(current.get("direction")) != _normalized_direction(value):
+                effective[field] = value
+        elif current.get(field) != value:
+            effective[field] = value
+    return effective
+
+
+def _marker_update_effects(changes: dict[str, Any]) -> list[str]:
+    effects: list[str] = []
+    rebuild_fields = sorted(set(changes).intersection({"bpf", "tag", "direction"}))
+    if rebuild_fields:
+        effects.append(
+            "GNS3 rebuilds this marker on its capture-node compute and reopens its PCAP; "
+            "the previous capture may be flushed. Sibling marker PCAP sessions are preserved."
+        )
+    if "enabled" in changes:
+        effects.append(
+            "The marker is toggled on the capture-node compute without closing its current PCAP; "
+            "the controller swallows compute errors, so read-back cannot verify this effect."
+        )
+    if set(changes).intersection({"color", "highlight_duration"}):
+        effects.append(
+            "Color/highlight are stored as controller/UI metadata and are not sent to uBridge."
+        )
+    return effects
+
+
+async def _read_marker_update_snapshot(
+    gns3: Any,
+    project_id: str,
+    link_id: str,
+    marker_name: str,
+    request: TrafficMarkerUpdateRequest,
+) -> dict[str, Any]:
+    projects = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=_UPDATE_PROJECTS_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    if not isinstance(projects, list) or len(projects) > 10_000:
+        raise ValueError("project inventory is invalid or exceeds its record bound")
+    project_records: dict[str, dict[str, Any]] = {}
+    for raw in projects:
+        if not isinstance(raw, dict):
+            raise ValueError("project inventory contains an invalid record")
+        current_id = _canonical_uuid(raw.get("project_id"), "project_id")
+        if current_id in project_records:
+            raise ValueError("project inventory contains duplicate IDs")
+        status = raw.get("status")
+        if not isinstance(status, str) or not 1 <= len(status) <= 64:
+            raise ValueError("project inventory contains an invalid status")
+        project_records[current_id] = {"project_id": current_id, "status": status.casefold()}
+    project = project_records.get(project_id)
+    if project is None:
+        raise ValueError("project is missing from the controller inventory")
+    locked = await asyncio.wait_for(
+        gns3.get_project_locked(project_id), timeout=_READ_TIMEOUT_SECONDS
+    )
+    if type(locked) is not bool:
+        raise ValueError("project lock state is unknown")
+    project = {**project, "locked": locked}
+
+    raw_link, etag = await asyncio.wait_for(
+        gns3.get_link_with_etag(project_id, link_id, max_response_bytes=_UPDATE_LINK_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    detail, _markers_field_present = _link_detail_snapshot(raw_link, project_id, link_id)
+    raw_markers = await asyncio.wait_for(
+        gns3.get_link_markers(project_id, link_id, max_response_bytes=_UPDATE_MARKERS_MAX_BYTES),
+        timeout=_READ_TIMEOUT_SECONDS,
+    )
+    markers = _parse_link_markers(raw_markers)
+    marker = next((item for item in markers if item["marker_name"] == marker_name), None)
+    if marker is None:
+        raise ValueError("the exact marker is missing from the link inventory")
+    endpoint_ids = sorted(
+        _canonical_uuid(endpoint.node_id, "node_id") for endpoint in detail.nodes or []
+    )
+    capture_node_id = marker.get("capture_node_id")
+    if capture_node_id is not None:
+        capture_node_id = _canonical_uuid(capture_node_id, "capture_node_id")
+
+    requested = request.model_dump(mode="json", exclude_unset=True)
+    changes = _effective_marker_update(marker, request)
+    return {
+        "server": _safe_server_identity(gns3),
+        "project": project,
+        "link": {
+            "detail": detail.model_dump(exclude_none=True),
+            "etag": etag if isinstance(etag, str) and len(etag) <= 512 else None,
+        },
+        "endpoint_node_ids": endpoint_ids,
+        "marker_name": marker_name,
+        "marker_before": marker,
+        "capture_node_id": capture_node_id,
+        "requested_changes": requested,
+        "changes": changes,
+        "side_effects": _marker_update_effects(changes),
+    }
+
+
+def _marker_update_blockers(plan: dict[str, Any]) -> list[str]:
+    blockers: list[str] = []
+    if plan["project"]["status"] not in {"open", "opened"}:
+        blockers.append("project_must_be_open")
+    if plan["project"]["locked"]:
+        blockers.append("project_must_be_unlocked")
+    marker = plan["marker_before"]
+    if marker.get("inherited_from") is not None:
+        blockers.append("marker_is_inherited_use_project_definition")
+    if plan["marker_name"].casefold().startswith("global"):
+        blockers.append("reserved_global_marker_name")
+    capture_node_id = plan["capture_node_id"]
+    if capture_node_id is None or capture_node_id not in plan["endpoint_node_ids"]:
+        blockers.append("marker_capture_node_is_missing_or_not_a_link_endpoint")
+    return blockers
+
+
+def _marker_update_plan_result(
+    plan: dict[str, Any],
+    fingerprint: str,
+    *,
+    status: str,
+    message: str,
+    blockers: list[str] | None = None,
+) -> str:
+    link = plan["link"]["detail"]
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "update",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": link["link_id"],
+                "marker_name": plan["marker_name"],
+            },
+            "server": plan["server"],
+            "project": plan["project"],
+            "link": {
+                "link_id": link["link_id"],
+                "link_type": link.get("link_type"),
+                "endpoint_node_ids": plan["endpoint_node_ids"],
+            },
+            "marker_before": plan["marker_before"],
+            "requested_changes": plan["requested_changes"],
+            "effective_changes": plan["changes"],
+            "side_effects": plan["side_effects"],
+            "blockers": blockers or [],
+            "plan_sha256": fingerprint,
+            "confirmation_required": status == "ready_for_confirmation",
+            "confirmation_scope": "The process-local HMAC expires when the MCP server restarts.",
+            "next_action": (
+                "Review the marker and patch/PCAP effects, then confirm with this plan_sha256."
+                if status == "ready_for_confirmation"
+                else None
+            ),
+            "snapshot_atomic": False,
+        },
+        max_bytes=_UPDATE_OUTPUT_MAX_BYTES,
+    )
+
+
+def _marker_update_matches(record: dict[str, Any], changes: dict[str, Any]) -> bool:
+    for field, expected in changes.items():
+        if field == "direction":
+            expected = _normalized_direction(expected)
+            observed = _normalized_direction(record.get(field))
+        else:
+            observed = record.get(field)
+        if observed != expected:
+            return False
+    return True
+
+
+def _marker_update_outcome(
+    *,
+    plan: dict[str, Any],
+    fingerprint: str,
+    controller_acknowledged: bool,
+    response_status: int | None,
+    error_type: str | None,
+    observed: list[dict[str, Any]] | None,
+    readback_error_type: str | None = None,
+) -> str:
+    marker = next(
+        (item for item in observed or [] if item["marker_name"] == plan["marker_name"]),
+        None,
+    )
+    matches = marker is not None and _marker_update_matches(marker, plan["changes"])
+    unchanged = marker is not None and marker == plan["marker_before"]
+    if controller_acknowledged and matches:
+        status = "acknowledged"
+        message = (
+            "GNS3 acknowledged the update and bounded controller read-back matches the patch. "
+            "The controller does not expose whether the compute accepted its marker operation."
+        )
+    elif (
+        not controller_acknowledged
+        and response_status is not None
+        and 400 <= response_status < 500
+        and unchanged
+    ):
+        status = "failed"
+        message = (
+            "GNS3 rejected the update and read-back shows the marker unchanged; no retry was sent."
+        )
+    else:
+        status = "uncertain"
+        message = (
+            "Update may be partial; inspect exact controller and compute state before retrying."
+        )
+    return _json_result(
+        {
+            "status": status,
+            "message": message,
+            "action": "update",
+            "target": {
+                "project_id": plan["project"]["project_id"],
+                "link_id": plan["link"]["detail"]["link_id"],
+                "marker_name": plan["marker_name"],
+            },
+            "controller_acknowledged": controller_acknowledged,
+            "http_status": response_status,
+            "error_type": error_type,
+            "readback_error_type": readback_error_type,
+            "controller_state_matches": matches,
+            "marker_observed": marker,
+            "compute_effect_verified": False,
+            "pcap_may_have_been_reopened": bool(
+                set(plan["changes"]).intersection({"bpf", "tag", "direction"})
+            ),
+            "pcap_path_returned": False,
+            "snapshot_atomic": False,
+            "plan_sha256": fingerprint,
+            "next_action": (
+                "Inspect the exact marker and capture-node compute before any retry."
+                if status == "uncertain"
+                else "No automatic retry was sent."
+            ),
+        },
+        max_bytes=_UPDATE_OUTPUT_MAX_BYTES,
+    )
+
+
+async def link_markers_update_impl(
+    gns3: "IGns3Client",
+    project_id: str,
+    link_id: str,
+    marker_name: str,
+    request: TrafficMarkerUpdateRequest,
+    *,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview, confirm once and reconcile one private per-link marker update."""
+    try:
+        project_uuid = _canonical_uuid(project_id, "project_id")
+        link_uuid = _canonical_uuid(link_id, "link_id")
+        marker_name = _marker_name(marker_name)
+        if not isinstance(request, TrafficMarkerUpdateRequest):
+            raise ValueError("marker update request is invalid")
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+    except (TypeError, ValueError):
+        return _error("invalid_input", "invalid_marker_update_arguments")
+
+    try:
+        plan = await asyncio.wait_for(
+            _read_marker_update_snapshot(gns3, project_uuid, link_uuid, marker_name, request),
+            timeout=_UPDATE_OPERATION_TIMEOUT_SECONDS,
+        )
+        blockers = _marker_update_blockers(plan)
+        fingerprint = _update_fingerprint(plan)
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return _error("timed_out", "marker_update_preflight_deadline")
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        return _json_result(
+            {
+                "status": "blocked",
+                "failure_category": "marker_update_preflight_failed",
+                "http_status": status_code,
+                "error_type": type(exc).__name__,
+            },
+            max_bytes=_UPDATE_OUTPUT_MAX_BYTES,
+        )
+    if blockers:
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No marker update was sent because project or marker preconditions failed.",
+            blockers=blockers,
+        )
+    if not plan["changes"]:
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="unchanged",
+            message="All requested values already match; no PUT was sent and no PCAP was reopened.",
+        )
+    if not confirm:
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="ready_for_confirmation",
+            message="Review the exact marker and patch/PCAP effects before confirming.",
+        )
+    if not isinstance(expected_plan_sha256, str) or re.fullmatch(
+        r"[a-fA-F0-9]{64}", expected_plan_sha256
+    ) is None:
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="confirmation_required",
+            message="No update was sent; provide the exact 64-character preview fingerprint.",
+        )
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), fingerprint):
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="plan_changed",
+            message="Project, link, marker or requested update changed; no PUT was sent.",
+        )
+
+    try:
+        fresh = await asyncio.wait_for(
+            _read_marker_update_snapshot(gns3, project_uuid, link_uuid, marker_name, request),
+            timeout=_UPDATE_OPERATION_TIMEOUT_SECONDS,
+        )
+        fresh_blockers = _marker_update_blockers(fresh)
+        fresh_fingerprint = _update_fingerprint(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _marker_update_plan_result(
+            plan,
+            fingerprint,
+            status="blocked",
+            message="No marker update was sent because the bounded final recheck failed.",
+            blockers=[type(exc).__name__],
+        )
+    if fresh_blockers:
+        return _marker_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="No marker update was sent because project or marker preconditions changed.",
+            blockers=fresh_blockers,
+        )
+    if not hmac.compare_digest(fresh_fingerprint, expected_plan_sha256.casefold()):
+        return _marker_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="plan_changed",
+            message="Project, link or marker state changed during the final recheck.",
+        )
+
+    try:
+        ensure_mutations_allowed("update private per-link traffic marker")
+    except MutationPolicyError:
+        return _marker_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The process mutation policy blocked marker update before dispatch.",
+            blockers=["mutation_policy_read_only"],
+        )
+    except ValueError:
+        return _marker_update_plan_result(
+            fresh,
+            fresh_fingerprint,
+            status="blocked",
+            message="The configured mutation policy is invalid; no marker update was sent.",
+            blockers=["invalid_mutation_policy"],
+        )
+
+    effective_request = TrafficMarkerUpdateRequest.model_validate(fresh["changes"])
+    controller_acknowledged = False
+    response_status: int | None = None
+    error_type: str | None = None
+    request_cancelled: asyncio.CancelledError | None = None
+    try:
+        response = await asyncio.wait_for(
+            gns3.update_link_marker(
+                project_uuid,
+                link_uuid,
+                marker_name,
+                effective_request,
+                max_response_bytes=_UPDATE_RESPONSE_MAX_BYTES,
+            ),
+            timeout=_UPDATE_DISPATCH_TIMEOUT_SECONDS,
+        )
+        response_status = 200
+        controller_acknowledged = True
+        response_record = TrafficMarkerSnapshot.model_validate(response).model_dump(
+            exclude_none=True
+        )
+        if not _marker_update_matches(response_record, fresh["changes"]):
+            error_type = "MarkerUpdateResponseMismatch"
+    except asyncio.CancelledError as exc:
+        request_cancelled = exc
+        error_type = type(exc).__name__
+    except Exception as exc:
+        response_status = getattr(getattr(exc, "response", None), "status_code", None)
+        error_type = type(exc).__name__
+
+    readback_task = asyncio.create_task(
+        asyncio.wait_for(
+            gns3.get_link_markers(
+                project_uuid,
+                link_uuid,
+                max_response_bytes=_UPDATE_MARKERS_MAX_BYTES,
+            ),
+            timeout=_READ_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        raw_observed = await asyncio.wait_for(
+            asyncio.shield(readback_task), timeout=_READ_TIMEOUT_SECONDS + 1
+        )
+        observed = _parse_link_markers(raw_observed)
+    except asyncio.CancelledError as exc:
+        try:
+            await asyncio.wait_for(asyncio.shield(readback_task), timeout=_READ_TIMEOUT_SECONDS + 1)
+        except Exception:
+            pass
+        raise request_cancelled or exc
+    except Exception as exc:
+        if request_cancelled is not None:
+            raise request_cancelled
+        return _marker_update_outcome(
+            plan=fresh,
+            fingerprint=fresh_fingerprint,
+            controller_acknowledged=controller_acknowledged,
+            response_status=response_status,
+            error_type=error_type,
+            observed=None,
+            readback_error_type=type(exc).__name__,
+        )
+    if request_cancelled is not None:
+        raise request_cancelled
+    return _marker_update_outcome(
         plan=fresh,
         fingerprint=fresh_fingerprint,
         controller_acknowledged=controller_acknowledged,

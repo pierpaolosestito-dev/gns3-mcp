@@ -24,6 +24,7 @@ from models import (
     ProjectStats,
     TrafficMarkerCreateRequest,
     TrafficMarkerSnapshot,
+    TrafficMarkerUpdateRequest,
     is_safe_project_name,
 )
 from mutation_policy import guard_controller_mutation
@@ -1106,6 +1107,59 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(payload, dict):
             raise ValueError("GNS3 marker creation response must be an object")
+        return TrafficMarkerSnapshot.model_validate(payload).model_dump(exclude_none=True)
+
+    @guard_controller_mutation
+    async def update_link_marker(
+        self,
+        project_id: str,
+        link_id: str,
+        marker_name: str,
+        changes: TrafficMarkerUpdateRequest,
+        *,
+        max_response_bytes: int,
+    ) -> Dict[str, Any]:
+        """Update fields on one exact private GNS3 traffic marker."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        if (
+            not isinstance(marker_name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,38}", marker_name) is None
+        ):
+            raise ValueError("marker_name is outside the supported safe format")
+        if marker_name.casefold().startswith("global"):
+            raise ValueError("project-inherited markers must be changed via marker definitions")
+        if not isinstance(changes, TrafficMarkerUpdateRequest):
+            raise ValueError("changes must be a validated TrafficMarkerUpdateRequest")
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 512 * 1024:
+            raise ValueError("max_response_bytes is outside the supported marker response range")
+        body = changes.model_dump(mode="json", exclude_unset=True)
+        if not body or set(body).difference(
+            {"bpf", "tag", "enabled", "color", "highlight_duration", "direction"}
+        ):
+            raise ValueError("marker update body is empty or contains unsupported fields")
+        try:
+            encoded_body = json.dumps(
+                body, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("marker update request is not valid finite JSON") from exc
+        if len(encoded_body.encode("utf-8")) > 16 * 1024:
+            raise ValueError("marker update request exceeds the 16 KiB body limit")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+            f"{quote(link_id, safe='')}/markers/{quote(marker_name, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            json_body=body,
+            expected_status=200,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 marker update response must be an object")
         return TrafficMarkerSnapshot.model_validate(payload).model_dump(exclude_none=True)
 
     @guard_controller_mutation

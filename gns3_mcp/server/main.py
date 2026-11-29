@@ -47,6 +47,7 @@ from models import (
     LinkStylePatch,
     ProjectMetadataChanges,
     TrafficMarkerCreateRequest,
+    TrafficMarkerUpdateRequest,
 )
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
@@ -103,7 +104,11 @@ from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_capture_stream_tools import link_capture_stream_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
-from tools.marker_tools import link_markers_create_impl, link_markers_inventory_impl
+from tools.marker_tools import (
+    link_markers_create_impl,
+    link_markers_inventory_impl,
+    link_markers_update_impl,
+)
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
@@ -1994,49 +1999,74 @@ async def link(
 async def link_markers(
     ctx: Context,
     action: Annotated[
-        Literal["link", "project", "definitions", "create"],
-        "Read marker records or create one private marker on an exact link using preview and confirmation",
+        Literal["link", "project", "definitions", "create", "update"],
+        "Read marker records or preview and confirm private per-link marker creation or update",
     ],
     project_id: Annotated[str, "Canonical UUID of the project to inspect"],
     link_id: Annotated[
         str | None,
-        "Canonical link UUID required for action='link' or 'create'; omit for project or definitions",
+        "Canonical link UUID required for link/create/update; omit for project or definitions",
     ] = None,
-    marker_name: Annotated[str | None, "For create, explicit private marker name (1-32 safe ASCII characters)"] = None,
-    bpf: Annotated[str | None, "For create, non-empty printable BPF expression up to 4096 characters"] = None,
+    marker_name: Annotated[
+        str | None, "For create/update, exact private marker name (1-32 safe ASCII characters)"
+    ] = None,
+    bpf: Annotated[
+        str | None,
+        "For create, required BPF; for update, new non-empty printable BPF up to 4096 characters",
+    ] = None,
     capture_node_id: Annotated[
-        str | None, "For create, exact UUID of a marker-capable endpoint that will host the observer"
+        str | None, "For create, exact UUID of the marker-capable observer endpoint"
     ] = None,
-    tag: Annotated[int | None, "Optional non-negative correlation tag for packet inspection"] = None,
+    tag: Annotated[
+        int | None, "Optional non-negative correlation tag for packet inspection"
+    ] = None,
     color: Annotated[str | None, "Optional six-digit UI color such as #ff5722"] = None,
-    highlight_duration: Annotated[int | None, "Optional UI highlight duration in milliseconds, 1-86400000"] = None,
+    highlight_duration: Annotated[
+        int | None, "Optional UI highlight duration in milliseconds, 1-86400000"
+    ] = None,
+    enabled: Annotated[
+        bool | None, "For update, enable or disable a marker without closing its current PCAP"
+    ] = None,
     direction: Annotated[
         Literal["tx", "rx", "both"] | None,
-        "For create, direction from the selected observer node's perspective; defaults to both",
+        "Create uses observer-relative direction; update accepts tx/rx or both to clear the filter",
     ] = None,
     data_link_type: Annotated[
-        Literal["DLT_EN10MB", "DLT_C_HDLC", "DLT_PPP_SERIAL", "DLT_FRELAY", "DLT_ATM_RFC1483"] | None,
-        "For create, packet link-layer format; Ethernet uses DLT_EN10MB and serial needs the observer port's advertised DLT",
+        Literal[
+            "DLT_EN10MB",
+            "DLT_C_HDLC",
+            "DLT_PPP_SERIAL",
+            "DLT_FRELAY",
+            "DLT_ATM_RFC1483",
+        ]
+        | None,
+        "For create, packet link-layer format; update cannot change the create-only DLT",
     ] = None,
-    confirm: Annotated[bool, "Apply marker creation only after reviewing the exact preview"] = False,
+    confirm: Annotated[
+        bool, "Apply marker creation/update only after reviewing the exact preview"
+    ] = False,
     expected_plan_sha256: Annotated[
-        str | None, "Exact process-local HMAC fingerprint returned by the create preview"
+        str | None, "Exact process-local HMAC fingerprint returned by the marker mutation preview"
     ] = None,
 ) -> str:
-    """Read marker inventory or preview and create one per-link traffic marker.
+    """Read marker inventory or preview/confirm a private per-link marker mutation.
 
     `link(action="detail")` intentionally reports only whether marker data exists.
     Use this tool for the separate marker payloads; marker capture file paths and
     raw PCAP data are never returned. Create requires explicit project, link,
-    private marker name, BPF and observer-node UUID; it previews and requires an
-    exact `expected_plan_sha256` confirmation. GNS3 marker mutations have no
-    If-Match, and creation on active links updates two endpoint NIOs sequentially
-    so compute state can be partial. Creation
-    read-back confirms controller state only, not compute installation or packet
-    matches. The mutation policy must allow writes.
+    private marker name, BPF and observer-node UUID. Update accepts a partial
+    patch of BPF, tag, direction, enabled, color and highlight; inherited markers
+    must be changed through project definitions. Both mutations use preview,
+    exact `expected_plan_sha256` confirmation and a final re-read. GNS3 marker
+    routes have no `If-Match`; compute errors during update are swallowed by the
+    controller, so read-back proves controller state only. Changing BPF, tag or
+    direction may flush/reopen that marker's PCAP. The mutation policy must allow
+    writes.
     """
     app: IAppContext = ctx.request_context.lifespan_context
     if action == "create":
+        if enabled is not None:
+            raise ValueError("enabled is accepted only for action='update'")
         if not link_id or not marker_name or not bpf or not capture_node_id:
             raise ValueError("create requires link_id, marker_name, bpf, and capture_node_id")
         request = TrafficMarkerCreateRequest(
@@ -2057,11 +2087,48 @@ async def link_markers(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+    if action == "update":
+        if not link_id or not marker_name:
+            raise ValueError("update requires link_id and marker_name")
+        if capture_node_id is not None or data_link_type is not None:
+            raise ValueError("capture_node_id and data_link_type are create-only fields")
+        changes = {
+            field: value
+            for field, value in {
+                "bpf": bpf,
+                "tag": tag,
+                "enabled": enabled,
+                "color": color,
+                "highlight_duration": highlight_duration,
+                "direction": direction,
+            }.items()
+            if value is not None
+        }
+        request = TrafficMarkerUpdateRequest.model_validate(changes)
+        return await link_markers_update_impl(
+            app.gns3,
+            project_id,
+            link_id,
+            marker_name,
+            request,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
     if any(
         value is not None
-        for value in (marker_name, bpf, capture_node_id, tag, color, highlight_duration, direction, data_link_type)
+        for value in (
+            marker_name,
+            bpf,
+            capture_node_id,
+            tag,
+            color,
+            highlight_duration,
+            enabled,
+            direction,
+            data_link_type,
+        )
     ) or confirm or expected_plan_sha256 is not None:
-        raise ValueError("marker creation fields and confirmation are accepted only for action='create'")
+        raise ValueError("marker mutation fields and confirmation are accepted only for action='create' or 'update'")
     return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
 
 
@@ -4508,8 +4575,8 @@ TOOL_REGISTRY = {
         "categories": ["connection", "packet-inspection", "marker", "inventory", "management"],
         "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
         "resources": ["links://{project_id}/"],
-        "description": "Read bounded typed marker inventories or preview, confirm, create and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
-        "actions": ["link", "project", "definitions", "create"],
+        "description": "Read bounded typed marker inventories or preview, confirm, create/update and reconcile one private marker on an exact link; compute state and PCAP paths are not exposed",
+        "actions": ["link", "project", "definitions", "create", "update"],
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations"],

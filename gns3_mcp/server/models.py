@@ -990,6 +990,43 @@ class TrafficMarkerCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class TrafficMarkerUpdateRequest(BaseModel):
+    """Strict partial update for one private per-link traffic marker."""
+
+    bpf: str | None = Field(default=None, min_length=1, max_length=4096)
+    tag: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    enabled: bool | None = None
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_duration: int | None = Field(default=None, ge=1, le=86_400_000)
+    direction: Literal["tx", "rx", "both"] | None = None
+
+    @field_validator("bpf")
+    @classmethod
+    def validate_bpf_text(cls, value: str | None) -> str | None:
+        if value is None:
+            raise ValueError("bpf cannot be cleared; omit it to keep the current expression")
+        if not value.strip() or any(ord(char) < 0x20 or ord(char) > 0x7E for char in value):
+            raise ValueError("bpf must be non-empty printable ASCII without control characters")
+        return value
+
+    @field_validator("tag", "enabled", "color", "highlight_duration")
+    @classmethod
+    def reject_unsupported_clears(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError(
+                "null cannot clear this marker field; omit it to keep the current value"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "TrafficMarkerUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("at least one marker update field is required")
+        return self
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
 class ProjectTrafficMarkerSnapshot(TrafficMarkerSnapshot):
     """Project-wide marker projection with exact link and optional capture node."""
 
