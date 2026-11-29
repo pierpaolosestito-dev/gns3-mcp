@@ -6,11 +6,97 @@ Handles resources for projects, nodes, links, templates, and drawings.
 
 import json
 from typing import TYPE_CHECKING, Any, Dict, List
+from uuid import UUID
 
 from tabulate import tabulate
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
+
+
+_PROJECT_LIST_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_PROJECT_LIST_MAX_RECORDS = 5_000
+_PROJECT_DETAIL_FIELDS = (
+    "project_id",
+    "name",
+    "status",
+    "auto_start",
+    "auto_close",
+    "auto_open",
+    "scene_height",
+    "scene_width",
+    "zoom",
+    "show_layers",
+    "snap_to_grid",
+    "show_grid",
+    "grid_size",
+    "drawing_grid_size",
+    "show_interface_labels",
+)
+_PROJECT_DETAIL_BOOLEAN_FIELDS = {
+    "auto_start",
+    "auto_close",
+    "auto_open",
+    "show_layers",
+    "snap_to_grid",
+    "show_grid",
+    "show_interface_labels",
+}
+_PROJECT_DETAIL_INTEGER_FIELDS = {
+    "scene_height",
+    "scene_width",
+    "zoom",
+    "grid_size",
+    "drawing_grid_size",
+}
+
+
+def _redacted_project_details(project: Dict[str, Any]) -> Dict[str, Any]:
+    """Return bounded, allowlisted project metadata without server paths/secrets."""
+    result: Dict[str, Any] = {}
+    for key in _PROJECT_DETAIL_FIELDS:
+        value = project.get(key)
+        if key == "project_id":
+            if isinstance(value, str) and len(value) == 36:
+                try:
+                    if str(UUID(value)) == value:
+                        result[key] = value
+                except ValueError:
+                    pass
+        elif key in {"name", "status"}:
+            if isinstance(value, str) and len(value) <= 512:
+                result[key] = value
+        elif key in _PROJECT_DETAIL_BOOLEAN_FIELDS:
+            if type(value) is bool:
+                result[key] = value
+        elif key in _PROJECT_DETAIL_INTEGER_FIELDS:
+            if type(value) is int and -1_000_000 <= value <= 1_000_000:
+                result[key] = value
+
+    supplier = project.get("supplier")
+    result["supplier_configured"] = isinstance(supplier, dict) and bool(supplier)
+
+    variables = project.get("variables")
+    if isinstance(variables, list):
+        configured_count = None
+        if len(variables) <= 10_000 and all(isinstance(item, dict) for item in variables):
+            configured_count = sum(item.get("value") is not None for item in variables)
+        result["variables_summary"] = {
+            "status": "observed" if configured_count is not None else "incomplete",
+            "count": len(variables),
+            "configured_value_count": configured_count,
+            "values_redacted": True,
+        }
+    else:
+        result["variables_summary"] = {
+            "status": "unknown",
+            "count": None,
+            "configured_value_count": None,
+            "values_redacted": True,
+        }
+
+    result["redacted_fields"] = ["path", "created_by", "supplier.logo", "variables[].value"]
+    return result
 
 
 def format_table(data: List[Dict[str, Any]], columns: List[str]) -> str:
@@ -45,11 +131,19 @@ async def list_projects_impl(app: "IAppContext", detailed: bool = False) -> str:
         Formatted text table of project summaries (default) or JSON (detailed=True)
     """
     try:
-        projects = await app.gns3.get_projects()
+        projects = await app.gns3.get_projects(
+            max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
+        )
+        if not isinstance(projects, list) or len(projects) > _PROJECT_LIST_MAX_RECORDS:
+            raise ValueError("GNS3 project inventory is invalid or exceeds its record limit")
+        if any(not isinstance(project, dict) for project in projects):
+            raise ValueError("GNS3 project inventory contains an invalid record")
 
         if detailed:
-            # Return full data from GNS3 API as JSON
-            return json.dumps(projects, indent=2)
+            return json.dumps(
+                [_redacted_project_details(project) for project in projects],
+                indent=2,
+            )
         else:
             # Return formatted table with ProjectSummary data
             from models import ProjectSummary
@@ -62,7 +156,7 @@ async def list_projects_impl(app: "IAppContext", detailed: bool = False) -> str:
             ]
             return format_table(summaries, columns=["status", "name", "uri"])
     except Exception as e:
-        return f"Error: Failed to list projects\nDetails: {str(e)}"
+        return f"Error: Failed to list projects\nFailure category: {type(e).__name__}"
 
 
 async def get_project_impl(app: "IAppContext", project_id: str) -> str:
@@ -78,16 +172,38 @@ async def get_project_impl(app: "IAppContext", project_id: str) -> str:
         JSON object with project details
     """
     try:
-        projects = await app.gns3.get_projects()
-        project = next((p for p in projects if p["project_id"] == project_id), None)
+        from uuid import UUID
+
+        normalized_id = str(UUID(project_id))
+        if normalized_id != project_id:
+            raise ValueError("project_id must be a canonical UUID")
+        projects = await app.gns3.get_projects(
+            max_response_bytes=_PROJECT_LIST_MAX_RESPONSE_BYTES
+        )
+        if not isinstance(projects, list) or len(projects) > _PROJECT_LIST_MAX_RECORDS:
+            raise ValueError("GNS3 project inventory is invalid or exceeds its record limit")
+        if any(not isinstance(item, dict) for item in projects):
+            raise ValueError("GNS3 project inventory contains an invalid record")
+        project = next(
+            (
+                item
+                for item in projects
+                if item.get("project_id") == normalized_id
+            ),
+            None,
+        )
 
         if not project:
             return json.dumps({"error": "Project not found", "project_id": project_id}, indent=2)
 
-        return json.dumps(project, indent=2)
+        return json.dumps(_redacted_project_details(project), indent=2)
     except Exception as e:
         return json.dumps(
-            {"error": "Failed to get project", "project_id": project_id, "details": str(e)},
+            {
+                "error": "Failed to get project",
+                "project_id": project_id,
+                "failure_category": type(e).__name__,
+            },
             indent=2,
         )
 

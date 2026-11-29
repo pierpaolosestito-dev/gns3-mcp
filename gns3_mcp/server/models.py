@@ -42,13 +42,11 @@ class ProjectSummary(BaseModel):
 
 
 class ProjectInfo(BaseModel):
-    """GNS3 Project information (full details)"""
+    """Allowlisted GNS3 project information safe for MCP output."""
 
     project_id: str
     name: str
     status: Literal["opened", "closed"]
-    path: str | None = None
-    filename: str | None = None
     auto_start: bool = False
     auto_close: bool = True
     auto_open: bool = False

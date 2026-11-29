@@ -1200,3 +1200,42 @@ In questo caso il chiamante MCP non puo ricevere l'esito della riconciliazione e
 README, istruzioni server, descriptor/help e questa analisi descrivono le azioni, la mutation policy, le allowlist separate input/output, gli effetti GNS3 e il comportamento in caso di cancellazione. `.env.example` documenta i default configurabili: archive compresso 20 GiB, limite 40 GiB per membro e aggregato espanso, 20.000 entry e deadline scanner/export/import di 1.800 secondi; le deadline export/import ammettono 5-7.200 secondi. I cap fissi restano 64 MiB per la central directory, 4 MiB per `project.gns3` e 2 MiB per l'output MCP. Gli snapshot diretti condividono i budget cumulativi e sono limitati a 100 archivi; livelli piu profondi sono bloccati perche GNS3 genera nuovi UUID casuali senza esporre la mappatura necessaria a riscrivere i discendenti.
 
 Verifica statica C3e: `python -m compileall -q gns3_mcp/server`, parsing AST di `main.py`, controllo statico di registrazione/descriptor, `git diff --check` e ricerca mirata di documentazione obsoleta. Nessun test automatico, import runtime, controller/compute/guest live o archivio utente e stato usato. I controlli attestano coerenza statica, non il comportamento end-to-end contro un server operativo.
+
+
+## C4a - Audit del contratto progetto GNS3 v3.1.0a7 (2026-11-29, sola lettura)
+
+### Route, schema e concorrenza
+
+Le route ufficiali [projects.py v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/projects.py) e [schemas/controller/projects.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/projects.py) espongono:
+
+- `GET /v3/projects/{project_id}`: richiede `Project.Audit`, restituisce `Project` e un ETag della rappresentazione `project.asdict()`.
+- `PUT /v3/projects/{project_id}`: richiede `Project.Modify`, accetta il modello parziale `ProjectUpdate` e restituisce Project con un nuovo ETag. `project_id` e `path` sono esclusi dal payload update. `If-Match` e opzionale lato GNS3; se presente un mismatch risponde 412. `serialize_updates(project:{id})` serializza check ETag e update nello stesso processo/server, ma senza If-Match un client puo sovrascrivere una modifica precedente.
+- `GET /v3/projects/{project_id}/stats`: richiede `Project.Audit`; `ProjectStats` contiene cinque interi: nodes, links, drawings, snapshots e markers.
+- `GET /v3/projects/{project_id}/locked`: richiede `Project.Audit`, ma la proprieta consultata e decorata `open_required`, quindi lo stato si legge solo a progetto aperto. La risposta e un booleano, senza owner, lease o dettaglio dei lock individuali.
+- `POST /v3/projects/{project_id}/lock` e `/unlock`: il codice route dichiara `Project.Modify` e risponde 204. La docstring della route lock dice erroneamente `Project.Audit`; la dipendenza eseguibile e `Project.Modify`.
+
+### Semantiche e side effect osservati nel sorgente
+
+La [Project implementation v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/project.py) definisce `stats()` come lunghezze di `_nodes`, `_links`, `_drawings`, `_snapshots` e somma dei marker presenti nei link caricati. `close()` chiama `reset()`, che svuota questi dizionari; l'endpoint stats quindi puo restituire cinque zeri per un progetto chiuso, anche se `project.gns3` contiene una topologia. Il MCP deve trattare i conteggi come unavailable per progetto closed, non interpretarli come conteggi reali del file su disco. La route stats non porta ETag e non fornisce snapshot atomico.
+
+`Project.lock()`/`unlock()` sono open-required, modificano ogni `Node.locked` e `Drawing.locked`, emettono notifiche per item cambiato e chiamano `dump()`. `Project.locked` e vero solo se ogni node e drawing e locked; per un progetto vuoto ritorna false. Un lock parziale ritorna anch'esso false, percio il booleano non descrive l'inventario di ogni lock e non identifica chi li ha impostati. `unlock()` rimuove tutti i lock manuali: non e un rilascio di lease posseduta dall'MCP. Le route lock/unlock non hanno If-Match, owner token o operazione condizionale; un errore dopo la mutazione puo produrre effetto parziale e il client deve riconciliare senza retry cieco.
+
+`ProjectUpdate` eredita i campi della base progetto: nome, auto_close/auto_open/auto_start, impostazioni della scena/griglia, supplier e variables; non include created_by nel modello update. `Project.update()` notifica `project.updated` con `self.asdict()` e salva topology; quando variables e non vuoto, inoltra inoltre i valori ai compute gia inizializzati. Una failure compute puo quindi avvenire dopo che il cambiamento e stato notificato e salvato sul controller. Poiche `asdict()` contiene variables, il broadcast puo esporre i valori ai client che ricevono le notifiche.
+
+### Confronto con le superfici MCP presenti
+
+`IGns3Client` e `GNS3Client` hanno gia `get_project_locked(project_id)`, usato dai preflight mutativi, dal manifest, dall'export, dalle snapshot e dal planner. Non sono presenti metodi typed per GET/PUT metadata o GET stats, ne tool standalone lock/unlock. `project(action="list")` restituisce il modello MCP `ProjectInfo`, che omette variables e lock ma, prima di C4b, conteneva path e filename. Anche `projects://{project_id}` e la variante dettagliata di `projects://` inoltravano raw i record e potevano esporre path e valori variables. C4b interviene su questi output ordinari; i preview espliciti di create/delete possono continuare a mostrare il path esatto per la revisione del target.
+
+La sequenza C4 fissata nel backlog ha completato la redazione delle risorse e dei normali output ProjectInfo (C4b); prosegue con conteggi bounded e guard closed (C4c), update metadata con If-Match obbligatorio nel client (C4d) e lock/unlock preview-confirm con inventory/recheck/readback (C4e). Un report di lock owner e scartato per contratto privo di owner/lease (C4e1); l'aggiornamento delle variables resta da valutare separatamente (C4f) per il broadcast non redatto. La revisione e stata fatta sul sorgente tag v3.1.0a7 e sul checkout MCP; nessun controller live e stato interrogato.
+
+## C4b - Redazione dei dettagli progetto (2026-11-29)
+
+### Risorse MCP
+
+`projects://` usa un inventario limitato a 8 MiB e 5.000 record. Il percorso tabellare continua a emettere solo status, nome e URI. La variante dettagliata e `projects://{project_id}` restituiscono un'allowlist tipizzata (UUID, nome/status bounded, opzioni auto e impostazioni scena/griglia bounded) e non inoltrano il dizionario GNS3. Sono esclusi `path`, `filename`, `created_by`, la logo del supplier, i nomi/metadata delle variables e i valori di `variables[].value`. Il riepilogo variables espone solo count e numero di valori non null, con stato `unknown`/`incomplete` se la forma non e interamente osservabile; `values_redacted` e sempre esplicito. La lista rifiuta inventory oltre cap o record malformati invece di saltarli.
+
+### Tool progetto e preview intenzionali
+
+`ProjectInfo` non include piu `path` o `filename`, percio list JSON e risposte di open/create non li serializzano. Errori delle risorse di dettaglio riportano la categoria dell'eccezione e non il testo grezzo. Il preview `project(action="create")` puo riportare il percorso di destinazione fornito perche e parte del target da confermare; i preview espliciti di delete riportano il path server per consentire all'operatore di rivedere il target on-disk prima della conferma. Questi preview mutativi sono distinti dai dettagli/inventari ordinari e non rendono il path disponibile tramite le risorse di sola lettura.
+
+Verifica statica C4b: `python -m compileall -q gns3_mcp/server`, audit AST delle registrazioni e usi `ProjectInfo`, `git diff --check` e ricerca mirata dei campi path/variables sulle superfici coinvolte. Nessun test automatico, import runtime o controller live.

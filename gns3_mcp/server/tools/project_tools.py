@@ -37,8 +37,6 @@ async def list_projects_impl(gns3: "IGns3Client", format: str = "table") -> str:
                 project_id=p["project_id"],
                 name=p["name"],
                 status=p["status"],
-                path=p.get("path"),
-                filename=p.get("filename"),
                 auto_start=p.get("auto_start", False),
                 auto_close=p.get("auto_close", True),
                 auto_open=p.get("auto_open", False),
@@ -145,8 +143,6 @@ async def open_project_impl(
             project_id=result["project_id"],
             name=result["name"],
             status=result["status"],
-            path=result.get("path"),
-            filename=result.get("filename"),
         )
 
         return (json.dumps(project_info.model_dump(), indent=2), new_project_id)
@@ -364,8 +360,6 @@ async def create_project_impl(
                     project_id=new_project_id,
                     name=result.get("name", name),
                     status="opened",
-                    path=result.get("path"),
-                    filename=result.get("filename"),
                 )
                 return (
                     json.dumps(
@@ -402,8 +396,6 @@ async def create_project_impl(
             project_id=new_project_id,
             name=result.get("name", name),
             status="opened",
-            path=result.get("path"),
-            filename=result.get("filename"),
         )
 
         return (json.dumps(project_info.model_dump(), indent=2), new_project_id)

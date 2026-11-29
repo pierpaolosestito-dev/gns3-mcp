@@ -48,7 +48,7 @@ async def query_resource(
 
             Projects:
               projects://                           List all projects
-              projects://{id}                       Project details
+              projects://{id}                       Allowlisted project details (paths and variable values redacted)
               projects://{id}/readme                Project documentation
               projects://{id}/topology_report       Unified topology overview
               projects://{id}/sessions/console/     Console sessions in project

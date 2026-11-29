@@ -202,7 +202,7 @@ async def resource_projects() -> str:
     "projects://{project_id}",
     name="Project details",  # human-readable name
     title="GNS3 project details",  # human-readable name
-    description="Details for a specific GNS3 project",  # defaults to docsctring
+    description="Allowlisted project metadata; server paths and variable values are redacted",
     mime_type="text/plain",
 )
 async def resource_project(ctx: Context, project_id: str) -> str:
@@ -1074,13 +1074,14 @@ async def project(
         project_id: Exact project UUID; duplicate requires the source UUID
         path: Optional project directory path (create only)
         reset_mac_addresses: For duplicate, ask GNS3 to reset adapter MAC addresses
-        format: Output format for 'list' action
+        format: Output format for 'list' action; JSON contains allowlisted project metadata and omits server paths
         confirm: Required (True) for 'create', 'delete', and 'duplicate' to apply their mutations
         expected_plan_sha256: Required for confirmed create/delete/duplicate; copy from that action's preview
 
     Returns:
-        JSON project list, preview, or operation result. A partial create/open result preserves
-        the created project ID when the project could not be opened.
+        JSON project list, preview, or operation result. List JSON and ProjectInfo responses omit
+        server paths/filenames. Create and delete previews can include the exact target path for review.
+        A partial create/open result preserves the created project ID when the project could not be opened.
 
     Examples:
         # List all projects
