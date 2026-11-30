@@ -12,6 +12,7 @@ from uuid import UUID
 
 from batch_models import MAX_DRAWING_BATCH_OPERATIONS
 from export_tools import create_ellipse_svg, create_line_svg, create_rectangle_svg, create_text_svg
+from operation_receipts import active_operation_receipt
 
 _DRAWING_PLAN_KEY = secrets.token_bytes(32)
 _MAX_DRAWING_BATCH = MAX_DRAWING_BATCH_OPERATIONS
@@ -789,6 +790,13 @@ async def drawing_plan_impl(
     operations = plan["operations"]
     for position, operation in enumerate(operations):
         index = position
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "drawing_mutation":
+            receipt.begin_drawing_target(
+                operation["action"],
+                target_id=operation.get("drawing_id"),
+                target_index=index if action == "batch" else None,
+            )
         if loop.time() >= execution_deadline:
             outcomes.extend(
                 _not_attempted(
@@ -869,6 +877,10 @@ async def drawing_plan_impl(
         except Exception as exc:
             api_error_type = type(exc).__name__
 
+        if receipt is not None and receipt.scope == "drawing_mutation":
+            response_id = response.get("drawing_id") if isinstance(response, dict) else None
+            receipt.set_drawing_target_id(response_id or operation.get("drawing_id"))
+            receipt.set_phase("readback")
         try:
             after = await _read_snapshot(gns3, plan["project_id"])
         except Exception as exc:
@@ -888,6 +900,10 @@ async def drawing_plan_impl(
         verified, observed_id, detail = _verify_delta(before, after, operation, response)
         if api_error_type:
             unchanged = hmac.compare_digest(_snapshot_fingerprint(before), _snapshot_fingerprint(after))
+            if receipt is not None and receipt.scope == "drawing_mutation":
+                receipt.set_drawing_target_id(observed_id or operation.get("drawing_id"))
+                receipt.mark_readback(True if verified else False if unchanged else None)
+                receipt.finish("partial" if verified else "uncertain")
             outcomes.append(
                 {
                     "index": index,
@@ -902,6 +918,10 @@ async def drawing_plan_impl(
             outcomes.extend(_not_attempted(operations, position + 1, "A preceding API call failed or could not be attributed safely."))
             break
         if not verified:
+            if receipt is not None and receipt.scope == "drawing_mutation":
+                receipt.set_drawing_target_id(observed_id or operation.get("drawing_id"))
+                receipt.mark_readback(None)
+                receipt.finish("uncertain")
             outcomes.append(
                 {"index": index, "action": operation["action"], "status": "uncertain",
                  "drawing_id": observed_id or operation.get("drawing_id"), "verification": detail}
@@ -912,6 +932,10 @@ async def drawing_plan_impl(
             {"index": index, "action": operation["action"], "status": "completed",
              "drawing_id": observed_id, "verification": detail}
         )
+        if receipt is not None and receipt.scope == "drawing_mutation":
+            receipt.set_drawing_target_id(observed_id)
+            receipt.mark_readback(True)
+            receipt.finish("completed")
         baseline = after
 
     complete = len(outcomes) == len(operations) and all(item["status"] == "completed" for item in outcomes)

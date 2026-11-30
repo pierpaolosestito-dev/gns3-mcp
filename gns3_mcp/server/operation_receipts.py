@@ -17,7 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 ReceiptScope = Literal[
-    "lab_plan", "workflow_run", "image_upload", "node_mutation", "link_mutation"
+    "lab_plan",
+    "workflow_run",
+    "image_upload",
+    "node_mutation",
+    "link_mutation",
+    "drawing_mutation",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -26,12 +31,20 @@ OPERATION_RECEIPT_TTL_SECONDS = 15 * 60
 MAX_RECEIPT_OPERATIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SCOPES = frozenset(
-    {"lab_plan", "workflow_run", "image_upload", "node_mutation", "link_mutation"}
+    {
+        "lab_plan",
+        "workflow_run",
+        "image_upload",
+        "node_mutation",
+        "link_mutation",
+        "drawing_mutation",
+    }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
     {"create", "set", "delete", "reset_console", "duplicate", "isolate", "restore_connectivity"}
 )
 _LINK_MUTATION_ACTIONS = frozenset({"connect", "disconnect", "update", "reset"})
+_DRAWING_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -139,12 +152,27 @@ class _LinkMutationReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _DrawingMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["drawing_mutation"]
+    action: Literal["create", "update", "delete"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    target_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    target_index: int | None = Field(default=None, ge=0, le=63)
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
         _ImageUploadReceiptOperation,
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
+        _DrawingMutationReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -157,7 +185,7 @@ class RecordedOperationReceipt(_ReceiptOutputModel):
     process_local: Literal[True]
     expires_in_seconds: int = Field(ge=0, le=OPERATION_RECEIPT_TTL_SECONDS)
     resume: str
-    operations: list[ReceiptOperationOutput]
+    operations: list[ReceiptOperationOutput] = Field(max_length=MAX_RECEIPT_OPERATIONS)
     later_steps_status: Literal["not_attempted", "unknown"]
     operation_count_truncated: bool
 
@@ -256,6 +284,27 @@ class ActiveOperationReceipt:
         self.current_readback = "unknown"
         self.current_phase = "preflight"
 
+    def begin_drawing_target(
+        self,
+        action: str,
+        *,
+        target_id: str | None = None,
+        target_index: int | None = None,
+    ) -> None:
+        """Begin one redacted, bounded drawing-mutation operation."""
+        if self.scope != "drawing_mutation" or action not in _DRAWING_MUTATION_ACTIONS:
+            return
+        self.current_operation = "drawing_mutation"
+        self.current_action = action
+        self.current_target_id = self._canonical_target_id(target_id)
+        self.current_target_index = (
+            target_index if type(target_index) is int and 0 <= target_index <= 63 else None
+        )
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
     @staticmethod
     def _canonical_target_id(target_id: str | None) -> str | None:
         if not isinstance(target_id, str):
@@ -267,6 +316,12 @@ class ActiveOperationReceipt:
 
     def set_link_target_id(self, target_id: str | None) -> None:
         if self.current_operation == "link_mutation":
+            canonical = self._canonical_target_id(target_id)
+            if canonical is not None:
+                self.current_target_id = canonical
+
+    def set_drawing_target_id(self, target_id: str | None) -> None:
+        if self.current_operation == "drawing_mutation":
             canonical = self._canonical_target_id(target_id)
             if canonical is not None:
                 self.current_target_id = canonical
@@ -396,6 +451,37 @@ class ActiveOperationReceipt:
             else:
                 self.operation_count_truncated = True
             return
+        if operation == "drawing_mutation" and self.current_action is not None:
+            safe_status = status if status in _OPERATION_STATUSES else "uncertain"
+            row: dict[str, object] = {
+                "operation": "drawing_mutation",
+                "action": (
+                    self.current_action
+                    if self.current_action in _DRAWING_MUTATION_ACTIONS
+                    else "create"
+                ),
+                "status": safe_status,
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": (
+                    self.current_readback
+                    if self.current_readback in {"observed", "not_observed", "unknown"}
+                    else "unknown"
+                ),
+                "causality_established": False,
+            }
+            if self.current_target_id is not None:
+                row["target_id"] = self.current_target_id
+            if self.current_target_index is not None:
+                row["target_index"] = self.current_target_index
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
         safe_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
         safe_status = status if status in _OPERATION_STATUSES else "uncertain"
         if len(self.operations) < MAX_RECEIPT_OPERATIONS:
@@ -442,6 +528,8 @@ class ActiveOperationReceipt:
             return self._node_cancellation_snapshot()
         if self.scope == "link_mutation":
             return self._link_cancellation_snapshot()
+        if self.scope == "drawing_mutation":
+            return self._drawing_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -514,6 +602,51 @@ class ActiveOperationReceipt:
             "status": overall,
             "operations": operations,
             "later_steps_status": self.later_steps_status,
+            "operation_count_truncated": self.operation_count_truncated,
+        }
+
+    def _drawing_current_row(self) -> dict[str, object] | None:
+        if self.current_operation != "drawing_mutation" or self.current_action is None:
+            return None
+        if not self.current_dispatched:
+            status = "not_attempted"
+        elif self.current_readback == "observed" and not self.current_dispatch_uncertain:
+            status = "partial"
+        else:
+            status = "uncertain"
+        row: dict[str, object] = {
+            "operation": "drawing_mutation",
+            "action": self.current_action,
+            "status": status,
+            "phase": self.current_phase,
+            "readback_status": self.current_readback,
+            "causality_established": False,
+        }
+        if self.current_target_id is not None:
+            row["target_id"] = self.current_target_id
+        if self.current_target_index is not None:
+            row["target_index"] = self.current_target_index
+        return row
+
+    def _drawing_cancellation_snapshot(self) -> dict[str, object]:
+        operations = list(self.operations)
+        current = self._drawing_current_row()
+        if current is not None:
+            if len(operations) < MAX_RECEIPT_OPERATIONS:
+                operations.append(current)
+            else:
+                self.operation_count_truncated = True
+        statuses = {item.get("status") for item in operations}
+        if self.operation_count_truncated or "uncertain" in statuses:
+            overall: ReceiptStatus = "uncertain"
+        elif "partial" in statuses or "completed" in statuses:
+            overall = "partial"
+        else:
+            overall = "not_attempted"
+        return {
+            "status": overall,
+            "operations": operations,
+            "later_steps_status": "not_attempted",
             "operation_count_truncated": self.operation_count_truncated,
         }
 
@@ -741,6 +874,37 @@ def mark_link_controller_mutation_response(method: str, request_path: str) -> No
         receipt.mark_dispatch_result("sent")
 
 
+def mark_drawing_controller_mutation_response(method: str, request_path: str) -> None:
+    """Record a response only for a confirmed drawing mutation route."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "drawing_mutation"
+        or receipt.current_operation != "drawing_mutation"
+    ):
+        return
+    segments = request_path.split("/")
+    method = method.upper()
+    if len(segments) not in {5, 6} or segments[1:3] != ["v3", "projects"]:
+        return
+    if segments[4] != "drawings":
+        return
+    if (len(segments) == 5 and method != "POST") or (
+        len(segments) == 6 and method not in {"PUT", "DELETE"}
+    ):
+        return
+    try:
+        project_id = str(UUID(segments[3]))
+        if project_id != segments[3].lower():
+            return
+        if len(segments) == 6 and str(UUID(segments[5])) != segments[5].lower():
+            return
+    except (ValueError, TypeError, AttributeError):
+        return
+    receipt.mark_dispatch_result("sent")
+
+
 def mark_link_mutation_readback(observed: bool | None) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if (
@@ -807,7 +971,12 @@ class CancellationReceiptStore:
                     else (
                         "Inspect node/project state and request a fresh node-action preview before another mutation."
                         if scope == "node_mutation"
-                        else "Read a fresh lab diff or workflow preview before any new confirmation."
+                        else (
+                            "Inspect the exact drawing state and request a fresh drawing preview "
+                            "before another mutation."
+                            if scope == "drawing_mutation"
+                            else "Read a fresh lab diff or workflow preview before any new confirmation."
+                        )
                     )
                 )
             ),

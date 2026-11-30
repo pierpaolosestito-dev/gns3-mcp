@@ -496,6 +496,39 @@ async def _run_link_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_drawing_mutation_with_receipt(
+    action: str,
+    target_id: str | None,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a bounded receipt when a confirmed drawing mutation is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("drawing_mutation", fingerprint.casefold())
+    receipt.begin_drawing_target(
+        "create" if action == "batch" else action,
+        target_id=target_id,
+        target_index=0 if action == "batch" else None,
+    )
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 def _bounded_resource_result(mime_type: str):
     """Apply common path-argument, error-redaction and output limits to an MCP resource."""
 
@@ -3628,6 +3661,7 @@ def operation_receipt(
             "image_upload",
             "node_mutation",
             "link_mutation",
+            "drawing_mutation",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -5764,9 +5798,15 @@ async def drawing(
                 font_family=font_family, color=color,
             )
         return structure_drawing_output(
-            await drawing_plan_impl(
-                app.gns3, target_project_id, action, create_spec,
-                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            await _run_drawing_mutation_with_receipt(
+                action,
+                None,
+                confirm,
+                expected_plan_sha256,
+                drawing_plan_impl(
+                    app.gns3, target_project_id, action, create_spec,
+                    confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+                ),
             )
         )
 
@@ -5779,18 +5819,30 @@ async def drawing(
             if value is not None
         }
         return structure_drawing_output(
-            await drawing_plan_impl(
-                app.gns3, target_project_id, action,
-                {"drawing_id": drawing_id, "update": update_fields},
-                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            await _run_drawing_mutation_with_receipt(
+                action,
+                drawing_id,
+                confirm,
+                expected_plan_sha256,
+                drawing_plan_impl(
+                    app.gns3, target_project_id, action,
+                    {"drawing_id": drawing_id, "update": update_fields},
+                    confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+                ),
             )
         )
 
     if action == "delete":
         return structure_drawing_output(
-            await drawing_plan_impl(
-                app.gns3, target_project_id, action, {"drawing_id": drawing_id},
-                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            await _run_drawing_mutation_with_receipt(
+                action,
+                drawing_id,
+                confirm,
+                expected_plan_sha256,
+                drawing_plan_impl(
+                    app.gns3, target_project_id, action, {"drawing_id": drawing_id},
+                    confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+                ),
             )
         )
 
@@ -5808,9 +5860,15 @@ async def drawing(
                 )
             )
         return structure_drawing_output(
-            await drawing_plan_impl(
-                app.gns3, target_project_id, action, {"drawings": normalized_drawings},
-                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            await _run_drawing_mutation_with_receipt(
+                action,
+                None,
+                confirm,
+                expected_plan_sha256,
+                drawing_plan_impl(
+                    app.gns3, target_project_id, action, {"drawings": normalized_drawings},
+                    confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+                ),
             )
         )
 

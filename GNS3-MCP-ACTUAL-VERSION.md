@@ -2835,3 +2835,23 @@ README, instructions e backlog aggiornati. Verifiche statiche: compileall server
 Il wrapper MCP `drawing` ora dichiara `DrawingOutput | str`: `create`, `update`, `delete`, `batch` e l errore batch `invalid_request` passano dal parser strict e tornano come structured content. Il ramo `list` restituisce ancora senza parser la stringa nativa di `query_resource_impl("drawings://...", format)`. Il runner `drawing_plan_impl` conserva l output JSON per `lab_plan` e per i consumer interni. README, instructions e backlog aggiornati.
 
 Verifiche statiche: compileall server; AST/source assertions su field-set parser, output cap, branch della route pubblica, `list` non strutturato e call-site `lab_plan`; controllo righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest. Resta H3g: receipt bounded dopo cancellazione del planner drawing.
+
+## H3g-audit - Drawing cancellation receipts (2026-11-30)
+
+The existing process-local cancellation store is capped at 128 records with a 15-minute TTL and 64 rows per receipt. `ActiveOperationReceipt` already tracks confirmed controller dispatch, response certainty, phase and tri-state read-back. The public wrapper can add a `drawing_mutation` scope only for `confirm=true` and the exact 64-hex `expected_plan_sha256`, while preserving any active outer `lab_plan` or `workflow_run` receipt.
+
+`drawing_plan_impl` performs sequential mutations. For each operation it takes the already-existing bounded preflight snapshot, sends at most one create/update/delete request, then performs its already-existing bounded post-write snapshot. `CancelledError` is not caught by the planner and propagates, but the local outcomes list is lost. A batch therefore needs to persist each verified row into the receipt before advancing to the next await. Cancellation during preflight is not attempted; after possible dispatch and before successful read-back it is uncertain; no extra read-back should be launched by cancellation handling.
+
+The HTTPX request hook already observes non-GET dispatch only while the confirmed wrapper enables controller mutation tracking. The response hook must identify drawing mutation routes and exclude authentication and reads. Receipt rows should contain only `action`, optional zero-based batch `target_index`, optional canonical `target_id`, `phase`, `readback_status`, `status`, and `causality_established=false`; never persist project/name/SVG/text/request/response/error data. `drawing(list)` remains outside this scope and internal `lab_plan` calls keep the planner JSON-string contract.
+
+Audit is static and read-only; no code or live GNS3 call was made for this audit.
+
+## H3g - Drawing cancellation receipts (2026-11-30)
+
+`operation_receipt` now accepts `scope="drawing_mutation"`, keyed by the confirmed `expected_plan_sha256`. The public `drawing(create|update|delete|batch)` wrapper creates a receipt only for a confirmed call with a valid 64-hex fingerprint and no active outer receipt; `drawing(list)` remains outside the wrapper and nested `lab_plan` retains its own context. Cancellation is recorded and `CancelledError` is re-raised.
+
+The HTTPX request hook observes possible non-GET dispatch in the confirmed context. The response hook marks a response only for canonical `/v3/projects/{project_id}/drawings` POST or `/v3/projects/{project_id}/drawings/{drawing_id}` PUT/DELETE routes. Each sequential operation records only action, optional canonical drawing UUID, optional zero-based batch index (0-63), phase, tri-state read-back, status, and `causality_established=false`. Receipt rows are strict; output and stored operations are capped at 64. Names, project data, SVG/text, payloads, response bodies and error details are not stored.
+
+The planner persists each already-verified outcome before it reaches the next await. Cancellation during preflight is `not_attempted`; cancellation after possible dispatch without completed read-back is `uncertain`. Completed earlier batch rows are retained. Existing preflight/post-write snapshots remain the only reads; cancellation handling adds no read, retry or rollback.
+
+README and server instructions describe the new scope and recovery sequence. Verification was static: `python -m compileall -q gns3_mcp/server`, AST/source assertions for scope/model/wiring/route hook/cancellation and preservation of list/read-back paths, added Python line length <=120, and `git diff --check`. No tests, imports at runtime, or GNS3/controller/compute/proxy/guest calls.

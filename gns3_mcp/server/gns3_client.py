@@ -33,6 +33,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_controller_mutation_dispatch,
+    mark_drawing_controller_mutation_response,
     mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
 )
@@ -64,6 +65,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_link_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_drawing_controller_mutation_response(
         method,
         request_path,
     )
