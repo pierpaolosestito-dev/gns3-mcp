@@ -93,6 +93,13 @@ _SAFE_IMAGE_KEYS = (
     "created_at",
     "updated_at",
 )
+_LAB_INVENTORY_RESPONSE_BYTES = 8 * 1024 * 1024
+_LAB_INVENTORY_OUTPUT_BYTES = 4 * 1024 * 1024
+_LAB_INVENTORY_INPUT_BYTES = 4 * 1024
+_LAB_INVENTORY_RECORDS = 20_000
+_LAB_INVENTORY_NODES = 2_000
+_LAB_INVENTORY_LINKS = 10_000
+_LAB_INVENTORY_DEADLINE_SECONDS = 120.0
 
 
 def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERROR) -> str:
@@ -111,6 +118,13 @@ def _object_list(raw: Any, label: str) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
         raise ValueError(f"GNS3 {label} response must be an array of objects")
     return raw
+
+
+def _bounded_object_list(raw: Any, label: str, maximum: int) -> list[dict[str, Any]]:
+    records = _object_list(raw, label)
+    if len(records) > maximum:
+        raise ValueError(f"GNS3 {label} response exceeded the record limit")
+    return records
 
 
 def _safe_compute(raw: dict[str, Any]) -> dict[str, Any]:
@@ -341,9 +355,15 @@ async def _collect(
     scope: str,
     loader: Callable[[], Awaitable[Any]],
     convert: Callable[[Any], Any],
+    deadline_at: float | None = None,
 ) -> dict[str, Any]:
     try:
-        data = convert(await loader())
+        if deadline_at is None:
+            raw = await loader()
+        else:
+            remaining = deadline_at - asyncio.get_running_loop().time()
+            raw = await asyncio.wait_for(loader(), timeout=max(0.001, remaining))
+        data = convert(raw)
         result = {
             "status": "observed",
             "evidence": "observed",
@@ -368,31 +388,38 @@ async def _collect(
 
 
 def _convert_projects(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_project(item) for item in _object_list(raw, "project inventory")]
+    records = _bounded_object_list(raw, "project inventory", _LAB_INVENTORY_RECORDS)
+    return [_safe_project(item) for item in records]
 
 
 def _convert_computes(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_compute(item) for item in _object_list(raw, "compute inventory")]
+    records = _bounded_object_list(raw, "compute inventory", _LAB_INVENTORY_RECORDS)
+    return [_safe_compute(item) for item in records]
 
 
 def _convert_templates(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_template(item) for item in _object_list(raw, "template inventory")]
+    records = _bounded_object_list(raw, "template inventory", _LAB_INVENTORY_RECORDS)
+    return [_safe_template(item) for item in records]
 
 
 def _convert_images(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_image(item) for item in _object_list(raw, "image inventory")]
+    records = _bounded_object_list(raw, "image inventory", _LAB_INVENTORY_RECORDS)
+    return [_safe_image(item) for item in records]
 
 
 def _convert_appliances(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_appliance(item) for item in _object_list(raw, "appliance inventory")]
+    records = _bounded_object_list(raw, "appliance inventory", _LAB_INVENTORY_RECORDS)
+    return [_safe_appliance(item) for item in records]
 
 
 def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_node(item) for item in _object_list(raw, "node inventory")]
+    records = _bounded_object_list(raw, "node inventory", _LAB_INVENTORY_NODES)
+    return [_safe_node(item) for item in records]
 
 
 def _convert_links(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_link(item) for item in _object_list(raw, "link inventory")]
+    records = _bounded_object_list(raw, "link inventory", _LAB_INVENTORY_LINKS)
+    return [_safe_link(item) for item in records]
 
 
 def _evidence_port_occupancy(
@@ -449,8 +476,78 @@ def _evidence_port_occupancy(
 
 
 def _inventory_models(raw: Any, model: Any) -> list[dict[str, Any]]:
-    records = _object_list(raw, "compute inventory")
+    records = _bounded_object_list(raw, "compute inventory", _LAB_INVENTORY_RECORDS)
     return [item.model_validate(record).model_dump(mode="json", exclude_none=False) for record in records]
+
+
+def _bounded_inventory_json(payload: dict[str, Any]) -> str | None:
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+    chunks: list[str] = []
+    byte_count = 0
+    try:
+        for chunk in encoder.iterencode(payload):
+            byte_count += len(chunk.encode("utf-8"))
+            if byte_count > _LAB_INVENTORY_OUTPUT_BYTES:
+                return None
+            chunks.append(chunk)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return None
+    return "".join(chunks)
+
+
+def _inventory_source_summary(source: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "status",
+        "evidence",
+        "observed_at",
+        "api",
+        "scope",
+        "count",
+        "error_type",
+        "message",
+    )
+    summary = {key: source[key] for key in fields if key in source}
+    if "data" in source:
+        data = source["data"]
+        if isinstance(data, list):
+            summary["count"] = len(data)
+        summary["data_omitted"] = True
+    return summary
+
+
+def _inventory_output_limit_payload(response: dict[str, Any]) -> dict[str, Any]:
+    source_summaries: dict[str, Any] = {}
+    for key, source in response["sources"].items():
+        if key == "project_topology" and isinstance(source, dict):
+            summary = {
+                field: source[field]
+                for field in ("status", "evidence", "observed_at", "project_id", "message")
+                if field in source
+            }
+            if isinstance(source.get("project"), dict):
+                project = source["project"]
+                summary["project"] = {
+                    field: project[field]
+                    for field in ("project_id", "status")
+                    if field in project
+                }
+            for nested_key in ("nodes", "links"):
+                nested = source.get(nested_key)
+                if isinstance(nested, dict):
+                    summary[nested_key] = _inventory_source_summary(nested)
+            source_summaries[key] = summary
+        elif isinstance(source, dict):
+            source_summaries[key] = _inventory_source_summary(source)
+    return {
+        "status": "partial",
+        "read_only": True,
+        "collected_at": response["collected_at"],
+        "target": response["target"],
+        "output_truncated": True,
+        "output_byte_limit": _LAB_INVENTORY_OUTPUT_BYTES,
+        "sources": source_summaries,
+        "interpretation_limits": response["interpretation_limits"],
+    }
 
 
 async def lab_inventory_impl(
@@ -472,6 +569,27 @@ async def lab_inventory_impl(
     ):
         return _error("Invalid compute ID", "compute_id must contain 1 to 255 safe characters.", ErrorCode.INVALID_PARAMETER)
 
+    try:
+        input_size = len(
+            json.dumps(
+                {"project_id": project_id, "compute_id": compute_id},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError, UnicodeError):
+        return _error(
+            "Invalid inventory target",
+            "Target IDs must be valid JSON strings.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if input_size > _LAB_INVENTORY_INPUT_BYTES:
+        return _error(
+            "Inventory input exceeds its limit",
+            "Combined target IDs exceed 4 KiB.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+
     project_selection = (
         "explicit"
         if project_id is not None
@@ -482,36 +600,42 @@ async def lab_inventory_impl(
     project_id = project_id.strip() if project_id else app.current_project_id
     compute_id = compute_id.strip() if compute_id else None
     gns3 = app.gns3
+    deadline_at = asyncio.get_running_loop().time() + _LAB_INVENTORY_DEADLINE_SECONDS
 
     project_task = _collect(
         api="GET /v3/projects",
         scope="projects_visible_to_authenticated_user",
-        loader=gns3.get_projects,
+        loader=lambda: gns3.get_projects(max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES),
         convert=_convert_projects,
+        deadline_at=deadline_at,
     )
     template_task = _collect(
         api="GET /v3/templates",
         scope="controller_templates",
-        loader=gns3.get_templates,
+        loader=lambda: gns3.get_templates(max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES),
         convert=_convert_templates,
+        deadline_at=deadline_at,
     )
     image_task = _collect(
         api="GET /v3/images",
         scope="controller_image_catalog_only",
-        loader=gns3.get_images,
+        loader=lambda: gns3.get_images(max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES),
         convert=_convert_images,
+        deadline_at=deadline_at,
     )
     appliance_task = _collect(
         api="GET /v3/appliances?update=false",
         scope="local_controller_appliance_definitions",
-        loader=gns3.get_appliances,
+        loader=lambda: gns3.get_appliances(max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES),
         convert=_convert_appliances,
+        deadline_at=deadline_at,
     )
     compute_task = _collect(
         api="GET /v3/computes",
         scope="controller_known_computes",
-        loader=gns3.get_computes,
+        loader=lambda: gns3.get_computes(max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES),
         convert=_convert_computes,
+        deadline_at=deadline_at,
     )
     projects, templates, images, appliances, computes = await asyncio.gather(
         project_task, template_task, image_task, appliance_task, compute_task
@@ -552,14 +676,20 @@ async def lab_inventory_impl(
             node_task = _collect(
                 api=f"GET /v3/projects/{project_id}/nodes",
                 scope=f"project:{project_id}",
-                loader=lambda: gns3.get_nodes(project_id),
+                loader=lambda: gns3.get_nodes(
+                    project_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                ),
                 convert=_convert_nodes,
+                deadline_at=deadline_at,
             )
             link_task = _collect(
                 api=f"GET /v3/projects/{project_id}/links",
                 scope=f"project:{project_id}",
-                loader=lambda: gns3.get_links(project_id),
+                loader=lambda: gns3.get_links(
+                    project_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                ),
                 convert=_convert_links,
+                deadline_at=deadline_at,
             )
             nodes, links = await asyncio.gather(node_task, link_task)
             if nodes["status"] == "observed" and links["status"] == "observed":
@@ -582,8 +712,11 @@ async def lab_inventory_impl(
         compute_source = await _collect(
             api=f"GET /v3/computes/{compute_id}",
             scope=f"compute:{compute_id}",
-            loader=lambda: gns3.get_compute(compute_id),
+            loader=lambda: gns3.get_compute(
+                compute_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+            ),
             convert=convert_compute_detail,
+            deadline_at=deadline_at,
         )
         if compute_source["status"] == "observed" and compute_source["data"]["compute_id"] != compute_id:
             compute_source = {
@@ -649,7 +782,9 @@ async def lab_inventory_impl(
                         ComputeNetworkInterfaceInfo.model_validate(item).model_dump(
                             mode="json", exclude_none=False
                         )
-                        for item in _object_list(raw, "network interface inventory")
+                        for item in _bounded_object_list(
+                            raw, "network interface inventory", _LAB_INVENTORY_RECORDS
+                        )
                     ]
                 )
                 source = await _collect(
@@ -657,6 +792,7 @@ async def lab_inventory_impl(
                     scope=f"compute:{compute_id}",
                     loader=loader,
                     convert=converter,
+                    deadline_at=deadline_at,
                 )
                 return key, source
 
@@ -665,28 +801,36 @@ async def lab_inventory_impl(
                     "docker_images",
                     f"GET /v3/computes/{compute_id}/docker/images",
                     "docker",
-                    lambda: gns3.get_compute_docker_images(compute_id),
+                    lambda: gns3.get_compute_docker_images(
+                        compute_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                    ),
                     ComputeDockerImageInfo,
                 ),
                 compute_source(
                     "virtualbox_vms",
                     f"GET /v3/computes/{compute_id}/virtualbox/vms",
                     "virtualbox",
-                    lambda: gns3.get_compute_virtualbox_vms(compute_id),
+                    lambda: gns3.get_compute_virtualbox_vms(
+                        compute_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                    ),
                     ComputeVirtualBoxVMInfo,
                 ),
                 compute_source(
                     "vmware_vms",
                     f"GET /v3/computes/{compute_id}/vmware/vms",
                     "vmware",
-                    lambda: gns3.get_compute_vmware_vms(compute_id),
+                    lambda: gns3.get_compute_vmware_vms(
+                        compute_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                    ),
                     ComputeVMwareVMInfo,
                 ),
                 compute_source(
                     "network_interfaces",
                     f"GET /v3/computes/{compute_id}/compute/network/interfaces",
                     None,
-                    lambda: gns3.get_compute_network_interfaces(compute_id),
+                    lambda: gns3.get_compute_network_interfaces(
+                        compute_id, max_response_bytes=_LAB_INVENTORY_RESPONSE_BYTES
+                    ),
                 ),
             )
             sources.update(dict(supplemental))
@@ -726,4 +870,13 @@ async def lab_inventory_impl(
             "The tool does not open/close projects, create nodes or links, or change compute/image/template state.",
         ],
     }
-    return json.dumps(response, indent=2, ensure_ascii=False)
+    output = _bounded_inventory_json(response)
+    if output is not None:
+        return output
+    summary_output = _bounded_inventory_json(_inventory_output_limit_payload(response))
+    if summary_output is not None:
+        return summary_output
+    return _error(
+        "Inventory output exceeds its limit",
+        "The bounded source summary did not fit the 4 MiB output budget.",
+    )

@@ -158,7 +158,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `console` | Typed batch of `send`, `send_and_wait`, `read`, and `keystroke`; max 32 operations, 256 KiB text, 16 KiB per send/command, and 300 s aggregate wait |
 | `ssh` | Strict typed batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; secret references only, stops on failed/pending/uncertain outcome |
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |
-| `node_file_inventory` | Read-only bounded top-level metadata for an exact project/node UUID on supported node types; lists GNS3 working-directory files, not guest files or VM disks |
+| `node_file_inventory` | Strict structured complete/error inventory; 2 MiB node list, 512 KiB file response, 1,000 records, 256 KiB output, 30-second fetch deadline |
 | `ssh_file_upload` | Preview and confirm a base64 file upload (max 4 MiB) over an existing Linux-labeled SSH/SFTP session; new basename only, no overwrite or caller-selected remote directory |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; 8 MiB response, 45 s deadline, 20,000-record and 4 MiB output caps; strict structured list/get output; bounded resource views at `computes://` and `computes://{compute_id}` |
 | `resource_pool_inventory` | Read-only bounded pool list or exact pool membership with strict structured list/get output; resource URIs at `pools://` and `pools://{pool_id}` |
@@ -167,7 +167,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine with strict structured output; resource URI at `gns3vm://` |
 | gns3vm_settings_update | Preview and confirm a superadmin-only strict typed patch; vmname alone accepts null |
 | `compute_network_interface_inventory` | Read-only bounded safe host-interface inventory with strict structured output on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
-| `lab_inventory` | Read-only aggregate snapshot; project nodes include sanitized port type/name/coordinates, completeness and observed occupancy; explicit compute adds per-compute inventories |
+| `lab_inventory` | Bounded read-only aggregate snapshot with strict structured output; up to 20,000 catalog/compute records, 2,000 nodes, 10,000 links, 8 MiB per response, 4 MiB output, and 120-second aggregate deadline |
 | `project_manifest` | Read-only, redacted manifest with strict MCP structured output for lookup, full partial, and output-limit branches |
 | `lab_report` | Bounded, redacted operational JSON report with topology, snapshot IDs, prerequisite evidence, explicit coverage limits, and MCP structured content |
 | `lab_report_export` | Preview and confirm the exact bounded report as a new local JSON file beneath a dedicated allowlist |

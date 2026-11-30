@@ -179,6 +179,10 @@ from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
+from tools.lab_inventory_output_models import (
+    LabInventoryOutput,
+    structure_lab_inventory_output,
+)
 from tools.lab_report_tools import LabReportOutput, lab_report_impl, structure_lab_report_output
 from tools.lab_report_export_tools import lab_report_export_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
@@ -230,6 +234,10 @@ from tools.node_tools import (
     write_node_file_impl,
 )
 from tools.node_file_tools import node_file_inventory_impl
+from tools.node_file_inventory_output_models import (
+    NodeFileInventoryOutput,
+    structure_node_file_inventory_output,
+)
 from tools.ssh_file_upload_tools import ssh_file_upload_impl
 from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
@@ -3174,10 +3182,11 @@ async def lab_inventory(
         str | None,
         "Optional explicit compute ID; when provided, also queries Docker, VM, and safe interface inventories on that compute",
     ] = None,
-) -> str:
+) -> LabInventoryOutput:
     """Aggregate project, topology, template, image, and compute inventories without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+    result_text = await lab_inventory_impl(app, project_id=project_id, compute_id=compute_id)
+    return structure_lab_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -5219,16 +5228,22 @@ async def node_file(
 )
 async def node_file_inventory(
     ctx: Context,
-    project_id: Annotated[str, "Exact GNS3 project UUID"],
-    node_id: Annotated[str, "Exact GNS3 node UUID from the selected project"],
-) -> str:
+    project_id: Annotated[
+        StrictStr, Field(max_length=36, description="Exact GNS3 project UUID")
+    ],
+    node_id: Annotated[
+        StrictStr,
+        Field(max_length=36, description="Exact GNS3 node UUID from the selected project"),
+    ],
+) -> NodeFileInventoryOutput:
     """List bounded top-level metadata from a supported node's GNS3 working directory.
 
     This endpoint is not a mount of the guest filesystem and does not read virtual disks.
     Use the explicit project and node UUIDs so the result is not tied to mutable context.
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await node_file_inventory_impl(app.gns3, project_id, node_id)
+    result_text = await node_file_inventory_impl(app.gns3, project_id, node_id)
+    return structure_node_file_inventory_output(result_text)
 
 
 @mcp.tool(
