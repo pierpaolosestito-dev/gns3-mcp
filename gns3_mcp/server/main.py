@@ -3193,12 +3193,12 @@ async def lab_plan(
 )
 def operation_receipt(
     scope: Annotated[
-        Literal["lab_plan", "workflow_run"],
+        Literal["lab_plan", "workflow_run", "image_upload"],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
     fingerprint: Annotated[
         str,
-        "The exact 64-character diff_sha256 or plan_sha256 shown for confirmation",
+        "The exact 64-character diff_sha256 or plan_sha256 shown for confirmation; image_upload uses plan_sha256",
     ],
 ) -> str:
     """Read the bounded process-local receipt for a cancelled confirmed operation."""
@@ -3894,12 +3894,20 @@ async def image_upload(
     ] = False,
     overwrite: Annotated[
         bool,
-        "Must be True to replace an image with the same filename",
+        "Compatibility flag only; GNS3 cannot overwrite an existing image through this API",
     ] = False,
     install_appliances: Annotated[
         bool,
         "Ask GNS3 to install matching appliance templates during upload; requires confirm=True",
     ] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 returned by the preview; required with confirm=True",
+    ] = None,
+    expected_file_sha256: Annotated[
+        str | None,
+        "Exact file_sha256 returned by the preview; required with confirm=True",
+    ] = None,
 ) -> str:
     """Preview or upload one allowlisted local image file to the configured GNS3 controller."""
     app: IAppContext = ctx.request_context.lifespan_context
@@ -3909,6 +3917,8 @@ async def image_upload(
         confirm=confirm,
         overwrite=overwrite,
         install_appliances=install_appliances,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_file_sha256=expected_file_sha256,
     )
 
 
@@ -5665,7 +5675,10 @@ TOOL_REGISTRY = {
         "categories": ["image", "file-transfer"],
         "capabilities": ["plan", "mutating", "requires-confirmation", "streaming"],
         "resources": [],
-        "description": "Preview or stream an allowlisted local image with explicit overwrite consent",
+        "description": (
+            "Preview and hash an allowlisted image, then confirm one verified streaming upload; "
+            "GNS3 overwrite is unsupported"
+        ),
         "actions": ["preview", "upload"],
     },
     "appliance": {

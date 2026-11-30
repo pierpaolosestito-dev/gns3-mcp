@@ -13,14 +13,14 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
-ReceiptScope = Literal["lab_plan", "workflow_run"]
+ReceiptScope = Literal["lab_plan", "workflow_run", "image_upload"]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
 MAX_OPERATION_RECEIPTS = 128
 OPERATION_RECEIPT_TTL_SECONDS = 15 * 60
 MAX_RECEIPT_OPERATIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SCOPES = frozenset({"lab_plan", "workflow_run"})
+_SCOPES = frozenset({"lab_plan", "workflow_run", "image_upload"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -36,6 +36,7 @@ _OPERATION_NAMES = frozenset(
         "verification",
         "controller_mutation",
         "guest_command",
+        "image_upload",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -49,7 +50,7 @@ class ActiveOperationReceipt:
 
     scope: ReceiptScope
     fingerprint: str
-    operations: list[dict[str, str]] = field(default_factory=list)
+    operations: list[dict[str, object]] = field(default_factory=list)
     operation_count_truncated: bool = False
     current_operation: str | None = None
     current_phase: Literal["preflight", "dispatch", "readback"] = "preflight"
@@ -82,9 +83,12 @@ class ActiveOperationReceipt:
             self.current_dispatch_uncertain = True
             self.current_phase = "dispatch"
 
-    def mark_readback(self, observed: bool) -> None:
+    def mark_readback(self, observed: bool | None) -> None:
         if self.current_operation is not None:
-            self.current_readback = "observed" if observed else "not_observed"
+            if observed is None:
+                self.current_readback = "unknown"
+            else:
+                self.current_readback = "observed" if observed else "not_observed"
 
     def set_phase(self, phase: Literal["preflight", "dispatch", "readback"]) -> None:
         if self.current_operation is not None:
@@ -108,7 +112,23 @@ class ActiveOperationReceipt:
         safe_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
         safe_status = status if status in _OPERATION_STATUSES else "uncertain"
         if len(self.operations) < MAX_RECEIPT_OPERATIONS:
-            self.operations.append({"operation": safe_operation, "status": safe_status})
+            row: dict[str, object] = {"operation": safe_operation, "status": safe_status}
+            if safe_operation == "image_upload":
+                desired_state_observed: bool | None
+                if self.current_readback == "observed":
+                    desired_state_observed = True
+                elif self.current_readback == "not_observed":
+                    desired_state_observed = False
+                else:
+                    desired_state_observed = None
+                row.update(
+                    {
+                        "readback_status": self.current_readback,
+                        "desired_state_observed": desired_state_observed,
+                        "causality_established": False,
+                    }
+                )
+            self.operations.append(row)
         else:
             self.operation_count_truncated = True
 
@@ -282,7 +302,11 @@ class CancellationReceiptStore:
             "expires_in_seconds": max(
                 0, int(OPERATION_RECEIPT_TTL_SECONDS - (now - created))
             ),
-            "resume": "Read a fresh lab diff or workflow preview before any new confirmation.",
+            "resume": (
+                "Inspect image_inventory and request a fresh image_upload preview before another upload."
+                if scope == "image_upload"
+                else "Read a fresh lab diff or workflow preview before any new confirmation."
+            ),
         }
 
 
@@ -314,7 +338,7 @@ def operation_receipt_impl(scope: str, fingerprint: str) -> str:
                 "process_local": True,
                 "message": (
                     "No live cancellation receipt exists; process restart, expiry, or prior completion "
-                    "requires a fresh diff or workflow preview."
+                    "requires a fresh preview before another mutation."
                 ),
             },
             indent=2,

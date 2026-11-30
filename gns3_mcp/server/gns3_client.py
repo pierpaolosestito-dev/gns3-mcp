@@ -2174,32 +2174,60 @@ class GNS3Client(IGns3Client):
         file_size: int,
         install_appliances: bool = False,
         timeout: float = 1800.0,
+        expected_sha256: str | None = None,
+        expected_md5: str | None = None,
     ) -> Dict[str, Any]:
         """Stream a local image file to POST /v3/images/upload/{image_path}."""
         if file_size <= 0:
             raise ValueError("Image file is empty")
+        if expected_sha256 is not None and re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256) is None:
+            raise ValueError("Expected image SHA-256 must be exactly 64 hexadecimal characters")
+        if expected_md5 is not None and re.fullmatch(r"[a-fA-F0-9]{32}", expected_md5) is None:
+            raise ValueError("Expected image MD5 must be exactly 32 hexadecimal characters")
+        expected_sha256 = expected_sha256.casefold() if expected_sha256 is not None else None
+        expected_md5 = expected_md5.casefold() if expected_md5 is not None else None
         await asyncio.to_thread(image_file.seek, 0)
 
         async def content_stream():
             remaining = file_size
+            sha256 = hashlib.sha256()
+            md5 = hashlib.md5(usedforsecurity=False) if expected_md5 is not None else None
             while remaining:
                 chunk = await asyncio.to_thread(image_file.read, min(1024 * 1024, remaining))
                 if not chunk:
                     raise OSError("Image file changed or ended before the upload completed")
+                if len(chunk) > remaining:
+                    raise OSError("Image file grew while the upload was in progress")
                 remaining -= len(chunk)
+                sha256.update(chunk)
+                if md5 is not None:
+                    md5.update(chunk)
                 yield chunk
             if await asyncio.to_thread(image_file.read, 1):
                 raise OSError("Image file grew while the upload was in progress")
+            if expected_sha256 is not None and not hmac.compare_digest(
+                sha256.hexdigest(), expected_sha256
+            ):
+                raise OSError("Image file contents changed while the upload was in progress")
+            if md5 is not None:
+                assert expected_md5 is not None
+                if not hmac.compare_digest(md5.hexdigest(), expected_md5):
+                    raise OSError("Image file contents changed while the upload was in progress")
 
         encoded_filename = quote(filename, safe="")
+        headers = {
+            **self._headers(),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(file_size),
+        }
+        if expected_md5 is not None:
+            # GNS3 v3.1.0a7 uses this optional header to reject known duplicates before
+            # consuming the binary request body; the server still verifies the body MD5.
+            headers["X-MD5-Checksum"] = expected_md5
         response = await self.client.post(
             f"{self.base_url}/v3/images/upload/{encoded_filename}",
             params={"install_appliances": install_appliances},
-            headers={
-                **self._headers(),
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(file_size),
-            },
+            headers=headers,
             content=content_stream(),
             timeout=timeout,
         )

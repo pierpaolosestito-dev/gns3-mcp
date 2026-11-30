@@ -172,7 +172,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `lab_report_export` | Preview and confirm the exact bounded report as a new local JSON file beneath a dedicated allowlist |
 | `project_archive` | Inspect allowlisted archives; preview and confirm bounded project export or import as a new project, with integrity checks and explicit side-effect reporting |
 | `lab_plan` | Validate and diff declarative topology, runtime dependencies, and E1 guest intents; apply with whole-plan confirmation, topological lifecycle, verified configurations, preview-only checks, and redacted evidence |
-| `operation_receipt` | Read a bounded, redacted process-local receipt for a cancelled confirmed lab plan or guest workflow using its existing fingerprint |
+| `operation_receipt` | Read a bounded, redacted process-local receipt for a cancelled confirmed lab plan, guest workflow, or image upload |
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; includes Cisco IOS 15.x routed-interface IPv4, exact-interface admin up/down, static routes, and one-interface OSPFv2; RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. IOS workflows check the observed release; changes stay in running configuration |
 | `ios_ospf_adjacency_wait` | Read-only bounded observation of one planned IOS 15.x OSPF neighbor on an exact interface and /30 peer address; `FULL` is local adjacency evidence only and does not prove routing or reachability |
@@ -199,7 +199,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `qemu_node_disk_resize` | Superadmin-only preview and extension of an existing node-local QEMU disk after a controller-wide reference scan |
 | `qemu_node_disk_delete` | Superadmin-only preview and deletion of an unreferenced node-local QEMU disk with file/sidecar reconciliation |
 | `image_compatibility` | Read-only appliance image-size catalog and MD5 compatibility matching |
-| `image_upload` | Preview or stream an allowed local image to GNS3; explicit confirmation and overwrite control |
+| `image_upload` | Hash and preview an allowed image, then stream once after exact confirmation; cancellation returns a queryable bounded receipt; GNS3 overwrite is unsupported |
 | `appliance` | Search/read local appliance definitions; preview or confirm template creation |
 | `image_template_install` | Preview and confirm template creation from matching images already in GNS3 |
 | `qemu_template_create` | Preview and create a QEMU template using available controller images |

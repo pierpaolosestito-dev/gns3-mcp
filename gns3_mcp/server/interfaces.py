@@ -605,8 +605,10 @@ class IGns3Client(ABC):
         file_size: int,
         install_appliances: bool = False,
         timeout: float = 1800.0,
+        expected_sha256: str | None = None,
+        expected_md5: str | None = None,
     ) -> Dict[str, Any]:
-        """POST /v3/images/upload/{image_path} - stream an image file to the controller"""
+        """POST /v3/images/upload/{image_path} with byte hashes checked while streaming."""
         pass
 
     @abstractmethod
