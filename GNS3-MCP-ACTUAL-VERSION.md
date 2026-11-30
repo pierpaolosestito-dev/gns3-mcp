@@ -1290,6 +1290,14 @@ La preview mantiene allowlist e fingerprint esistenti, ETag solo come booleano, 
 
 Verifica statica H2f6c1: `python -m compileall -q gns3_mcp/server`, parsing AST/source assertions per field-set, union, cap e wiring limitato a `update`, controllo delle nuove righe Python <=120 e `git diff --check`. Nessun test automatico/import runtime, chiamata controller/compute/proxy/guest live.
 
+## H2f6c2 - Output strict per project lock/unlock (2026-11-30)
+
+Il wrapper `project_lock` lascia `action="get"` come stringa JSON legacy; solo `lock` e `unlock` sono convertiti in structured content da `structure_project_lock_mutation_output()`. Modelli `extra="forbid"` coprono invalid target/action/input, errori, progetto assente/non disponibile, inventory vuota, richiesta già soddisfatta, preview, blocco mutation policy, due forme `uncertain` e cinque esiti finali. Output sconosciuti o oltre 1 MiB diventano `invalid_response` senza echo del body.
+
+I conteggi node/drawing cross-checkano i rispettivi totali, locked/unlocked, aggregate e stato; il piano confronta azione/target e conteggi di modifica. Preview ed esito finale non espongono UUID dei membri, owner o lease. `target_state_observed_after_request_error` distingue l'osservazione dalla causalità: un altro client potrebbe aver impostato lo stesso stato. Una cancellazione dopo un possibile dispatch mantiene la riconciliazione bounded preesistente e propaga `CancelledError`; non viene convertita in un risultato MCP.
+
+Verifica statica H2f6c2: `python -m compileall -q gns3_mcp/server`, AST/source assertions su field-set, conteggi, status, cap, wiring limitato a `lock|unlock` e propagazione cancellation, nuove righe Python <=120 e `git diff --check`. Nessun test automatico/import runtime, chiamata controller/compute/proxy/guest live.
+
 ## C4e - Lock/unlock controllato del progetto (2026-11-29)
 
 ### Contratto upstream v3.1.0a7

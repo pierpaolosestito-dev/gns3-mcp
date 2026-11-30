@@ -268,6 +268,10 @@ from tools.project_stats_output_models import (
     structure_project_stats_output,
 )
 from tools.project_lock_tools import project_lock_impl
+from tools.project_lock_output_models import (
+    ProjectLockMutationOutput,
+    structure_project_lock_mutation_output,
+)
 from tools.project_create_output_models import (
     ProjectCreateOutput,
     structure_project_create_output,
@@ -1790,21 +1794,25 @@ async def project_lock(
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest lock/unlock preview"
     ] = None,
-) -> str:
+) -> ProjectLockMutationOutput | str:
     """Read project lock state or preview and apply a lock/unlock to all nodes and drawings.
 
     Mutations require an exact preview fingerprint and a bounded recheck. GNS3 reports
     the aggregate as locked only when a non-empty project has every node and drawing
     locked; the owner/lease is unavailable and the write route has no conditional token.
+    Lock/unlock return strict structured content; get keeps its legacy JSON string.
     """
     app: AppContext = ctx.request_context.lifespan_context
-    return await project_lock_impl(
+    result = await project_lock_impl(
         app.gns3,
         action,
         project_id,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
+    if action in {"lock", "unlock"}:
+        return structure_project_lock_mutation_output(result)
+    return result
 
 
 @mcp.tool(
