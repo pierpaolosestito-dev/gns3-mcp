@@ -15,6 +15,7 @@ from models import (
     ComputeVirtualBoxVMInfo,
     ErrorCode,
 )
+from json_property_models import JSONProperties
 from tools.lab_inventory_tools import (
     _collect,
     _inventory_models,
@@ -117,21 +118,22 @@ class LabNodeCandidate(BaseModel):
     node_name: str = Field(min_length=1, max_length=128)
     template_id: str = Field(min_length=1, max_length=255)
     compute_id: str = Field(min_length=1, max_length=255)
-    properties: dict[str, Any] = Field(default_factory=dict)
+    properties: JSONProperties = Field(default_factory=JSONProperties)
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
 
     @field_validator("properties")
     @classmethod
-    def validate_properties(cls, value: dict[str, Any]) -> dict[str, Any]:
-        if len(value) > 32 or any(key not in _PREFLIGHT_OVERRIDE_KEYS for key in value):
+    def validate_properties(cls, value: JSONProperties) -> JSONProperties:
+        properties = value.model_dump(mode="python")
+        if len(properties) > 32 or any(key not in _PREFLIGHT_OVERRIDE_KEYS for key in properties):
             raise ValueError("properties may contain at most 32 supported readiness override keys")
-        mapping = value.get("ports_mapping")
+        mapping = properties.get("ports_mapping")
         if mapping is not None and (not isinstance(mapping, list) or len(mapping) > 64):
             raise ValueError("ports_mapping must be a list of at most 64 entries")
         try:
             encoded = json.dumps(
-                value,
+                properties,
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,
@@ -341,7 +343,9 @@ async def lab_preflight_for_client_impl(
             if template.get("template_id") == item.template_id
         ]
         template_by_candidate[index] = (
-            _effective_template(matches[0], item.properties) if len(matches) == 1 else None
+            _effective_template(matches[0], item.properties.model_dump(mode="python"))
+            if len(matches) == 1
+            else None
         )
 
     compute_ids = sorted({item.compute_id for item in parsed})

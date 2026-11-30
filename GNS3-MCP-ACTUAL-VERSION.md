@@ -2451,3 +2451,20 @@ Verifiche statiche H2e9: AST/source assertions su campi/range, strictness, valid
 Il wrapper normalizza il modello prima dell implementazione con `exclude_unset=True`, conservando il default timeout; l implementazione ripete la validazione prima del preflight e del polling. Il parser continua a verificare peer, ASN locale/remoto e stato Established usando il solo comando `show ip bgp summary` server-owned. Nessuna configurazione BGP o CLI caller-controlled. README, instructions e backlog aggiornati.
 
 Verifiche statiche H2e10: AST/source assertions su campi/range, strictness, validator peer IP, timeout/default, annotazione MCP e normalizzazione/wiring; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+## H2e11 - Proprietà dinamiche bounded JSON (2026-11-30)
+
+Aggiunto `JSONProperties`, modello Pydantic strict/extra-allow con `JsonValue` ricorsivo: i nomi delle proprietà restano aperti per i diversi template, mentre le chiavi devono essere testo <=256 caratteri e i valori JSON sono verificati senza coercioni. Un validator comune rifiuta valori non JSON, numeri non finiti, cicli, profondità >8, più di 128 elementi per oggetto/lista, oltre 4.096 nodi o oltre 64 KiB serializzati. Il modello nasconde i valori negli errori e `node.properties` viene normalizzato a dict JSON prima di entrare nel planner.
+
+`LabNodeCandidate.properties` riusa lo stesso schema JSON e i limiti; il validator di readiness resta più restrittivo: massimo 32 chiavi del set `_PREFLIGHT_OVERRIDE_KEYS`, `ports_mapping` massimo 64 e i controlli di compatibilità per template/compute non cambiano. La conversione interna torna a dict prima di applicare gli override. Preflight GNS3, allowlist readiness, fingerprint, redazione, conferma e read-back restano autoritativi.
+
+Aggiornati README, instructions e backlog. Verifiche statiche H2e11: AST/source assertions su schema open-key/JsonValue, strictness e redazione, limiti ricorsivi, wiring di node e LabNodeCandidate, allowlist readiness, cap ports_mapping e mantenimento dei helper fingerprint/redaction; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2e12 - Header HTTP MCP strict e bounded (2026-11-30)
+
+`http_client.headers` ora usa il modello open-key strict `HTTPClientHeaders`: ogni nome/valore e testo, i nomi rispettano la grammatica HTTP token e i limiti sono 64 header, nome <=128 caratteri, valore <=4096 e totale <=32 KiB UTF-8. Il modello e il normalizzatore nascondono gli input nei dettagli di validazione; il wrapper passa al proxy solo il dict validato. Authorization resta utilizzabile ma non viene riportato in output o log MCP.
+
+La policy runtime resta nel proxy: le configurazioni `HTTP_EGRESS_MAX_REQUEST_HEADERS` e `HTTP_EGRESS_MAX_REQUEST_HEADER_BYTES` possono restringere i massimi MCP; il proxy continua inoltre a rifiutare header hop-by-hop/riservati e controlli non ammessi, applicare l allowlist egress e filtrare le response headers. Nessun file o validator proxy e stato cambiato.
+
+Aggiornati README, instructions e backlog. Verifiche statiche H2e12: AST/source assertions su strict text-to-text schema, nome/token, lunghezze, byte count, hide-input, normalizzazione/wrapper e controlli configurabili proxy invariati; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.

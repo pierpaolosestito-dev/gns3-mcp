@@ -137,7 +137,9 @@ from tools.docker_template_tools import create_docker_template_impl
 from tools.drawing_plan_tools import drawing_plan_impl
 from tools.dynamips_template_tools import create_dynamips_template_impl
 from tools.http_client_tools import (
+    HTTPClientHeaders,
     http_client_impl,
+    normalize_http_client_headers,
 )
 from tools.image_compatibility_tools import image_compatibility_impl
 from tools.image_tools import list_images_impl
@@ -155,6 +157,7 @@ from tools.lab_plan_tools import (
     lab_plan_validate_impl,
 )
 from operation_receipts import OperationReceiptResult, operation_receipt_impl
+from json_property_models import JSONProperties, normalize_json_properties
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_capture_tools import (
@@ -1781,9 +1784,10 @@ async def node(
         ),
     ] = "local",
     properties: Annotated[
-        Dict[str, Any] | None,
+        JSONProperties | None,
         "Raw GNS3 node properties for 'create' and 'set' (e.g. {'ram': 4096, 'hdc_disk_image': "
-        "'x.qcow2', 'adapter_type': 'virtio-net-pci'}). Keys GNS3 does not apply are reported back",
+        "'x.qcow2', 'adapter_type': 'virtio-net-pci'}). Keys GNS3 does not apply are reported back; "
+        "property names remain open and values must be bounded JSON",
     ] = None,
     parallel: Annotated[
         bool, "Execute operations concurrently (default: True for start/stop/suspend)"
@@ -1905,6 +1909,12 @@ async def node(
         ...      isolation_id="<isolation_id>", confirm=True, expected_plan_sha256="<preview hash>")
     """
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        properties = normalize_json_properties(properties)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Properties must be a bounded JSON object."}
+        )
 
     if action in {"isolate", "restore_connectivity"}:
         if not project_id:
@@ -5624,7 +5634,10 @@ async def http_client(
     url: Annotated[str, "http/https URL using a literal IP inside HTTP_EGRESS_ALLOWED_CIDRS and an allowed scheme port"],
     timeout: Annotated[int, "Request timeout in seconds; server maximum is configurable and capped"] = 10,
     verify_ssl: Annotated[bool, "Verify the upstream certificate by default; disable only for an explicitly trusted lab device"] = True,
-    headers: Annotated[dict | None, "Optional custom HTTP headers"] = None,
+    headers: Annotated[
+        HTTPClientHeaders | None,
+        "Optional bounded text-to-text HTTP headers; proxy policy applies configured limits and forbidden names",
+    ] = None,
 ) -> str:
     """HTTP/HTTPS client for lab device web interfaces (CRUD-style)
 
@@ -5700,7 +5713,13 @@ async def http_client(
         # Access: http://proxy:8022/http-proxy/10.1.1.1:443/dashboard
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await http_client_impl(app, action, url, timeout, verify_ssl, headers)
+    try:
+        validated_headers = normalize_http_client_headers(headers)
+    except ValueError:
+        return json.dumps(
+            {"success": False, "action": action, "error": "HTTP headers do not match the supported schema"}
+        )
+    return await http_client_impl(app, action, url, timeout, verify_ssl, validated_headers)
 
 
 # ============================================================================

@@ -11,9 +11,11 @@ for external device web UI access without SSH tunnel.
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Literal
+import re
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 from mutation_policy import ensure_mutations_allowed
 from ssh_proxy_client import create_ssh_proxy_client
 
@@ -21,6 +23,65 @@ if TYPE_CHECKING:
     from interfaces import IAppContext
 
 logger = logging.getLogger(__name__)
+
+MAX_HTTP_CLIENT_HEADER_COUNT = 64
+MAX_HTTP_CLIENT_HEADER_BYTES = 32 * 1024
+MAX_HTTP_CLIENT_HEADER_NAME_CHARS = 128
+MAX_HTTP_CLIENT_HEADER_VALUE_CHARS = 4096
+_HTTP_HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_|~0-9A-Za-z]+\Z")
+
+
+class HTTPClientHeaders(BaseModel):
+    """Open-key strict header map; proxy policy remains authoritative at dispatch."""
+
+    __pydantic_extra__: dict[
+        Annotated[
+            StrictStr,
+            Field(min_length=1, max_length=MAX_HTTP_CLIENT_HEADER_NAME_CHARS),
+        ],
+        Annotated[StrictStr, Field(max_length=MAX_HTTP_CLIENT_HEADER_VALUE_CHARS)],
+    ] = Field(init=False, max_length=MAX_HTTP_CLIENT_HEADER_COUNT)
+
+    model_config = ConfigDict(
+        extra="allow",
+        strict=True,
+        frozen=True,
+        hide_input_in_errors=True,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_bounded_headers(cls, value: object) -> object:
+        if type(value) is not dict or len(value) > MAX_HTTP_CLIENT_HEADER_COUNT:
+            raise ValueError("headers must be a bounded text-to-text object")
+        total_bytes = 0
+        for name, header_value in value.items():
+            if (
+                type(name) is not str
+                or len(name) > MAX_HTTP_CLIENT_HEADER_NAME_CHARS
+                or _HTTP_HEADER_TOKEN.fullmatch(name) is None
+                or type(header_value) is not str
+                or len(header_value) > MAX_HTTP_CLIENT_HEADER_VALUE_CHARS
+            ):
+                raise ValueError("headers must contain bounded HTTP token names and text values")
+            try:
+                total_bytes += len(name.encode("utf-8")) + len(header_value.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ValueError("headers must contain valid UTF-8 text") from None
+            if total_bytes > MAX_HTTP_CLIENT_HEADER_BYTES:
+                raise ValueError("headers exceed the maximum proxy byte limit")
+        return value
+
+
+def normalize_http_client_headers(value: object | None) -> dict[str, str] | None:
+    """Validate caller headers without exposing header values in errors."""
+    if value is None:
+        return None
+    try:
+        parsed = HTTPClientHeaders.model_validate(value, strict=True)
+    except ValidationError:
+        raise ValueError("headers do not match the supported HTTP schema") from None
+    return parsed.model_dump(mode="json")
 
 # SSH Proxy API URL (defaults to GNS3 host IP)
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
