@@ -28,6 +28,7 @@ _NODE_URI_PATTERN = rf"^nodes://{_NODE_ID_PATTERN[1:-1]}/{_NODE_ID_PATTERN[1:-1]
 _PLAN_SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _MAX_NODE_CREATE_OUTPUT_BYTES = 1024 * 1024
 _MAX_CREATE_PROPERTY_KEYS = 137
+_MAX_CREATE_FOLLOWUP_FIELDS = _MAX_CREATE_PROPERTY_KEYS + 3
 _CREATE_PREVIEW_EFFECTS = (
     "Create one node from the selected template on the selected compute",
     (
@@ -269,7 +270,7 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
     stage: Literal["name_position", "properties"]
     verification_source: Literal["put_response", "readback", "unavailable"]
     requested_state_status: Literal["not_observed", "unknown"]
-    unapplied_fields: list[NodeCreatePropertyKey] = Field(max_length=_MAX_CREATE_PROPERTY_KEYS)
+    unapplied_fields: list[NodeCreatePropertyKey] = Field(max_length=_MAX_CREATE_FOLLOWUP_FIELDS)
     failure_category: Literal[
         "unexpected_success_status",
         "response_too_large",
@@ -280,6 +281,10 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
         "response_identity_mismatch",
         "http_request_error",
         "requested_state_not_observed",
+        "stale_precondition",
+        "etag_unavailable",
+        "precondition_read_error",
+        "prior_stage_state_changed",
     ] | None = None
     http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
     restart_status: Literal["started", "not_started", "uncertain"] | None = None
@@ -290,6 +295,8 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
 
     @model_validator(mode="after")
     def validate_followup_outcome(self) -> "NodeCreateFollowupOutput":
+        if len(self.unapplied_fields) != len(set(self.unapplied_fields)):
+            raise ValueError("unapplied field names must be unique")
         if self.stage != "name_position" and self.restart_status is not None:
             raise ValueError("only name/position outcomes can include restart status")
         if self.status == "partial":

@@ -283,8 +283,16 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_node_with_etag(self, project_id: str, node_id: str) -> tuple[Dict[str, Any], str | None]:
-        """GET /v3/projects/{id}/nodes/{node_id} - get one node and its optional ETag"""
+    async def get_node_with_etag(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[Dict[str, Any], str | None]:
+        """GET one node and optionally enforce a bounded exact-identity response."""
         pass
 
     @abstractmethod

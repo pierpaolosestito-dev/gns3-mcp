@@ -1327,8 +1327,61 @@ class GNS3Client(IGns3Client):
             max_response_bytes=max_response_bytes,
         )
 
-    async def get_node_with_etag(self, project_id: str, node_id: str) -> tuple[Dict[str, Any], str | None]:
-        """GET one node and return its representation with an optional server ETag."""
+    async def get_node_with_etag(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[Dict[str, Any], str | None]:
+        """GET one node and optionally bound its representation and verify its ETag."""
+        if expected_node_id is not None:
+            project_id = _canonical_snapshot_uuid(project_id, "project_id")
+            node_id = _canonical_snapshot_uuid(node_id, "node_id")
+            expected_node_id = _canonical_snapshot_uuid(expected_node_id, "expected_node_id")
+            if node_id != expected_node_id:
+                raise ValueError("The expected node identity does not match the read target")
+            response_limit = (
+                8 * 1024 * 1024
+                if max_response_bytes is None
+                else max_response_bytes
+            )
+            await self._ensure_authenticated()
+            payload, etag = await self._request_bounded_json_with_etag(
+                "GET",
+                f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+                f"/nodes/{quote(node_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=response_limit,
+                expected_status=200,
+                expected_content_type="application/json",
+                timeout=timeout,
+            )
+            if not isinstance(payload, dict):
+                raise ValueError("GNS3 node ETag response is not an object")
+            raw_node_id = payload.get("node_id")
+            if not isinstance(raw_node_id, str):
+                raise ValueError("GNS3 node ETag response has no node identity")
+            try:
+                response_node_id = str(UUID(raw_node_id))
+            except ValueError as exc:
+                raise ValueError("GNS3 node ETag response has an invalid identity") from exc
+            if response_node_id != expected_node_id:
+                raise ValueError("GNS3 node ETag response identity did not match the target")
+            payload["node_id"] = response_node_id
+            if not (
+                isinstance(etag, str)
+                and len(etag) == 34
+                and etag.startswith('"')
+                and etag.endswith('"')
+                and all(char in "0123456789abcdef" for char in etag[1:-1])
+            ):
+                etag = None
+            return payload, etag
+        if max_response_bytes is not None or timeout is not None:
+            raise ValueError("Bounded node ETag reads require an expected_node_id")
         response = await self.client.get(
             f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}", headers=self._headers()
         )

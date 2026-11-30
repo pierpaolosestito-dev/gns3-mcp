@@ -2340,7 +2340,53 @@ def _node_update_failure_metadata(error: Exception) -> tuple[str, int | None]:
     status_code = getattr(response, "status_code", None)
     if type(status_code) is not int or not 100 <= status_code <= 599:
         status_code = None
+    if status_code == 412:
+        return "stale_precondition", status_code
     return "http_request_error", status_code
+
+
+def _is_strong_node_etag(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 34
+        and value.startswith('"')
+        and value.endswith('"')
+        and all(char in "0123456789abcdef" for char in value[1:-1])
+    )
+
+
+async def _read_node_update_precondition(
+    gns3: "IGns3Client", project_id: str, node_id: str
+) -> tuple[Dict[str, Any] | None, str | None, str | None, int | None]:
+    """Read an exact node and its strong ETag before a create follow-up PUT."""
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.set_phase("readback")
+    try:
+        response = await asyncio.wait_for(
+            gns3.get_node_with_etag(
+                project_id,
+                node_id,
+                expected_node_id=node_id,
+                max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                timeout=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+            ),
+            timeout=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+        )
+        if not isinstance(response, tuple) or len(response) != 2:
+            raise ValueError("node ETag read returned an invalid result")
+        raw_node, etag = response
+        observed_node = _validate_node_update_response(raw_node, node_id)
+    except Exception as exc:
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(None)
+        _category, http_status = _node_update_failure_metadata(exc)
+        return None, None, "precondition_read_error", http_status
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.mark_readback(True)
+    if not _is_strong_node_etag(etag):
+        return observed_node, None, "etag_unavailable", None
+    return observed_node, etag, None, None
 
 
 async def _readback_node_update(
@@ -2392,7 +2438,7 @@ def _node_create_followup_failure(
         "stage": stage,
         "verification_source": verification_source,
         "requested_state_status": "not_observed" if partial else "unknown",
-        "unapplied_fields": sorted(unapplied_fields) if partial else [],
+        "unapplied_fields": sorted(set(unapplied_fields)) if partial else [],
         "message": (
             "Node was created, but the follow-up update was incomplete; inspect it before retrying."
             if partial
@@ -2527,51 +2573,83 @@ async def _apply_name_and_position(
 
     warnings: List[str] = []
     failure_result: str | None = None
-    try:
-        raw_response = await asyncio.wait_for(
-            gns3.update_node(
-                project_id,
-                node_id,
-                fix,
-                expected_node_id=node_id,
-                max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
-                timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
-            ),
-            timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+    current_node, etag, precondition_error, precondition_status = (
+        await _read_node_update_precondition(gns3, project_id, node_id)
+    )
+    if current_node is None:
+        failure_result = _node_create_followup_failure(
+            node_id=node_id,
+            stage="name_position",
+            verification_source="unavailable",
+            unapplied_fields=[],
+            failure_category=precondition_error,
+            http_status=precondition_status,
         )
-        update_response = _validate_node_update_response(raw_response, node_id)
-        unapplied = _find_unapplied_properties(fix, {}, update_response)
-        node = {**node, **update_response}
-        if unapplied:
+    else:
+        node = {**node, **current_node}
+        status = current_node.get("status", status)
+        precondition_unapplied = _find_unapplied_properties(fix, {}, current_node)
+        if not precondition_unapplied:
+            warnings.append(
+                "The requested name and position were already observed on the exact node; "
+                "no conditional update was sent. Causality is not established."
+            )
+        elif etag is None:
             failure_result = _node_create_followup_failure(
                 node_id=node_id,
                 stage="name_position",
-                verification_source="put_response",
-                unapplied_fields=list(unapplied),
-                failure_category="requested_state_not_observed",
-                http_status=200,
-            )
-    except Exception as exc:
-        readback, unapplied = await _readback_node_update(
-            gns3, project_id, node_id, fix, {}
-        )
-        category, http_status = _node_update_failure_metadata(exc)
-        if readback is not None:
-            node = {**node, **readback}
-        if readback is not None and not unapplied:
-            warnings.append(
-                "GNS3 returned an unusable update response; the requested name and position "
-                "were observed on the exact node. Causality is not proven."
+                verification_source="readback",
+                unapplied_fields=list(precondition_unapplied),
+                failure_category=precondition_error,
+                http_status=precondition_status,
             )
         else:
-            failure_result = _node_create_followup_failure(
-                node_id=node_id,
-                stage="name_position",
-                verification_source="readback" if readback is not None else "unavailable",
-                unapplied_fields=list(unapplied or {}),
-                failure_category=category,
-                http_status=http_status,
-            )
+            try:
+                raw_response = await asyncio.wait_for(
+                    gns3.update_node(
+                        project_id,
+                        node_id,
+                        fix,
+                        if_match=etag,
+                        expected_node_id=node_id,
+                        max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                        timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+                    ),
+                    timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+                )
+                update_response = _validate_node_update_response(raw_response, node_id)
+                unapplied = _find_unapplied_properties(fix, {}, update_response)
+                node = {**node, **update_response}
+                if unapplied:
+                    failure_result = _node_create_followup_failure(
+                        node_id=node_id,
+                        stage="name_position",
+                        verification_source="put_response",
+                        unapplied_fields=list(unapplied),
+                        failure_category="requested_state_not_observed",
+                        http_status=200,
+                    )
+            except Exception as exc:
+                readback, unapplied = await _readback_node_update(
+                    gns3, project_id, node_id, fix, {}
+                )
+                category, http_status = _node_update_failure_metadata(exc)
+                if readback is not None:
+                    node = {**node, **readback}
+                if readback is not None and not unapplied:
+                    warnings.append(
+                        "GNS3 returned an unusable update response; the requested name and position "
+                        "were observed on the exact node. Causality is not proven."
+                    )
+                else:
+                    failure_result = _node_create_followup_failure(
+                        node_id=node_id,
+                        stage="name_position",
+                        verification_source="readback" if readback is not None else "unavailable",
+                        unapplied_fields=list(unapplied or {}),
+                        failure_category=category,
+                        http_status=http_status,
+                    )
 
     lifecycle_warning = None
     restart_status = None
@@ -3306,55 +3384,125 @@ async def create_node_impl(
             update_payload: Dict[str, Any] = dict(top)
             if nested:
                 update_payload["properties"] = nested
-            try:
-                raw_updated_node = await asyncio.wait_for(
-                    gns3.update_node(
-                        current_project_id,
-                        result["node_id"],
-                        update_payload,
-                        expected_node_id=result["node_id"],
-                        max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
-                        timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
-                    ),
-                    timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+            current_node, etag, precondition_error, precondition_status = (
+                await _read_node_update_precondition(
+                    gns3, current_project_id, result["node_id"]
                 )
-            except Exception as e:
-                update_response_error = e
-                updated_node = None
+            )
+            if current_node is None:
+                return _node_create_followup_failure(
+                    node_id=result["node_id"],
+                    stage="properties",
+                    verification_source="unavailable",
+                    unapplied_fields=[],
+                    failure_category=precondition_error,
+                    http_status=precondition_status,
+                )
+
+            result = {**result, **current_node}
+            prior_stage_unapplied = _find_unapplied_properties(fix, {}, current_node)
+            if prior_stage_unapplied:
+                return _node_create_followup_failure(
+                    node_id=result["node_id"],
+                    stage="properties",
+                    verification_source="readback",
+                    unapplied_fields=list(prior_stage_unapplied),
+                    failure_category="prior_stage_state_changed",
+                    http_status=None,
+                )
+
+            unapplied = _find_unapplied_properties(top, nested, current_node)
+            if not unapplied:
+                warnings.append(
+                    "The requested properties were already observed on the exact node; "
+                    "no conditional update was sent. Causality is not established."
+                )
+            elif etag is None:
+                return _node_create_followup_failure(
+                    node_id=result["node_id"],
+                    stage="properties",
+                    verification_source="readback",
+                    unapplied_fields=list(unapplied),
+                    failure_category=precondition_error,
+                    http_status=precondition_status,
+                )
             else:
                 try:
-                    updated_node = _validate_node_update_response(
-                        raw_updated_node, result["node_id"]
+                    raw_updated_node = await asyncio.wait_for(
+                        gns3.update_node(
+                            current_project_id,
+                            result["node_id"],
+                            update_payload,
+                            if_match=etag,
+                            expected_node_id=result["node_id"],
+                            max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                            timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+                        ),
+                        timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
                     )
-                except GNS3NodeUpdateResponseError as exc:
-                    update_response_error = exc
+                except Exception as e:
+                    update_response_error = e
                     updated_node = None
-
-            if updated_node is None:
-                readback, readback_unapplied = await _readback_node_update(
-                    gns3, current_project_id, result["node_id"], top, nested
-                )
-                category, http_status = _node_update_failure_metadata(
-                    update_response_error
-                )
-                if readback is not None and not readback_unapplied:
-                    result = {**result, **readback}
-                    warnings.append(
-                        "GNS3 returned an unusable properties-update response; the requested "
-                        "state was observed on the exact node. Causality is not proven."
-                    )
                 else:
-                    return _node_create_followup_failure(
-                        node_id=result["node_id"],
-                        stage="properties",
-                        verification_source="readback" if readback is not None else "unavailable",
-                        unapplied_fields=list(readback_unapplied or {}),
-                        failure_category=category,
-                        http_status=http_status,
+                    try:
+                        updated_node = _validate_node_update_response(
+                            raw_updated_node, result["node_id"]
+                        )
+                    except GNS3NodeUpdateResponseError as exc:
+                        update_response_error = exc
+                        updated_node = None
+
+                if updated_node is None:
+                    readback, readback_unapplied = await _readback_node_update(
+                        gns3, current_project_id, result["node_id"], top, nested
                     )
-            else:
-                result = {**result, **updated_node}
-            unapplied = _find_unapplied_properties(top, nested, result)
+                    category, http_status = _node_update_failure_metadata(
+                        update_response_error
+                    )
+                    prior_stage_unapplied = (
+                        _find_unapplied_properties(fix, {}, readback)
+                        if readback is not None
+                        else {}
+                    )
+                    if readback is not None:
+                        result = {**result, **readback}
+                    if readback is not None and not readback_unapplied and not prior_stage_unapplied:
+                        warnings.append(
+                            "GNS3 returned an unusable properties-update response; the requested "
+                            "state was observed on the exact node. Causality is not proven."
+                        )
+                    else:
+                        unapplied_fields = set(readback_unapplied or {})
+                        unapplied_fields.update(prior_stage_unapplied)
+                        return _node_create_followup_failure(
+                            node_id=result["node_id"],
+                            stage="properties",
+                            verification_source=(
+                                "readback" if readback is not None else "unavailable"
+                            ),
+                            unapplied_fields=sorted(unapplied_fields),
+                            failure_category=(
+                                "prior_stage_state_changed"
+                                if prior_stage_unapplied
+                                else category
+                            ),
+                            http_status=http_status,
+                        )
+                else:
+                    result = {**result, **updated_node}
+                    prior_stage_unapplied = _find_unapplied_properties(
+                        fix, {}, updated_node
+                    )
+                    if prior_stage_unapplied:
+                        return _node_create_followup_failure(
+                            node_id=result["node_id"],
+                            stage="properties",
+                            verification_source="put_response",
+                            unapplied_fields=list(prior_stage_unapplied),
+                            failure_category="prior_stage_state_changed",
+                            http_status=200,
+                        )
+                unapplied = _find_unapplied_properties(top, nested, result)
 
         # Convert to NodeSummary for clean output
         node_summary = NodeSummary(
