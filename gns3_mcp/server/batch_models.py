@@ -38,6 +38,13 @@ MAX_LINK_BATCH_OPERATIONS = 64
 MAX_DRAWING_BATCH_OPERATIONS = 64
 MAX_DRAWING_TEXT_CHARS = 8192
 MAX_TEMPLATE_PORTS = 64
+MAX_DOCKER_EXTRA_CONFIGS = 100
+MAX_DOCKER_EXTRA_CONFIG_BYTES = 1024 * 1024
+MAX_DOCKER_CUSTOM_ADAPTERS = 100
+MAX_DOCKER_ADAPTER_NUMBER = 99
+MAX_DOCKER_PATH_CHARS = 2048
+MAX_DOCKER_ADAPTER_TEXT_CHARS = 128
+DOCKER_CUSTOM_ADAPTER_MAC_PATTERN = r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$"
 _DRAWING_COLOR_PATTERN = r"^(?:#[0-9A-Fa-f]{3,4}|#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{8}|[A-Za-z]{1,32})$"
 _DRAWING_FONT_PATTERN = r"^[A-Za-z0-9 _,-]{1,64}$"
 _DrawingColor = Annotated[StrictStr, Field(pattern=_DRAWING_COLOR_PATTERN)]
@@ -627,4 +634,179 @@ def normalize_cloud_ports(ports: list[object]) -> list[dict[str, object]]:
         adapter=_CLOUD_PORT_ADAPTER,
         expected_models=(CloudEthernetPort, CloudTapPort, CloudUdpPort),
         kind="Cloud",
+    )
+
+
+_DYNAMIPS_SLOT_MODULES = Literal[
+    "",
+    "C7200-IO-2FE",
+    "C7200-IO-FE",
+    "C7200-IO-GE-E",
+    "NM-16ESW",
+    "NM-1E",
+    "NM-1FE-TX",
+    "NM-4E",
+    "NM-4T",
+    "PA-2FE-TX",
+    "PA-4E",
+    "PA-4T+",
+    "PA-8E",
+    "PA-8T",
+    "PA-A1",
+    "PA-FE-TX",
+    "PA-GE",
+    "PA-POS-OC3",
+    "C2600-MB-2FE",
+    "C2600-MB-1E",
+    "C1700-MB-1FE",
+    "C2600-MB-2E",
+    "C2600-MB-1FE",
+    "C1700-MB-WIC1",
+    "GT96100-FE",
+    "Leopard-2FE",
+]
+_DYNAMIPS_WIC_TYPES = Literal["", "WIC-1ENET", "WIC-1T", "WIC-2T"]
+
+
+class _DynamipsMappingModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class DynamipsSlotModules(_DynamipsMappingModel):
+    """Bounded mapping of Dynamips slot names to supported module names."""
+
+    slot0: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot1: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot2: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot3: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot4: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot5: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+    slot6: _DYNAMIPS_SLOT_MODULES = Field(default_factory=lambda: None)
+
+
+class DynamipsWics(_DynamipsMappingModel):
+    """Bounded mapping of Dynamips WIC slot names to supported WIC types."""
+
+    wic0: _DYNAMIPS_WIC_TYPES = Field(default_factory=lambda: None)
+    wic1: _DYNAMIPS_WIC_TYPES = Field(default_factory=lambda: None)
+    wic2: _DYNAMIPS_WIC_TYPES = Field(default_factory=lambda: None)
+
+
+_DYNAMIPS_SLOT_MODULES_ADAPTER = TypeAdapter(DynamipsSlotModules)
+_DYNAMIPS_WICS_ADAPTER = TypeAdapter(DynamipsWics)
+
+
+def _normalize_dynamips_mapping(
+    value: object,
+    *,
+    adapter: TypeAdapter,
+    model_type: type[BaseModel],
+    field_name: str,
+) -> dict[str, object] | None:
+    if value is None:
+        return None
+    try:
+        parsed = value if isinstance(value, model_type) else adapter.validate_python(value, strict=True)
+    except ValidationError:
+        raise ValueError(f"{field_name} does not match the supported Dynamips mapping schema") from None
+    return parsed.model_dump(mode="json", exclude_unset=True)
+
+
+def normalize_dynamips_slot_modules(value: object) -> dict[str, object] | None:
+    """Validate slot/module names while preserving omitted slots and empty mappings."""
+    return _normalize_dynamips_mapping(
+        value,
+        adapter=_DYNAMIPS_SLOT_MODULES_ADAPTER,
+        model_type=DynamipsSlotModules,
+        field_name="slot_modules",
+    )
+
+
+def normalize_dynamips_wics(value: object) -> dict[str, object] | None:
+    """Validate WIC slot names while preserving omitted slots and empty mappings."""
+    return _normalize_dynamips_mapping(
+        value,
+        adapter=_DYNAMIPS_WICS_ADAPTER,
+        model_type=DynamipsWics,
+        field_name="wics",
+    )
+
+
+class _DockerNestedModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class DockerExtraConfig(_DockerNestedModel):
+    """One injected container file; the runtime validator owns path/content semantics."""
+
+    target: StrictStr = Field(min_length=1, max_length=MAX_DOCKER_PATH_CHARS)
+    content: StrictStr = Field(default="", max_length=MAX_DOCKER_EXTRA_CONFIG_BYTES)
+
+
+class DockerCustomAdapter(_DockerNestedModel):
+    """One Docker custom adapter mapping."""
+
+    adapter_number: StrictInt = Field(ge=0, le=MAX_DOCKER_ADAPTER_NUMBER)
+    port_name: StrictStr | None = Field(default=None, max_length=MAX_DOCKER_ADAPTER_TEXT_CHARS)
+    adapter_type: StrictStr | None = Field(default=None, max_length=MAX_DOCKER_ADAPTER_TEXT_CHARS)
+    mac_address: StrictStr | None = Field(
+        default=None,
+        pattern=DOCKER_CUSTOM_ADAPTER_MAC_PATTERN,
+    )
+
+
+_DOCKER_EXTRA_CONFIG_ADAPTER = TypeAdapter(DockerExtraConfig)
+_DOCKER_CUSTOM_ADAPTER_ADAPTER = TypeAdapter(DockerCustomAdapter)
+
+
+def _normalize_docker_nested_items(
+    items: object,
+    *,
+    adapter: TypeAdapter,
+    model_type: type[BaseModel],
+    maximum: int,
+    field_name: str,
+) -> list[dict[str, object]] | None:
+    if items is None:
+        return None
+    if not isinstance(items, list) or len(items) > maximum:
+        raise ValueError(f"{field_name} must contain at most {maximum} objects")
+
+    normalized: list[dict[str, object]] = []
+    total_content_bytes = 0
+    for item in items:
+        try:
+            parsed = item if isinstance(item, model_type) else adapter.validate_python(item, strict=True)
+        except ValidationError:
+            raise ValueError(f"an item in {field_name} does not match the supported schema") from None
+        if isinstance(parsed, DockerExtraConfig):
+            try:
+                total_content_bytes += len(parsed.content.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ValueError("extra_configs content is not valid UTF-8 text") from None
+            if total_content_bytes > MAX_DOCKER_EXTRA_CONFIG_BYTES:
+                raise ValueError("extra_configs content exceeds the UTF-8 byte limit")
+        normalized.append(parsed.model_dump(mode="json", exclude_unset=True))
+    return normalized
+
+
+def normalize_docker_extra_configs(items: object) -> list[dict[str, object]] | None:
+    """Validate bounded injected-file records and aggregate UTF-8 content size."""
+    return _normalize_docker_nested_items(
+        items,
+        adapter=_DOCKER_EXTRA_CONFIG_ADAPTER,
+        model_type=DockerExtraConfig,
+        maximum=MAX_DOCKER_EXTRA_CONFIGS,
+        field_name="extra_configs",
+    )
+
+
+def normalize_docker_custom_adapters(items: object) -> list[dict[str, object]] | None:
+    """Validate bounded Docker custom-adapter records."""
+    return _normalize_docker_nested_items(
+        items,
+        adapter=_DOCKER_CUSTOM_ADAPTER_ADAPTER,
+        model_type=DockerCustomAdapter,
+        maximum=MAX_DOCKER_CUSTOM_ADAPTERS,
+        field_name="custom_adapters",
     )

@@ -46,14 +46,24 @@ from batch_models import (
     MAX_TEMPLATE_PORTS,
     CloudPort,
     ConsoleOperation,
+    DockerCustomAdapter,
+    DockerExtraConfig,
+    DynamipsSlotModules,
+    DynamipsWics,
     DrawingOperation,
     EthernetHubPort,
     EthernetSwitchPort,
     LinkOperation,
+    MAX_DOCKER_CUSTOM_ADAPTERS,
+    MAX_DOCKER_EXTRA_CONFIGS,
     SSHOperation,
     normalize_cloud_ports,
     normalize_console_operations,
+    normalize_dynamips_slot_modules,
+    normalize_dynamips_wics,
     normalize_drawing_operations,
+    normalize_docker_custom_adapters,
+    normalize_docker_extra_configs,
     normalize_ethernet_hub_ports,
     normalize_ethernet_switch_ports,
     normalize_link_operations,
@@ -4204,12 +4214,12 @@ async def dynamips_template_create(
     ] = None,
     midplane: Annotated[Literal["std", "vxr"] | None, "Optional c7200 midplane"] = None,
     slot_modules: Annotated[
-        dict[str, str] | None,
-        "Optional map of slot0..slot6 to Dynamips module names, e.g. {'slot0':'PA-4T+'}",
+        DynamipsSlotModules | None,
+        "Optional strict map with keys slot0..slot6 and supported Dynamips module names",
     ] = None,
     wics: Annotated[
-        dict[str, str] | None,
-        "Optional map of wic0..wic2 to WIC-1ENET, WIC-1T, WIC-2T, or empty",
+        DynamipsWics | None,
+        "Optional strict map with keys wic0..wic2 and values WIC-1ENET, WIC-1T, WIC-2T, or empty",
     ] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional console type"] = None,
     aux_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional AUX console type"] = None,
@@ -4241,6 +4251,13 @@ async def dynamips_template_create(
 ) -> str:
     """Preview or create a Dynamips template from an IOS image in GNS3."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_slot_modules = normalize_dynamips_slot_modules(slot_modules)
+        validated_wics = normalize_dynamips_wics(wics)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Dynamips slot mappings do not match the supported schema."}
+        )
     return await create_dynamips_template_impl(
         app.gns3,
         name=name,
@@ -4254,8 +4271,8 @@ async def dynamips_template_create(
         chassis=chassis,
         npe=npe,
         midplane=midplane,
-        slot_modules=slot_modules,
-        wics=wics,
+        slot_modules=validated_slot_modules,
+        wics=validated_wics,
         console_type=console_type,
         aux_type=aux_type,
         mmap=mmap,
@@ -4592,12 +4609,24 @@ async def docker_template_create(
         "Optional persistent absolute container paths; no host paths, '..', or NUL are accepted",
     ] = None,
     extra_configs: Annotated[
-        List[Dict[str, str]] | None,
-        "Optional injected files with target and content; targets are container paths and content is redacted in output",
+        List[DockerExtraConfig] | None,
+        Field(
+            max_length=MAX_DOCKER_EXTRA_CONFIGS,
+            description=(
+                "Optional strict injected-file objects with target and optional content; "
+                "content is redacted in output and limited to 1 MiB UTF-8 in total"
+            ),
+        ),
     ] = None,
     custom_adapters: Annotated[
-        List[Dict[str, Any]] | None,
-        "Optional adapter objects limited to adapter_number, port_name, adapter_type, and mac_address",
+        List[DockerCustomAdapter] | None,
+        Field(
+            max_length=MAX_DOCKER_CUSTOM_ADAPTERS,
+            description=(
+                "Optional strict Docker adapter objects with adapter_number, port_name, adapter_type, "
+                "and mac_address"
+            ),
+        ),
     ] = None,
     confirm: Annotated[bool, "False previews; True creates after rechecking compute and image"] = False,
     expected_plan_sha256: Annotated[
@@ -4607,6 +4636,13 @@ async def docker_template_create(
 ) -> str:
     """Preview or create a Docker template from an image present on its selected compute."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_extra_configs = normalize_docker_extra_configs(extra_configs)
+        validated_custom_adapters = normalize_docker_custom_adapters(custom_adapters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Docker nested settings do not match the supported schema."}
+        )
     return await create_docker_template_impl(
         app.gns3,
         name=name,
@@ -4631,8 +4667,8 @@ async def docker_template_create(
         aux_type=aux_type,
         extra_hosts=extra_hosts,
         extra_volumes=extra_volumes,
-        extra_configs=extra_configs,
-        custom_adapters=custom_adapters,
+        extra_configs=validated_extra_configs,
+        custom_adapters=validated_custom_adapters,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )

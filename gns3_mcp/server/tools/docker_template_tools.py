@@ -7,6 +7,15 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
+from batch_models import (
+    DOCKER_CUSTOM_ADAPTER_MAC_PATTERN,
+    MAX_DOCKER_ADAPTER_NUMBER,
+    MAX_DOCKER_ADAPTER_TEXT_CHARS,
+    MAX_DOCKER_CUSTOM_ADAPTERS,
+    MAX_DOCKER_EXTRA_CONFIG_BYTES,
+    MAX_DOCKER_EXTRA_CONFIGS,
+    MAX_DOCKER_PATH_CHARS,
+)
 from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeDockerImageInfo, ErrorCode
 
@@ -21,7 +30,7 @@ _IMAGE_REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$")
 _MAC_ADDRESS = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$|^$")
 _RESOLUTION = re.compile(r"^[0-9]{1,5}x[0-9]{1,5}$")
 _MAX_PLAN_FIELD_BYTES = 16 * 1024
-_MAX_EXTRA_CONFIG_BYTES = 1024 * 1024
+_MAX_EXTRA_CONFIG_BYTES = MAX_DOCKER_EXTRA_CONFIG_BYTES
 _MAX_SETTING = 1_048_576
 
 
@@ -289,7 +298,7 @@ async def create_docker_template_impl(
                 ErrorCode.INVALID_PARAMETER,
             )
     if extra_configs is not None:
-        if not isinstance(extra_configs, list) or len(extra_configs) > 100:
+        if not isinstance(extra_configs, list) or len(extra_configs) > MAX_DOCKER_EXTRA_CONFIGS:
             return _error("Invalid injected configs", "extra_configs must be a list of at most 100 target/content objects.", ErrorCode.INVALID_PARAMETER)
         total_config_bytes = 0
         config_targets: set[str] = set()
@@ -303,7 +312,7 @@ async def create_docker_template_impl(
                 or not target.startswith("/")
                 or target.endswith("/")
                 or ".." in target.split("/")
-                or len(target) > 2048
+                or len(target) > MAX_DOCKER_PATH_CHARS
                 or "\x00" in target
                 or not isinstance(content, str)
                 or "\x00" in content
@@ -316,22 +325,29 @@ async def create_docker_template_impl(
             if total_config_bytes > _MAX_EXTRA_CONFIG_BYTES:
                 return _error("Injected config limit exceeded", "Total extra_configs content is limited to 1 MiB UTF-8.", ErrorCode.INVALID_PARAMETER)
     if custom_adapters is not None:
-        if not isinstance(custom_adapters, list) or len(custom_adapters) > 100:
+        if not isinstance(custom_adapters, list) or len(custom_adapters) > MAX_DOCKER_CUSTOM_ADAPTERS:
             return _error("Invalid custom adapters", "custom_adapters must be a list of at most 100 adapter objects.", ErrorCode.INVALID_PARAMETER)
         adapter_numbers: set[int] = set()
         for item in custom_adapters:
             if not isinstance(item, dict) or set(item) - {"adapter_number", "port_name", "adapter_type", "mac_address"}:
                 return _error("Invalid custom adapter", "Each custom adapter may contain adapter_number, port_name, adapter_type and mac_address only.", ErrorCode.INVALID_PARAMETER)
             number = item.get("adapter_number")
-            if type(number) is not int or not 0 <= number <= 99 or number in adapter_numbers:
+            if type(number) is not int or not 0 <= number <= MAX_DOCKER_ADAPTER_NUMBER or number in adapter_numbers:
                 return _error("Invalid custom adapter number", "adapter_number must be unique and between 0 and 99.", ErrorCode.INVALID_PARAMETER)
             adapter_numbers.add(number)
             for field in ("port_name", "adapter_type"):
                 value = item.get(field)
-                if value is not None and (not isinstance(value, str) or len(value) > 128 or any(ord(char) < 32 for char in value)):
+                if value is not None and (
+                    not isinstance(value, str)
+                    or len(value) > MAX_DOCKER_ADAPTER_TEXT_CHARS
+                    or any(ord(char) < 32 for char in value)
+                ):
                     return _error("Invalid custom adapter text", f"{field} must be at most 128 printable characters.", ErrorCode.INVALID_PARAMETER)
             mac = item.get("mac_address")
-            if mac is not None and (not isinstance(mac, str) or re.fullmatch(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac) is None):
+            if mac is not None and (
+                not isinstance(mac, str)
+                or re.fullmatch(DOCKER_CUSTOM_ADAPTER_MAC_PATTERN, mac) is None
+            ):
                 return _error("Invalid custom adapter MAC", "custom adapter mac_address must be a colon-separated six-byte MAC.", ErrorCode.INVALID_PARAMETER)
     if not isinstance(confirm, bool) or (
         expected_plan_sha256 is not None
