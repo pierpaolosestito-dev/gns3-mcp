@@ -2504,3 +2504,12 @@ La union di output strict/extra-forbid copre le risposte comuni di input/paramet
 La cancellazione di una run confermata continua a propagare `CancelledError` e a registrare il receipt bounded già servito da `operation_receipt`; non è introdotto un secondo risultato di cancellazione. I runner e il loro comportamento guest non sono modificati.
 
 Verifiche statiche H2f4b: `python -m compileall -q gns3_mcp/server`; AST/source assertions su status/field set dei modelli, messaggi fissi censiti nei runner, fallback per collisioni, wiring wrapper e propagazione/cancellazione receipt; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2f4c1 - Output strutturati per IOS management IPv4 (2026-11-30)
+
+Il boundary MCP riconosce le risposte del workflow `gns3.guest.management_ipv4.configure.cisco_ios` e valida preview, `plan_changed`, le due forme `already_satisfied`, preflight, arresti policy/parziali, incertezza del comando/read-back e completion con modelli Pydantic strict/extra-forbid bounded. I modelli vincolano UUID, workflow/version, target, interfaccia, indirizzi, fingerprint, lista comandi, sequenza degli step e ordine/evoluzione delle evidence. Messaggi e flag di mancata inclusione dell'output guest sono allowlisted; schema mismatch su uno status/shape management riconosciuto restituisce il fallback `invalid_response` fisso.
+
+Il parser applica questi modelli solo quando `workflow_id` seleziona il runner IOS management e la coppia status/field-set corrisponde esattamente. Le collisioni con RouterOS, altri runner IOS e errori comuni mantengono il comportamento precedente. L'implementazione `workflow_run_impl -> str`, il JSON testuale, i comandi server-owned già mostrati nella preview, le attestazioni caller e la semantica di console/cancellazione restano invariati; nessun input command/script o raw console output è introdotto.
+
+Verifiche statiche H2f4c1: `python -m compileall -q gns3_mcp/server`; AST/source assertions su census delle shape/chiavi del runner, copertura status+field-set, associazione `workflow_id`, bounds/strictness/evidence, fallback, wrapper e documentazione; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.

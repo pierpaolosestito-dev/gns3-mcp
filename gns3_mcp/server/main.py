@@ -3444,7 +3444,8 @@ async def workflow_run(
             prerequisite_attestations=validated_attestations,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
-        )
+        ),
+        workflow_id=workflow_id,
     )
 
 

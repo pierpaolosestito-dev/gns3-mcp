@@ -8,6 +8,10 @@ from typing import Annotated, Any, Literal, Union, cast, get_args
 from pydantic import Field, StrictStr, TypeAdapter, ValidationError
 
 from workflow_output_models import WorkflowOutputInvalidResponse, WorkflowOutputModel
+from workflow_run_ios_management_output_models import (
+    IOSManagementIPv4Output,
+    structure_ios_management_ipv4_output,
+)
 
 
 WorkflowRunCanonicalUUID = Annotated[
@@ -164,7 +168,7 @@ WorkflowRunCommonErrorOutput = Union[
     WorkflowRunConsoleBusyTimeout,
     WorkflowRunConsoleLockUnavailable,
 ]
-WorkflowRunOutput = Union[
+_WorkflowRunCommonOutput = Union[
     WorkflowRunCommonErrorOutput,
     WorkflowOutputInvalidResponse,
     str,
@@ -210,10 +214,10 @@ _WORKFLOW_RUN_COMMON_KEYS: dict[str, frozenset[str]] = {
 }
 
 
-def structure_workflow_run_output(value: Any) -> WorkflowRunOutput:
+def _structure_common_workflow_run_output(value: Any) -> _WorkflowRunCommonOutput:
     """Structure known common errors while preserving unmodeled runner JSON text."""
     if not isinstance(value, str):
-        return cast(WorkflowRunOutput, value)
+        return cast(_WorkflowRunCommonOutput, value)
     try:
         payload = json.loads(value)
     except (TypeError, ValueError):
@@ -236,7 +240,7 @@ def structure_workflow_run_output(value: Any) -> WorkflowRunOutput:
         return value
     try:
         return cast(
-            WorkflowRunOutput,
+            _WorkflowRunCommonOutput,
             _WORKFLOW_RUN_COMMON_OUTPUT_ADAPTER.validate_python(payload, strict=True),
         )
     except (TypeError, ValueError, ValidationError):
@@ -244,3 +248,24 @@ def structure_workflow_run_output(value: Any) -> WorkflowRunOutput:
             status="invalid_response",
             failure_category="workflow_output_invalid",
         )
+
+
+WorkflowRunOutput = Union[
+    WorkflowRunCommonErrorOutput,
+    WorkflowOutputInvalidResponse,
+    IOSManagementIPv4Output,
+    str,
+]
+
+
+def structure_workflow_run_output(
+    value: Any, workflow_id: str | None = None
+) -> WorkflowRunOutput:
+    """Structure common errors, then only the selected runner's known output."""
+    common = _structure_common_workflow_run_output(value)
+    if not isinstance(common, str):
+        return cast(WorkflowRunOutput, common)
+    return cast(
+        WorkflowRunOutput,
+        structure_ios_management_ipv4_output(value, workflow_id),
+    )
