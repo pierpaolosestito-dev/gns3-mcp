@@ -6,20 +6,28 @@ import asyncio
 import ipaddress
 import re
 import time
-from typing import Any
+from typing import Annotated, Any, Literal, Union, cast
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictFloat,
     StrictInt,
     StrictStr,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
 )
 
 from console_operation_locks import console_operation
+from ios_observer_output_models import (
+    IOSObserverCanonicalUUID,
+    IOSObserverInvalidResponse,
+    IOSObserverOutputModel,
+    parse_ios_observer_output,
+)
 from tools import console_tools
 from tools import workflow_runner_ios_interface_admin_state as ios_admin
 from tools import workflow_runner_ios_interface_ipv4 as ios_ipv4
@@ -140,6 +148,118 @@ def normalize_ios_ospf_adjacency_wait_parameters(value: object) -> dict[str, Any
     except ValidationError:
         raise ValueError("parameters do not match the IOS OSPF adjacency schema") from None
     return parsed.model_dump(mode="json", exclude_unset=True)
+
+
+class IOSOSPFRequestedOutput(IOSObserverOutputModel):
+    process_id: StrictInt = Field(ge=1, le=65535)
+    area_id: StrictInt = Field(ge=0, le=4294967295)
+    router_id: StrictStr = Field(min_length=7, max_length=15)
+    interface_name: StrictStr = Field(min_length=1, max_length=80)
+    ipv4_address: StrictStr = Field(min_length=7, max_length=15)
+    neighbor_router_id: StrictStr = Field(min_length=7, max_length=15)
+    neighbor_ipv4_address: StrictStr = Field(min_length=7, max_length=15)
+    prefix_length: Literal[30]
+    timeout_seconds: StrictInt = Field(ge=5, le=_MAX_WAIT_SECONDS)
+
+
+class IOSOSPFObserverEvidence(IOSObserverOutputModel):
+    workflow_id: Literal[_WORKFLOW_ID]
+    workflow_version: Literal["1.0.0"]
+    operation_id: Literal["observe_ospf_adjacency"]
+    command_id: Literal[
+        "verify_ios_release",
+        "verify_interface_admin_protocol",
+        "verify_local_ospf_interface",
+        "observe_expected_ospf_neighbor",
+    ]
+    command_fingerprint: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    output_fingerprint: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    status: Literal["completed"]
+    raw_output_included: Literal[False]
+    poll: StrictInt | None = Field(default=None, ge=1, le=128)
+
+
+class IOSOSPFBasicLocalState(IOSObserverOutputModel):
+    interface_name: StrictStr = Field(min_length=1, max_length=80)
+    ipv4_address: StrictStr | None = Field(default=None, min_length=7, max_length=15)
+    admin_state: Literal["up", "down", "administratively down"]
+    protocol_state: Literal["up", "down"]
+
+
+class IOSOSPFOperationalLocalState(IOSObserverOutputModel):
+    interface_name: StrictStr = Field(min_length=1, max_length=80)
+    ipv4_address: StrictStr = Field(min_length=7, max_length=15)
+    admin_state: Literal["up", "down", "administratively down"]
+    protocol_state: Literal["up", "down"]
+    process_id: StrictInt = Field(ge=1, le=65535)
+    area_id: StrictInt = Field(ge=0, le=4294967295)
+    router_id: StrictStr = Field(min_length=7, max_length=15)
+
+
+class IOSOSPFNeighborState(IOSObserverOutputModel):
+    state: Literal["absent", "not_full", "full"]
+    neighbor_router_id: StrictStr | None = Field(default=None, min_length=7, max_length=15)
+    neighbor_ipv4_address: StrictStr | None = Field(default=None, min_length=7, max_length=15)
+    area_id: StrictInt | None = Field(default=None, ge=0, le=4294967295)
+    interface_name: StrictStr | None = Field(default=None, min_length=1, max_length=80)
+    neighbor_state: Literal[
+        "DOWN", "ATTEMPT", "INIT", "2WAY", "EXSTART", "EXCHANGE", "LOADING", "FULL"
+    ] | None = None
+
+
+class IOSOSPFObserverResult(IOSObserverOutputModel):
+    status: Literal["preflight_blocked", "unknown", "not_ready", "full_observed"]
+    workflow_id: Literal[_WORKFLOW_ID]
+    workflow_version: Literal["1.0.0"]
+    project_id: IOSObserverCanonicalUUID
+    node_id: IOSObserverCanonicalUUID
+    node_name: StrictStr | None = Field(max_length=128)
+    template_id: IOSObserverCanonicalUUID | None
+    requested: IOSOSPFRequestedOutput
+    raw_console_output_included: Literal[False]
+    configuration_changed: Literal[False]
+    remote_endpoint_verified: Literal[False]
+    routing_table_verified: Literal[False]
+    reachability_verified: Literal[False]
+    poll_count: StrictInt = Field(ge=0, le=128)
+    reason: StrictStr | None = Field(default=None, max_length=128)
+    elapsed_seconds: StrictFloat | None = Field(default=None, ge=0, le=600)
+    evidence: list[IOSOSPFObserverEvidence] | None = Field(default=None, max_length=128)
+    local_state: Union[IOSOSPFBasicLocalState, IOSOSPFOperationalLocalState] | None = None
+    neighbor_state: IOSOSPFNeighborState | None = None
+
+
+class IOSOSPFInvalidTarget(IOSObserverOutputModel):
+    status: Literal["invalid_target"]
+    message: Literal["Canonical project/node UUIDs are required."]
+
+
+class IOSOSPFInvalidRequest(IOSObserverOutputModel):
+    status: Literal["invalid_request"]
+    message: Literal["Parameters do not match the supported IOS OSPF observer schema."]
+
+
+class IOSOSPFInvalidParameters(IOSObserverOutputModel):
+    status: Literal["invalid_parameters"]
+    workflow_id: Literal[_WORKFLOW_ID]
+    message: Literal["Parameters do not match the strict IOS OSPF adjacency schema."]
+
+
+IOSOSPFObserverOutput = Annotated[
+    Union[
+        IOSOSPFInvalidTarget,
+        IOSOSPFInvalidRequest,
+        IOSOSPFInvalidParameters,
+        IOSOSPFObserverResult,
+        IOSObserverInvalidResponse,
+    ],
+    Field(discriminator="status"),
+]
+_IOS_OSPF_OUTPUT_ADAPTER = TypeAdapter(IOSOSPFObserverOutput)
+
+
+def structure_ios_ospf_adjacency_wait_output(value: Any) -> IOSOSPFObserverOutput:
+    return cast(IOSOSPFObserverOutput, parse_ios_observer_output(value, _IOS_OSPF_OUTPUT_ADAPTER))
 
 
 def _area_number(value: str) -> int | None:

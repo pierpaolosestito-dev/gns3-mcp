@@ -2468,3 +2468,21 @@ Aggiornati README, instructions e backlog. Verifiche statiche H2e11: AST/source 
 La policy runtime resta nel proxy: le configurazioni `HTTP_EGRESS_MAX_REQUEST_HEADERS` e `HTTP_EGRESS_MAX_REQUEST_HEADER_BYTES` possono restringere i massimi MCP; il proxy continua inoltre a rifiutare header hop-by-hop/riservati e controlli non ammessi, applicare l allowlist egress e filtrare le response headers. Nessun file o validator proxy e stato cambiato.
 
 Aggiornati README, instructions e backlog. Verifiche statiche H2e12: AST/source assertions su strict text-to-text schema, nome/token, lunghezze, byte count, hide-input, normalizzazione/wrapper e controlli configurabili proxy invariati; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2f2 - Output strutturato per lab_report (2026-11-30)
+
+Il wrapper MCP `lab_report` mantiene `lab_report_impl` come produttore del JSON testuale condiviso con la resource del progetto e `lab_report_export`, poi converte il testo in una union di modelli Pydantic strict/extra-forbid per produrre anche `structuredContent`. Le varianti coprono report completo e compatto, fallback per limite di output, report unavailable, target UUID non canonico e fallback interno per JSON/schema non valido. I modelli annidati vincolano progetto, nodi, link, endpoint, snapshot, check dipendenze, copertura, riepiloghi e sorgenti; mappe delle fonti restano dinamiche ma hanno cap espliciti per numero e lunghezza delle chiavi.
+
+Il parser non espone dettagli delle eccezioni e usa un risultato `invalid_response` fisso se il JSON interno o la sua shape non corrispondono ai modelli. Un serializer comune omette i soli campi non presenti nell'input, così la shape JSON testuale conserva la distinzione tra campo assente e null esplicito. Il builder, il limite di 1 MiB, le letture GNS3 e i consumer resource/export restano invariati. README e instructions descrivono il risultato doppio testuale/strutturato.
+
+Verifiche statiche H2f2: `python -m compileall -q gns3_mcp/server`, AST/source assertions su tutti i rami serializzati, strictness/extra-forbid, limiti annidati, preservazione dei campi presenti, output typing del wrapper e invarianza dei consumer stringa; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2f3 - Output strutturati per observer IOS OSPF/BGP (2026-11-30)
+
+`ios_ospf_adjacency_wait` e `ios_bgp_neighbor_wait` mantengono le rispettive implementazioni interne come stringhe JSON, ma i wrapper MCP validano il risultato prima di restituire una union Pydantic strict/extra-forbid con `structuredContent`. Un helper condiviso applica configurazione strict, redazione dell input negli errori e serializzazione che conserva l omissione dei soli campi non presenti; JSON malformato o una shape inattesa producono il fallback fisso `invalid_response`/`observer_output_invalid`.
+
+I modelli includono `invalid_request`, `invalid_target`, `invalid_parameters` e tutti gli stati runtime dei due observer. OSPF tipizza parametri richiesti, envelope progetto/nodo, fingerprint e poll, sia lo stato locale di base sia quello con evidenza OSPF, e la forma del neighbor assente/non-FULL/FULL. BGP tipizza l envelope e il flag coerente con `established_observed`, l evidenza release/summary e l osservazione locale ASN/sessione/prefix ricevuti. I due strumenti continuano a omettere il CLI grezzo e a dichiarare cosa non e verificato; nessun comando, polling o effetto runtime cambia.
+
+Verifiche statiche H2f3: `python -m compileall -q gns3_mcp/server`, AST/source assertions su parita chiavi dell envelope/request/evidence, copertura status implementazione-union, shape OSPF neighbor/BGP observation, strict parsing e wrapper MCP; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.

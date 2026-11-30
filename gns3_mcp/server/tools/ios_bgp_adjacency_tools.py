@@ -6,11 +6,29 @@ import asyncio
 import ipaddress
 import re
 import time
-from typing import Any
+from typing import Annotated, Any, Literal, Union, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from console_operation_locks import console_operation
+from ios_observer_output_models import (
+    IOSObserverCanonicalUUID,
+    IOSObserverInvalidResponse,
+    IOSObserverOutputModel,
+    parse_ios_observer_output,
+)
 from tools import console_tools
 from tools import workflow_runner_ios_interface_ipv4 as ios_ipv4
 from tools import workflow_runner_tools as core
@@ -65,6 +83,97 @@ def normalize_ios_bgp_neighbor_wait_parameters(value: object) -> dict[str, Any]:
     except ValidationError:
         raise ValueError("parameters do not match the IOS BGP observer schema") from None
     return parsed.model_dump(mode="json", exclude_unset=True)
+
+
+class IOSBGPRequestedOutput(IOSObserverOutputModel):
+    guest_release: StrictStr = Field(min_length=3, max_length=80)
+    peer_ipv4_address: StrictStr = Field(min_length=7, max_length=15)
+    local_asn: StrictInt = Field(ge=1, le=4294967295)
+    expected_remote_asn: StrictInt = Field(ge=1, le=4294967295)
+    timeout_seconds: StrictInt = Field(ge=5, le=_MAX_WAIT_SECONDS)
+
+
+class IOSBGPObserverEvidence(IOSObserverOutputModel):
+    tool_id: Literal[_TOOL_ID]
+    tool_version: Literal["1.0.0"] | None = None
+    operation_id: Literal["verify_ios_release", "observe_bgp_peer_session"]
+    command_id: Literal["show_version", "show_ip_bgp_summary"]
+    command_fingerprint: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    output_fingerprint: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    status: Literal["completed"]
+    raw_output_included: Literal[False]
+    poll: StrictInt | None = Field(default=None, ge=1, le=128)
+
+
+class IOSBGPPeerObservation(IOSObserverOutputModel):
+    local_asn: StrictInt = Field(ge=1, le=4294967295)
+    remote_asn: StrictInt | None = Field(default=None, ge=1, le=4294967295)
+    session_state: Literal[
+        "absent", "established", "idle", "connect", "active", "opensent", "openconfirm"
+    ]
+    prefixes_received: StrictInt | None = Field(default=None, ge=0, le=9_999_999_999)
+
+
+class IOSBGPObserverResult(IOSObserverOutputModel):
+    status: Literal["preflight_blocked", "unknown", "not_ready", "established_observed"]
+    tool_id: Literal[_TOOL_ID]
+    tool_version: Literal["1.0.0"]
+    project_id: IOSObserverCanonicalUUID
+    node_id: IOSObserverCanonicalUUID
+    node_name: StrictStr | None = Field(max_length=128)
+    template_id: IOSObserverCanonicalUUID | None
+    requested: IOSBGPRequestedOutput
+    raw_console_output_included: Literal[False]
+    configuration_changed: Literal[False]
+    peer_session_established_observed: StrictBool
+    remote_endpoint_verified: Literal[False]
+    routing_table_verified: Literal[False]
+    route_policy_verified: Literal[False]
+    reachability_verified: Literal[False]
+    poll_count: StrictInt = Field(ge=0, le=128)
+    reason: StrictStr | None = Field(default=None, max_length=128)
+    elapsed_seconds: StrictFloat | None = Field(default=None, ge=0, le=600)
+    evidence: list[IOSBGPObserverEvidence] | None = Field(default=None, max_length=128)
+    observation: IOSBGPPeerObservation | None = None
+
+    @model_validator(mode="after")
+    def validate_established_flag(self) -> "IOSBGPObserverResult":
+        if self.peer_session_established_observed != (self.status == "established_observed"):
+            raise ValueError("established observation flag does not match status")
+        return self
+
+
+class IOSBGPInvalidTarget(IOSObserverOutputModel):
+    status: Literal["invalid_target"]
+    message: Literal["Canonical project/node UUIDs are required."]
+
+
+class IOSBGPInvalidRequest(IOSObserverOutputModel):
+    status: Literal["invalid_request"]
+    message: Literal["Parameters do not match the supported IOS BGP observer schema."]
+
+
+class IOSBGPInvalidParameters(IOSObserverOutputModel):
+    status: Literal["invalid_parameters"]
+    tool_id: Literal[_TOOL_ID]
+    message: Literal["Parameters do not match the strict IOS BGP peer observation schema."]
+
+
+IOSBGPObserverOutput = Annotated[
+    Union[
+        IOSBGPInvalidTarget,
+        IOSBGPInvalidRequest,
+        IOSBGPInvalidParameters,
+        IOSBGPObserverResult,
+        IOSObserverInvalidResponse,
+    ],
+    Field(discriminator="status"),
+]
+_IOS_BGP_OUTPUT_ADAPTER = TypeAdapter(IOSBGPObserverOutput)
+
+
+def structure_ios_bgp_neighbor_wait_output(value: Any) -> IOSBGPObserverOutput:
+    return cast(IOSBGPObserverOutput, parse_ios_observer_output(value, _IOS_BGP_OUTPUT_ADAPTER))
 
 
 def _asn_number(value: str) -> int | None:

@@ -3,9 +3,22 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union
 from unicodedata import category
 from uuid import UUID
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    model_serializer,
+)
 
 from tools.project_manifest_tools import project_manifest_impl
 
@@ -25,6 +38,313 @@ _SAFE_NODE_STATUSES = {
     "started on compute",
     "stopped on compute",
 }
+
+
+class _LabReportOutputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+    @model_serializer(mode="wrap")
+    def serialize_set_fields_only(self, handler: Any) -> Any:
+        serialized = handler(self)
+        if not isinstance(serialized, dict):
+            return serialized
+        return {
+            key: value
+            for key, value in serialized.items()
+            if key in self.model_fields_set
+        }
+
+
+LabReportProjectId = Annotated[
+    StrictStr,
+    Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
+]
+
+
+class LabReportProject(_LabReportOutputModel):
+    project_id: LabReportProjectId
+    name: StrictStr | None = Field(default=None, max_length=128)
+    status: StrictStr | None = Field(default=None, max_length=32)
+    locked: StrictBool | None = None
+
+
+class LabReportDependencyCheck(_LabReportOutputModel):
+    kind: StrictStr | None = Field(default=None, max_length=64)
+    slot: StrictStr | None = Field(default=None, max_length=64)
+    image_type: StrictStr | None = Field(default=None, max_length=64)
+    configuration_source: StrictStr | None = Field(default=None, max_length=64)
+    catalog_status: StrictStr | None = Field(default=None, max_length=80)
+    evidence: StrictStr | None = Field(default=None, max_length=80)
+    compute_file_presence: StrictStr | None = Field(default=None, max_length=80)
+
+
+class LabReportCloudPrerequisite(_LabReportOutputModel):
+    status: StrictStr | None = Field(default=None, max_length=80)
+    evidence: StrictStr | None = Field(default=None, max_length=80)
+    udp_peer_reachability: StrictStr | None = Field(default=None, max_length=80)
+    ports_mapping_count: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    verified_interface_count: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    udp_port_count: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    warning_count: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    ports_mapping_truncated: StrictBool | None = None
+
+
+class LabReportNode(_LabReportOutputModel):
+    node_id: StrictStr = Field(min_length=1, max_length=255)
+    status: Literal[
+        "started",
+        "stopped",
+        "suspended",
+        "started on compute",
+        "stopped on compute",
+        "unknown",
+    ]
+    template_resolution: Literal[
+        "observed_unique",
+        "observed_match_inventory_partial",
+        "template_id_not_observed",
+        "unknown_inventory_unavailable",
+        "unknown_inventory_partial",
+        "missing",
+        "ambiguous",
+        "unknown",
+    ]
+    name: StrictStr | None = Field(default=None, max_length=128)
+    node_type: StrictStr | None = Field(default=None, max_length=64)
+    template_id: StrictStr | None = Field(default=None, max_length=255)
+    compute_id: StrictStr | None = Field(default=None, max_length=255)
+    dependency_checks: list[LabReportDependencyCheck] | None = Field(default=None, max_length=32)
+    dependency_checks_truncated: StrictBool | None = None
+    asset_requirement: StrictStr | None = Field(default=None, max_length=96)
+    license_status: StrictStr | None = Field(default=None, max_length=96)
+    cloud_prerequisite: LabReportCloudPrerequisite | None = None
+
+
+class LabReportEndpoint(_LabReportOutputModel):
+    node_id: StrictStr | None = Field(default=None, max_length=255)
+    adapter_number: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+    port_number: StrictInt | None = Field(default=None, ge=0, le=1_000_000)
+
+
+class LabReportLink(_LabReportOutputModel):
+    link_id: StrictStr = Field(min_length=1, max_length=255)
+    link_type: StrictStr | None = Field(default=None, max_length=64)
+    endpoints: list[LabReportEndpoint] = Field(max_length=2)
+
+
+class LabReportSnapshot(_LabReportOutputModel):
+    snapshot_id: StrictStr = Field(min_length=1, max_length=255)
+    created_at_unix: StrictInt = Field(ge=0, le=32_503_680_000)
+
+
+class LabReportTopology(_LabReportOutputModel):
+    nodes: list[LabReportNode] = Field(max_length=_MAX_REPORT_NODES)
+    links: list[LabReportLink] = Field(max_length=_MAX_REPORT_LINKS)
+    snapshots: list[LabReportSnapshot] = Field(max_length=_MAX_REPORT_SNAPSHOTS)
+
+
+class LabReportSourceSummary(_LabReportOutputModel):
+    status: Literal[
+        "observed",
+        "partial",
+        "error",
+        "not_checked",
+        "not_requested",
+        "not_found",
+        "ambiguous",
+        "unsupported",
+        "not_read",
+        "delegated_to_C3",
+        "unknown",
+    ]
+    evidence: Literal["observed", "unknown"]
+    observed_at: StrictStr | None = Field(default=None, max_length=64)
+    count: StrictInt | None = Field(default=None, ge=0, le=10_000_000)
+    returned_count: StrictInt | None = Field(default=None, ge=0, le=10_000_000)
+    truncated: StrictBool | None = None
+    failure_category: StrictStr | None = Field(default=None, max_length=80)
+
+
+LabReportImageSources = Annotated[
+    dict[Annotated[StrictStr, Field(max_length=64)], LabReportSourceSummary],
+    Field(max_length=16),
+]
+
+
+class LabReportComputeSources(_LabReportOutputModel):
+    compute: LabReportSourceSummary
+    assets: Annotated[
+        dict[Annotated[StrictStr, Field(max_length=64)], LabReportSourceSummary],
+        Field(max_length=8),
+    ]
+
+
+LabReportComputeInventories = Annotated[
+    dict[Annotated[StrictStr, Field(max_length=255)], LabReportComputeSources],
+    Field(max_length=32),
+]
+LabReportSourceEntry = Union[
+    LabReportSourceSummary,
+    LabReportImageSources,
+    LabReportComputeInventories,
+]
+LabReportSources = Annotated[
+    dict[Annotated[StrictStr, Field(max_length=128)], LabReportSourceEntry],
+    Field(max_length=_MAX_SOURCE_SUMMARIES),
+]
+LabReportControllerVersion = Annotated[
+    dict[
+        Literal["version", "local", "revision", "build", "code", "major", "minor", "patch"],
+        Union[
+            Annotated[StrictStr, Field(max_length=128)],
+            Annotated[StrictInt, Field(ge=0, le=1_000_000)],
+        ],
+    ],
+    Field(max_length=8),
+]
+
+
+class LabReportCoverage(_LabReportOutputModel):
+    status: Literal["partial"]
+    partial_sources: list[Annotated[StrictStr, Field(max_length=128)]] = Field(max_length=64)
+    project_topology_truncated: StrictBool
+    project_files: Literal["not_enumerable"]
+    project_readme: Literal["not_read"]
+    archive_members: Literal["delegated_to_project_archive"]
+    compute_count: Union[StrictInt, StrictFloat] | None = Field(default=None, ge=0, le=1_000_000)
+    compute_query_limit: Union[StrictInt, StrictFloat] | None = Field(default=None, ge=0, le=1_000_000)
+    compute_asset_inventory_requests_planned: Union[StrictInt, StrictFloat] | None = Field(
+        default=None, ge=0, le=1_000_000
+    )
+    compute_asset_inventory_query_limit: Union[StrictInt, StrictFloat] | None = Field(default=None, ge=0, le=1_000_000)
+    max_collection_seconds: Union[StrictInt, StrictFloat] | None = Field(default=None, ge=0, le=1_000_000)
+    unresolved_dependency_checks: Union[StrictInt, StrictFloat] | None = Field(default=None, ge=0, le=1_000_000)
+
+
+class LabReportSummary(_LabReportOutputModel):
+    nodes_reported: StrictInt = Field(ge=0, le=_MAX_REPORT_NODES)
+    nodes_in_manifest: StrictInt = Field(ge=0, le=10_000_000)
+    nodes_truncated: StrictBool
+    links_reported: StrictInt = Field(ge=0, le=_MAX_REPORT_LINKS)
+    links_in_manifest: StrictInt = Field(ge=0, le=10_000_000)
+    links_truncated: StrictBool
+    snapshots_reported: StrictInt = Field(ge=0, le=_MAX_REPORT_SNAPSHOTS)
+    snapshots_in_manifest: StrictInt = Field(ge=0, le=10_000_000)
+    snapshots_truncated: StrictBool
+    node_status_counts_reported: Annotated[
+        dict[
+            Literal[
+                "started",
+                "stopped",
+                "suspended",
+                "started on compute",
+                "stopped on compute",
+                "unknown",
+            ],
+            Annotated[StrictInt, Field(ge=0, le=_MAX_REPORT_NODES)],
+        ],
+        Field(max_length=6),
+    ]
+    node_type_counts_reported: Annotated[
+        dict[
+            Annotated[StrictStr, Field(min_length=1, max_length=64)],
+            Annotated[StrictInt, Field(ge=0, le=_MAX_REPORT_NODES)],
+        ],
+        Field(max_length=_MAX_REPORT_NODES),
+    ]
+    unresolved_dependency_checks_reported_by_manifest: Union[StrictInt, StrictFloat] | None = Field(
+        ge=0, le=1_000_000
+    )
+
+
+class LabReportOmittedDetails(_LabReportOutputModel):
+    nodes: StrictInt | None = Field(default=None, ge=0, le=_MAX_REPORT_NODES)
+    links: StrictInt | None = Field(default=None, ge=0, le=_MAX_REPORT_LINKS)
+    snapshots: StrictInt | None = Field(default=None, ge=0, le=_MAX_REPORT_SNAPSHOTS)
+
+
+class LabReportFullOutput(_LabReportOutputModel):
+    status: Literal["partial"]
+    read_only: Literal[True]
+    report_type: Literal["gns3_lab_operational_report"]
+    report_version: Literal[1]
+    generated_at: StrictStr | None = Field(max_length=64)
+    project: LabReportProject
+    controller_version: LabReportControllerVersion | None
+    summary: LabReportSummary
+    topology: LabReportTopology
+    sources: LabReportSources
+    coverage: LabReportCoverage
+    interpretation_limits: list[Annotated[StrictStr, Field(max_length=512)]] = Field(max_length=16)
+
+
+class LabReportCompactOutput(_LabReportOutputModel):
+    status: Literal["partial"]
+    read_only: Literal[True]
+    report_type: Literal["gns3_lab_operational_report"]
+    generated_at: StrictStr | None = Field(max_length=64)
+    project: LabReportProject
+    summary: LabReportSummary
+    sources: LabReportSources
+    coverage: LabReportCoverage
+    detail_output_omitted: LabReportOmittedDetails
+    interpretation_limits: list[Annotated[StrictStr, Field(max_length=512)]] = Field(max_length=16)
+
+
+class LabReportLimitOutput(_LabReportOutputModel):
+    status: Literal["partial"]
+    read_only: Literal[True]
+    report_type: Literal["gns3_lab_operational_report"]
+    project_id: LabReportProjectId
+    detail_output_omitted: LabReportOmittedDetails
+    reason: Literal["report_output_limit"]
+
+
+class LabReportUnavailableOutput(_LabReportOutputModel):
+    status: Literal["unavailable"]
+    read_only: Literal[True]
+    report_type: Literal["gns3_lab_operational_report"]
+    project: LabReportProject
+    failure_category: StrictStr = Field(min_length=1, max_length=80)
+
+
+class LabReportInvalidOutput(_LabReportOutputModel):
+    status: Literal["invalid_response"]
+    read_only: Literal[True]
+    report_type: Literal["gns3_lab_operational_report"]
+    failure_category: Literal["report_output_invalid"]
+
+
+class LabReportInvalidTargetOutput(_LabReportOutputModel):
+    status: Literal["invalid_target"]
+    failure_category: Literal["project_id_must_be_canonical_uuid"]
+
+
+LabReportOutput = Union[
+    LabReportFullOutput,
+    LabReportCompactOutput,
+    LabReportLimitOutput,
+    LabReportUnavailableOutput,
+    LabReportInvalidTargetOutput,
+    LabReportInvalidOutput,
+]
+_LAB_REPORT_OUTPUT_ADAPTER = TypeAdapter(LabReportOutput)
+
+
+def structure_lab_report_output(value: str) -> LabReportOutput:
+    """Parse the existing JSON text into a strict bounded output without exposing mismatches."""
+    try:
+        if not isinstance(value, str):
+            raise ValueError
+        payload = json.loads(value)
+        return _LAB_REPORT_OUTPUT_ADAPTER.validate_python(payload, strict=True)
+    except (TypeError, ValueError, ValidationError):
+        return LabReportInvalidOutput(
+            status="invalid_response",
+            read_only=True,
+            report_type="gns3_lab_operational_report",
+            failure_category="report_output_invalid",
+        )
 
 
 def _safe_text(value: Any, maximum: int = 255) -> str | None:

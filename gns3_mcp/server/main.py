@@ -147,7 +147,7 @@ from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
-from tools.lab_report_tools import lab_report_impl
+from tools.lab_report_tools import LabReportOutput, lab_report_impl, structure_lab_report_output
 from tools.lab_report_export_tools import lab_report_export_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.lab_plan_tools import (
@@ -244,13 +244,17 @@ from tools.workflow_catalog_tools import workflow_catalog_impl
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.ios_ospf_adjacency_tools import (
     IOSOSPFAdjacencyWaitParameters,
+    IOSOSPFObserverOutput,
     ios_ospf_adjacency_wait_impl,
     normalize_ios_ospf_adjacency_wait_parameters,
+    structure_ios_ospf_adjacency_wait_output,
 )
 from tools.ios_bgp_adjacency_tools import (
     IOSBGPNeighborWaitParameters,
+    IOSBGPObserverOutput,
     ios_bgp_neighbor_wait_impl,
     normalize_ios_bgp_neighbor_wait_parameters,
+    structure_ios_bgp_neighbor_wait_output,
 )
 from update_check import update_notice
 from workflow_catalog import (
@@ -3133,10 +3137,11 @@ async def project_manifest(
 async def lab_report(
     ctx: Context,
     project_id: Annotated[str, "Exact canonical project UUID; required, never inferred from current selection"],
-) -> str:
+) -> LabReportOutput:
     """Build a bounded, redacted operational report from observed project dependencies and coverage."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await lab_report_impl(app, project_id=project_id)
+    report_text = await lab_report_impl(app, project_id=project_id)
+    return structure_lab_report_output(report_text)
 
 
 @mcp.tool(
@@ -3436,21 +3441,27 @@ async def ios_ospf_adjacency_wait(
         "Strict IOS OSPF peer/interface plan: release, process/area/local router ID, exact interface and "
         "local/neighbor /30 addresses, optional timeout_seconds (5-120)",
     ],
-) -> str:
+) -> IOSOSPFObserverOutput:
     """Wait read-only for one planned IOS OSPF neighbor to reach FULL on an exact interface."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_parameters = normalize_ios_ospf_adjacency_wait_parameters(parameters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Parameters do not match the supported IOS OSPF observer schema."}
+        return structure_ios_ospf_adjacency_wait_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Parameters do not match the supported IOS OSPF observer schema.",
+                }
+            )
         )
-    return await ios_ospf_adjacency_wait_impl(
+    result_text = await ios_ospf_adjacency_wait_impl(
         app,
         project_id=project_id,
         node_id=node_id,
         parameters_raw=validated_parameters,
     )
+    return structure_ios_ospf_adjacency_wait_output(result_text)
 
 
 @mcp.tool(
@@ -3466,21 +3477,27 @@ async def ios_bgp_neighbor_wait(
         IOSBGPNeighborWaitParameters,
         "Strict IOS BGP observer input: exact release, peer IPv4, local/remote ASN and timeout_seconds (5-120)",
     ],
-) -> str:
+) -> IOSBGPObserverOutput:
     """Wait read-only for one planned Cisco IOS BGP peer session to become Established."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_parameters = normalize_ios_bgp_neighbor_wait_parameters(parameters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Parameters do not match the supported IOS BGP observer schema."}
+        return structure_ios_bgp_neighbor_wait_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Parameters do not match the supported IOS BGP observer schema.",
+                }
+            )
         )
-    return await ios_bgp_neighbor_wait_impl(
+    result_text = await ios_bgp_neighbor_wait_impl(
         app,
         project_id=project_id,
         node_id=node_id,
         parameters_raw=validated_parameters,
     )
+    return structure_ios_bgp_neighbor_wait_output(result_text)
 
 
 @mcp.tool(
