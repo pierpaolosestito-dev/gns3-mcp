@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID
 
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_link_mutation_readback
 from tools.link_update_tools import (
     _LINK_UPDATE_DETAIL_MAX_BYTES,
     _LINK_UPDATE_TIMEOUT_SECONDS,
@@ -363,6 +364,7 @@ async def link_reset_plan_impl(
         response_status = getattr(getattr(exc, "response", None), "status_code", None)
 
     readback_task = asyncio.create_task(_read_snapshot(gns3, project_uuid, link_uuid))
+    mark_link_mutation_readback(None)
     try:
         observed = await asyncio.wait_for(
             asyncio.shield(readback_task), timeout=_LINK_UPDATE_TIMEOUT_SECONDS + 1
@@ -375,10 +377,13 @@ async def link_reset_plan_impl(
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            mark_link_mutation_readback(None)
+        else:
+            mark_link_mutation_readback(True)
         raise request_cancelled or exc
     except Exception as exc:
         if request_cancelled is not None:
+            mark_link_mutation_readback(None)
             raise request_cancelled
         return _outcome(
             status="uncertain",
@@ -393,6 +398,7 @@ async def link_reset_plan_impl(
             observed=None,
             readback_error_type=type(exc).__name__,
         )
+    mark_link_mutation_readback(True)
     if request_cancelled is not None:
         raise request_cancelled
 

@@ -460,6 +460,41 @@ async def _run_node_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_link_mutation_with_receipt(
+    action: str | None,
+    target_id: str | None,
+    target_index: int | None,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a bounded receipt when a confirmed link mutation is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("link_mutation", fingerprint.casefold())
+    if action is not None:
+        receipt.begin_link_target(
+            action,
+            target_id=target_id,
+            target_index=target_index,
+        )
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 def _bounded_resource_result(mime_type: str):
     """Apply common path-argument, error-redaction and output limits to an MCP resource."""
 
@@ -2632,16 +2667,23 @@ async def link(
     elif action == "update":
         if not project_id or not link_id:
             raise ValueError("project_id and link_id are required for 'update' action")
-        result = await link_update_plan_impl(
-            app.gns3,
-            project_id,
+        result = await _run_link_mutation_with_receipt(
+            "update",
             link_id,
-            suspend=suspend,
-            filters=filters,
-            link_style=link_style,
-            show_filters_icon=show_filters_icon,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+            None,
+            confirm,
+            expected_plan_sha256,
+            link_update_plan_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                suspend=suspend,
+                filters=filters,
+                link_style=link_style,
+                show_filters_icon=show_filters_icon,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_link_update_output(result)
 
@@ -2656,12 +2698,19 @@ async def link(
             or show_filters_icon is not None
         ):
             raise ValueError("reset does not accept batch or update fields")
-        result = await link_reset_plan_impl(
-            app.gns3,
-            project_id,
+        result = await _run_link_mutation_with_receipt(
+            "reset",
             link_id,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+            None,
+            confirm,
+            expected_plan_sha256,
+            link_reset_plan_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_link_reset_output(result)
 
@@ -2682,12 +2731,19 @@ async def link(
                 indent=2,
             )
             return structure_link_batch_output(invalid_request)
-        result = await link_batch_plan_impl(
-            app.gns3,
-            target_project_id,
-            normalized_connections,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_link_mutation_with_receipt(
+            None,
+            None,
+            None,
+            confirm,
+            expected_plan_sha256,
+            link_batch_plan_impl(
+                app.gns3,
+                target_project_id,
+                normalized_connections,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_link_batch_output(result)
 
@@ -3565,7 +3621,13 @@ async def lab_plan(
 )
 def operation_receipt(
     scope: Annotated[
-        Literal["lab_plan", "workflow_run", "image_upload", "node_mutation"],
+        Literal[
+            "lab_plan",
+            "workflow_run",
+            "image_upload",
+            "node_mutation",
+            "link_mutation",
+        ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
     fingerprint: Annotated[

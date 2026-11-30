@@ -12,6 +12,7 @@ from uuid import UUID
 
 from models import LinkAvailableFilter, LinkDetailSnapshot, LinkStylePatch
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_link_mutation_readback
 
 _LINK_UPDATE_KEY = secrets.token_bytes(32)
 _LINK_UPDATE_DETAIL_MAX_BYTES = 512 * 1024
@@ -789,22 +790,28 @@ async def link_update_plan_impl(
             include_filter_capabilities=branch == "filters",
         )
     )
+    mark_link_mutation_readback(None)
     try:
         final_snapshot = await asyncio.wait_for(
             asyncio.shield(readback_task), timeout=_LINK_UPDATE_TIMEOUT_SECONDS + 1
         )
     except asyncio.CancelledError as exc:
         try:
-            await asyncio.wait_for(
+            reconciled = await asyncio.wait_for(
                 asyncio.shield(readback_task), timeout=_LINK_UPDATE_TIMEOUT_SECONDS + 1
             )
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            mark_link_mutation_readback(None)
+        else:
+            mark_link_mutation_readback(
+                _same_branch_value(reconciled["link"], branch, fresh_plan["effective"])
+            )
         raise request_cancelled or exc
     except Exception as exc:
         if request_cancelled is not None:
+            mark_link_mutation_readback(None)
             raise request_cancelled
         return _update_outcome(
             status="partial_or_uncertain",
@@ -815,6 +822,9 @@ async def link_update_plan_impl(
             error_type=error_type,
             readback_error_type=type(exc).__name__,
         )
+    mark_link_mutation_readback(
+        _same_branch_value(final_snapshot["link"], branch, fresh_plan["effective"])
+    )
     if request_cancelled is not None:
         raise request_cancelled
 

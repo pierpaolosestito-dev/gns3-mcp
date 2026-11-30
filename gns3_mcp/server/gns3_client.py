@@ -33,6 +33,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_controller_mutation_dispatch,
+    mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
 )
 from error_utils import redacted_exception_summary
@@ -55,10 +56,16 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
 
 
 def _track_confirmed_controller_response(response: httpx.Response) -> None:
-    """Record a response only for a confirmed node-mutation receipt context."""
+    """Record a response only for a confirmed mutation receipt context."""
+    method = response.request.method
+    request_path = response.request.url.path
     mark_node_controller_mutation_response(
-        response.request.method,
-        response.request.url.path,
+        method,
+        request_path,
+    )
+    mark_link_controller_mutation_response(
+        method,
+        request_path,
     )
 
 

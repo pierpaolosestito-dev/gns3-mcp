@@ -11,21 +11,27 @@ from collections.abc import Awaitable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Union
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-ReceiptScope = Literal["lab_plan", "workflow_run", "image_upload", "node_mutation"]
+ReceiptScope = Literal[
+    "lab_plan", "workflow_run", "image_upload", "node_mutation", "link_mutation"
+]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
 MAX_OPERATION_RECEIPTS = 128
 OPERATION_RECEIPT_TTL_SECONDS = 15 * 60
 MAX_RECEIPT_OPERATIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SCOPES = frozenset({"lab_plan", "workflow_run", "image_upload", "node_mutation"})
+_SCOPES = frozenset(
+    {"lab_plan", "workflow_run", "image_upload", "node_mutation", "link_mutation"}
+)
 _NODE_MUTATION_ACTIONS = frozenset(
     {"create", "set", "delete", "reset_console", "duplicate", "isolate", "restore_connectivity"}
 )
+_LINK_MUTATION_ACTIONS = frozenset({"connect", "disconnect", "update", "reset"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -119,11 +125,26 @@ class _NodeMutationReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _LinkMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["link_mutation"]
+    action: Literal["connect", "disconnect", "update", "reset"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    target_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    target_index: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
         _ImageUploadReceiptOperation,
         _NodeMutationReceiptOperation,
+        _LinkMutationReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -213,6 +234,42 @@ class ActiveOperationReceipt:
         self.current_dispatch_uncertain = False
         self.current_readback = "unknown"
         self.current_phase = "preflight"
+
+    def begin_link_target(
+        self,
+        action: str,
+        *,
+        target_id: str | None = None,
+        target_index: int | None = None,
+    ) -> None:
+        """Begin one redacted, bounded link-mutation operation."""
+        if self.scope != "link_mutation" or action not in _LINK_MUTATION_ACTIONS:
+            return
+        self.current_operation = "link_mutation"
+        self.current_action = action
+        self.current_target_id = self._canonical_target_id(target_id)
+        self.current_target_index = (
+            target_index if type(target_index) is int and target_index >= 0 else None
+        )
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    @staticmethod
+    def _canonical_target_id(target_id: str | None) -> str | None:
+        if not isinstance(target_id, str):
+            return None
+        try:
+            return str(UUID(target_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    def set_link_target_id(self, target_id: str | None) -> None:
+        if self.current_operation == "link_mutation":
+            canonical = self._canonical_target_id(target_id)
+            if canonical is not None:
+                self.current_target_id = canonical
 
     def new_node_target(
         self,
@@ -308,6 +365,37 @@ class ActiveOperationReceipt:
                 tracked=self._tracked,
             )
             return
+        if operation == "link_mutation" and self.current_action is not None:
+            safe_status = status if status in _OPERATION_STATUSES else "uncertain"
+            row: dict[str, object] = {
+                "operation": "link_mutation",
+                "action": (
+                    self.current_action
+                    if self.current_action in _LINK_MUTATION_ACTIONS
+                    else "update"
+                ),
+                "status": safe_status,
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": (
+                    self.current_readback
+                    if self.current_readback in {"observed", "not_observed", "unknown"}
+                    else "unknown"
+                ),
+                "causality_established": False,
+            }
+            if self.current_target_id is not None:
+                row["target_id"] = self.current_target_id
+            if self.current_target_index is not None:
+                row["target_index"] = self.current_target_index
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
         safe_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
         safe_status = status if status in _OPERATION_STATUSES else "uncertain"
         if len(self.operations) < MAX_RECEIPT_OPERATIONS:
@@ -352,6 +440,8 @@ class ActiveOperationReceipt:
     def cancellation_snapshot(self) -> dict[str, object]:
         if self.scope == "node_mutation":
             return self._node_cancellation_snapshot()
+        if self.scope == "link_mutation":
+            return self._link_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -379,6 +469,51 @@ class ActiveOperationReceipt:
             "status": overall,
             "operations": operations,
             "later_steps_status": "not_attempted",
+            "operation_count_truncated": self.operation_count_truncated,
+        }
+
+    def _link_current_row(self) -> dict[str, object] | None:
+        if self.current_operation != "link_mutation" or self.current_action is None:
+            return None
+        if not self.current_dispatched:
+            status = "not_attempted"
+        elif self.current_readback == "observed" and not self.current_dispatch_uncertain:
+            status = "partial"
+        else:
+            status = "uncertain"
+        row: dict[str, object] = {
+            "operation": "link_mutation",
+            "action": self.current_action,
+            "status": status,
+            "phase": self.current_phase,
+            "readback_status": self.current_readback,
+            "causality_established": False,
+        }
+        if self.current_target_id is not None:
+            row["target_id"] = self.current_target_id
+        if self.current_target_index is not None:
+            row["target_index"] = self.current_target_index
+        return row
+
+    def _link_cancellation_snapshot(self) -> dict[str, object]:
+        operations = list(self.operations)
+        current = self._link_current_row()
+        if current is not None:
+            if len(operations) < MAX_RECEIPT_OPERATIONS:
+                operations.append(current)
+            else:
+                self.operation_count_truncated = True
+        statuses = {item.get("status") for item in operations}
+        if self.operation_count_truncated or "uncertain" in statuses:
+            overall: ReceiptStatus = "uncertain"
+        elif "partial" in statuses or "completed" in statuses:
+            overall = "partial"
+        else:
+            overall = "not_attempted"
+        return {
+            "status": overall,
+            "operations": operations,
+            "later_steps_status": self.later_steps_status,
             "operation_count_truncated": self.operation_count_truncated,
         }
 
@@ -592,6 +727,31 @@ def mark_node_controller_mutation_response(method: str, request_path: str) -> No
         receipt.mark_dispatch_result("sent")
 
 
+def mark_link_controller_mutation_response(method: str, request_path: str) -> None:
+    """Record an HTTP response only for a confirmed link-mutation receipt."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "link_mutation"
+        and receipt.current_operation == "link_mutation"
+        and method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        and not request_path.endswith("/access/users/authenticate")
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
+def mark_link_mutation_readback(observed: bool | None) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "link_mutation"
+        and receipt.current_operation == "link_mutation"
+    ):
+        receipt.set_phase("readback")
+        receipt.mark_readback(observed)
+
+
 class CancellationReceiptStore:
     """Keep only the latest 128 safe cancellation receipts for 15 minutes."""
 
@@ -642,9 +802,13 @@ class CancellationReceiptStore:
                 "Inspect image_inventory and request a fresh image_upload preview before another upload."
                 if scope == "image_upload"
                 else (
-                    "Inspect node/project state and request a fresh node-action preview before another mutation."
-                    if scope == "node_mutation"
-                    else "Read a fresh lab diff or workflow preview before any new confirmation."
+                    "Inspect the exact link state and request a fresh link preview before another mutation."
+                    if scope == "link_mutation"
+                    else (
+                        "Inspect node/project state and request a fresh node-action preview before another mutation."
+                        if scope == "node_mutation"
+                        else "Read a fresh lab diff or workflow preview before any new confirmation."
+                    )
                 )
             ),
         }

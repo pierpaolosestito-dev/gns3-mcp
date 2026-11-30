@@ -13,6 +13,7 @@ from uuid import UUID
 
 from link_validator import LinkValidator
 from models import ConnectOperation, DisconnectOperation, validate_connection_operations
+from operation_receipts import active_operation_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -645,6 +646,13 @@ async def link_batch_plan_impl(
     operations = plan["operations"]
     execution_deadline = time.monotonic() + _LINK_PLAN_EXECUTION_TIMEOUT_SECONDS
     for position, operation in enumerate(operations):
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "link_mutation":
+            receipt.begin_link_target(
+                "connect" if operation["action"] == "connect" else "disconnect",
+                target_id=operation.get("link_id"),
+                target_index=operation["index"],
+            )
         if time.monotonic() >= execution_deadline:
             outcomes.extend(
                 _remaining_not_attempted(
@@ -738,6 +746,8 @@ async def link_batch_plan_impl(
         except Exception as exc:
             api_error_type = type(exc).__name__
 
+        if receipt is not None and receipt.scope == "link_mutation":
+            receipt.set_phase("readback")
         try:
             after = await _read_bounded_link_snapshot(gns3, project_id)
         except Exception as exc:
@@ -800,6 +810,10 @@ async def link_batch_plan_impl(
                 "verification": verification,
             }
         )
+        if receipt is not None and receipt.scope == "link_mutation":
+            receipt.set_link_target_id(observed_link_id)
+            receipt.mark_readback(True)
+            receipt.finish("completed")
         baseline = after
 
     incomplete = any(
