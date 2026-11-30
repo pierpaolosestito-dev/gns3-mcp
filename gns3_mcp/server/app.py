@@ -19,6 +19,7 @@ from docker_pull_tracker import DockerPullTracker
 from fastmcp import FastMCP
 from gns3_client import GNS3Client
 from interfaces import IAppContext, IConsoleManager, IGns3Client, IResourceManager
+from admin_profile import get_admin_profile_enabled
 from mutation_policy import get_mutation_policy
 from notification_manager import NotificationManager
 from resources import ResourceManager
@@ -43,6 +44,7 @@ class AppContext(IAppContext):
     gns3: GNS3Client = field()
     console: ConsoleManager = field()
     dependencies: Dependencies = field()  # v0.50.0: DI container (GM-46)
+    admin_profile_enabled: bool = field(default=False)
 
     # Optional fields (with defaults) come after required fields
     # Private fields for properties
@@ -188,6 +190,11 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 
     mutation_policy = get_mutation_policy()
     logger.info("GNS3 mutation policy: %s", mutation_policy)
+    admin_profile_enabled = get_admin_profile_enabled()
+    logger.info(
+        "GNS3 administrative profile: %s",
+        "enabled" if admin_profile_enabled else "disabled",
+    )
 
     # Get server args
     args = server.get_args()
@@ -238,6 +245,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         gns3=gns3,
         console=console,
         dependencies=dependencies,
+        admin_profile_enabled=admin_profile_enabled,
         cleanup_task=cleanup_task,
     )
     # current_project_id will be set by background auth task (property defaults to None)

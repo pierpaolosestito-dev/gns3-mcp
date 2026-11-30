@@ -1,5 +1,7 @@
 # GNS3 MCP Server
 
+Future controller-wide administrative tools use the startup setting `GNS3_MCP_ADMIN_PROFILE_ENABLED=true`; it is `false` by default. Enable it only in a dedicated MCP process for the intended controller and operator. These tools verify the authenticated GNS3 identity as superadmin; every write also requires `GNS3_MCP_MUTATION_POLICY=allow` and action-specific confirmation. The profile toggle does not grant server privileges or separate clients sharing one MCP process. `gns3_connection(action="check")` reports whether the profile is enabled.
+
 Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (telnet), SSH through a proxy, drawings, notifications and topology export.
 
 ## Rules

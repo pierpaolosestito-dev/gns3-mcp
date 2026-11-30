@@ -1337,7 +1337,8 @@ async def gns3_connection(
         Literal["check", "retry", "reconnect"],
         "Action: 'check' (status, current project, MCP/controller versions, newer gns3-mcp release), "
         "'retry' (re-auth only), "
-        "'reconnect' (re-auth + clear all console/SSH/notification sessions); check also reports the active mutation policy",
+        "'reconnect' (re-auth + clear all console/SSH/notification sessions); "
+        "check also reports mutation policy and admin-profile state",
     ],
 ) -> str:
     """Manage GNS3 server connection
@@ -1346,8 +1347,9 @@ async def gns3_connection(
 
     Actions:
         - check: Check connection status (connection state, error details, last attempt time,
-          current project, MCP version, controller version status, and mutation policy; `update_available`
-          with the update command when PyPI has a newer release - looked up within 300 ms, omitted otherwise)
+          current project, MCP version, controller version status, and mutation policy; also reports admin-profile state
+          and `update_available` with the update command when PyPI has a newer release - looked up within 300 ms,
+          omitted otherwise)
         - retry: Force immediate re-authentication (bypasses exponential backoff)
         - reconnect: Full reconnect - re-authenticate AND clear all console/SSH/notification sessions.
           Use after GNS3 server restart, project switch, or when sessions are stale.
@@ -1420,6 +1422,7 @@ async def gns3_connection(
             "connected": gns3.is_connected,
             "server": gns3.base_url,
             **policy_status(),
+            "admin_profile_enabled": app.admin_profile_enabled,
             "error": gns3.connection_error,
             "last_attempt": (
                 gns3.last_auth_attempt.strftime("%H:%M:%S %d.%m.%Y")
@@ -6269,8 +6272,8 @@ TOOL_REGISTRY = {
         "categories": ["connection", "management", "diagnostics"],
         "capabilities": ["CRUD", "mutating"],
         "resources": [],
-        "description": "Check MCP/controller versions and connection state, retry auth, or reconnect "
-        "with session cleanup",
+        "description": "Check MCP/controller versions, mutation policy, administrative profile and connection state; "
+        "retry auth or reconnect with session cleanup",
         "actions": ["check", "retry", "reconnect"],
     },
     "project": {

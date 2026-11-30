@@ -1484,6 +1484,8 @@ class IAppContext(ABC):
     current_project_id use property setters for lifecycle management.
     """
 
+    admin_profile_enabled: bool
+
     # Simple attributes (set in __init__, accessed during operation)
     # These are not @property/@abstractmethod because they're dataclass fields:
     # - gns3: IGns3Client - GNS3 API client
