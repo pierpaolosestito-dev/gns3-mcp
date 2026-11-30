@@ -195,6 +195,10 @@ from tools.lab_plan_tools import (
 from operation_receipts import OperationReceiptResult, operation_receipt_impl
 from json_property_models import JSONProperties, normalize_json_properties
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
+from tools.lab_preflight_output_models import (
+    LabPreflightOutput,
+    structure_lab_preflight_output,
+)
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_capture_tools import (
     link_capture_plan_impl,
@@ -3402,15 +3406,17 @@ async def lab_preflight(
     ctx: Context,
     candidates: Annotated[
         list[LabNodeCandidate],
+        Field(min_length=1, max_length=32),
         (
             "One to 32 candidates; each needs node_name, exact template_id, and explicit compute_id. "
             "Optional properties accept only readiness-relevant resource, image, VM, or Cloud mapping overrides."
         ),
     ],
-) -> str:
+) -> LabPreflightOutput:
     """Check candidate node templates, compute support, assets, and evidence limits without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await lab_preflight_impl(app, candidates)
+    result_text = await lab_preflight_impl(app, candidates)
+    return structure_lab_preflight_output(result_text)
 
 
 @mcp.tool(

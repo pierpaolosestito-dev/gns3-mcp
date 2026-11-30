@@ -17,6 +17,7 @@ from models import (
 )
 from json_property_models import JSONProperties
 from tools.lab_inventory_tools import (
+    _bounded_object_list,
     _collect,
     _inventory_models,
     _object_list,
@@ -70,6 +71,21 @@ _IMAGE_REFERENCE_KEYS = frozenset(
         "vmname",
         "vmx_path",
     }
+)
+_LAB_PREFLIGHT_RESPONSE_BYTES = 4 * 1024 * 1024
+_LAB_PREFLIGHT_INPUT_BYTES = 2 * 1024 * 1024
+_LAB_PREFLIGHT_OUTPUT_BYTES = 4 * 1024 * 1024
+_LAB_PREFLIGHT_RECORDS = 20_000
+_LAB_PREFLIGHT_DEADLINE_SECONDS = 120.0
+_LAB_PREFLIGHT_LIMITATIONS = (
+    "The tool checks current prerequisites and does not create/open projects, nodes, links, or templates.",
+    "prerequisites_observed is not a guarantee that a node will start, stay running, or be guest-configured.",
+    (
+        "Non-Docker image catalogs are controller-scoped and do not prove file "
+        "presence/readability on the selected compute."
+    ),
+    "Compute usage percentages and raw memory/disk capabilities do not identify reserved or free capacity.",
+    "A separate link preflight checks current-project nodes and ports; this tool does not validate topology links.",
 )
 
 
@@ -159,11 +175,13 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
 
 
 def _convert_templates(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_template(item) for item in _object_list(raw, "template inventory")]
+    records = _bounded_object_list(raw, "template inventory", _LAB_PREFLIGHT_RECORDS)
+    return [_safe_template(item) for item in records]
 
 
 def _convert_images(raw: Any) -> list[dict[str, Any]]:
-    return [_safe_image(item) for item in _object_list(raw, "image inventory")]
+    records = _bounded_object_list(raw, "image inventory", _LAB_PREFLIGHT_RECORDS)
+    return [_safe_image(item) for item in records]
 
 
 def _convert_compute(raw: Any) -> dict[str, Any]:
@@ -189,7 +207,9 @@ def _convert_interfaces(raw: Any) -> list[dict[str, Any]]:
         ComputeNetworkInterfaceInfo.model_validate(item).model_dump(
             mode="json", exclude_none=False
         )
-        for item in _object_list(raw, "network interface inventory")
+        for item in _bounded_object_list(
+            raw, "network interface inventory", _LAB_PREFLIGHT_RECORDS
+        )
     ]
 
 
@@ -230,6 +250,56 @@ def _source_summary(source: dict[str, Any]) -> dict[str, Any]:
         "message",
     )
     return {key: source[key] for key in fields if key in source}
+
+
+def _bounded_preflight_json(payload: dict[str, Any]) -> str | None:
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+    chunks: list[str] = []
+    byte_count = 0
+    try:
+        for chunk in encoder.iterencode(payload):
+            byte_count += len(chunk.encode("utf-8"))
+            if byte_count > _LAB_PREFLIGHT_OUTPUT_BYTES:
+                return None
+            chunks.append(chunk)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return None
+    return "".join(chunks)
+
+
+def _preflight_output_limit_payload(response: dict[str, Any]) -> dict[str, Any]:
+    candidates = []
+    for candidate in response["candidates"]:
+        checks = candidate["checks"]
+        candidates.append(
+            {
+                "index": candidate["index"],
+                "node_name": candidate["node_name"],
+                "template_id": candidate["template_id"],
+                "compute_id": candidate["compute_id"],
+                "status": candidate["status"],
+                "check_count": len(checks),
+                "check_summaries": [
+                    {
+                        "check": check["check"],
+                        "status": check["status"],
+                        "evidence": check["evidence"],
+                    }
+                    for check in checks
+                ],
+                "check_details_omitted": True,
+            }
+        )
+    return {
+        "status": "partial",
+        "read_only": True,
+        "collected_at": response["collected_at"],
+        "output_truncated": True,
+        "output_byte_limit": _LAB_PREFLIGHT_OUTPUT_BYTES,
+        "candidates": candidates,
+        "sources": response["sources"],
+        "interpretation_limits": response["interpretation_limits"],
+    }
 
 
 def _needed_controller_images(template: dict[str, Any]) -> list[dict[str, str]]:
@@ -285,6 +355,34 @@ async def lab_preflight_for_client_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
+    try:
+        raw_candidates = [
+            candidate.model_dump(mode="json", exclude_unset=True)
+            if isinstance(candidate, LabNodeCandidate)
+            else candidate
+            for candidate in candidates
+        ]
+        input_size = len(
+            json.dumps(
+                raw_candidates,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return _error(
+            "Invalid node candidates",
+            "Candidates must be a finite, bounded JSON array.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if input_size > _LAB_PREFLIGHT_INPUT_BYTES:
+        return _error(
+            "Candidate input exceeds its limit",
+            "Combined candidate JSON exceeds 2 MiB.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+
     parsed: list[LabNodeCandidate] = []
     errors: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
@@ -299,15 +397,24 @@ async def lab_preflight_for_client_impl(
             parsed.append(item)
         except (ValidationError, ValueError, TypeError) as exc:
             if isinstance(exc, ValidationError):
+                issues = exc.errors(include_input=False)
                 safe_errors = [
                     {key: value for key, value in issue.items() if key in {"loc", "msg", "type"}}
-                    for issue in exc.errors(include_input=False)
+                    for issue in issues[:64]
                 ]
+                omitted_error_count = max(0, len(issues) - len(safe_errors))
             else:
                 safe_errors = [
                     {"message": redacted_exception_summary(exc, label="Candidate validation")}
                 ]
-            errors.append({"index": index, "errors": safe_errors})
+                omitted_error_count = 0
+            errors.append(
+                {
+                    "index": index,
+                    "errors": safe_errors,
+                    "omitted_error_count": omitted_error_count,
+                }
+            )
     if errors:
         return _error(
             "Invalid node candidate fields",
@@ -328,11 +435,15 @@ async def lab_preflight_for_client_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
+    deadline_at = asyncio.get_running_loop().time() + _LAB_PREFLIGHT_DEADLINE_SECONDS
     template_source = await _collect(
         api="GET /v3/templates",
         scope="controller_templates",
-        loader=gns3.get_templates,
+        loader=lambda: gns3.get_templates(
+            max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+        ),
         convert=_convert_templates,
+        deadline_at=deadline_at,
     )
     templates = template_source.get("data", []) if template_source["status"] == "observed" else []
     template_by_candidate: dict[int, dict[str, Any] | None] = {}
@@ -353,8 +464,11 @@ async def lab_preflight_for_client_impl(
         source = await _collect(
             api=f"GET /v3/computes/{compute_id}",
             scope=f"compute:{compute_id}",
-            loader=lambda: gns3.get_compute(compute_id),
+            loader=lambda: gns3.get_compute(
+                compute_id, max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            ),
             convert=_convert_compute,
+            deadline_at=deadline_at,
         )
         if source["status"] == "observed" and source["data"]["compute_id"] != compute_id:
             source = {
@@ -393,22 +507,30 @@ async def lab_preflight_for_client_impl(
     ) -> tuple[tuple[str, str], dict[str, Any]]:
         if kind == "docker":
             api = f"GET /v3/computes/{compute_id}/docker/images"
-            loader = lambda: gns3.get_compute_docker_images(compute_id)
+            loader = lambda: gns3.get_compute_docker_images(
+                compute_id, max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            )
             convert = _convert_docker
             node_type = "docker"
         elif kind == "virtualbox":
             api = f"GET /v3/computes/{compute_id}/virtualbox/vms"
-            loader = lambda: gns3.get_compute_virtualbox_vms(compute_id)
+            loader = lambda: gns3.get_compute_virtualbox_vms(
+                compute_id, max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            )
             convert = _convert_virtualbox
             node_type = "virtualbox"
         elif kind == "vmware":
             api = f"GET /v3/computes/{compute_id}/vmware/vms"
-            loader = lambda: gns3.get_compute_vmware_vms(compute_id)
+            loader = lambda: gns3.get_compute_vmware_vms(
+                compute_id, max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            )
             convert = _convert_vmware
             node_type = "vmware"
         else:
             api = f"GET /v3/computes/{compute_id}/compute/network/interfaces"
-            loader = lambda: gns3.get_compute_network_interfaces(compute_id)
+            loader = lambda: gns3.get_compute_network_interfaces(
+                compute_id, max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            )
             convert = _convert_interfaces
             node_type = "cloud"
 
@@ -427,6 +549,7 @@ async def lab_preflight_for_client_impl(
             scope=f"compute:{compute_id}",
             loader=loader,
             convert=convert,
+            deadline_at=deadline_at,
         )
         return (compute_id, kind), source
 
@@ -444,8 +567,11 @@ async def lab_preflight_for_client_impl(
         await _collect(
             api="GET /v3/images",
             scope="controller_image_catalog_only",
-            loader=gns3.get_images,
+            loader=lambda: gns3.get_images(
+                max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+            ),
             convert=_convert_images,
+            deadline_at=deadline_at,
         )
         if needs_image_catalog
         else {
@@ -998,23 +1124,23 @@ async def lab_preflight_for_client_impl(
         if any(item["status"] == "blocked" for item in candidate_results)
         else "completed"
     )
-    return json.dumps(
-        {
-            "status": overall_status,
-            "read_only": True,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "candidates": candidate_results,
-            "sources": sources,
-            "interpretation_limits": [
-                "The tool checks current prerequisites and does not create/open projects, nodes, links, or templates.",
-                "prerequisites_observed is not a guarantee that a node will start, stay running, or be guest-configured.",
-                "Non-Docker image catalogs are controller-scoped and do not prove file presence/readability on the selected compute.",
-                "Compute usage percentages and raw memory/disk capabilities do not identify reserved or free capacity.",
-                "A separate link preflight checks current-project nodes and ports; this tool does not validate topology links.",
-            ],
-        },
-        indent=2,
-        ensure_ascii=False,
+    response = {
+        "status": overall_status,
+        "read_only": True,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "candidates": candidate_results,
+        "sources": sources,
+        "interpretation_limits": list(_LAB_PREFLIGHT_LIMITATIONS),
+    }
+    output = _bounded_preflight_json(response)
+    if output is not None:
+        return output
+    summary_output = _bounded_preflight_json(_preflight_output_limit_payload(response))
+    if summary_output is not None:
+        return summary_output
+    return _error(
+        "Preflight output exceeds its limit",
+        "The bounded candidate summary did not fit the 4 MiB output budget.",
     )
 
 
