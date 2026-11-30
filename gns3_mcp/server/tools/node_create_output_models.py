@@ -156,7 +156,7 @@ class NodeCreatePreviewOutput(_NodeCreateOutputModel):
 class NodeCreateSummaryOutput(_NodeCreateOutputModel):
     name: NodeCreateName
     node_type: Annotated[StrictStr, Field(min_length=1, max_length=128)]
-    status: Literal["started", "stopped", "suspended"]
+    status: Literal["started", "stopped", "suspended", "starting", "stopping"] | None
     console_type: Annotated[StrictStr, Field(max_length=64)] | None
     console: StrictInt | None
     uri: Annotated[StrictStr, Field(pattern=_NODE_URI_PATTERN, max_length=82)]
@@ -272,6 +272,9 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
         "create_response", "put_response", "readback", "unavailable"
     ]
     requested_state_status: Literal["observed", "not_observed", "unknown"]
+    observed_lifecycle_state: Literal[
+        "started", "stopped", "suspended", "starting", "stopping"
+    ] | None = None
     unapplied_fields: list[NodeCreatePropertyKey] = Field(max_length=_MAX_CREATE_FOLLOWUP_FIELDS)
     failure_category: Literal[
         "unexpected_success_status",
@@ -349,6 +352,15 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
                 != "Node was created, but the follow-up update was incomplete; inspect it before retrying."
             ):
                 raise ValueError("partial follow-up output has inconsistent evidence")
+            if self.failure_category == "initial_lifecycle_state_unsupported":
+                if (
+                    self.stage != "name_position"
+                    or self.verification_source != "create_response"
+                    or self.observed_lifecycle_state in {"started", "stopped"}
+                ):
+                    raise ValueError(
+                        "unsupported initial lifecycle output has inconsistent evidence"
+                    )
         elif (
             self.status != "uncertain"
             or self.verification_source != "unavailable"

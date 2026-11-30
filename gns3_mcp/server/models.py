@@ -257,7 +257,7 @@ class NodeSummary(BaseModel):
     node_id: str = Field(exclude=True)  # Store internally, exclude from output
     name: str
     node_type: str
-    status: Literal["started", "stopped", "suspended"]
+    status: Literal["started", "stopped", "suspended", "starting", "stopping"] | None
     console_type: str | None = None
     console: int | None = None
 
@@ -292,7 +292,7 @@ class NodeInfo(BaseModel):
     node_id: str
     name: str
     node_type: str
-    status: Literal["started", "stopped", "suspended"]
+    status: Literal["started", "stopped", "suspended", "starting", "stopping"] | None
     console_type: str | None = None
     console: int | None = None
     console_host: str | None = None

@@ -491,7 +491,7 @@ async def get_node_impl(app: "IAppContext", project_id: str, node_id: str) -> st
             node_id=node["node_id"],
             name=node["name"],
             node_type=node["node_type"],
-            status=node["status"],
+            status=node.get("status"),
             console_type=node["console_type"],
             console=node.get("console"),
             console_host=node.get("console_host"),
