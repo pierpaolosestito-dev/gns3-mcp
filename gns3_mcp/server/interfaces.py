@@ -18,6 +18,7 @@ from models import (
     TrafficMarkerDefinitionUpdateRequest,
     TrafficMarkerUpdateRequest,
 )
+from console_send import ConsoleSendResult
 
 
 class IGns3Client(ABC):
@@ -987,7 +988,7 @@ class IConsoleManager(ABC):
         pass
 
     @abstractmethod
-    async def send(self, session_id: str, data: str) -> bool:
+    async def send(self, session_id: str, data: str) -> ConsoleSendResult:
         """Send data to console
 
         Args:
@@ -995,7 +996,8 @@ class IConsoleManager(ABC):
             data: Data to send (command or keystrokes)
 
         Returns:
-            Success status
+            Local write outcome; `sent` means the writer drain completed, not that
+            the guest acknowledged or applied the bytes.
         """
         pass
 
@@ -1119,7 +1121,7 @@ class IConsoleManager(ABC):
         pass
 
     @abstractmethod
-    async def send_by_node(self, node_name: str, data: str) -> bool:
+    async def send_by_node(self, node_name: str, data: str) -> ConsoleSendResult:
         """Send data to console by node name
 
         Args:
@@ -1127,7 +1129,8 @@ class IConsoleManager(ABC):
             data: Data to send
 
         Returns:
-            Success status
+            Local write outcome; `sent` means the writer drain completed, not that
+            the guest acknowledged or applied the bytes.
         """
         pass
 

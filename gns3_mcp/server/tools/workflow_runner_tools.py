@@ -463,8 +463,12 @@ async def _run_console_command(
             return None, "console_output_too_large"
     except UnicodeEncodeError:
         return None, "console_output_invalid_encoding"
+    if payload.get("send_status") == "uncertain":
+        return None, "console_send_uncertain"
+    if payload.get("send_status") == "not_sent":
+        return None, "console_send_not_sent"
     if payload.get("error"):
-        return None, "console_command_error"
+        return None, payload["error"] if payload.get("status") == "uncertain" else "console_command_error"
     if payload.get("timeout_occurred") is True or payload.get("pattern_found") is not True:
         return None, "console_prompt_not_observed"
     if _has_ios_error(output):
@@ -1215,6 +1219,23 @@ async def workflow_run_impl(
                         "completed_steps": evidence,
                         "stop_reason": "mutation_policy_blocked_before_dispatch",
                         "message": "The mutation policy blocked the next command before it was sent; inspect the completed steps before resuming.",
+                        "remaining_steps": [item[0] for item in command_steps[len(evidence) :]],
+                        "raw_console_output_included": False,
+                    }
+                )
+            if error == "console_send_not_sent":
+                return _json(
+                    {
+                        "status": "partial" if evidence else "preflight_blocked",
+                        "project_id": project_id,
+                        "node_id": node_id,
+                        "completed_steps": evidence,
+                        "not_attempted_step": step,
+                        "stop_reason": error,
+                        "message": (
+                            "The console payload was not written. No retry was attempted; "
+                            "inspect completed steps before resuming."
+                        ),
                         "remaining_steps": [item[0] for item in command_steps[len(evidence) :]],
                         "raw_console_output_included": False,
                     }

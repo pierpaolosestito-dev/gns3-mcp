@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 import telnetlib3
+from console_send import ConsoleSendResult
 from interfaces import IConsoleManager
 
 logger = logging.getLogger(__name__)
@@ -305,60 +306,78 @@ class ConsoleManager(IConsoleManager):
                 f"({reason}; reconnect #{session.reconnects})"
             )
 
-    async def send(self, session_id: str, data: str) -> bool:
+    async def send(self, session_id: str, data: str) -> ConsoleSendResult:
         """Send data to console
 
-        A closed connection is reopened once, before the write or after a failed
-        write, and the data sent again (GM-108). Read-first state is kept.
+        A closed connection may be reopened before dispatch. Once ``writer.write``
+        is invoked, the payload is never replayed: a failed write/drain is uncertain.
+        Read-first state and the existing output buffer are kept across reconnects.
 
         Args:
             session_id: Session identifier
             data: Data to send (command or keystrokes)
 
         Returns:
-            bool: Success status
+            Typed local outcome. ``sent`` means ``drain`` completed, not that the
+            guest acknowledged or applied the bytes.
         """
         session = self.sessions.get(session_id)
         if not session:
             logger.error(f"Session {session_id} not found")
-            return False
+            return ConsoleSendResult("not_sent", "session_not_found")
 
         reopened = False
         if not self._is_alive(session):
             try:
                 await self._reopen(session)
             except Exception:
-                return False
+                return ConsoleSendResult("not_sent", "connection_unavailable")
             reopened = True
 
-        try:
-            await self._write(session, data)
-            return True
-        except Exception as e:
-            session.last_error = f"send failed: {e}"
-            logger.error(f"Failed to send to console of {session.node_name}: {e}")
-            if reopened:
-                return False
+        result = await self._write(session, data)
+        if result.reason != "writer_unavailable" or reopened:
+            return result
 
-        # The write raised, so the data did not go out: reopen once and resend
+        # A race may close the writer after the initial liveness check. This
+        # result is known pre-dispatch, so one reconnect and one first write are safe.
         try:
             await self._reopen(session)
-            await self._write(session, data)
-            return True
-        except Exception as e:
-            session.last_error = f"send after reopen failed: {e}"
-            logger.error(f"Failed to send to console of {session.node_name} after reopen: {e}")
-            return False
+        except Exception:
+            return ConsoleSendResult("not_sent", "connection_unavailable")
+        return await self._write(session, data)
 
-    async def _write(self, session: ConsoleSession, data: str) -> None:
-        """Write and drain; raises when the connection is not usable"""
+    async def _write(self, session: ConsoleSession, data: str) -> ConsoleSendResult:
+        """Write once; never hide a post-invocation failure behind a replay."""
         writer = session.writer
         if writer is None or not self._is_alive(session):
-            raise ConnectionError(self._dead_reason(session))
-        # Send data as-is - telnetlib3 handles line endings
-        writer.write(data)
-        await writer.drain()
+            return ConsoleSendResult("not_sent", "writer_unavailable")
+
+        # Send data as-is - telnetlib3 handles line endings. From invocation
+        # onward, a synchronous error is conservatively treated as uncertain.
+        try:
+            writer.write(data)
+        except Exception as e:
+            session.last_error = f"send failed: {e}"
+            session.notice = (
+                "Console write outcome is uncertain; the payload was not resent. "
+                "Inspect guest state before continuing."
+            )
+            logger.error(f"Failed to send to console of {session.node_name}: {e}")
+            return ConsoleSendResult("uncertain", "write_failed")
+
+        try:
+            await writer.drain()
+        except Exception as e:
+            session.last_error = f"send drain failed: {e}"
+            session.notice = (
+                "Console write outcome is uncertain; the payload was not resent. "
+                "Inspect guest state before continuing."
+            )
+            logger.error(f"Failed to drain console write for {session.node_name}: {e}")
+            return ConsoleSendResult("uncertain", "drain_failed")
+
         session.update_activity()
+        return ConsoleSendResult("sent", "drain_completed")
 
     def get_output(self, session_id: str) -> str | None:
         """Get current console output buffer
@@ -536,7 +555,7 @@ class ConsoleManager(IConsoleManager):
             return False
         return session_id in self.sessions
 
-    async def send_by_node(self, node_name: str, data: str) -> bool:
+    async def send_by_node(self, node_name: str, data: str) -> ConsoleSendResult:
         """Send data to console by node name
 
         Args:
@@ -544,11 +563,11 @@ class ConsoleManager(IConsoleManager):
             data: Data to send
 
         Returns:
-            Success status
+            Typed local write outcome; a completed drain is not a guest acknowledgement.
         """
         session_id = self.get_session_id(node_name)
         if not session_id:
-            return False
+            return ConsoleSendResult("not_sent", "session_not_found")
         return await self.send(session_id, data)
 
     def get_output_by_node(self, node_name: str) -> str | None:

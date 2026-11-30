@@ -176,8 +176,12 @@ async def _run_routeros_command(
             return None, "console_output_too_large"
     except UnicodeEncodeError:
         return None, "console_output_invalid_encoding"
+    if payload.get("send_status") == "uncertain":
+        return None, "console_send_uncertain"
+    if payload.get("send_status") == "not_sent":
+        return None, "console_send_not_sent"
     if payload.get("error"):
-        return None, "console_command_error"
+        return None, payload["error"] if payload.get("status") == "uncertain" else "console_command_error"
     if payload.get("timeout_occurred") is True or payload.get("pattern_found") is not True:
         return None, "console_prompt_not_observed"
     if _COMMAND_ERROR_RE.search(output):
@@ -713,6 +717,21 @@ async def workflow_run_routeros_locked_impl(
     if command_error or command_result is None:
         if command_error == "blocked_by_policy":
             return _json({"status": "blocked_by_policy", "message": "The mutation policy blocked the RouterOS command before it was sent; no address was added."})
+        if command_error == "console_send_not_sent":
+            return _json(
+                {
+                    "status": "preflight_blocked",
+                    "workflow_id": _WORKFLOW_ID,
+                    "workflow_version": definition.version,
+                    "project_id": project_id,
+                    "node_id": node_id,
+                    "stop_reason": command_error,
+                    "message": (
+                        "The console payload was not written; no address command was "
+                        "attempted and no retry was made."
+                    ),
+                }
+            )
         return _json(
             {
                 "status": "uncertain",

@@ -187,8 +187,12 @@ async def _run_command(
             return None, "console_output_too_large"
     except UnicodeEncodeError:
         return None, "console_output_invalid_encoding"
+    if payload.get("send_status") == "uncertain":
+        return None, "console_send_uncertain"
+    if payload.get("send_status") == "not_sent":
+        return None, "console_send_not_sent"
     if payload.get("error"):
-        return None, "console_command_error"
+        return None, payload["error"] if payload.get("status") == "uncertain" else "console_command_error"
     if payload.get("timeout_occurred") is True or payload.get("pattern_found") is not True:
         return None, "console_prompt_not_observed"
     if _prompt_from_output(raw_output)[0] != prompt:
@@ -628,7 +632,7 @@ async def workflow_run_alpine_locked_impl(
         return _json(preview)
 
     evidence: list[dict[str, Any]] = []
-    for planned in current_plan["commands"]:
+    for command_index, planned in enumerate(current_plan["commands"]):
         try:
             ensure_mutations_allowed("Alpine management IPv4 workflow")
         except MutationPolicyError:
@@ -647,6 +651,27 @@ async def workflow_run_alpine_locked_impl(
             operation_token,
         )
         if command_error or result is None:
+            if command_error == "console_send_not_sent":
+                return _json(
+                    {
+                        "status": "partial" if evidence else "preflight_blocked",
+                        "workflow_id": _WORKFLOW_ID,
+                        "project_id": project_id,
+                        "node_id": node_id,
+                        "completed_commands": evidence,
+                        "not_attempted_command": planned["command_id"],
+                        "stop_reason": command_error,
+                        "remaining_commands": [
+                            item["command_id"]
+                            for item in current_plan["commands"][command_index:]
+                        ],
+                        "message": (
+                            "The console payload was not written. No retry was attempted; "
+                            "inspect completed commands before resuming."
+                        ),
+                        "raw_console_output_included": False,
+                    }
+                )
             uncertain_evidence = {
                 "requirement_id": "management_ipv4_configured",
                 "workflow_id": _WORKFLOW_ID,

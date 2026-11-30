@@ -23,6 +23,7 @@ from error_utils import (
 from models import ConsoleStatus, ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
 from console_operation_locks import serialized_console_operation
+from console_send import ConsoleSendResult
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -130,6 +131,56 @@ def _console_disconnected_error(
     )
 
 
+def _console_send_outcome_error(
+    app: "IAppContext",
+    node_name: str,
+    action: str,
+    context: dict,
+    outcome: ConsoleSendResult,
+    extra: dict | None = None,
+) -> str:
+    """Serialize a known pre-dispatch failure or ambiguous post-write outcome."""
+    if outcome.status == "uncertain":
+        payload = {
+            "status": "uncertain",
+            "send_status": "uncertain",
+            "error": "console_send_uncertain",
+            "details": (
+                "A console write was attempted but its local drain did not complete. "
+                "The guest may have received the bytes; the payload was not resent."
+            ),
+            "suggested_action": (
+                "Read the console and reconcile guest state before sending more input."
+            ),
+            "context": {
+                "node_name": node_name,
+                "action": action,
+                "send_reason": outcome.reason,
+                **context,
+            },
+        }
+    else:
+        response = _console_disconnected_error(
+            app,
+            node_name,
+            f"Failed to {action} for node '{node_name}'",
+            context,
+        )
+        try:
+            payload = json.loads(response)
+        except (json.JSONDecodeError, TypeError):
+            payload = {"error": response}
+        if not isinstance(payload, dict):
+            payload = {"error": response}
+        payload["status"] = "not_sent"
+        payload["send_status"] = "not_sent"
+        payload["send_reason"] = outcome.reason
+
+    if extra:
+        payload.update(extra)
+    return json.dumps(payload, indent=2)
+
+
 @serialized_console_operation
 async def send_console_impl(
     app: "IAppContext", node_name: str, data: str, raw: bool = False
@@ -161,7 +212,7 @@ async def send_console_impl(
         raw: If True, send data without escape sequence processing (default: False)
 
     Returns:
-        "Sent successfully" or error message
+        JSON describing local writer-drain status; a completed drain does not verify guest receipt
 
     Example - Wake console and check state:
         send_console("R1", "\n")
@@ -201,11 +252,18 @@ async def send_console_impl(
         # Note: Don't convert to CRLF - Unix/Linux devices expect LF only
         # Windows/Cisco devices handle LF correctly via telnet protocol
 
-    success = await app.console.send_by_node(node_name, data)
-    if success:
-        return "Sent successfully"
-    return _console_disconnected_error(
-        app, node_name, f"Failed to send data to console for node '{node_name}'", {}
+    outcome = await app.console.send_by_node(node_name, data)
+    if outcome.status != "sent":
+        return _console_send_outcome_error(app, node_name, "send data to console", {}, outcome)
+    return json.dumps(
+        {
+            "status": "sent",
+            "send_status": "sent",
+            "success": True,
+            "delivery": "local_writer_drain_completed",
+            "guest_acknowledged": False,
+        },
+        indent=2,
     )
 
 
@@ -617,6 +675,35 @@ async def send_and_wait_console_impl(
 
     # Determine if we're in wait-only mode (no command to send)
     wait_only = not command  # True if command is None or empty string
+    send_status: str | None = None
+    if pagination_patterns is None:
+        pagination_patterns = ["--More--", "---(more)---", "-- More --", r"--\s*More\s*--"]
+
+    pagination_regexes = []
+    if handle_pagination and wait_pattern:
+        try:
+            pagination_regexes = [re.compile(pattern) for pattern in pagination_patterns]
+        except re.error as e:
+            return create_error_response(
+                error=f"Invalid pagination pattern: {str(e)}",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                details="One of the pagination patterns is not a valid regular expression",
+                suggested_action="Check pagination_patterns parameter",
+                context={"pagination_patterns": pagination_patterns, "regex_error": str(e)},
+            )
+
+    pattern_re = None
+    if wait_pattern:
+        try:
+            pattern_re = re.compile(wait_pattern)
+        except re.error as e:
+            return create_error_response(
+                error=f"Invalid regex pattern: {str(e)}",
+                error_code=ErrorCode.INVALID_PARAMETER.value,
+                details=f"Pattern '{wait_pattern}' is not a valid regular expression",
+                suggested_action="Check regex syntax and escape special characters",
+                context={"wait_pattern": wait_pattern, "regex_error": str(e)},
+            )
 
     # Only check terminal access and send if we have a command
     if not wait_only:
@@ -648,18 +735,22 @@ async def send_and_wait_console_impl(
             # Windows/Cisco devices handle LF correctly via telnet protocol
 
         # Send command
-        success = await app.console.send_by_node(node_name, command)
-        if not success:
-            return _console_disconnected_error(
+        outcome = await app.console.send_by_node(node_name, command)
+        if outcome.status != "sent":
+            return _console_send_outcome_error(
                 app,
                 node_name,
-                f"Failed to send command to console for node '{node_name}'",
-                {"command": command[:100]},  # Truncate long commands
+                "send command to console",
+                {},
+                outcome,
+                {
+                    "output": "",
+                    "pattern_found": False,
+                    "timeout_occurred": False,
+                    "wait_time": 0.0,
+                },
             )
-
-    # Default pagination patterns if not provided
-    if pagination_patterns is None:
-        pagination_patterns = ["--More--", "---(more)---", "-- More --", r"--\s*More\s*--"]
+        send_status = outcome.status
 
     # Wait for pattern or timeout
     start_time = time.time()
@@ -668,33 +759,7 @@ async def send_and_wait_console_impl(
     accumulated_output = []  # Accumulate all output chunks
     pagination_count = 0
 
-    # Compile pagination patterns if pagination handling enabled
-    pagination_regexes = []
-    if handle_pagination and wait_pattern:
-        try:
-            for pag_pattern in pagination_patterns:
-                pagination_regexes.append(re.compile(pag_pattern))
-        except re.error as e:
-            return create_error_response(
-                error=f"Invalid pagination pattern: {str(e)}",
-                error_code=ErrorCode.INVALID_PARAMETER.value,
-                details="One of the pagination patterns is not a valid regular expression",
-                suggested_action="Check pagination_patterns parameter",
-                context={"pagination_patterns": pagination_patterns, "regex_error": str(e)},
-            )
-
-    if wait_pattern:
-        try:
-            pattern_re = re.compile(wait_pattern)
-        except re.error as e:
-            return create_error_response(
-                error=f"Invalid regex pattern: {str(e)}",
-                error_code=ErrorCode.INVALID_PARAMETER.value,
-                details=f"Pattern '{wait_pattern}' is not a valid regular expression",
-                suggested_action="Check regex syntax and escape special characters",
-                context={"wait_pattern": wait_pattern, "regex_error": str(e)},
-            )
-
+    if pattern_re is not None:
         # Poll console every 0.5s
         while (time.time() - start_time) < timeout:
             await asyncio.sleep(0.5)
@@ -720,7 +785,23 @@ async def send_and_wait_console_impl(
 
                 if pagination_detected:
                     # Send pagination key to continue paging
-                    await app.console.send_by_node(node_name, pagination_key)
+                    pagination_outcome = await app.console.send_by_node(node_name, pagination_key)
+                    if pagination_outcome.status != "sent":
+                        return _console_send_outcome_error(
+                            app,
+                            node_name,
+                            "send pagination key to console",
+                            {"pagination_handled": pagination_count},
+                            pagination_outcome,
+                            {
+                                "output": "".join(accumulated_output),
+                                "pattern_found": False,
+                                "timeout_occurred": False,
+                                "wait_time": round(time.time() - start_time, 2),
+                                "pagination_handled": pagination_count,
+                            },
+                        )
+                    send_status = pagination_outcome.status
                     pagination_count += 1
 
                     # Remove pagination prompt from accumulated output to keep output clean
@@ -763,13 +844,20 @@ async def send_and_wait_console_impl(
     # Return all accumulated output
     final_output = "".join(accumulated_output)
 
+    operation_uncertain = bool(wait_pattern and not pattern_found and send_status == "sent")
     result = {
+        "status": "uncertain" if operation_uncertain else (
+            "sent" if send_status == "sent" else "wait_completed"
+        ),
+        "send_status": send_status,
         "output": final_output,
         "pattern_found": pattern_found,
         "timeout_occurred": timeout_occurred,
         "wait_time": round(wait_time, 2),
         "wait_only": wait_only,
     }
+    if operation_uncertain:
+        result["error"] = "console_prompt_not_observed"
 
     # Add pagination count if pagination handling was enabled
     if handle_pagination:
@@ -908,35 +996,47 @@ async def send_keystroke_impl(
 
     # Mode 1: Key sequence (multiple different keys)
     if keys is not None:
-        keystrokes_sent = 0
-        failed_keys = []
-
-        for idx, k in enumerate(keys):
-            k_lower = k.lower()
-            if k_lower not in SPECIAL_KEYS:
+        for idx, key_name in enumerate(keys):
+            if key_name.lower() not in SPECIAL_KEYS:
                 return validation_error(
-                    message=f"Unknown key '{k}' at index {idx}",
+                    message=f"Unknown key '{key_name}' at index {idx}",
                     parameter=f"keys[{idx}]",
-                    value=k,
+                    value=key_name,
                     valid_values=sorted(SPECIAL_KEYS.keys()),
                 )
 
+        keystrokes_sent = 0
+
+        for idx, k in enumerate(keys):
+            k_lower = k.lower()
             keystroke = SPECIAL_KEYS[k_lower]
-            success = await app.console.send_by_node(node_name, keystroke)
-            if success:
-                keystrokes_sent += 1
-                if idx < len(keys) - 1:  # Add small delay between keys (except last)
-                    await asyncio.sleep(0.1)
-            else:
-                failed_keys.append(k)
+            outcome = await app.console.send_by_node(node_name, keystroke)
+            if outcome.status != "sent":
+                return _console_send_outcome_error(
+                    app,
+                    node_name,
+                    "send keystroke sequence",
+                    {
+                        "key_index": idx,
+                        "keystrokes_sent": keystrokes_sent,
+                        "remaining_keys_not_attempted": len(keys) - idx - 1,
+                    },
+                    outcome,
+                    {"mode": "sequence", "total_keys": len(keys)},
+                )
+            keystrokes_sent += 1
+            if idx < len(keys) - 1:  # Add small delay between keys (except last)
+                await asyncio.sleep(0.1)
 
         return json.dumps(
             {
-                "success": len(failed_keys) == 0,
+                "status": "sent" if keystrokes_sent else "completed",
+                "send_status": "sent" if keystrokes_sent else "not_applicable",
+                "success": True,
                 "mode": "sequence",
                 "keystrokes_sent": keystrokes_sent,
                 "total_keys": len(keys),
-                "failed_keys": failed_keys if failed_keys else None,
+                "guest_acknowledged": False,
             },
             indent=2,
         )
@@ -982,13 +1082,20 @@ async def send_keystroke_impl(
         # Poll console and send keystroke repeatedly until pattern found or timeout
         while (time.time() - start_time) < timeout:
             # Send keystroke
-            success = await app.console.send_by_node(node_name, keystroke)
-            if not success:
-                return _console_disconnected_error(
+            outcome = await app.console.send_by_node(node_name, keystroke)
+            if outcome.status != "sent":
+                return _console_send_outcome_error(
                     app,
                     node_name,
-                    f"Failed to send keystroke to console for node '{node_name}'",
-                    {"key": key, "keystrokes_sent": keystrokes_sent},
+                    "send repeated keystroke",
+                    {"key": key, "keystrokes_sent": keystrokes_sent, "mode": "pattern_based"},
+                    outcome,
+                    {
+                        "output": "".join(accumulated_output),
+                        "pattern_found": False,
+                        "timeout_occurred": False,
+                        "wait_time": round(time.time() - start_time, 2),
+                    },
                 )
             keystrokes_sent += 1
 
@@ -1009,6 +1116,12 @@ async def send_keystroke_impl(
 
         return json.dumps(
             {
+                "status": "uncertain"
+                if keystrokes_sent and not pattern_found
+                else "sent"
+                if keystrokes_sent
+                else "wait_completed",
+                "send_status": "sent" if keystrokes_sent else None,
                 "success": pattern_found,
                 "mode": "pattern_based",
                 "keystrokes_sent": keystrokes_sent,
@@ -1016,6 +1129,12 @@ async def send_keystroke_impl(
                 "timeout_occurred": not pattern_found,
                 "wait_time": round(wait_time, 2),
                 "output": "".join(accumulated_output),
+                "guest_acknowledged": False,
+                **(
+                    {"error": "console_pattern_not_observed_after_send"}
+                    if keystrokes_sent and not pattern_found
+                    else {}
+                ),
             },
             indent=2,
         )
@@ -1024,36 +1143,51 @@ async def send_keystroke_impl(
     if repeat > 1:
         keystrokes_sent = 0
         for i in range(repeat):
-            success = await app.console.send_by_node(node_name, keystroke)
-            if success:
-                keystrokes_sent += 1
-                if i < repeat - 1:  # Add small delay between keystrokes (except last)
-                    await asyncio.sleep(0.1)
-            else:
-                return _console_disconnected_error(
+            outcome = await app.console.send_by_node(node_name, keystroke)
+            if outcome.status != "sent":
+                return _console_send_outcome_error(
                     app,
                     node_name,
-                    f"Failed to send keystroke to console for node '{node_name}'",
-                    {"key": key, "keystrokes_sent": keystrokes_sent},
-                    details=f"Console connection was lost after {keystrokes_sent} keystrokes and reopening it failed",
+                    "send repeated keystroke",
+                    {
+                        "key": key,
+                        "keystrokes_sent": keystrokes_sent,
+                        "remaining_repeats_not_attempted": repeat - i - 1,
+                    },
+                    outcome,
+                    {"mode": "repeat", "repeat": repeat},
                 )
+            keystrokes_sent += 1
+            if i < repeat - 1:  # Add small delay between keystrokes (except last)
+                await asyncio.sleep(0.1)
 
         return json.dumps(
             {
+                "status": "sent",
+                "send_status": "sent",
                 "success": True,
                 "mode": "repeat",
                 "keystrokes_sent": keystrokes_sent,
                 "repeat": repeat,
+                "guest_acknowledged": False,
             },
             indent=2,
         )
 
     # Mode 4: Single keystroke (default)
-    success = await app.console.send_by_node(node_name, keystroke)
-    if success:
-        return "Sent successfully"
-    return _console_disconnected_error(
-        app, node_name, f"Failed to send keystroke to console for node '{node_name}'", {"key": key}
+    outcome = await app.console.send_by_node(node_name, keystroke)
+    if outcome.status != "sent":
+        return _console_send_outcome_error(
+            app, node_name, "send keystroke", {"key": key}, outcome
+        )
+    return json.dumps(
+        {
+            "status": "sent",
+            "send_status": "sent",
+            "success": True,
+            "guest_acknowledged": False,
+        },
+        indent=2,
     )
 
 
@@ -1106,7 +1240,9 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
         JSON with execution results:
         {
             "completed": [0, 1, 2],  // Indices of successful operations
-            "failed": [3],  // Indices of failed operations
+            "failed": [3],  // Confirmed pre-dispatch failures
+            "uncertain": [4],  // Possible delivery; no later operation is attempted
+            "skipped": [5],  // Includes not_attempted operations after uncertainty
             "results": [
                 {
                     "operation_index": 0,
@@ -1230,7 +1366,9 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     results = []
     completed_indices = []
     failed_indices = []
+    uncertain_indices = []
     skipped_indices = []
+    stop_after_uncertain = False
 
     # Collect unique node names and check access status
     nodes_accessed_status = {}
@@ -1245,6 +1383,20 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     for idx, op in enumerate(operations):
         op_type = op["type"]
         node_name = op["node_name"]
+
+        if stop_after_uncertain:
+            skipped_indices.append(idx)
+            results.append(
+                {
+                    "operation_index": idx,
+                    "success": False,
+                    "operation_type": op_type,
+                    "node_name": node_name,
+                    "status": "not_attempted",
+                    "reason": "Batch stopped after an earlier console operation had an uncertain outcome.",
+                }
+            )
+            continue
 
         # Safety check: Skip non-read operations for unaccessed terminals
         if node_name in read_only_nodes and op_type != "read":
@@ -1299,7 +1451,20 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             # Check if result is an error (error responses are JSON strings with "error" field)
             try:
                 result_dict = json.loads(result) if isinstance(result, str) else result
-                if isinstance(result_dict, dict) and "error" in result_dict:
+                if isinstance(result_dict, dict) and result_dict.get("status") == "uncertain":
+                    uncertain_indices.append(idx)
+                    results.append(
+                        {
+                            "operation_index": idx,
+                            "success": False,
+                            "status": "uncertain",
+                            "operation_type": op_type,
+                            "node_name": node_name,
+                            "result": result_dict,
+                        }
+                    )
+                    stop_after_uncertain = True
+                elif isinstance(result_dict, dict) and "error" in result_dict:
                     # Operation failed
                     failed_indices.append(idx)
                     results.append(
@@ -1337,22 +1502,47 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                 )
 
         except Exception as e:
-            # Unexpected error during execution
-            failed_indices.append(idx)
-            results.append(
-                {
-                    "operation_index": idx,
-                    "success": False,
-                    "operation_type": op_type,
-                    "node_name": node_name,
-                    "error": {
-                        "error": str(e),
-                        "error_code": ErrorCode.INTERNAL_ERROR.value,
-                        "details": f"Unexpected error executing {op_type} operation",
-                        "suggested_action": "Check operation parameters and node status",
-                    },
-                }
+            may_have_sent = op_type in {"send", "keystroke"} or (
+                op_type == "send_and_wait"
+                and (bool(op.get("command")) or bool(op.get("handle_pagination", False)))
             )
+            if may_have_sent:
+                uncertain_indices.append(idx)
+                results.append(
+                    {
+                        "operation_index": idx,
+                        "success": False,
+                        "status": "uncertain",
+                        "send_status": "uncertain",
+                        "operation_type": op_type,
+                        "node_name": node_name,
+                        "error": {
+                            "error": "console_operation_outcome_unknown",
+                            "error_type": type(e).__name__,
+                            "details": (
+                                "The operation failed and its dispatch state could not be "
+                                "established. No later batch operation was attempted."
+                            ),
+                        },
+                    }
+                )
+                stop_after_uncertain = True
+            else:
+                failed_indices.append(idx)
+                results.append(
+                    {
+                        "operation_index": idx,
+                        "success": False,
+                        "operation_type": op_type,
+                        "node_name": node_name,
+                        "error": {
+                            "error": str(e),
+                            "error_code": ErrorCode.INTERNAL_ERROR.value,
+                            "details": f"Unexpected error executing {op_type} operation",
+                            "suggested_action": "Check operation parameters and node status",
+                        },
+                    }
+                )
 
         # GM-108: say when the console was reopened (or could not be) during this op
         notice = app.console.pop_notice_by_node(node_name)
@@ -1363,8 +1553,16 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
 
     # Build response with optional safety warnings
     response = {
+        "status": (
+            "uncertain"
+            if uncertain_indices
+            else "partial"
+            if failed_indices or skipped_indices
+            else "completed"
+        ),
         "completed": completed_indices,
         "failed": failed_indices,
+        "uncertain": uncertain_indices,
         "skipped": skipped_indices,
         "results": results,
         "total_operations": len(operations),
@@ -1449,11 +1647,37 @@ async def send_readonly_ios_show_impl(
             timeout=2.0,
         )
     except asyncio.TimeoutError:
-        return json.dumps({"error": "readonly_console_send_timeout", "output": ""})
+        return json.dumps(
+            {
+                "status": "uncertain",
+                "send_status": "uncertain",
+                "error": "readonly_console_send_timeout",
+                "output": "",
+            }
+        )
     except Exception:
-        return json.dumps({"error": "readonly_console_send_error", "output": ""})
-    if not sent:
-        return json.dumps({"error": "readonly_console_send_failed", "output": ""})
+        return json.dumps(
+            {
+                "status": "uncertain",
+                "send_status": "uncertain",
+                "error": "readonly_console_send_error",
+                "output": "",
+            }
+        )
+    if sent.status != "sent":
+        status = sent.status
+        return json.dumps(
+            {
+                "status": status,
+                "send_status": status,
+                "error": (
+                    "readonly_console_send_uncertain"
+                    if status == "uncertain"
+                    else "readonly_console_send_failed"
+                ),
+                "output": "",
+            }
+        )
 
     prompt = re.compile(rf"(?m)^{re.escape(hostname)}#\s*$")
     start = time.monotonic()
@@ -1461,23 +1685,62 @@ async def send_readonly_ios_show_impl(
     byte_count = 0
     while time.monotonic() - start < _READONLY_IOS_SHOW_TIMEOUT_SECONDS:
         await asyncio.sleep(0.25)
-        chunk = app.console.get_diff_by_node(node_name) or ""
+        try:
+            chunk = app.console.get_diff_by_node(node_name) or ""
+        except Exception:
+            return json.dumps(
+                {
+                    "status": "uncertain",
+                    "send_status": "sent",
+                    "error": "readonly_console_output_read_error",
+                    "output": "",
+                }
+            )
         if not isinstance(chunk, str):
-            return json.dumps({"error": "readonly_console_output_invalid", "output": ""})
+            return json.dumps(
+                {
+                    "status": "uncertain",
+                    "send_status": "sent",
+                    "error": "readonly_console_output_invalid",
+                    "output": "",
+                }
+            )
         if chunk:
             try:
                 byte_count += len(chunk.encode("utf-8"))
             except UnicodeEncodeError:
-                return json.dumps({"error": "readonly_console_output_invalid_encoding", "output": ""})
+                return json.dumps(
+                    {
+                        "status": "uncertain",
+                        "send_status": "sent",
+                        "error": "readonly_console_output_invalid_encoding",
+                        "output": "",
+                    }
+                )
             if byte_count > _READONLY_IOS_SHOW_MAX_BYTES:
-                return json.dumps({"error": "readonly_console_output_too_large", "output": ""})
+                return json.dumps(
+                    {
+                        "status": "uncertain",
+                        "send_status": "sent",
+                        "error": "readonly_console_output_too_large",
+                        "output": "",
+                    }
+                )
             chunks.append(chunk)
         accumulated = "".join(chunks)
         if "--More--" in accumulated:
-            return json.dumps({"error": "readonly_console_pagination_detected", "output": ""})
+            return json.dumps(
+                {
+                    "status": "uncertain",
+                    "send_status": "sent",
+                    "error": "readonly_console_pagination_detected",
+                    "output": "",
+                }
+            )
         if prompt.search(accumulated):
             return json.dumps(
                 {
+                    "send_status": "sent",
                     "output": accumulated,
                     "pattern_found": True,
                     "timeout_occurred": False,
@@ -1486,6 +1749,7 @@ async def send_readonly_ios_show_impl(
             )
     return json.dumps(
         {
+            "send_status": "sent",
             "output": "".join(chunks),
             "pattern_found": False,
             "timeout_occurred": True,

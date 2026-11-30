@@ -249,8 +249,12 @@ async def ios_bgp_neighbor_wait_impl(
                         10.0,
                     )
                 except asyncio.TimeoutError:
-                    return None, "readonly_ios_command_timeout"
+                    return None, "console_send_uncertain"
                 payload = core._parse_console_json(response)
+                if payload and payload.get("status") == "uncertain":
+                    return None, payload.get("error") or "console_response_uncertain"
+                if payload and payload.get("send_status") in {"uncertain", "not_sent"}:
+                    return None, f"console_send_{payload['send_status']}"
                 if not payload or payload.get("error"):
                     return None, "readonly_ios_command_unavailable"
                 output = payload.get("output")

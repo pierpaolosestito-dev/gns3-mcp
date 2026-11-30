@@ -2042,6 +2042,13 @@ async def console(
     1. VALIDATE ALL operations (check nodes exist, required params present)
     2. EXECUTE ALL operations (only if all valid, sequential execution)
 
+    A send reports `not_sent`, `sent`, or `uncertain`. `sent` means the local
+    writer drain completed; it does not confirm guest receipt or configuration.
+    Payloads are never replayed after `writer.write` is invoked. On `uncertain`,
+    the batch stops and marks every remaining operation `not_attempted`; inspect
+    the guest before issuing a new request. A missing expected prompt after a send
+    is also an uncertain operation outcome.
+
     Each operation supports all parameters from the underlying console tool:
 
     - "send": Send data to console
@@ -2096,8 +2103,11 @@ async def console(
     Returns:
         JSON with execution results:
         {
+            "status": "completed" | "partial" | "uncertain",
             "completed": [0, 1, 2],  // Indices of successful operations
-            "failed": [3],  // Indices of failed operations
+            "failed": [3],  // Confirmed failures
+            "uncertain": [4],  // Possible delivery; no later operation is attempted
+            "skipped": [5],  // Includes not_attempted operations after uncertainty
             "results": [
                 {
                     "operation_index": 0,
