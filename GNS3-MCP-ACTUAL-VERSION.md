@@ -2738,3 +2738,39 @@ Il wiring valida il ramo `create` e il relativo `invalid_request`; `list` e gli 
 Il parser UTF-8 è limitato a 1 MiB, rifiuta chiavi JSON duplicate, campi extra, status/field-set sconosciuti e conteggi/status incoerenti; l errore `invalid_response` non riflette il body. Il wrapper struttura solo `node(set)` e l errore di normalizzazione `properties` per quella action; `node(list)` e gli altri rami non cambiano. Parallelismo, ordine delle righe `asyncio.gather`, ETag/If-Match e propagazione di `CancelledError` restano nel runner invariati.
 
 README e instructions aggiornati. Verifiche statiche: compileall, AST/source assertions su field-set, esiti/configuration/state-transition, parser/wiring/count correlation e cancellation propagation, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/proxy/guest live.
+
+
+## H2f6d3 - Output strutturato per node delete (2026-11-30)
+
+`node(action="delete")` espone strict structured content per preview, ErrorResponse, `invalid_request`, result complessivo e tutti i field-set per target. La preview valida effects/caveats esatti e correla i conteggi di nodi e link all impact. I risultati correlano i conteggi summary e lo status generale a absent-before, plan-changed, unknown, deleted, absent-after-error, partial/unverified, not-attempted, skipped e late matches.
+
+Il parser rifiuta chiavi duplicate, campi extra e output UTF-8 oltre 1 MiB con un `invalid_response` redatto. Il wrapper struttura solo delete e l errore di normalizzazione `properties` per quella action; `node(list)` e create/set restano sulle rispettive implementazioni. La sequenza di DELETE, read-back e stop dopo incertezza non cambia. Il cleanup SSH resta best-effort sul solo proxy mappato dopo assenza verificata del nodo e dei link; non esiste una ricevuta cleanup nel risultato. Nessuna riconciliazione o receipt cancellation e stata aggiunta.
+
+README e instructions aggiornati. Verifiche statiche: compileall, AST/source assertions con tutti i 10 result field-set coperti, modelli strict, bounds e wiring action-specific, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/proxy/guest live.
+
+
+## H2f6d4 - Output strutturato per node reset_console (2026-11-30)
+
+`node(action="reset_console")` ora espone strict structured content per preview, `ErrorResponse`, `invalid_request`, risultato e `invalid_response`. Preview e risultato mantengono i field-set fissi del runner; il parser correla status e conferma, blocchi, acknowledgement HTTP, cleanup sessione, post-readback ed error metadata. Context ErrorResponse consente solo le forme osservate; il parser UTF-8 è capped a 1 MiB, rifiuta chiavi duplicate, campi inattesi e stati/evidenze incoerenti.
+
+Il wrapper struttura solo `reset_console` e l'errore di normalizzazione `properties` di questa action. Inventario 8 MiB, preview/hash/recheck, singolo POST, cleanup dello specifico session ID, post-readback e shield di cancellazione restano invariati in `node_tools.py`. HTTP 204 resta un acknowledgement, non una prova indipendente che il reset console sia avvenuto.
+
+README e instructions aggiornati. Verifiche statiche: compileall, AST/source assertions su tutti i branch e field-set, correlazioni status/evidence, limite output/parser, wiring esclusivo, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/proxy/guest live.
+
+
+## H2f6d5 - Output strutturato per node duplicate (2026-11-30)
+
+`node(action="duplicate")` restituisce structured content strict per preview, ErrorResponse, `invalid_request`, risultato e `invalid_response`. Il preview mantiene il field-set fisso, la relazione confirmation/status, i blocker, l?evidenza di lock/compute e la copia dichiarata senza valori property. Gli error context sono allowlistati. Il parser UTF-8 e limitato a 1 MiB e rifiuta chiavi duplicate, campi extra, output oversized e combinazioni incoerenti.
+
+Il risultato correla `candidate_count` alla lista esposta, limitata a 20; quando il totale supera il limite espone esattamente i primi 20. I risultati completati devono contenere il summary verificato con UUID nuovo, tipo/compute/stato/lock/coordinate uguali alla richiesta. Le varianti `not_found` e `unavailable` mantengono solo l?UUID e il tipo di verifica; candidates non sono prova causale e `retry_safe` e sempre false.
+
+Il wrapper struttura solo `duplicate` e l?errore di normalizzazione `properties` di questa action. Inventari, policy, singolo POST, timeout, read-back shielded e propagazione della cancellazione restano invariati nel runner. README e instructions aggiornati. Verifiche statiche: compileall, AST/source assertions su field-set, branch di result, limiti, correlazioni e wiring; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/proxy/guest live.
+
+
+## H2f6d6 - Output strutturato per node isolate/restore_connectivity (2026-11-30)
+
+`node(action="isolate"|"restore_connectivity")` espone structured content strict per preview, preflight error, `invalid_request`, result aggregato, risultati per link, `output_over_limit` e `invalid_response`. Il parser UTF-8 applica il cap di 128 KiB, rifiuta chiavi duplicate e field-set/status non riconosciuti; output non valido non riflette il payload. Il preview correla status, confirmation, blockers e next action e valida l?inventario di endpoint, stato iniziale, operazione richiesta e handle.
+
+Il result correla liste aggregate di link acknowledged/reconciled/not-attempted con le righe per link; distingue suspend verificato, restore acknowledged o osservato, precondition stale, rejection, partial e read-back incerto. L?handle resta process-local e il result mantiene solo il set di restore ancora pendente; `retry_policy` non promette retry o rollback. Il runner non cambia: ETag per ogni PUT, registry TTL 24h/max256, inventory/deadline e read-back shielded su cancellazione restano invariati; `CancelledError` viene propagato dopo la riconciliazione.
+
+README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/source assertions su field-set, status e correlazioni di output/handle, cap e wiring action-specific, linee Python <=120 e `git diff --check`. Nessun test/import runtime/controller/compute/proxy/guest live.

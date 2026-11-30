@@ -294,7 +294,20 @@ from tools.node_create_output_models import (
     NodeCreateOutput,
     structure_node_create_output,
 )
+from tools.node_delete_output_models import NodeDeleteOutput, structure_node_delete_output
 from tools.node_set_output_models import NodeSetOutput, structure_node_set_output
+from tools.node_console_reset_output_models import (
+    NodeConsoleResetOutput,
+    structure_node_console_reset_output,
+)
+from tools.node_duplicate_output_models import (
+    NodeDuplicateOutput,
+    structure_node_duplicate_output,
+)
+from tools.node_connectivity_output_models import (
+    NodeConnectivityOutput,
+    structure_node_connectivity_output,
+)
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
@@ -1933,7 +1946,15 @@ async def node(
             "and 'restore_connectivity'; required with confirm=True"
         ),
     ] = None,
-) -> NodeCreateOutput | NodeSetOutput | str:
+) -> (
+    NodeCreateOutput
+    | NodeDeleteOutput
+    | NodeSetOutput
+    | NodeConsoleResetOutput
+    | NodeDuplicateOutput
+    | NodeConnectivityOutput
+    | str
+):
     """Manage GNS3 nodes (CRUD operations)
 
     v0.47.0: CRUD-style consolidation of create_node, delete_node, and set_node.
@@ -2045,6 +2066,14 @@ async def node(
             return structure_node_create_output(invalid_request)
         if action == "set":
             return structure_node_set_output(invalid_request)
+        if action == "delete":
+            return structure_node_delete_output(invalid_request)
+        if action == "reset_console":
+            return structure_node_console_reset_output(invalid_request)
+        if action == "duplicate":
+            return structure_node_duplicate_output(invalid_request)
+        if action in {"isolate", "restore_connectivity"}:
+            return structure_node_connectivity_output(invalid_request)
         return invalid_request
 
     if action in {"isolate", "restore_connectivity"}:
@@ -2052,7 +2081,7 @@ async def node(
             raise ValueError(f"project_id is required for '{action}' action")
         if not node_id:
             raise ValueError(f"node_id is required for '{action}' action")
-        return await node_connectivity_plan_impl(
+        result = await node_connectivity_plan_impl(
             app.gns3,
             project_id,
             node_id,
@@ -2061,6 +2090,7 @@ async def node(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_connectivity_output(result)
 
     # QEMU disk/cdrom/options travel as raw properties (explicit params win)
     qemu_props = {
@@ -2083,7 +2113,7 @@ async def node(
     elif action == "duplicate":
         if not node_name:
             raise ValueError("node_name is required for 'duplicate' action")
-        return await duplicate_node_plan_impl(
+        result = await duplicate_node_plan_impl(
             app,
             node_name,
             project_id=project_id,
@@ -2093,17 +2123,19 @@ async def node(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_duplicate_output(result)
 
     elif action == "reset_console":
         if not node_name:
             raise ValueError("node_name is required for 'reset_console' action")
-        return await reset_node_console_plan_impl(
+        result = await reset_node_console_plan_impl(
             app,
             node_name,
             project_id=project_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_console_reset_output(result)
 
     elif action == "create":
         # Create new node from template
@@ -2156,9 +2188,9 @@ async def node(
 
         error = await validate_current_project(app)
         if error:
-            return error
+            return structure_node_delete_output(error)
 
-        return await delete_node_plan_impl(
+        result = await delete_node_plan_impl(
             app.gns3,
             app.current_project_id,
             app.ssh_proxy_mapping,
@@ -2166,6 +2198,7 @@ async def node(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_delete_output(result)
 
     elif action == "set":
         # Configure node properties and/or control state
