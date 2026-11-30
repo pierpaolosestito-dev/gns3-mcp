@@ -127,7 +127,9 @@ link(action="list", project_id="<project_id>")     # port names and link ids
 export_topology_diagram(output_path="C:/labs/troubleshooting", format="svg")
 ```
 
-Diagram port colours: green = node started and link active; red = node stopped OR link suspended.
+Diagram indicators: green = node started/link active; red = node stopped or link suspended; amber = node
+suspended; neutral gray = starting, stopping, unknown, or inactive link. Transient/unknown colors do not mean
+stopped.
 
 **Common Layer 1 issues:**
 - **Red port / link**: start stopped nodes using the preview-and-confirm cycle above. Suspended

@@ -35,6 +35,15 @@ _MAX_COORDINATE = 1_000_000
 _REQUEST_TIMEOUT_SECONDS = 20
 _DEADLINE_SECONDS = 120
 _SVG_NS = "http://www.w3.org/2000/svg"
+_NODE_STATUS_VALUES = frozenset({"started", "stopped", "suspended", "starting", "stopping"})
+_NODE_STATUS_COLORS = {
+    "started": "#00aa00",
+    "stopped": "#ff0000",
+    "suspended": "#ffaa00",
+    "starting": "#808080",
+    "stopping": "#808080",
+    "unknown": "#808080",
+}
 _NUMBER_STYLE = re.compile(r"^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$")
 _COLOR_STYLE = re.compile(r"^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|black|white|red|green|blue|gray|grey)$")
 
@@ -73,6 +82,10 @@ def _svg_number(value: float) -> str:
     if not math.isfinite(value):
         raise TopologyDiagramError("geometry_out_of_range")
     return format(value, ".6g")
+
+
+def _node_status_color(status: str) -> str:
+    return _NODE_STATUS_COLORS.get(status, _NODE_STATUS_COLORS["unknown"])
 
 
 def _safe_text(value: Any, *, maximum: int = 1024) -> str:
@@ -427,9 +440,12 @@ async def _build_diagram(
         if not isinstance(node_id, str) or not node_id or len(node_id) > 64 or node_id in node_map:
             raise TopologyDiagramError("invalid_topology_data")
         node["name"] = _safe_text(node.get("name"), maximum=512)
-        node["status"] = node.get("status", "stopped")
-        if node["status"] not in ("started", "stopped", "suspended"):
-            node["status"] = "stopped"
+        status = node.get("status")
+        if status is None:
+            status = "unknown"
+        elif not isinstance(status, str) or status not in _NODE_STATUS_VALUES:
+            raise TopologyDiagramError("invalid_topology_data")
+        node["status"] = status
         node["_x"] = _finite_number(
             node.get("x"), name="node_x", low=-_MAX_COORDINATE, high=_MAX_COORDINATE
         )
@@ -526,9 +542,12 @@ async def _build_diagram(
         f'<svg xmlns="{_SVG_NS}" width="{bounds["width"]}" '
         f'height="{bounds["height"]}" viewBox="{bounds["x"]} {bounds["y"]} '
         f'{bounds["width"]} {bounds["height"]}">\n'
-        f'<desc>GNS3 topology diagram; omitted icons: {omitted_symbols}.</desc>\n'
+        f'<desc>GNS3 topology diagram; omitted icons: {omitted_symbols}. '
+        'Node status colors: green started, red stopped, amber suspended, gray '
+        'starting/stopping/unknown. Links: green active, red suspended, gray inactive.</desc>\n'
         '<style>.node-label{dominant-baseline:text-before-edge;}'
-        '.link{stroke-width:2}.link-active{stroke:#00aa00}.link-stopped{stroke:#808080}'
+        '.link{stroke-width:2}.link-active{stroke:#00aa00}'
+        '.link-suspended{stroke:#ff0000}.link-inactive{stroke:#808080}'
         '</style>\n'
     )
 
@@ -552,7 +571,9 @@ async def _build_diagram(
         suspended = link.get("suspend", False)
         status_a, status_b = node_a["status"], node_b["status"]
         active = status_a == status_b == "started" and not suspended
-        line_class = "link-active" if active else "link-stopped"
+        line_class = (
+            "link-suspended" if suspended else "link-active" if active else "link-inactive"
+        )
         fragment = (
             f'<line class="link {line_class}" x1="{_svg_number(ax)}" '
             f'y1="{_svg_number(ay)}" x2="{_svg_number(bx)}" '
@@ -563,8 +584,8 @@ async def _build_diagram(
         if length > 0:
             start_x, start_y = ax + dx / length * size_a / 2, ay + dy / length * size_a / 2
             end_x, end_y = bx - dx / length * size_b / 2, by - dy / length * size_b / 2
-            color_a = "#00aa00" if status_a == "started" and not suspended else "#ff0000"
-            color_b = "#00aa00" if status_b == "started" and not suspended else "#ff0000"
+            color_a = "#ff0000" if suspended else _node_status_color(status_a)
+            color_b = "#ff0000" if suspended else _node_status_color(status_b)
             fragment += (
                 f'<circle cx="{_svg_number(start_x)}" cy="{_svg_number(start_y)}" '
                 f'r="4" fill="{color_a}"/><circle cx="{_svg_number(end_x)}" '
@@ -584,11 +605,7 @@ async def _build_diagram(
                 f'<image href="{icon}" width="{icon_size}" height="{icon_size}"/>'
             )
         else:
-            color = {
-                "started": "#00aa00",
-                "stopped": "#ff0000",
-                "suspended": "#ffaa00",
-            }.get(node["status"], "#808080")
+            color = _node_status_color(node["status"])
             fallback_text = html.escape(node["name"][:8], quote=False)
             icon_fragment = (
                 f'<rect width="{icon_size}" height="{icon_size}" fill="{color}" '
@@ -634,9 +651,16 @@ async def _build_diagram(
             if rotation
             else ""
         )
+        status_title = html.escape(node["status"], quote=False)
+        status_indicator = (
+            f'<circle cx="{icon_size - 8}" cy="8" r="6" '
+            f'fill="{_node_status_color(node["status"])}" stroke="#ffffff" '
+            f'stroke-width="2"><title>Node status: {status_title}</title></circle>'
+        )
         node_fragment = (
             f'<g transform="translate({_svg_number(x)} {_svg_number(y)})">'
-            f'{icon_fragment}<text class="node-label" x="{_svg_number(label_x)}" '
+            f'<title>Node status: {status_title}</title>{icon_fragment}{status_indicator}'
+            f'<text class="node-label" x="{_svg_number(label_x)}" '
             f'y="{_svg_number(label_y)}" text-anchor="{anchor}"{transform} '
             f'font-size="{_svg_number(font_size)}" font-family="sans-serif" '
             f'fill="{fill}">{label_text}</text></g>\n'

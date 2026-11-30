@@ -2940,3 +2940,10 @@ README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/s
 `node_wait` espone nel suo schema MCP tutti i NodeStatus supportati da GNS3 v3.1.0a7: `started`, `stopped`, `suspended`, `starting`, `stopping`. La validazione server-side applica lo stesso insieme; il waiter esistente confronta il valore esatto e restituisce `observed_status`, read count e stato raggiunto/timeout. La funzionalita resta read-only: non invia start/stop/suspend e non interpreta un timeout come mutazione fallita. UUID espliciti e timeout 0-300 secondi restano invariati. Aggiornati README e instructions.
 
 Verifiche statiche: compileall, AST/source assertions su schema/enum/waiter, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.
+
+
+## H2g9b - Stati node nel diagramma topology (2026-11-30)
+
+Il renderer SVG ora conserva i cinque `NodeStatus` upstream; status assente o `null` diventa esplicitamente `unknown`, mentre un valore stringa non previsto rende il topology input invalido. Nessuno status transitorio o sconosciuto viene coercito a `stopped`. L'indicatore sul nodo e il suo `<title>` accessibile riportano il valore esatto anche quando viene usata un'icona scaricata. `started` usa verde, `stopped` rosso, `suspended` ambra e `starting`/`stopping`/`unknown` grigio neutro. Le linee di link distinguono attivo (verde), sospeso (rosso) e inattivo (grigio); gli indicatori endpoint seguono lo stato nodo, salvo link sospeso che resta rosso.
+
+Aggiornati README, instructions e prompt topology/troubleshooting. Verifiche statiche: compileall, AST/source assertions su valori/mapping/fallback/colori/wiring/documentazione, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.

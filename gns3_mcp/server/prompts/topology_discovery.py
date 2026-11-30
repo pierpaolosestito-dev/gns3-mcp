@@ -68,7 +68,7 @@ Resource: nodes://{{project_id}}/{{node_id}}
 
 **Node Information Includes:**
 - Node name and type (router, switch, host, etc.)
-- Status (started, stopped, suspended)
+- Status (`started`, `stopped`, `suspended`, `starting`, `stopping`, or unknown when omitted)
 - Console type and port (for device access)
 - Icon and position (for visualization)
 - Ports and adapters (for connectivity)
@@ -213,9 +213,9 @@ export_topology_diagram(
 
 **Diagram Features:**
 - Nodes rendered with icons and labels
-- Links with port status indicators:
-  - 🟢 Green = active (node started, link not suspended)
-  - 🔴 Red = stopped (node stopped or link suspended)
+- Node status indicators: green = started, red = stopped, amber = suspended, neutral gray = starting/stopping/unknown
+- Link/port indicators: green = active (both nodes started, link not suspended); red = suspended link or stopped
+  endpoint; gray = inactive/transitional/unknown; amber = suspended node
 - Drawings for visual organization
 - Auto-fitting to content with padding
 - High-DPI support for presentations
