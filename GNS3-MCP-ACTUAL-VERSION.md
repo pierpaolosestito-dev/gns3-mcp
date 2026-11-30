@@ -2233,3 +2233,35 @@ La tabella collega ogni descriptor registrato alle action dichiarate e ai callab
 | `search_tools` | search | `main.py` inline |
 | `query_resource` | - | `tools.resource_tools:query_resource` |
 | `export_topology_diagram` | - | `topology_diagram:export_topology_diagram (explicit registration)` |
+
+## H3a - Audit contestuale di errori, outcome e retry (2026-11-30, in corso)
+
+### Confine controller/autenticazione
+
+`GNS3Client._get_json` e le chiamate dirette HTTP fanno una richiesta e propagano `HTTPStatusError`/errori di parsing al caller; non e presente un retry automatico generalizzato per le API. Le GET bounded proteggono byte e forma del payload, ma il cap non rende sicuro il testo dell eccezione. `_headers` costruisce inoltre un `RuntimeError` includendo `connection_error` e `base_url` se manca il token.
+
+Il percorso auth e un sink attivo: `authenticate` cattura `Exception`, salva `_extract_error(e)` in `connection_error` e logga `e` grezzo. Per `HTTPStatusError`, `_extract_error` restituisce senza cap `response.json()["message"]`, oppure `str(exception)`; per JSON non leggibile include status e fino a 200 caratteri di `response.text`; per altri errori restituisce `str(exception)`. `gns3_connection(check/retry/reconnect)` espone `connection_error`. I retry normali di auth sono gestiti dal loop background con attese 5/10/30/60/300 secondi; `retry` MCP forza una sola autenticazione e mantiene le sessioni, mentre `reconnect` chiude tutte le sessioni console e la sottoscrizione notifiche prima di una singola auth. Se la cleanup fallisce prima dell auth, l azione puo terminare senza un risultato aggregato.
+
+### Notifiche e console
+
+Il lettore SSE delle notifiche conserva in `_error` il body HTTP fino a 200 caratteri o `str(exception)` e `subscribe` lo puo restituire; il task riconnette a 5, 10, 20, 40 e 60 secondi senza un limite di tentativi, ma termina sui 401/403. I payload evento sono invece redatti prima di bufferizzazione/lettura (C4g). I log del task riportano l URL e l errore; la loro redazione resta da includere in H3b.
+
+`ConsoleManager.send` prima chiama `writer.write(data)` e poi attende `writer.drain()`. Se drain solleva, il codice assume che i dati non siano partiti, riapre la connessione e ripete lo stesso payload. L eccezione di drain non dimostra che il guest non abbia ricevuto i byte; su comandi CLI puo duplicare un effetto. `send_by_node` restituisce solo `bool`, che non codifica `uncertain`; `console_tools` lo usa per command, send-and-wait, keystroke e batch. Registrata H3c prima della modifica: rimuovere ogni replay post-write, introdurre un receipt distinto per pre-dispatch failure/successo locale/outcome incerto, aggiornare i caller per esporre incertezza e fermare la sequenza. Reconnect prima di un write ancora non iniziato e distinto e puo restare.
+
+### Azioni MCP osservate e limite di reachability
+
+Il crosswalk precedente serve a distinguere helper realmente raggiungibili da residui legacy: `link` instrada batch/update/reset verso i rispettivi planner; `drawing` instrada tutte le mutazioni verso `drawing_plan_impl`; `node` usa create/set/delete plan. I vecchi `set_connection_impl`/`create_drawing_impl` e la maggior parte dei setter diretti non sono call-site MCP correnti e non vanno trattati come leakage attivo senza un altro caller repository.
+
+Le azioni `project(open)` e `project(close)` catturano eccezioni generiche e le copiano in `ErrorResponse.details/context`, senza read-back del target dopo una risposta ambigua. `project(create)` richiede preview/conferma; alcuni rami hanno status `partial_success`/`uncertain` e reread di project/pool, ma il catch generale del create ordinario restituisce errore con eccezione raw e solo un suggerimento testuale di controllare l inventory prima del retry. Il ramo `project(create, resource_pool_id=...)` conserva separatamente creazione, membership e open e puo restituire `partial_success` o `uncertain`. `project(delete)` usa invece piano hashato e verifica dell assenza. `project_docs(get)` restituisce direttamente `str(exception)` in `details`; i rami update/append sono planner e in genere espongono category/tipo fisso sugli errori di lettura.
+
+Le mutazioni di `node`, `link` e `drawing` esposte dal wrapper passano dai planner, con anteprima/conferma e outcome per azione; i batch fermano gli elementi successivi su outcome incerti e non eseguono rollback. I loro error fields e logger restano comunque da classificare per call-site. `node_file(write)` e `node_file(configure_network)` sono legacy diretti: write non ha preview/confirmation o read-back del contenuto; network configuration scrive prima il file, poi tenta stop/start e puo riportare `configuration_written_restart_not_attempted` o `restart_pending_or_unobserved`, ma un eccezione generica dopo la write cade nel catch raw senza preservare tutta la progressione. Non c e verifica della configurazione effettiva del guest. `node_file(read/write/configure_network)` passano `str(exception)` e path/input in error details/context.
+
+### Contratti consolidati fin qui
+
+- Gli status `partial_success`, `success_with_warning`, `failed_no_change`, `effect_observed_after_api_error`, `uncertain`, `accepted_unverified`, `not_attempted` e `blocked_by_policy` hanno significati diversi e vanno preservati da H3b; non sostituirli con un singolo `error`.
+- Vari nuovi planner per mutazioni fanno re-read dopo il dispatch, non ripetono la richiesta mutativa e distinguono effetto osservato, assenza osservata e outcome non verificabile. Questa proprieta e action-specifica e va verificata sulla tabella descriptor/delegate e sul helper effettivo.
+- Le operazioni batch legacy che eseguono piu REST chiamate sequenziali possono lasciare effetti precedenti applicati. `link` e `drawing` MCP attuali usano planner al posto dei vecchi batch; resta da verificare per gli altri tool batch.
+- `asyncio.CancelledError` deriva da `BaseException` nelle versioni Python supportate, quindi gli `except Exception` ordinari non lo catturano. Esistono percorsi espliciti shield/re-read, tra gli altri per project archive import/export, project lock, link update/reset, marker, node console reset/duplicate, capture e symbol delete/export. La copertura e gli esiti dopo cancellazione devono ancora essere ricondotti a ogni action; non dedurre che un `CancelledError` sia un fallimento senza effetto.
+- Il boundary comune `resource_boundary.py` redige eccezioni delle resource e non tronca JSON/Markdown/SVG. Non avvolge automaticamente i 77 tool: gli errori nei risultati tool richiedono una revisione distinta. Anche `ErrorResponse` e `create_error_response` non impongono cap/redazione a `error`, `details`, `suggested_action` o `context`.
+
+Questo e un checkpoint dell audit, non una chiusura H3a. Restano da classificare per tool/action i sink `str(exc)`, i messaggi dei proxy SSH/TFTP/HTTP, upload/archive/snapshot e Docker job, l esito dopo cancellazione e ogni catch che puo convertire un errore post-dispatch in `failed` invece che `uncertain`. Nessuna semantica di codice e stata cambiata.
