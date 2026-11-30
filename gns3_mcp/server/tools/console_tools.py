@@ -12,6 +12,8 @@ import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import regex as timeout_regex
+
 from error_utils import (
     console_connection_failed_error,
     create_error_response,
@@ -45,6 +47,61 @@ _READONLY_IOS_ROUTER_ID_RE = re.compile(
 )
 _READONLY_IOS_SHOW_TIMEOUT_SECONDS = 8
 _READONLY_IOS_SHOW_MAX_BYTES = 256 * 1024
+_CONSOLE_REGEX_MATCH_TIMEOUT_SECONDS = 0.05
+_CONSOLE_READ_REGEX_BUDGET_SECONDS = 0.25
+_CONSOLE_WAIT_REGEX_BUDGET_SECONDS = 1.0
+
+
+class _RegexSearchBudget:
+    """Apply a per-match timeout and a cumulative budget to console regex work."""
+
+    def __init__(self, budget_seconds: float) -> None:
+        self._remaining_seconds = budget_seconds
+
+    def _next_timeout(self) -> float:
+        if self._remaining_seconds <= 0:
+            raise TimeoutError("console regex budget exceeded")
+        return min(_CONSOLE_REGEX_MATCH_TIMEOUT_SECONDS, self._remaining_seconds)
+
+    def search(self, compiled_pattern, text: str):
+        timeout = self._next_timeout()
+        started = time.monotonic()
+        try:
+            return compiled_pattern.search(text, timeout=timeout)
+        finally:
+            self._remaining_seconds -= time.monotonic() - started
+
+    def sub(self, compiled_pattern, replacement: str, text: str) -> str:
+        timeout = self._next_timeout()
+        started = time.monotonic()
+        try:
+            return compiled_pattern.sub(replacement, text, timeout=timeout)
+        finally:
+            self._remaining_seconds -= time.monotonic() - started
+
+
+def _console_pattern_timeout_response(
+    send_status: str | None,
+    output: str,
+    wait_time: float,
+    wait_only: bool,
+    pagination_count: int | None = None,
+) -> str:
+    """Report a bounded regex timeout without exposing the caller's pattern."""
+    dispatched = send_status == "sent"
+    result = {
+        "status": "uncertain" if dispatched else "error",
+        "send_status": "uncertain" if dispatched else None,
+        "error": "console_pattern_timeout",
+        "output": output,
+        "pattern_found": False,
+        "timeout_occurred": False,
+        "wait_time": wait_time,
+        "wait_only": wait_only,
+    }
+    if pagination_count is not None:
+        result["pagination_handled"] = pagination_count
+    return json.dumps(result, indent=2)
 
 
 async def _auto_connect_console(
@@ -394,15 +451,24 @@ async def read_console_impl(
 
     # Apply grep filter if pattern provided
     if pattern and output:
-        output = _grep_filter(
-            output,
-            pattern,
-            case_insensitive=case_insensitive,
-            invert=invert,
-            before=before,
-            after=after,
-            context=context,
-        )
+        try:
+            output = _grep_filter(
+                output,
+                pattern,
+                case_insensitive=case_insensitive,
+                invert=invert,
+                before=before,
+                after=after,
+                context=context,
+            )
+        except timeout_regex.error:
+            return json.dumps(
+                {"status": "error", "error": "invalid_console_pattern", "output": ""}
+            )
+        except TimeoutError:
+            return json.dumps(
+                {"status": "error", "error": "console_pattern_timeout", "output": ""}
+            )
 
     return output if output is not None else "No output available"
 
@@ -440,18 +506,16 @@ def _grep_filter(
         before = after = context
 
     # Compile regex pattern
-    flags = re.IGNORECASE if case_insensitive else 0
-    try:
-        regex = re.compile(pattern, flags)
-    except re.error as e:
-        return "Error: Invalid regular expression pattern"
+    flags = timeout_regex.IGNORECASE if case_insensitive else 0
+    compiled_pattern = timeout_regex.compile(pattern, flags)
+    search_budget = _RegexSearchBudget(_CONSOLE_READ_REGEX_BUDGET_SECONDS)
 
     lines = text.splitlines()
     matching_indices = set()
 
     # Find matching lines
     for i, line in enumerate(lines):
-        matches = bool(regex.search(line))
+        matches = bool(search_budget.search(compiled_pattern, line))
         if invert:
             matches = not matches
         if matches:
@@ -691,8 +755,8 @@ async def send_and_wait_console_impl(
     pagination_regexes = []
     if handle_pagination and wait_pattern:
         try:
-            pagination_regexes = [re.compile(pattern) for pattern in pagination_patterns]
-        except re.error as e:
+            pagination_regexes = [timeout_regex.compile(pattern) for pattern in pagination_patterns]
+        except timeout_regex.error:
             return create_error_response(
                 error="Invalid pagination pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
@@ -704,8 +768,8 @@ async def send_and_wait_console_impl(
     pattern_re = None
     if wait_pattern:
         try:
-            pattern_re = re.compile(wait_pattern)
-        except re.error as e:
+            pattern_re = timeout_regex.compile(wait_pattern)
+        except timeout_regex.error:
             return create_error_response(
                 error="Invalid regex pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
@@ -766,6 +830,7 @@ async def send_and_wait_console_impl(
         send_status = outcome.status
 
     # Wait for pattern or timeout
+    regex_budget = _RegexSearchBudget(_CONSOLE_WAIT_REGEX_BUDGET_SECONDS)
     start_time = time.time()
     pattern_found = False
     timeout_occurred = False
@@ -790,7 +855,16 @@ async def send_and_wait_console_impl(
                 pagination_detected = False
                 matched_pattern = None
                 for pag_re in pagination_regexes:
-                    match = pag_re.search(chunk)  # Search only new data
+                    try:
+                        match = regex_budget.search(pag_re, chunk)  # Search only new data
+                    except TimeoutError:
+                        return _console_pattern_timeout_response(
+                            send_status,
+                            "".join(accumulated_output),
+                            round(time.time() - start_time, 2),
+                            wait_only,
+                            pagination_count if handle_pagination else None,
+                        )
                     if match:
                         pagination_detected = True
                         matched_pattern = pag_re
@@ -820,14 +894,35 @@ async def send_and_wait_console_impl(
                     # Remove pagination prompt from accumulated output to keep output clean
                     # but preserve all actual command data
                     if matched_pattern:
-                        full_output_so_far = matched_pattern.sub("", full_output_so_far)
+                        try:
+                            full_output_so_far = regex_budget.sub(
+                                matched_pattern, "", full_output_so_far
+                            )
+                        except TimeoutError:
+                            return _console_pattern_timeout_response(
+                                send_status,
+                                "".join(accumulated_output),
+                                round(time.time() - start_time, 2),
+                                wait_only,
+                                pagination_count if handle_pagination else None,
+                            )
                         accumulated_output = [full_output_so_far]
 
                     # Continue polling - don't check for final pattern yet
                     continue
 
             # Check for final pattern
-            if pattern_re.search(full_output_so_far):
+            try:
+                pattern_match = regex_budget.search(pattern_re, full_output_so_far)
+            except TimeoutError:
+                return _console_pattern_timeout_response(
+                    send_status,
+                    "".join(accumulated_output),
+                    round(time.time() - start_time, 2),
+                    wait_only,
+                    pagination_count if handle_pagination else None,
+                )
+            if pattern_match:
                 pattern_found = True
                 break
 
@@ -1077,8 +1172,8 @@ async def send_keystroke_impl(
     # Mode 2: Pattern-based (keep sending until pattern appears)
     if wait_pattern is not None:
         try:
-            pattern_re = re.compile(wait_pattern)
-        except re.error as e:
+            pattern_re = timeout_regex.compile(wait_pattern)
+        except timeout_regex.error:
             return create_error_response(
                 error="Invalid regex pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
@@ -1088,6 +1183,7 @@ async def send_keystroke_impl(
             )
 
         start_time = time.time()
+        regex_budget = _RegexSearchBudget(_CONSOLE_WAIT_REGEX_BUDGET_SECONDS)
         keystrokes_sent = 0
         pattern_found = False
         accumulated_output = []
@@ -1121,7 +1217,26 @@ async def send_keystroke_impl(
 
             # Check if pattern found
             full_output = "".join(accumulated_output)
-            if pattern_re.search(full_output):
+            try:
+                pattern_match = regex_budget.search(pattern_re, full_output)
+            except TimeoutError:
+                return json.dumps(
+                    {
+                        "status": "uncertain" if keystrokes_sent else "error",
+                        "send_status": "uncertain" if keystrokes_sent else None,
+                        "error": "console_pattern_timeout",
+                        "success": False,
+                        "mode": "pattern_based",
+                        "keystrokes_sent": keystrokes_sent,
+                        "pattern_found": False,
+                        "timeout_occurred": False,
+                        "wait_time": round(time.time() - start_time, 2),
+                        "output": full_output,
+                        "guest_acknowledged": False,
+                    },
+                    indent=2,
+                )
+            if pattern_match:
                 pattern_found = True
                 break
 

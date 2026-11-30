@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import json
 import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Annotated, Literal, Union
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 ReceiptScope = Literal["lab_plan", "workflow_run", "image_upload"]
@@ -42,6 +43,83 @@ _OPERATION_NAMES = frozenset(
 _OPERATION_STATUSES = frozenset(
     {"completed", "partial", "uncertain", "not_attempted"}
 )
+
+class _ReceiptOutputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class InvalidReceiptScope(_ReceiptOutputModel):
+    status: Literal["invalid_scope"]
+    allowed_scopes: list[ReceiptScope]
+
+
+class InvalidReceiptFingerprint(_ReceiptOutputModel):
+    status: Literal["invalid_fingerprint"]
+    message: str
+
+
+class UnknownOperationReceipt(_ReceiptOutputModel):
+    status: Literal["unknown"]
+    scope: ReceiptScope
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    process_local: Literal[True]
+    message: str
+
+
+class _StandardReceiptOperation(_ReceiptOutputModel):
+    operation: Literal[
+        "lab_plan",
+        "workflow_run",
+        "project_create",
+        "project_open_select",
+        "node",
+        "node_runtime",
+        "link",
+        "note",
+        "project_readme",
+        "configuration",
+        "verification",
+        "controller_mutation",
+        "guest_command",
+    ]
+    status: ReceiptStatus
+
+
+class _ImageUploadReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["image_upload"]
+    status: ReceiptStatus
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: bool | None
+    causality_established: Literal[False]
+
+
+ReceiptOperationOutput = Annotated[
+    Union[_StandardReceiptOperation, _ImageUploadReceiptOperation],
+    Field(discriminator="operation"),
+]
+
+
+class RecordedOperationReceipt(_ReceiptOutputModel):
+    status: Literal["partial", "uncertain", "not_attempted"]
+    scope: ReceiptScope
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    process_local: Literal[True]
+    expires_in_seconds: int = Field(ge=0, le=OPERATION_RECEIPT_TTL_SECONDS)
+    resume: str
+    operations: list[ReceiptOperationOutput]
+    later_steps_status: Literal["not_attempted"]
+    operation_count_truncated: bool
+
+
+OperationReceiptResult = Annotated[
+    Union[
+        InvalidReceiptScope,
+        InvalidReceiptFingerprint,
+        UnknownOperationReceipt,
+        RecordedOperationReceipt,
+    ],
+    Field(discriminator="status"),
+]
 
 
 @dataclass(slots=True)
@@ -317,33 +395,33 @@ def record_cancelled_operation(receipt: ActiveOperationReceipt) -> None:
     _STORE.record(receipt)
 
 
-def operation_receipt_impl(scope: str, fingerprint: str) -> str:
+def operation_receipt_impl(
+    scope: str, fingerprint: str
+) -> OperationReceiptResult:
     """Return a cancellation receipt or a safe unknown after expiry/restart."""
     if not isinstance(scope, str) or scope not in _SCOPES:
-        return json.dumps(
-            {"status": "invalid_scope", "allowed_scopes": sorted(_SCOPES)}, indent=2
+        return InvalidReceiptScope(
+            status="invalid_scope",
+            allowed_scopes=sorted(_SCOPES),
         )
     if not isinstance(fingerprint, str) or _SHA256_RE.fullmatch(fingerprint) is None:
-        return json.dumps(
-            {"status": "invalid_fingerprint", "message": "A 64-character SHA-256 fingerprint is required."},
-            indent=2,
+        return InvalidReceiptFingerprint(
+            status="invalid_fingerprint",
+            message="A 64-character SHA-256 fingerprint is required.",
         )
     record = _STORE.get(scope, fingerprint)
     if record is None:
-        return json.dumps(
-            {
-                "status": "unknown",
-                "scope": scope,
-                "fingerprint": fingerprint.casefold(),
-                "process_local": True,
-                "message": (
-                    "No live cancellation receipt exists; process restart, expiry, or prior completion "
-                    "requires a fresh preview before another mutation."
-                ),
-            },
-            indent=2,
+        return UnknownOperationReceipt(
+            status="unknown",
+            scope=scope,
+            fingerprint=fingerprint.casefold(),
+            process_local=True,
+            message=(
+                "No live cancellation receipt exists; process restart, expiry, or prior completion "
+                "requires a fresh preview before another mutation."
+            ),
         )
-    return json.dumps(record, ensure_ascii=False, indent=2)
+    return RecordedOperationReceipt.model_validate(record, strict=True)
 
 
 async def bounded_shielded(

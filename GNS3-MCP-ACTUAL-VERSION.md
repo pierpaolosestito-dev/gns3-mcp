@@ -2339,3 +2339,29 @@ La redazione e stata applicata ai wrapper MCP e ai planner delle famiglie proget
 Nei call-site di validazione aggiornati, i messaggi non ripetono i valori rifiutati. I contesti d'errore modificati omettono body, path locali non necessari, URL controller/proxy, SVG/configurazioni e payload delle operazioni. Gli errori del ping proxy non riflettono piu il campo `detail` remoto. Gli errori di policy sono statici, mentre il codice/status di policy rimane leggibile. I successi continuano a restituire i dati richiesti dal contratto del tool, inclusi output guest esplicitamente richiesti: questa modifica redige le superfici d'errore/log e non filtra contenuti applicativi arbitrari.
 
 Verifiche statiche: `python -m compileall -q gns3_mcp/server` e `git diff --check`; revisione delle occorrenze residue `str(exc/e)` nelle superfici server, dei log di eccezione e delle proiezioni di body HTTP/proxy. Le occorrenze residue sono commenti/esempi o confronti interni di controllo del flusso, non output. Nessun test, import runtime o contatto con controller, compute, proxy o guest. Limite: i tipi di eccezione e gli status HTTP sono metadati diagnostici, ma non identificano la causa applicativa; per dettagli raw servono i log lato controller/proxy.
+
+
+## H2c - Output strutturato per operation_receipt (2026-11-30)
+
+`operation_receipt` ora restituisce un risultato Pydantic discriminato dal campo `status`: `invalid_scope`, `invalid_fingerprint`, `unknown` oppure una ricevuta registrata (`completed`, `partial`, `uncertain`, `not_attempted`). Gli esiti di errore/unknown mantengono i campi preesistenti; la ricevuta registrata conserva scope, fingerprint, TTL, resume, stato aggregato e righe operation. Le righe standard ammettono solo categorie/status allowlistati; `image_upload` usa un modello dedicato che conserva `readback_status`, `desired_state_observed` tri-state e `causality_established=false`. I modelli rifiutano campi extra e non aggiungono path, dati guest o errori raw.
+
+La funzione MCP e annotata con il risultato strutturato; FastMCP produce il content testuale tradizionale e il corrispondente `structuredContent`, permettendo ai client MCP di leggere i campi macchina. `README.md` e `gns3_mcp/server/instructions.md` descrivono la forma. Il pilot non cambia gli stati registrati, il keying, la scadenza o la semantica di cancellazione del receipt. Riferimento framework: [FastMCP 2.13.0.2 tool outputs](https://github.com/prefecthq/fastmcp/blob/v2.13.0.2/docs/servers/tools.mdx).
+
+Verifiche statiche H2c: `python -m compileall -q gns3_mcp`, AST/source assertions su tipi, discriminatori e wiring, controllo delle nuove righe Python entro 120 caratteri e `git diff --check`. Nessun test, import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2d1 - Input console tipizzati e bounded (2026-11-30)
+
+`console(operations=...)` ora dichiara una union di modelli Pydantic discriminatorati da `type`: `send`, `send_and_wait`, `read`, `keystroke`. I modelli sono strict e rifiutano campi extra; usano i nomi effettivi del payload (`wait_pattern`, comandi opzionali per wait-only, pagination e filtri read) al posto dei vecchi modelli documentativi `operation`/`expect_string`. Il wrapper normalizza tutti gli elementi e valida il batch prima di invocare `console_batch_impl`; i default non forniti restano gestiti dai default preesistenti del parser e un campo opzionale esplicitamente `null` resta distinto dall omissione.
+
+I limiti pre-accesso/pre-write sono 32 operazioni, 256 KiB UTF-8 cumulativi (incluse le chiavi dei campi), 16 KiB per `send.data`/`send_and_wait.command`, 256 caratteri per i pattern, al massimo 8 pagination patterns, pagine e contesto da 1/0 a 100 e budget aggregato di 300 secondi per i timeout `send_and_wait`. I batch non validi restituiscono `invalid_request` senza includere i valori inviati. La policy `read_only`, il read-first, l ordine del batch, gli outcome `sent`/`uncertain` e il no-replay restano nel parser esistente.
+
+README e istruzioni operative aggiornati. Verifiche statiche H2d1: `python -m compileall -q gns3_mcp`, AST/source assertions su discriminatori, bounds e wiring, nuove righe Python entro 120 caratteri e `git diff --check`. Nessun test, import runtime o contatto controller/compute/proxy/guest. I pattern caller-controlled sono ancora elaborati dal motore `re` senza deadline; questo limite resta aperto in H2d1b.
+
+## H2d1b - Regex console con budget bounded (2026-11-30)
+
+Il package MCP dichiara `regex>=2024.11.6` come dipendenza diretta. Le regex fornite al tool console vengono compilate con questo motore; ogni singola `search` o `sub` ha un timeout massimo di 50 ms. Un budget shared limita a 250 ms il lavoro di matching dell'intero filtro `read.pattern` e a 1 secondo il matching cumulativo di `send_and_wait`, inclusi i pattern di paginazione e la rimozione del prompt; il percorso keystroke con pattern usa il medesimo limite di 1 secondo. I tempi di attesa/polling console non consumano il budget regex.
+
+Pattern malformati restituiscono un errore redatto. Un timeout in `read` restituisce `console_pattern_timeout`; un timeout di matching dopo un comando, tasto di paginazione o keystroke guest gia inviato restituisce `status=uncertain`, `send_status=uncertain` e non effettua replay. Il batch console interrompe le operazioni successive su tale stato. I pattern di `send_and_wait` e keystroke vengono compilati prima del dispatch. Le regex interne per validazione e prompt IOS restano su `re` e non ricevono input regex arbitrario.
+
+README e instructions documentano limiti e semantica di incertezza. Verifiche statiche H2d1b: `python -m compileall -q gns3_mcp`, lockfile dependency check, AST/source assertions su compilazione/matching bounded e stop batch, controllo nuove righe Python entro 120 caratteri e `git diff --check`. Nessun test, import runtime o contatto con controller, compute, proxy o guest.

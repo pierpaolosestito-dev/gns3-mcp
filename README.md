@@ -154,7 +154,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `pcap_timeline` | Read-only timeline summary of a local classic PCAP under the configured allowlist; payloads and PCAPNG are not parsed |
 | `pcap_frame_search` | Read-only bounded search by timestamp and captured frame length; returns metadata rows only |
 | `drawing` | `list`; preview and exact-fingerprint confirmation for `create`, `update`, `delete`, and ordered `batch` |
-| `console` | batch of `send`, `send_and_wait`, `read`, `keystroke` |
+| `console` | Typed batch of `send`, `send_and_wait`, `read`, and `keystroke`; max 32 operations, 256 KiB text, 16 KiB per send/command, and 300 s aggregate wait |
 | `ssh` | ordered batch of `configure`, `command`, `read`, `job_status`, `job_wait`, `disconnect`; stops on failed/pending/uncertain outcome, with no rollback |
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |
 | `node_file_inventory` | Read-only bounded top-level metadata for an exact project/node UUID on supported node types; lists GNS3 working-directory files, not guest files or VM disks |
@@ -172,7 +172,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `lab_report_export` | Preview and confirm the exact bounded report as a new local JSON file beneath a dedicated allowlist |
 | `project_archive` | Inspect allowlisted archives; preview and confirm bounded project export or import as a new project, with integrity checks and explicit side-effect reporting |
 | `lab_plan` | Validate and diff declarative topology, runtime dependencies, and E1 guest intents; apply with whole-plan confirmation, topological lifecycle, verified configurations, preview-only checks, and redacted evidence |
-| `operation_receipt` | Read a bounded, redacted process-local receipt for a cancelled confirmed lab plan, guest workflow, or image upload |
+| `operation_receipt` | Read a bounded, redacted process-local receipt for a cancelled confirmed lab plan, guest workflow, or image upload; exposes a discriminated structured result |
 | `workflow_catalog` | Read-only list/detail/strict parameter validation for versioned guest workflows; reports runner availability per workflow |
 | `workflow_run` | Preview and confirm mapped server-owned guest workflows; includes Cisco IOS 15.x routed-interface IPv4, exact-interface admin up/down, static routes, and one-interface OSPFv2; RouterOS 7.13+, restricted Alpine/OpenRC management IPv4, and Alpine OpenSSH service enablement, with bounded console steps and redacted verification evidence. IOS workflows check the observed release; changes stay in running configuration |
 | `ios_ospf_adjacency_wait` | Read-only bounded observation of one planned IOS 15.x OSPF neighbor on an exact interface and /30 peer address; `FULL` is local adjacency evidence only and does not prove routing or reachability |
@@ -387,6 +387,8 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
 ```
 
 Console sends report `not_sent`, `sent`, or `uncertain`; `sent` means the local writer drain completed and does not confirm guest receipt. The MCP never replays a payload after `writer.write` is invoked. An uncertain operation stops the batch, marks remaining operations `not_attempted`, and requires inspecting the guest before a new request.
+
+Console batches use action-specific typed inputs, reject extra fields, and are validated before console access or writes. Bounds are 32 operations, 256 KiB aggregate UTF-8 text, 16 KiB per send/command, 256-character patterns, at most 8 pagination patterns, 1-100 pages/context lines, and 300 seconds of aggregate `send_and_wait` timeout. Caller-supplied console regex matching has a 50 ms per-match limit, with 250 ms aggregate for a `read` filter and 1 second aggregate for `send_and_wait`/pagination or pattern-based keystrokes. Read timeouts return a redacted error; a timeout after guest input was sent returns `uncertain` and stops the rest of the batch.
 
 Link `detail` returns one bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `capture_file_name` is returned only when it is a bounded safe basename; unsafe values are redacted across detail, list, and `links://`. `filters` returns the per-link filter capabilities reported by GNS3. These reads require canonical UUIDs and `Link.Audit`. The existing list tool and `links://` resource also omit `capture_file_path`.
 

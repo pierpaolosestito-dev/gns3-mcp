@@ -29,7 +29,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal
 
-from pydantic import StrictInt, StrictStr
+from pydantic import Field, StrictInt, StrictStr
 
 # Direct module execution still loads the same environment/.env configuration as the console script.
 # Do this before importing tools, some of which capture connection settings at module import.
@@ -39,6 +39,7 @@ if __name__ == "__main__":
     load_config_env()
 
 from app import AppContext, app_lifespan, refresh_current_project
+from batch_models import ConsoleOperation, normalize_console_operations
 from context import get_app, validate_current_project
 from export_tools import (
     export_topology_diagram,
@@ -117,7 +118,7 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
-from operation_receipts import operation_receipt_impl
+from operation_receipts import OperationReceiptResult, operation_receipt_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_capture_tools import (
@@ -2028,7 +2029,14 @@ async def node_wait(
 async def console(
     ctx: Context,
     operations: Annotated[
-        List[Dict[str, Any]], "List of console operations (send/send_and_wait/read/keystroke)"
+        List[ConsoleOperation],
+        Field(
+            description=(
+                "List of typed console operations (send/send_and_wait/read/keystroke); "
+                "maximum 32 items and 256 KiB of UTF-8 text"
+            ),
+            max_length=32,
+        ),
     ],
 ) -> str:
     """Execute console operations (BATCH-ONLY)
@@ -2050,6 +2058,11 @@ async def console(
     the batch stops and marks every remaining operation `not_attempted`; inspect
     the guest before issuing a new request. A missing expected prompt after a send
     is also an uncertain operation outcome.
+
+    Bounds: maximum 32 operations, 256 KiB aggregate UTF-8 text, 16 KiB per
+    send/command, 256-character patterns, 1-100 pages/context lines, and 300 seconds
+    of aggregate send_and_wait timeout. All operation objects are validated before
+    console access or writes; extra fields are rejected.
 
     Each operation supports all parameters from the underlying console tool:
 
@@ -2148,7 +2161,18 @@ async def console(
         ... ])
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await console_batch_impl(app, operations)
+    try:
+        validated_operations = normalize_console_operations(operations)
+    except ValueError as exc:
+        return json.dumps(
+            {
+                "status": "invalid_request",
+                "error": "invalid_console_batch",
+                "message": str(exc),
+            },
+            indent=2,
+        )
+    return await console_batch_impl(app, validated_operations)
 
 
 @mcp.tool(
@@ -3200,7 +3224,7 @@ def operation_receipt(
         str,
         "The exact 64-character diff_sha256 or plan_sha256 shown for confirmation; image_upload uses plan_sha256",
     ],
-) -> str:
+) -> OperationReceiptResult:
     """Read the bounded process-local receipt for a cancelled confirmed operation."""
     return operation_receipt_impl(scope, fingerprint)
 
