@@ -863,19 +863,34 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def create_drawing(self, project_id: str, drawing_data: Dict[str, Any]) -> Dict[str, Any]:
+    async def create_drawing(
+        self,
+        project_id: str,
+        drawing_data: Dict[str, Any],
+        *,
+        timeout: float | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/drawings - create a drawing"""
         pass
 
     @abstractmethod
     async def update_drawing(
-        self, project_id: str, drawing_id: str, drawing_data: Dict[str, Any]
+        self,
+        project_id: str,
+        drawing_id: str,
+        drawing_data: Dict[str, Any],
+        *,
+        timeout: float | None = None,
+        max_response_bytes: int | None = None,
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/drawings/{drawing_id} - update a drawing"""
         pass
 
     @abstractmethod
-    async def delete_drawing(self, project_id: str, drawing_id: str) -> None:
+    async def delete_drawing(
+        self, project_id: str, drawing_id: str, *, timeout: float | None = None
+    ) -> None:
         """DELETE /v3/projects/{id}/drawings/{drawing_id} - delete a drawing"""
         pass
 

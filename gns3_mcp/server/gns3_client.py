@@ -2805,37 +2805,83 @@ class GNS3Client(IGns3Client):
         )
 
     @guard_controller_mutation
-    async def create_drawing(self, project_id: str, drawing_data: Dict[str, Any]) -> Dict[str, Any]:
+    async def create_drawing(
+        self,
+        project_id: str,
+        drawing_data: Dict[str, Any],
+        *,
+        timeout: float | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/drawings - create a drawing"""
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/drawings",
-            headers=self._headers(),
-            json=drawing_data,
-        )
+        url = f"{self.base_url}/v3/projects/{project_id}/drawings"
+        if max_response_bytes is not None:
+            result, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                url,
+                headers=self._headers(),
+                max_response_bytes=max_response_bytes,
+                json_body=drawing_data,
+                timeout=timeout,
+            )
+            return result
+        request_kwargs: Dict[str, Any] = {
+            "headers": self._headers(),
+            "json": drawing_data,
+        }
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
+        response = await self.client.post(url, **request_kwargs)
         response.raise_for_status()
         return response.json()
 
     @guard_controller_mutation
     async def update_drawing(
-        self, project_id: str, drawing_id: str, drawing_data: Dict[str, Any]
+        self,
+        project_id: str,
+        drawing_id: str,
+        drawing_data: Dict[str, Any],
+        *,
+        timeout: float | None = None,
+        max_response_bytes: int | None = None,
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/drawings/{drawing_id} - update a drawing"""
-        response = await self.client.put(
-            f"{self.base_url}/v3/projects/{project_id}/drawings/{drawing_id}",
-            headers=self._headers(),
-            json=drawing_data,
-        )
+        url = f"{self.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
+        if max_response_bytes is not None:
+            result, _etag = await self._request_bounded_json_with_etag(
+                "PUT",
+                url,
+                headers=self._headers(),
+                max_response_bytes=max_response_bytes,
+                json_body=drawing_data,
+                timeout=timeout,
+            )
+            return result
+        request_kwargs: Dict[str, Any] = {
+            "headers": self._headers(),
+            "json": drawing_data,
+        }
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
+        response = await self.client.put(url, **request_kwargs)
         response.raise_for_status()
         return response.json()
 
     @guard_controller_mutation
-    async def delete_drawing(self, project_id: str, drawing_id: str) -> None:
+    async def delete_drawing(
+        self, project_id: str, drawing_id: str, *, timeout: float | None = None
+    ) -> None:
         """DELETE /v3/projects/{id}/drawings/{drawing_id} - delete a drawing"""
-        response = await self.client.delete(
-            f"{self.base_url}/v3/projects/{project_id}/drawings/{drawing_id}",
-            headers=self._headers(),
-        )
-        response.raise_for_status()
+        url = f"{self.base_url}/v3/projects/{project_id}/drawings/{drawing_id}"
+        headers = self._headers()
+        if timeout is None:
+            response = await self.client.delete(url, headers=headers)
+            response.raise_for_status()
+            return
+        async with self.client.stream(
+            "DELETE", url, headers=headers, timeout=timeout
+        ) as response:
+            response.raise_for_status()
 
     async def get_node_file(self, project_id: str, node_id: str, file_path: str) -> str:
         """GET /v3/projects/{id}/nodes/{node_id}/files/{path} - read file from node filesystem

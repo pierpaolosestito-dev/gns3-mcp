@@ -1,5 +1,6 @@
 """Confirmed drawing plans with SVG validation and post-mutation reconciliation."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -16,6 +17,15 @@ _DRAWING_PLAN_KEY = secrets.token_bytes(32)
 _MAX_DRAWING_BATCH = MAX_DRAWING_BATCH_OPERATIONS
 _MAX_SVG_BYTES = 256 * 1024
 _MAX_TEXT_CHARS = 8192
+_MAX_DRAWING_PROJECT_RECORDS = 20_000
+_MAX_DRAWING_RECORDS = 20_000
+_DRAWING_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
+_DRAWING_LOCK_MAX_BYTES = 4 * 1024
+_DRAWING_SNAPSHOT_TIMEOUT_SECONDS = 60.0
+_DRAWING_EXECUTION_TIMEOUT_SECONDS = 900.0
+_DRAWING_REQUEST_TIMEOUT_SECONDS = 10.0
+_DRAWING_MUTATION_RESPONSE_MAX_BYTES = 512 * 1024
+_DRAWING_OUTPUT_MAX_BYTES = 1024 * 1024
 _SVG_NS = "http://www.w3.org/2000/svg"
 _NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
 _NUMBER_RE = re.compile(rf"^{_NUMBER}$")
@@ -233,6 +243,22 @@ def _color(value: Any, name: str) -> str:
     return value
 
 
+def _json_output(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, indent=2)
+    if len(encoded.encode("utf-8")) <= _DRAWING_OUTPUT_MAX_BYTES:
+        return encoded
+    fallback: dict[str, Any] = {
+        "status": "output_over_limit",
+        "dry_run": payload.get("dry_run", True),
+        "message": "Drawing output exceeded the supported byte limit; inspect the project and request a fresh preview.",
+        "output_byte_limit": _DRAWING_OUTPUT_MAX_BYTES,
+    }
+    fingerprint = payload.get("plan_sha256")
+    if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        fallback["plan_sha256"] = fingerprint
+    return json.dumps(fallback, indent=2)
+
+
 def _build_create_payload(spec: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
     if not isinstance(spec, dict):
         raise ValueError("Each drawing definition must be an object")
@@ -328,14 +354,31 @@ def _validate_update_payload(values: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
+async def _read_snapshot(
+    gns3: Any, project_id: str, *, deadline: float | None = None
+) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    snapshot_deadline = loop.time() + _DRAWING_SNAPSHOT_TIMEOUT_SECONDS
+    if deadline is not None:
+        snapshot_deadline = min(snapshot_deadline, deadline)
+
+    async def bounded_read(awaitable_factory: Any) -> Any:
+        remaining = snapshot_deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Drawing snapshot deadline expired")
+        return await asyncio.wait_for(awaitable_factory(), timeout=remaining)
+
     try:
         normalized_id = str(UUID(project_id))
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError("Project ID must be a UUID") from exc
-    projects = await gns3.get_projects()
+    projects = await bounded_read(
+        lambda: gns3.get_projects(max_response_bytes=_DRAWING_INVENTORY_MAX_BYTES)
+    )
     if not isinstance(projects, list):
         raise ValueError("GNS3 project inventory is incomplete")
+    if len(projects) > _MAX_DRAWING_PROJECT_RECORDS:
+        raise ValueError("GNS3 project inventory exceeds the drawing planner record limit")
     matches = []
     for project in projects:
         if not isinstance(project, dict) or not isinstance(project.get("project_id"), str):
@@ -350,7 +393,11 @@ async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
     project = matches[0]
     if not isinstance(project.get("name"), str) or not isinstance(project.get("status"), str):
         raise ValueError("Target project state is incomplete")
-    locked = await gns3.get_project_locked(normalized_id)
+    locked = await bounded_read(
+        lambda: gns3.get_project_locked(
+            normalized_id, max_response_bytes=_DRAWING_LOCK_MAX_BYTES
+        )
+    )
     if not isinstance(locked, bool):
         raise ValueError("Target project lock state is incomplete")
     project_state = {
@@ -360,9 +407,15 @@ async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
         "status": project["status"],
         "locked": locked,
     }
-    drawings = await gns3.get_drawings(normalized_id)
+    drawings = await bounded_read(
+        lambda: gns3.get_drawings(
+            normalized_id, max_response_bytes=_DRAWING_INVENTORY_MAX_BYTES
+        )
+    )
     if not isinstance(drawings, list):
         raise ValueError("Drawing inventory is incomplete")
+    if len(drawings) > _MAX_DRAWING_RECORDS:
+        raise ValueError("Drawing inventory exceeds the planner record limit")
     normalized_drawings: list[dict[str, Any]] = []
     ids: set[str] = set()
     for drawing in drawings:
@@ -397,6 +450,8 @@ async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
     normalized_drawings.sort(key=lambda item: item["drawing_id"])
     snapshot = {"project": project_state, "drawings": normalized_drawings}
     _canonical_json(snapshot)
+    if loop.time() >= snapshot_deadline:
+        raise asyncio.TimeoutError("Drawing snapshot deadline expired during validation")
     return snapshot
 
 
@@ -516,7 +571,7 @@ def _preview(
 ) -> str:
     project = plan["snapshot"]["project"]
     action = plan["operation"].split(".", 1)[1]
-    return json.dumps(
+    return _json_output(
         {
             "status": status,
             "dry_run": True,
@@ -547,8 +602,7 @@ def _preview(
                 "required": True,
                 "next_action": "Review this plan, then repeat the same drawing request with confirm=True and this exact expected_plan_sha256.",
             },
-        },
-        indent=2,
+        }
     )
 
 
@@ -649,25 +703,33 @@ async def drawing_plan_impl(
 ) -> str:
     """Preview, confirm, apply, and reconcile drawing CRUD or an ordered create batch."""
     if action not in {"create", "update", "delete", "batch"}:
-        return json.dumps({"status": "invalid_request", "message": "Mutation action is unsupported."}, indent=2)
+        return _json_output(
+            {"status": "invalid_request", "message": "Mutation action is unsupported."}
+        )
     if not isinstance(project_id, str) or not project_id:
-        return json.dumps({"status": "invalid_request", "message": "An explicit or selected project_id is required."}, indent=2)
+        return _json_output(
+            {
+                "status": "invalid_request",
+                "message": "An explicit or selected project_id is required.",
+            }
+        )
     try:
         project_id = str(UUID(project_id))
     except (ValueError, TypeError, AttributeError):
-        return json.dumps({"status": "invalid_request", "message": "project_id must be a UUID."}, indent=2)
+        return _json_output(
+            {"status": "invalid_request", "message": "project_id must be a UUID."}
+        )
     try:
         snapshot = await _read_snapshot(gns3, project_id)
     except Exception as exc:
-        return json.dumps(
+        return _json_output(
             {
                 "status": "read_failed",
                 "dry_run": True,
                 "message": "No drawing mutation was sent; project or drawing state could not be read completely.",
                 "error_type": type(exc).__name__,
                 "target": {"server": getattr(gns3, "base_url", None), "project_id": project_id},
-            },
-            indent=2,
+            }
         )
     try:
         plan, blockers = _build_plan(gns3, snapshot, action, request)
@@ -682,7 +744,7 @@ async def drawing_plan_impl(
             }
         )
     except Exception as exc:
-        return json.dumps(
+        return _json_output(
             {
                 "status": "invalid_request",
                 "dry_run": True,
@@ -690,8 +752,7 @@ async def drawing_plan_impl(
                 "validation_error": "The drawing request is invalid or exceeds the supported limits.",
                 "error_type": type(exc).__name__,
                 "target": {"project_id": project_id},
-            },
-            indent=2,
+            }
         )
 
     if blockers:
@@ -721,14 +782,38 @@ async def drawing_plan_impl(
             message="The project, drawing inventory, SVG, or requested operation changed; no mutation was sent.",
         )
 
+    loop = asyncio.get_running_loop()
+    execution_deadline = loop.time() + _DRAWING_EXECUTION_TIMEOUT_SECONDS
     outcomes: list[dict[str, Any]] = []
     baseline = plan["snapshot"]
     operations = plan["operations"]
     for position, operation in enumerate(operations):
         index = position
+        if loop.time() >= execution_deadline:
+            outcomes.extend(
+                _not_attempted(
+                    operations,
+                    position,
+                    "The bounded drawing execution deadline expired before this operation was dispatched.",
+                )
+            )
+            break
         try:
-            before = await _read_snapshot(gns3, plan["project_id"])
+            before = await _read_snapshot(
+                gns3,
+                plan["project_id"],
+                deadline=execution_deadline,
+            )
         except Exception as exc:
+            if loop.time() >= execution_deadline:
+                outcomes.extend(
+                    _not_attempted(
+                        operations,
+                        position,
+                        "The bounded drawing execution deadline expired before this operation was dispatched.",
+                    )
+                )
+                break
             outcomes.append(
                 {"index": index, "action": operation["action"], "status": "unknown_before_attempt",
                  "reason": f"Fresh state could not be read ({type(exc).__name__}); request was not sent."}
@@ -743,16 +828,42 @@ async def drawing_plan_impl(
             outcomes.extend(_not_attempted(operations, position + 1, "The confirmed drawing snapshot changed."))
             break
 
+        request_timeout = execution_deadline - loop.time()
+        if request_timeout <= 0:
+            outcomes.extend(
+                _not_attempted(
+                    operations,
+                    position,
+                    "The bounded drawing execution deadline expired before this operation was dispatched.",
+                )
+            )
+            break
+        request_timeout = min(_DRAWING_REQUEST_TIMEOUT_SECONDS, request_timeout)
         response: Any = None
         api_error_type: str | None = None
         try:
             if operation["action"] == "create":
-                response = await gns3.create_drawing(plan["project_id"], operation["payload"])
+                response = await gns3.create_drawing(
+                    plan["project_id"],
+                    operation["payload"],
+                    timeout=request_timeout,
+                    max_response_bytes=_DRAWING_MUTATION_RESPONSE_MAX_BYTES,
+                )
             elif operation["action"] == "update":
                 payload = {key: value for key, value in operation["payload"].items() if key != "svg_sha256"}
-                response = await gns3.update_drawing(plan["project_id"], operation["drawing_id"], payload)
+                response = await gns3.update_drawing(
+                    plan["project_id"],
+                    operation["drawing_id"],
+                    payload,
+                    timeout=request_timeout,
+                    max_response_bytes=_DRAWING_MUTATION_RESPONSE_MAX_BYTES,
+                )
             else:
-                await gns3.delete_drawing(plan["project_id"], operation["drawing_id"])
+                await gns3.delete_drawing(
+                    plan["project_id"],
+                    operation["drawing_id"],
+                    timeout=request_timeout,
+                )
             if _api_error(response):
                 api_error_type = "ApiErrorResponse"
         except Exception as exc:
@@ -804,7 +915,7 @@ async def drawing_plan_impl(
         baseline = after
 
     complete = len(outcomes) == len(operations) and all(item["status"] == "completed" for item in outcomes)
-    return json.dumps(
+    return _json_output(
         {
             "status": "success" if complete else "partial_or_uncertain",
             "dry_run": False,
@@ -821,6 +932,5 @@ async def drawing_plan_impl(
                 "Drawing create/update/delete endpoints do not accept a conditional fingerprint; concurrent writers can race after the final read.",
                 "Batch operations are sequential and non-transactional; no rollback or blind retry is attempted.",
             ],
-        },
-        indent=2,
+        }
     )

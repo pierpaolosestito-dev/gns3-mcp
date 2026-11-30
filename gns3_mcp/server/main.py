@@ -160,6 +160,7 @@ from tools.docker_image_tools import (
 )
 from tools.docker_template_tools import create_docker_template_impl
 from tools.drawing_plan_tools import drawing_plan_impl
+from tools.drawing_output_models import DrawingOutput, structure_drawing_output
 from tools.dynamips_template_tools import create_dynamips_template_impl
 from tools.http_client_tools import (
     HTTPClientHeaders,
@@ -5693,7 +5694,7 @@ async def drawing(
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 returned by the latest drawing preview"
     ] = None,
-) -> str:
+) -> DrawingOutput | str:
     """List drawings or preview and confirm drawing mutations.
 
     Mutations require confirm=True with the exact expected_plan_sha256 from a
@@ -5762,9 +5763,11 @@ async def drawing(
                 text=text, font_size=font_size, font_weight=font_weight,
                 font_family=font_family, color=color,
             )
-        return await drawing_plan_impl(
-            app.gns3, target_project_id, action, create_spec,
-            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        return structure_drawing_output(
+            await drawing_plan_impl(
+                app.gns3, target_project_id, action, create_spec,
+                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            )
         )
 
     if action == "update":
@@ -5775,32 +5778,40 @@ async def drawing(
             }.items()
             if value is not None
         }
-        return await drawing_plan_impl(
-            app.gns3, target_project_id, action,
-            {"drawing_id": drawing_id, "update": update_fields},
-            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        return structure_drawing_output(
+            await drawing_plan_impl(
+                app.gns3, target_project_id, action,
+                {"drawing_id": drawing_id, "update": update_fields},
+                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            )
         )
 
     if action == "delete":
-        return await drawing_plan_impl(
-            app.gns3, target_project_id, action, {"drawing_id": drawing_id},
-            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        return structure_drawing_output(
+            await drawing_plan_impl(
+                app.gns3, target_project_id, action, {"drawing_id": drawing_id},
+                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            )
         )
 
     if action == "batch":
         try:
             normalized_drawings = normalize_drawing_operations(drawings)
         except ValueError:
-            return json.dumps(
-                {
-                    "status": "invalid_request",
-                    "message": "One or more drawing definitions do not match the supported schema.",
-                },
-                indent=2,
+            return structure_drawing_output(
+                json.dumps(
+                    {
+                        "status": "invalid_request",
+                        "message": "One or more drawing definitions do not match the supported schema.",
+                    },
+                    indent=2,
+                )
             )
-        return await drawing_plan_impl(
-            app.gns3, target_project_id, action, {"drawings": normalized_drawings},
-            confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+        return structure_drawing_output(
+            await drawing_plan_impl(
+                app.gns3, target_project_id, action, {"drawings": normalized_drawings},
+                confirm=confirm, expected_plan_sha256=expected_plan_sha256,
+            )
         )
 
 
