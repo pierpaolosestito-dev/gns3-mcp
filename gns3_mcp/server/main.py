@@ -240,7 +240,11 @@ from tools.tftp_tools import (
     tftp_impl,
 )
 from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
-from tools.workflow_catalog_tools import workflow_catalog_impl
+from tools.workflow_catalog_tools import (
+    WorkflowCatalogOutput,
+    structure_workflow_catalog_output,
+    workflow_catalog_impl,
+)
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.ios_ospf_adjacency_tools import (
     IOSOSPFAdjacencyWaitParameters,
@@ -3355,19 +3359,26 @@ def workflow_catalog(
         "Optional bounded union of server-registered workflow parameter models; "
         "workflow_id selects the exact runtime schema",
     ] = None,
-) -> str:
+) -> WorkflowCatalogOutput:
     """Read workflow definitions and validate parameters without contacting GNS3 or a guest."""
     try:
         validated_parameters = normalize_workflow_parameters(parameters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Workflow parameters do not match a registered schema."}
+        return structure_workflow_catalog_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Workflow parameters do not match a registered schema.",
+                }
+            )
         )
-    return workflow_catalog_impl(
-        action,
-        workflow_id=workflow_id,
-        platform=platform,
-        parameters=validated_parameters,
+    return structure_workflow_catalog_output(
+        workflow_catalog_impl(
+            action,
+            workflow_id=workflow_id,
+            platform=platform,
+            parameters=validated_parameters,
+        )
     )
 
 

@@ -2486,3 +2486,12 @@ Verifiche statiche H2f2: `python -m compileall -q gns3_mcp/server`, AST/source a
 I modelli includono `invalid_request`, `invalid_target`, `invalid_parameters` e tutti gli stati runtime dei due observer. OSPF tipizza parametri richiesti, envelope progetto/nodo, fingerprint e poll, sia lo stato locale di base sia quello con evidenza OSPF, e la forma del neighbor assente/non-FULL/FULL. BGP tipizza l envelope e il flag coerente con `established_observed`, l evidenza release/summary e l osservazione locale ASN/sessione/prefix ricevuti. I due strumenti continuano a omettere il CLI grezzo e a dichiarare cosa non e verificato; nessun comando, polling o effetto runtime cambia.
 
 Verifiche statiche H2f3: `python -m compileall -q gns3_mcp/server`, AST/source assertions su parita chiavi dell envelope/request/evidence, copertura status implementazione-union, shape OSPF neighbor/BGP observation, strict parsing e wrapper MCP; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2f4a - Output strutturato per workflow_catalog (2026-11-30)
+
+Il wrapper MCP `workflow_catalog` valida ora il JSON testuale generato dall'implementazione con una union Pydantic strict/extra-forbid e restituisce structured content bounded per `list`, `detail`, `validate` e gli errori. I modelli coprono tutti i 13 workflow e 7 profili registrati, i sette schemi parametro come metadati, passi, prerequisiti, prompt, limitazioni, stato runner e ragione d'esecuzione. Validatori interni mantengono coerenti il flag mutating con l'effetto, il conteggio del catalogo, l'eseguibilità e i messaggi di validazione. Il fallback `invalid_response` è fisso e il parser non espone dettagli di validazione o input.
+
+L'implementazione `workflow_catalog_impl -> str` e il suo JSON restano invariati; solo il wrapper MCP converte il risultato in un modello. Non cambiano validazione parametri, registry, chiamate GNS3, console, SSH o proxy.
+
+Verifiche statiche H2f4a: `python -m compileall -q gns3_mcp/server`; AST/source assertions su parità esatta delle enum del registry, conteggio definizioni/profili, copertura di tutti gli status, parità delle chiavi serializzate e dei messaggi fissi, configurazione strict e output typing del wrapper; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
