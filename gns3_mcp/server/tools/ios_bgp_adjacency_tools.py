@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, field_validator
 
 from console_operation_locks import console_operation
 from tools import console_tools
@@ -56,6 +56,15 @@ class IOSBGPNeighborWaitParameters(BaseModel):
         ):
             raise ValueError("peer_ipv4_address must be a canonical unicast IPv4 address")
         return value
+
+
+def normalize_ios_bgp_neighbor_wait_parameters(value: object) -> dict[str, Any]:
+    """Strictly normalize the observer input while preserving its runtime timeout default."""
+    try:
+        parsed = IOSBGPNeighborWaitParameters.model_validate(value, strict=True)
+    except ValidationError:
+        raise ValueError("parameters do not match the IOS BGP observer schema") from None
+    return parsed.model_dump(mode="json", exclude_unset=True)
 
 
 def _asn_number(value: str) -> int | None:

@@ -12,7 +12,7 @@ import ipaddress
 import re
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Mapping, Type
+from typing import Any, Literal, Mapping, Type, Union
 
 from pydantic import (
     BaseModel,
@@ -20,6 +20,8 @@ from pydantic import (
     Field,
     StrictInt,
     StrictStr,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -648,6 +650,89 @@ _PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParamet
         }
     )
 )
+
+WorkflowParameterInput = Union[
+    EmptyWorkflowParameters,
+    ManagementIPv4Parameters,
+    IOSStaticIPv4RouteParameters,
+    IOSInterfaceIPv4Parameters,
+    IOSInterfaceAdminStateParameters,
+    IOSOSPFInterfaceParameters,
+    CiscoIOSSSHParameters,
+]
+_WORKFLOW_PARAMETER_INPUT_ADAPTER = TypeAdapter(WorkflowParameterInput)
+
+
+class _WorkflowAttestationModel(_StrictWorkflowParameters):
+    """Bounded base for caller attestations with exact workflow-specific models."""
+
+    guest_release: StrictStr = Field(
+        min_length=1,
+        max_length=80,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}$",
+    )
+
+    @field_validator("guest_release")
+    @classmethod
+    def validate_guest_release(cls, value: str) -> str:
+        if value != value.strip() or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", value) is None:
+            raise ValueError("guest_release must match the bounded registered release format")
+        return value
+
+
+class IOSManagementIPv4Attestation(_WorkflowAttestationModel):
+    platform_variant: Literal["cisco_ios"]
+    management_interface: Literal["GigabitEthernet0/0"]
+
+
+class RouterOSManagementIPv4Attestation(_WorkflowAttestationModel):
+    platform_variant: Literal["mikrotik_routeros"]
+    management_interface: Literal["ether1"]
+
+
+class AlpineManagementIPv4Attestation(_WorkflowAttestationModel):
+    platform_variant: Literal["linux_alpine_openrc"]
+    management_interface: Literal["eth0"]
+
+
+class IOSWorkflowAttestation(_WorkflowAttestationModel):
+    platform_variant: Literal["cisco_ios"]
+
+
+class AlpineSSHWorkflowAttestation(_WorkflowAttestationModel):
+    platform_variant: Literal["linux_alpine_openrc"]
+    package_repository_reachable: Literal[True]
+    ssh_account_provisioned: Literal[True]
+
+
+WorkflowPrerequisiteAttestationInput = Union[
+    IOSManagementIPv4Attestation,
+    RouterOSManagementIPv4Attestation,
+    AlpineManagementIPv4Attestation,
+    IOSWorkflowAttestation,
+    AlpineSSHWorkflowAttestation,
+]
+_WORKFLOW_ATTESTATION_INPUT_ADAPTER = TypeAdapter(WorkflowPrerequisiteAttestationInput)
+
+
+def normalize_workflow_parameters(value: object) -> dict[str, Any] | None:
+    """Normalize only a registered workflow parameter shape; preserve unset fields."""
+    if value is None:
+        return None
+    try:
+        parsed = _WORKFLOW_PARAMETER_INPUT_ADAPTER.validate_python(value, strict=True)
+    except ValidationError:
+        raise ValueError("workflow parameters do not match a registered schema") from None
+    return parsed.model_dump(mode="json", exclude_unset=True)
+
+
+def normalize_workflow_attestations(value: object) -> dict[str, Any]:
+    """Normalize one registered attestation shape without treating it as observed evidence."""
+    try:
+        parsed = _WORKFLOW_ATTESTATION_INPUT_ADAPTER.validate_python(value, strict=True)
+    except ValidationError:
+        raise ValueError("workflow attestations do not match a registered schema") from None
+    return parsed.model_dump(mode="json", exclude_unset=True)
 
 
 def _step(operation_id: WorkflowOperation) -> WorkflowStepDefinition:

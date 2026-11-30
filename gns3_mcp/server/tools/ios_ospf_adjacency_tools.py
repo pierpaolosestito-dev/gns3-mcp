@@ -8,7 +8,16 @@ import re
 import time
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from console_operation_locks import console_operation
 from tools import console_tools
@@ -122,6 +131,15 @@ class IOSOSPFAdjacencyWaitParameters(BaseModel):
         ):
             raise ValueError("local and neighbor addresses must be distinct usable hosts in one /30")
         return self
+
+
+def normalize_ios_ospf_adjacency_wait_parameters(value: object) -> dict[str, Any]:
+    """Strictly normalize the observer input while preserving its runtime timeout default."""
+    try:
+        parsed = IOSOSPFAdjacencyWaitParameters.model_validate(value, strict=True)
+    except ValidationError:
+        raise ValueError("parameters do not match the IOS OSPF adjacency schema") from None
+    return parsed.model_dump(mode="json", exclude_unset=True)
 
 
 def _area_number(value: str) -> int | None:

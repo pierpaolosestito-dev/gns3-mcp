@@ -56,7 +56,11 @@ from batch_models import (
     LinkOperation,
     MAX_DOCKER_CUSTOM_ADAPTERS,
     MAX_DOCKER_EXTRA_CONFIGS,
+    MAX_VIRTUALBOX_CUSTOM_ADAPTERS,
+    MAX_VMWARE_CUSTOM_ADAPTERS,
     SSHOperation,
+    VirtualBoxCustomAdapter,
+    VMwareCustomAdapter,
     normalize_cloud_ports,
     normalize_console_operations,
     normalize_dynamips_slot_modules,
@@ -68,6 +72,8 @@ from batch_models import (
     normalize_ethernet_switch_ports,
     normalize_link_operations,
     normalize_ssh_operations,
+    normalize_virtualbox_custom_adapters,
+    normalize_vmware_custom_adapters,
 )
 from context import get_app, validate_current_project
 from export_tools import (
@@ -233,7 +239,23 @@ from tools.tftp_tools import (
 from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
 from tools.workflow_catalog_tools import workflow_catalog_impl
 from tools.workflow_runner_tools import workflow_run_impl
+from tools.ios_ospf_adjacency_tools import (
+    IOSOSPFAdjacencyWaitParameters,
+    ios_ospf_adjacency_wait_impl,
+    normalize_ios_ospf_adjacency_wait_parameters,
+)
+from tools.ios_bgp_adjacency_tools import (
+    IOSBGPNeighborWaitParameters,
+    ios_bgp_neighbor_wait_impl,
+    normalize_ios_bgp_neighbor_wait_parameters,
+)
 from update_check import update_notice
+from workflow_catalog import (
+    WorkflowParameterInput,
+    WorkflowPrerequisiteAttestationInput,
+    normalize_workflow_attestations,
+    normalize_workflow_parameters,
+)
 
 # Read version from package __init__.py (single source of truth for PyPI package)
 try:
@@ -3314,16 +3336,23 @@ def workflow_catalog(
         "Optional exact platform ID: cisco_ios, cisco_nxos, arista_eos, juniper_junos, mikrotik_routeros, linux_alpine_openrc, or linux_debian_ubuntu_systemd",
     ] = None,
     parameters: Annotated[
-        dict[str, Any] | None,
-        "Parameter object validated against the selected server-owned workflow schema; parameter values are never returned",
+        WorkflowParameterInput | None,
+        "Optional bounded union of server-registered workflow parameter models; "
+        "workflow_id selects the exact runtime schema",
     ] = None,
 ) -> str:
     """Read workflow definitions and validate parameters without contacting GNS3 or a guest."""
+    try:
+        validated_parameters = normalize_workflow_parameters(parameters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Workflow parameters do not match a registered schema."}
+        )
     return workflow_catalog_impl(
         action,
         workflow_id=workflow_id,
         platform=platform,
-        parameters=parameters,
+        parameters=validated_parameters,
     )
 
 
@@ -3340,12 +3369,13 @@ async def workflow_run(
     project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
     node_id: Annotated[str, "Exact canonical UUID of the started GNS3 node"],
     parameters: Annotated[
-        dict[str, Any],
+        WorkflowParameterInput,
         "Strict parameters for the selected workflow; never accepts CLI commands or scripts",
     ],
     prerequisite_attestations: Annotated[
-        dict[str, Any],
-        "Attest platform/release/interface for management workflows. "
+        WorkflowPrerequisiteAttestationInput,
+        "One of the server-registered strict prerequisite attestation shapes for management, IOS, or Alpine SSH "
+        "workflows. "
         "IOS static route, data-interface IPv4/admin-state, and OSPF require cisco_ios and the exact IOS 15.x release "
         "checked against show version. "
         "The data-interface, admin-state, and OSPF runners also require an exact Ethernet port/interface name match. "
@@ -3359,13 +3389,24 @@ async def workflow_run(
 ) -> str:
     """Preview or run mapped IOS, RouterOS, and restricted Alpine workflows."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_parameters = normalize_workflow_parameters(parameters)
+        validated_attestations = normalize_workflow_attestations(prerequisite_attestations)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Workflow inputs do not match the registered schemas."}
+        )
+    if validated_parameters is None:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Workflow parameters are required."}
+        )
     return await workflow_run_impl(
         app,
         workflow_id=workflow_id,
         project_id=project_id,
         node_id=node_id,
-        parameters=parameters,
-        prerequisite_attestations=prerequisite_attestations,
+        parameters=validated_parameters,
+        prerequisite_attestations=validated_attestations,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -3381,20 +3422,24 @@ async def ios_ospf_adjacency_wait(
     project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
     node_id: Annotated[str, "Exact canonical UUID of the started Cisco IOS node"],
     parameters: Annotated[
-        dict[str, Any],
+        IOSOSPFAdjacencyWaitParameters,
         "Strict IOS OSPF peer/interface plan: release, process/area/local router ID, exact interface and "
         "local/neighbor /30 addresses, optional timeout_seconds (5-120)",
     ],
 ) -> str:
     """Wait read-only for one planned IOS OSPF neighbor to reach FULL on an exact interface."""
-    from tools.ios_ospf_adjacency_tools import ios_ospf_adjacency_wait_impl
-
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_parameters = normalize_ios_ospf_adjacency_wait_parameters(parameters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Parameters do not match the supported IOS OSPF observer schema."}
+        )
     return await ios_ospf_adjacency_wait_impl(
         app,
         project_id=project_id,
         node_id=node_id,
-        parameters_raw=parameters,
+        parameters_raw=validated_parameters,
     )
 
 
@@ -3408,19 +3453,23 @@ async def ios_bgp_neighbor_wait(
     project_id: Annotated[str, "Exact canonical UUID of the opened and selected GNS3 project"],
     node_id: Annotated[str, "Exact canonical UUID of the started Cisco IOS node"],
     parameters: Annotated[
-        dict[str, Any],
+        IOSBGPNeighborWaitParameters,
         "Strict IOS BGP observer input: exact release, peer IPv4, local/remote ASN and timeout_seconds (5-120)",
     ],
 ) -> str:
     """Wait read-only for one planned Cisco IOS BGP peer session to become Established."""
-    from tools.ios_bgp_adjacency_tools import ios_bgp_neighbor_wait_impl
-
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_parameters = normalize_ios_bgp_neighbor_wait_parameters(parameters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Parameters do not match the supported IOS BGP observer schema."}
+        )
     return await ios_bgp_neighbor_wait_impl(
         app,
         project_id=project_id,
         node_id=node_id,
-        parameters_raw=parameters,
+        parameters_raw=validated_parameters,
     )
 
 
@@ -4711,8 +4760,14 @@ async def virtualbox_template_create(
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VirtualBox console type"] = None,
     console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
     custom_adapters: Annotated[
-        List[Dict[str, Any]] | None,
-        "Optional adapters with adapter_number and optional port_name, adapter_type, mac_address",
+        List[VirtualBoxCustomAdapter] | None,
+        Field(
+            max_length=MAX_VIRTUALBOX_CUSTOM_ADAPTERS,
+            description=(
+                "Optional strict adapter objects with adapter_number 0-35, optional port_name/adapter_type, "
+                "and optional colon-separated six-byte mac_address"
+            ),
+        ),
     ] = None,
     category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
     usage: Annotated[str, "Optional setup or usage notes"] = "",
@@ -4726,6 +4781,12 @@ async def virtualbox_template_create(
 ) -> str:
     """Preview or create a VirtualBox template from a VM verified on its compute."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_custom_adapters = normalize_virtualbox_custom_adapters(custom_adapters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "VirtualBox adapters do not match the supported schema."}
+        )
     return await create_virtualbox_template_impl(
         app.gns3,
         name=name,
@@ -4744,7 +4805,7 @@ async def virtualbox_template_create(
         on_close=on_close,
         console_type=console_type,
         console_auto_start=console_auto_start,
-        custom_adapters=custom_adapters,
+        custom_adapters=validated_custom_adapters,
         category=category,
         usage=usage,
         default_name_format=default_name_format,
@@ -4783,8 +4844,14 @@ async def vmware_template_create(
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VMware console type"] = None,
     console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
     custom_adapters: Annotated[
-        List[Dict[str, Any]] | None,
-        "Optional adapters with adapter_number and optional port_name, adapter_type, mac_address",
+        List[VMwareCustomAdapter] | None,
+        Field(
+            max_length=MAX_VMWARE_CUSTOM_ADAPTERS,
+            description=(
+                "Optional strict adapter objects with adapter_number 0-9, optional port_name/adapter_type, "
+                "and optional colon-separated six-byte mac_address"
+            ),
+        ),
     ] = None,
     category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
     usage: Annotated[str, "Optional setup or usage notes"] = "",
@@ -4798,6 +4865,12 @@ async def vmware_template_create(
 ) -> str:
     """Preview or create a VMware template from a VMX file verified on its compute."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_custom_adapters = normalize_vmware_custom_adapters(custom_adapters)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "VMware adapters do not match the supported schema."}
+        )
     return await create_vmware_template_impl(
         app.gns3,
         name=name,
@@ -4815,7 +4888,7 @@ async def vmware_template_create(
         on_close=on_close,
         console_type=console_type,
         console_auto_start=console_auto_start,
-        custom_adapters=custom_adapters,
+        custom_adapters=validated_custom_adapters,
         category=category,
         usage=usage,
         default_name_format=default_name_format,

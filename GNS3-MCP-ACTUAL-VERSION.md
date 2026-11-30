@@ -2419,3 +2419,35 @@ Verifiche statiche H2e5: AST/source assertions per l'uguaglianza esatta delle al
 Cap e pattern sono condivisi con la validazione runtime. Il validator continua a imporre target container assoluti senza trailing slash/traversal/NUL, unicita dei target e dei numeri adapter, testo senza caratteri di controllo e validazione NUL del contenuto; questi controlli vengono eseguiti prima di qualsiasi inventory read. La normalizzazione usa `exclude_unset=True`, quindi `content` omesso resta affidato al default vuoto runtime e i campi opzionali nullable mantengono la differenza fra omissione e null esplicito. I contenuti non entrano nell'output salvo digest/dimensioni gia previste.
 
 Aggiornati README, instructions e backlog. Verifiche statiche H2e6: AST/source assertions su allowlist campi, strictness, limiti, nullability, pattern condiviso, cap UTF-8 e wiring; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test, import runtime o contatto controller, compute, proxy o guest.
+
+## H2e7 - Custom adapter VirtualBox/VMware tipizzati (2026-11-30)
+
+Le liste `custom_adapters` di VirtualBox e VMware ora usano due modelli strict/extra-forbid con campi comuni ereditati e limite specifico sul numero: VirtualBox accetta al massimo 36 oggetti con `adapter_number` 0-35; VMware al massimo 10 con numero 0-9. Il numero e sempre obbligatorio, mentre `port_name`, `adapter_type` e `mac_address` restano facoltativi/nullable come nel validator. Il testo ha massimo 128 caratteri; il MAC, quando presente e non null, usa il formato sei byte esadecimali separati da `:`. Le liste restano opzionali e possono essere vuote; la normalizzazione `exclude_unset=True` mantiene omessi i campi non forniti.
+
+La forma condivisa con Docker riusa i campi, il limite testo e il pattern MAC, mentre le classi VM dichiarano i propri range/cap. Gli helper runtime mantengono la verifica d'unicita e confermano i rispettivi limiti prima di inventory reads; anteprima, recheck compute/VM, fingerprint e create non cambiano. README, instructions e backlog sono aggiornati.
+
+Verifiche statiche H2e7: AST/source assertions su allowlist campi, ereditarieta, strictness, extra-forbid, range/cap 36/10 e 35/9, nullability, default omissione, limiti e pattern condivisi, wiring dei due wrapper ai rispettivi validator. `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check` passano. Nessun test, import runtime o contatto controller, compute, proxy o guest.
+
+## H2e8 - Parametri e attestazioni workflow strict (2026-11-30)
+
+`workflow_catalog.parameters` e `workflow_run.parameters` ora espongono l'unione bounded dei sette modelli di parametro registrati server-side. Il workflow selezionato continua a determinare il modello effettivo tramite `_PARAMETER_MODELS`; il chiamante non fornisce un nome di schema, comando o script. I wrapper validano strict e normalizzano con `exclude_unset=True`, mantenendo omissioni e default runtime. Per `workflow_catalog`, `parameters=None` resta valido e continua a consentire la validazione dei workflow senza parametri.
+
+`workflow_run.prerequisite_attestations` accetta cinque forme strict: IOS, RouterOS e Alpine per management IPv4; IOS per gli altri runner IOS; Alpine SSH con le due dichiarazioni boolean obbligatorie a `true`. Platform e interfacce sono Literal server-owned; `guest_release` e trimmed, limitata a 1-80 caratteri e al pattern del validator runtime. Il runner ripete i controlli e associa forma/valori al `workflow_id` specifico; le attestazioni restano dichiarazioni del chiamante, non evidenza osservata.
+
+Aggiornati `workflow_catalog.py`, i wrapper in `main.py`, README, instructions e backlog. Verifiche statiche: `python -m compileall -q gns3_mcp`, AST/source assertions sulla parita con i sette modelli registrati, le cinque forme e i key set runtime esatti, strictness, redazione, omissioni, ordine di validazione/delega e nuove righe Python <=120; `git diff --check`. Nessun test o import runtime e nessun contatto con controller, compute, proxy o guest.
+
+## H2e9 - Schema MCP per l observer OSPF IOS (2026-11-30)
+
+`ios_ospf_adjacency_wait.parameters` ora usa direttamente `IOSOSPFAdjacencyWaitParameters`, il modello strict/extra-forbid/frozen già impiegato dall observer. Il modello dichiara release IOS 15.x, process ID 1-65535, area 0-4294967295, interfaccia fisica supportata diversa da quella management, router ID distinti e indirizzi IPv4 canonici unicast. Il validator lega gli indirizzi locali/remoti a host distinti utilizzabili nella stessa /30. Il timeout è StrictInt 5-120 secondi e mantiene il default 60 se omesso.
+
+Il wrapper normalizza strict prima di chiamare l implementazione e usa `exclude_unset=True`, per cui l omissione del timeout lascia applicare il default runtime. L implementazione continua a validare di nuovo `parameters_raw` prima di ogni lettura GNS3/console; i query IOS restano server-owned e non si accettano comandi liberi. README, instructions e backlog aggiornati.
+
+Verifiche statiche H2e9: AST/source assertions su campi/range, strictness, validator inter-campo, timeout/default, annotazione MCP e normalizzazione/wiring; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+## H2e10 - Schema MCP per l observer BGP IOS (2026-11-30)
+
+`ios_bgp_neighbor_wait.parameters` ora usa `IOSBGPNeighborWaitParameters`, il modello strict/extra-forbid/frozen già usato dal runner. Lo schema limita la release a IOS 15.x, il peer a un IPv4 canonico unicast e gli ASN locale/remoto a interi strict da 1 a 4294967295. `timeout_seconds` è StrictInt 5-120, con default 60 se omesso.
+
+Il wrapper normalizza il modello prima dell implementazione con `exclude_unset=True`, conservando il default timeout; l implementazione ripete la validazione prima del preflight e del polling. Il parser continua a verificare peer, ASN locale/remoto e stato Established usando il solo comando `show ip bgp summary` server-owned. Nessuna configurazione BGP o CLI caller-controlled. README, instructions e backlog aggiornati.
+
+Verifiche statiche H2e10: AST/source assertions su campi/range, strictness, validator peer IP, timeout/default, annotazione MCP e normalizzazione/wiring; `python -m compileall -q gns3_mcp`, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.

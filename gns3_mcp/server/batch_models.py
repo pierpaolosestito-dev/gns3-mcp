@@ -43,8 +43,10 @@ MAX_DOCKER_EXTRA_CONFIG_BYTES = 1024 * 1024
 MAX_DOCKER_CUSTOM_ADAPTERS = 100
 MAX_DOCKER_ADAPTER_NUMBER = 99
 MAX_DOCKER_PATH_CHARS = 2048
-MAX_DOCKER_ADAPTER_TEXT_CHARS = 128
-DOCKER_CUSTOM_ADAPTER_MAC_PATTERN = r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$"
+MAX_CUSTOM_ADAPTER_TEXT_CHARS = 128
+MAX_VIRTUALBOX_CUSTOM_ADAPTERS = 36
+MAX_VMWARE_CUSTOM_ADAPTERS = 10
+COLON_MAC_ADDRESS_PATTERN = r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$"
 _DRAWING_COLOR_PATTERN = r"^(?:#[0-9A-Fa-f]{3,4}|#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{8}|[A-Za-z]{1,32})$"
 _DRAWING_FONT_PATTERN = r"^[A-Za-z0-9 _,-]{1,64}$"
 _DrawingColor = Annotated[StrictStr, Field(pattern=_DRAWING_COLOR_PATTERN)]
@@ -736,6 +738,15 @@ class _DockerNestedModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
+class _CustomAdapterModel(_DockerNestedModel):
+    """Shared strict custom-adapter fields across template types."""
+
+    adapter_number: StrictInt = Field(ge=0)
+    port_name: StrictStr | None = Field(default=None, max_length=MAX_CUSTOM_ADAPTER_TEXT_CHARS)
+    adapter_type: StrictStr | None = Field(default=None, max_length=MAX_CUSTOM_ADAPTER_TEXT_CHARS)
+    mac_address: StrictStr | None = Field(default=None, pattern=COLON_MAC_ADDRESS_PATTERN)
+
+
 class DockerExtraConfig(_DockerNestedModel):
     """One injected container file; the runtime validator owns path/content semantics."""
 
@@ -743,20 +754,28 @@ class DockerExtraConfig(_DockerNestedModel):
     content: StrictStr = Field(default="", max_length=MAX_DOCKER_EXTRA_CONFIG_BYTES)
 
 
-class DockerCustomAdapter(_DockerNestedModel):
+class DockerCustomAdapter(_CustomAdapterModel):
     """One Docker custom adapter mapping."""
 
     adapter_number: StrictInt = Field(ge=0, le=MAX_DOCKER_ADAPTER_NUMBER)
-    port_name: StrictStr | None = Field(default=None, max_length=MAX_DOCKER_ADAPTER_TEXT_CHARS)
-    adapter_type: StrictStr | None = Field(default=None, max_length=MAX_DOCKER_ADAPTER_TEXT_CHARS)
-    mac_address: StrictStr | None = Field(
-        default=None,
-        pattern=DOCKER_CUSTOM_ADAPTER_MAC_PATTERN,
-    )
+
+
+class VirtualBoxCustomAdapter(_CustomAdapterModel):
+    """One VirtualBox adapter with its platform-specific number range."""
+
+    adapter_number: StrictInt = Field(ge=0, le=MAX_VIRTUALBOX_CUSTOM_ADAPTERS - 1)
+
+
+class VMwareCustomAdapter(_CustomAdapterModel):
+    """One VMware adapter with its platform-specific number range."""
+
+    adapter_number: StrictInt = Field(ge=0, le=MAX_VMWARE_CUSTOM_ADAPTERS - 1)
 
 
 _DOCKER_EXTRA_CONFIG_ADAPTER = TypeAdapter(DockerExtraConfig)
 _DOCKER_CUSTOM_ADAPTER_ADAPTER = TypeAdapter(DockerCustomAdapter)
+_VIRTUALBOX_CUSTOM_ADAPTER_ADAPTER = TypeAdapter(VirtualBoxCustomAdapter)
+_VMWARE_CUSTOM_ADAPTER_ADAPTER = TypeAdapter(VMwareCustomAdapter)
 
 
 def _normalize_docker_nested_items(
@@ -809,4 +828,48 @@ def normalize_docker_custom_adapters(items: object) -> list[dict[str, object]] |
         model_type=DockerCustomAdapter,
         maximum=MAX_DOCKER_CUSTOM_ADAPTERS,
         field_name="custom_adapters",
+    )
+
+
+def _normalize_vm_custom_adapters(
+    items: object,
+    *,
+    adapter: TypeAdapter,
+    model_type: type[BaseModel],
+    maximum: int,
+    vm_type: str,
+) -> list[dict[str, object]] | None:
+    if items is None:
+        return None
+    if not isinstance(items, list) or len(items) > maximum:
+        raise ValueError(f"{vm_type} custom_adapters must contain at most {maximum} objects")
+    normalized: list[dict[str, object]] = []
+    for item in items:
+        try:
+            parsed = item if isinstance(item, model_type) else adapter.validate_python(item, strict=True)
+        except ValidationError:
+            raise ValueError(f"an item in {vm_type} custom_adapters does not match the supported schema") from None
+        normalized.append(parsed.model_dump(mode="json", exclude_unset=True))
+    return normalized
+
+
+def normalize_virtualbox_custom_adapters(items: object) -> list[dict[str, object]] | None:
+    """Validate VirtualBox custom adapters while preserving omitted optional fields."""
+    return _normalize_vm_custom_adapters(
+        items,
+        adapter=_VIRTUALBOX_CUSTOM_ADAPTER_ADAPTER,
+        model_type=VirtualBoxCustomAdapter,
+        maximum=MAX_VIRTUALBOX_CUSTOM_ADAPTERS,
+        vm_type="VirtualBox",
+    )
+
+
+def normalize_vmware_custom_adapters(items: object) -> list[dict[str, object]] | None:
+    """Validate VMware custom adapters while preserving omitted optional fields."""
+    return _normalize_vm_custom_adapters(
+        items,
+        adapter=_VMWARE_CUSTOM_ADAPTER_ADAPTER,
+        model_type=VMwareCustomAdapter,
+        maximum=MAX_VMWARE_CUSTOM_ADAPTERS,
+        vm_type="VMware",
     )

@@ -5,6 +5,12 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+from batch_models import (
+    COLON_MAC_ADDRESS_PATTERN,
+    MAX_CUSTOM_ADAPTER_TEXT_CHARS,
+    MAX_VIRTUALBOX_CUSTOM_ADAPTERS,
+    MAX_VMWARE_CUSTOM_ADAPTERS,
+)
 from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeVMwareVMInfo, ComputeVirtualBoxVMInfo, ErrorCode
 
@@ -35,7 +41,7 @@ _VMWARE_ADAPTER_TYPES = {
 _VMWARE_CONSOLE_TYPES = {"telnet", "ssh", "none"}
 _ON_CLOSE = {"power_off", "shutdown_signal", "save_vm_state"}
 _CUSTOM_ADAPTER_FIELDS = {"adapter_number", "port_name", "adapter_type", "mac_address"}
-_MAC_ADDRESS = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+_MAC_ADDRESS = re.compile(COLON_MAC_ADDRESS_PATTERN)
 _MAX_SETTING = 1_048_576
 
 
@@ -68,7 +74,11 @@ def _validated_custom_adapters(value: Any, maximum: int) -> list[dict[str, Any]]
         for field in ("port_name", "adapter_type"):
             text = entry.get(field)
             if text is not None:
-                if not isinstance(text, str) or len(text) > 128 or any(ord(char) < 32 for char in text):
+                if (
+                    not isinstance(text, str)
+                    or len(text) > MAX_CUSTOM_ADAPTER_TEXT_CHARS
+                    or any(ord(char) < 32 for char in text)
+                ):
                     raise ValueError(f"{field} must be at most 128 printable characters")
                 normalized[field] = text
         mac = entry.get("mac_address")
@@ -327,7 +337,7 @@ async def create_virtualbox_template_impl(
     if tags is not None and (not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 200 for tag in tags)):
         return _error("Invalid template tags", "tags must contain at most 50 non-empty strings of at most 200 characters.", ErrorCode.INVALID_PARAMETER)
     try:
-        validated_adapters = _validated_custom_adapters(custom_adapters, 36)
+        validated_adapters = _validated_custom_adapters(custom_adapters, MAX_VIRTUALBOX_CUSTOM_ADAPTERS)
     except ValueError as exc:
         return _error(
             "Invalid custom adapters",
@@ -438,7 +448,7 @@ async def create_vmware_template_impl(
     if tags is not None and (not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 200 for tag in tags)):
         return _error("Invalid template tags", "tags must contain at most 50 non-empty strings of at most 200 characters.", ErrorCode.INVALID_PARAMETER)
     try:
-        validated_adapters = _validated_custom_adapters(custom_adapters, 10)
+        validated_adapters = _validated_custom_adapters(custom_adapters, MAX_VMWARE_CUSTOM_ADAPTERS)
     except ValueError as exc:
         return _error(
             "Invalid custom adapters",

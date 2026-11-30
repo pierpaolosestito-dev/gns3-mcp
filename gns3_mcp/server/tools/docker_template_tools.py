@@ -8,9 +8,9 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from batch_models import (
-    DOCKER_CUSTOM_ADAPTER_MAC_PATTERN,
+    COLON_MAC_ADDRESS_PATTERN,
     MAX_DOCKER_ADAPTER_NUMBER,
-    MAX_DOCKER_ADAPTER_TEXT_CHARS,
+    MAX_CUSTOM_ADAPTER_TEXT_CHARS,
     MAX_DOCKER_CUSTOM_ADAPTERS,
     MAX_DOCKER_EXTRA_CONFIG_BYTES,
     MAX_DOCKER_EXTRA_CONFIGS,
@@ -339,14 +339,14 @@ async def create_docker_template_impl(
                 value = item.get(field)
                 if value is not None and (
                     not isinstance(value, str)
-                    or len(value) > MAX_DOCKER_ADAPTER_TEXT_CHARS
+                    or len(value) > MAX_CUSTOM_ADAPTER_TEXT_CHARS
                     or any(ord(char) < 32 for char in value)
                 ):
                     return _error("Invalid custom adapter text", f"{field} must be at most 128 printable characters.", ErrorCode.INVALID_PARAMETER)
             mac = item.get("mac_address")
             if mac is not None and (
                 not isinstance(mac, str)
-                or re.fullmatch(DOCKER_CUSTOM_ADAPTER_MAC_PATTERN, mac) is None
+                or re.fullmatch(COLON_MAC_ADDRESS_PATTERN, mac) is None
             ):
                 return _error("Invalid custom adapter MAC", "custom adapter mac_address must be a colon-separated six-byte MAC.", ErrorCode.INVALID_PARAMETER)
     if not isinstance(confirm, bool) or (
