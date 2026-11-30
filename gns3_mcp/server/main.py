@@ -30,7 +30,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal
 
-from pydantic import Field, StrictInt, StrictStr
+from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 # Direct module execution still loads the same environment/.env configuration as the console script.
 # Do this before importing tools, some of which capture connection settings at module import.
@@ -93,6 +93,7 @@ from models import (
     TrafficMarkerCreateRequest,
     TrafficMarkerUpdateRequest,
 )
+from mcp_input_types import MCPFloat
 from error_utils import redacted_exception_summary
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
@@ -1544,7 +1545,7 @@ async def notification(
         str | None,
         "Filter events by action prefix (e.g., 'node.updated', 'log.error', 'link.')",
     ] = None,
-    limit: Annotated[int, "Max events to return (default: 100)"] = 100,
+    limit: Annotated[StrictInt, "Max events to return (default: 100)"] = 100,
 ) -> str:
     """Subscribe to GNS3 server event notifications and read buffered events.
 
@@ -1671,13 +1672,13 @@ async def project(
         "For 'create': add to this exact resource pool (requires verified superadmin)",
     ] = None,
     reset_mac_addresses: Annotated[
-        bool, "For 'duplicate': reset network adapter MAC addresses in the new project (default false)"
+        StrictBool, "For 'duplicate': reset network adapter MAC addresses in the new project (default false)"
     ] = False,
     format: Annotated[
         str, "Output format: 'table' (default) or 'json' (for 'list' action)"
     ] = "table",
     confirm: Annotated[
-        bool,
+        StrictBool,
         "Required for 'create', 'delete', and 'duplicate'. Each action also needs expected_plan_sha256 from its latest preview.",
     ] = False,
     expected_plan_sha256: Annotated[
@@ -1878,9 +1879,12 @@ async def project_metadata(
     project_id: Annotated[str, "Canonical UUID of the exact GNS3 project to inspect or update"],
     changes: Annotated[
         ProjectMetadataChanges | None,
-        "For update: non-empty allowlisted fields; project names must be safe; excludes variables, supplier and paths",
+        (
+            "For update: non-empty allowlisted fields; fields cannot be cleared with null; "
+            "project names must be safe; excludes variables, supplier and paths"
+        ),
     ] = None,
-    confirm: Annotated[bool, "For update: apply only after reviewing the latest preview"] = False,
+    confirm: Annotated[StrictBool, "For update: apply only after reviewing the latest preview"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest update preview"
     ] = None,
@@ -1919,7 +1923,7 @@ async def project_lock(
         "Read lock state or preview/apply a bulk lock or unlock for every node and drawing",
     ],
     project_id: Annotated[str, "Canonical UUID of the exact open GNS3 project"],
-    confirm: Annotated[bool, "For lock/unlock: apply only after reviewing the latest preview"] = False,
+    confirm: Annotated[StrictBool, "For lock/unlock: apply only after reviewing the latest preview"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest lock/unlock preview"
     ] = None,
@@ -2002,14 +2006,14 @@ async def node(
         str | None,
         "State control action for 'set': 'start' (boot), 'stop' (shutdown), 'suspend' (pause), 'reload' (reboot), 'restart' (stop then start)",
     ] = None,
-    x: Annotated[int | None, "X coordinate (top-left corner of node icon)"] = None,
-    y: Annotated[int | None, "Y coordinate (top-left corner of node icon)"] = None,
-    z: Annotated[int | None, "Z-order layer for overlapping nodes"] = None,
-    locked: Annotated[bool | None, "Lock position to prevent GUI moves"] = None,
-    ports: Annotated[int | None, "Number of ports (ethernet_switch nodes only)"] = None,
+    x: Annotated[StrictInt | None, "X coordinate (top-left corner of node icon)"] = None,
+    y: Annotated[StrictInt | None, "Y coordinate (top-left corner of node icon)"] = None,
+    z: Annotated[StrictInt | None, "Z-order layer for overlapping nodes"] = None,
+    locked: Annotated[StrictBool | None, "Lock position to prevent GUI moves"] = None,
+    ports: Annotated[StrictInt | None, "Number of ports (ethernet_switch nodes only)"] = None,
     name: Annotated[str | None, "New name; node must be stopped except for stateless built-in types"] = None,
-    ram: Annotated[int | None, "RAM in MB (QEMU nodes only)"] = None,
-    cpus: Annotated[int | None, "Number of CPUs (QEMU nodes only)"] = None,
+    ram: Annotated[StrictInt | None, "RAM in MB (QEMU nodes only)"] = None,
+    cpus: Annotated[StrictInt | None, "Number of CPUs (QEMU nodes only)"] = None,
     hda_disk_image: Annotated[
         str | None, "Primary (boot) disk image, QEMU 'hda' slot (QEMU only)"
     ] = None,
@@ -2020,7 +2024,7 @@ async def node(
     cdrom_image: Annotated[str | None, "CD-ROM ISO image, e.g. cloud-init seed (QEMU only)"] = None,
     options: Annotated[str | None, "Extra QEMU command-line options, e.g. '-cpu host'"] = None,
     adapters: Annotated[
-        int | None, "Network adapters (QEMU: adapters, IOU: ethernet_adapters)"
+        StrictInt | None, "Network adapters (QEMU: adapters, IOU: ethernet_adapters)"
     ] = None,
     console_type: Annotated[str | None, "Console type: telnet/vnc/spice"] = None,
     format: Annotated[
@@ -2037,13 +2041,14 @@ async def node(
         JSONProperties | None,
         "Raw GNS3 node properties for 'create' and 'set' (e.g. {'ram': 4096, 'hdc_disk_image': "
         "'x.qcow2', 'adapter_type': 'virtio-net-pci'}). Keys GNS3 does not apply are reported back; "
-        "property names remain open and values must be bounded JSON",
+        "property names remain open and values must be bounded JSON. Top-level null or an empty object "
+        "adds no property overrides; nested null remains a JSON value, not an MCP clear instruction",
     ] = None,
     parallel: Annotated[
-        bool, "Execute operations concurrently (default: True for start/stop/suspend)"
+        StrictBool, "Execute operations concurrently (default: True for start/stop/suspend)"
     ] = True,
     confirm: Annotated[
-        bool,
+        StrictBool,
         (
             "Required for 'create', every 'delete' and 'set', 'reset_console', 'duplicate', "
             "'isolate', and 'restore_connectivity'. Copy expected_plan_sha256 from the "
@@ -2403,7 +2408,7 @@ async def node_wait(
         Literal["started", "stopped", "suspended", "starting", "stopping"],
         "Exact controller-reported NodeStatus to observe",
     ],
-    timeout_seconds: Annotated[float, "Maximum polling wait in seconds (0-300); a bounded final read follows"] = 60,
+    timeout_seconds: Annotated[MCPFloat, "Maximum polling wait in seconds (0-300); a bounded final read follows"] = 60,
 ) -> str:
     """Wait read-only for an exact node state without sending a lifecycle request."""
     app: AppContext = ctx.request_context.lifespan_context
@@ -2586,21 +2591,31 @@ async def link(
             max_length=MAX_LINK_BATCH_OPERATIONS,
         ),
     ] = None,
-    suspend: Annotated[bool | None, "For 'update', set whether this link is suspended; provide exactly one update field"] = None,
+    suspend: Annotated[
+        StrictBool | None,
+        "For 'update', set whether this link is suspended; provide exactly one update field",
+    ] = None,
     filters: Annotated[
         dict[str, list[StrictInt | StrictStr]] | None,
-        "For 'update', replace the complete packet-filter map; use 'filters' first to discover compatible types and parameters. An empty object clears filters.",
+        (
+            "For 'update', replace the complete packet-filter map; use 'filters' first to discover "
+            "compatible types and parameters. Null leaves filters unchanged; an empty object clears them."
+        ),
     ] = None,
     link_style: Annotated[
         LinkStylePatch | None,
-        "For 'update', merge these bounded display-style fields with the observed link style; provide at least one field and no other update field.",
+        (
+            "For 'update', merge these bounded display-style fields with the observed link style; "
+            "provide at least one field and no other update field. Omitted fields stay unchanged; "
+            "explicit null removes that style key."
+        ),
     ] = None,
     show_filters_icon: Annotated[
-        bool | None,
+        StrictBool | None,
         "For 'update', set whether filter icons are shown; provide exactly one update field.",
     ] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
-    confirm: Annotated[bool, "Apply the exact link batch, update, or reset returned by preview"] = False,
+    confirm: Annotated[StrictBool, "Apply the exact link batch, update, or reset returned by preview"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest 'batch', 'update', or 'reset' preview"
     ] = None,
@@ -2827,14 +2842,14 @@ async def link_markers(
         str | None, "For create, exact UUID of the marker-capable observer endpoint"
     ] = None,
     tag: Annotated[
-        int | None, "Optional non-negative correlation tag for packet inspection"
+        StrictInt | None, "Optional non-negative correlation tag for packet inspection"
     ] = None,
     color: Annotated[str | None, "Optional six-digit UI color such as #ff5722"] = None,
     highlight_duration: Annotated[
-        int | None, "Optional UI highlight duration in milliseconds, 1-86400000"
+        StrictInt | None, "Optional UI highlight duration in milliseconds, 1-86400000"
     ] = None,
     enabled: Annotated[
-        bool | None, "For update, enable or disable a marker without closing its current PCAP"
+        StrictBool | None, "For update, enable or disable a marker without closing its current PCAP"
     ] = None,
     direction: Annotated[
         Literal["tx", "rx", "both"] | None,
@@ -2852,7 +2867,7 @@ async def link_markers(
         "For create/definition_create, packet link-layer format; definition_update may change it and re-fan-out links",
     ] = None,
     confirm: Annotated[
-        bool, "Apply marker or project definition changes only after reviewing the exact preview"
+        StrictBool, "Apply marker or project definition changes only after reviewing the exact preview"
     ] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local HMAC fingerprint returned by the marker mutation preview"
@@ -3125,7 +3140,7 @@ async def link_capture(
         str | None,
         "For download or stream, new local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; existing files are never overwritten",
     ] = None,
-    confirm: Annotated[bool, "Apply the exact preview only when true"] = False,
+    confirm: Annotated[StrictBool, "Apply the exact preview only when true"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest preview"
     ] = None,
@@ -3222,7 +3237,7 @@ async def pcap_timeline(
         "Local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; symlink/reparse paths and PCAPNG are rejected",
     ],
     bucket_seconds: Annotated[
-        int,
+        StrictInt,
         "Timeline bucket width in whole seconds, from 1 to 3600",
     ] = 1,
 ) -> str:
@@ -3247,22 +3262,22 @@ async def pcap_frame_search(
         "Local .pcap path beneath GNS3_PCAP_EXPORT_ALLOWED_DIRS; symlink/reparse paths and PCAPNG are rejected",
     ],
     start_timestamp_unix_ns: Annotated[
-        int | None,
+        StrictInt | None,
         "Inclusive lower PCAP timestamp bound in Unix nanoseconds; pair with an upper bound when needed",
     ] = None,
     end_timestamp_unix_ns: Annotated[
-        int | None,
+        StrictInt | None,
         "Inclusive upper PCAP timestamp bound in Unix nanoseconds",
     ] = None,
     min_captured_bytes: Annotated[
-        int | None,
+        StrictInt | None,
         "Inclusive minimum captured frame length in bytes",
     ] = None,
     max_captured_bytes: Annotated[
-        int | None,
+        StrictInt | None,
         "Inclusive maximum captured frame length in bytes",
     ] = None,
-    result_limit: Annotated[int, "Maximum metadata rows to return, from 1 to 100"] = 50,
+    result_limit: Annotated[StrictInt, "Maximum metadata rows to return, from 1 to 100"] = 50,
 ) -> str:
     """Search classic PCAP frame metadata by timestamp and captured length.
 
@@ -3355,7 +3370,7 @@ async def resource_pool_manage(
         str | None,
         "For membership actions, exact existing project UUID from the controller project inventory",
     ] = None,
-    confirm: Annotated[bool, "Apply only after reviewing the preview and exact plan hash"] = False,
+    confirm: Annotated[StrictBool, "Apply only after reviewing the preview and exact plan hash"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=True",
@@ -3412,7 +3427,7 @@ async def gns3vm_settings_update(
         GNS3VMSettingsPatch,
         Field(description="Non-empty strict GNS3 VM settings patch; only vmname accepts null"),
     ],
-    confirm: Annotated[bool, "Apply only after reviewing the complete settings preview"] = False,
+    confirm: Annotated[StrictBool, "Apply only after reviewing the complete settings preview"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 returned by the latest preview; required with confirm=True",
@@ -3513,7 +3528,7 @@ async def lab_report_export(
         str,
         "New local .json filename under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS; the full path is never returned",
     ],
-    confirm: Annotated[bool, "Set true only after reviewing the preview"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the preview"] = False,
     expected_plan_hmac_sha256: Annotated[
         str | None,
         "Exact plan_hmac_sha256 from the preview; required when confirm=true",
@@ -3549,12 +3564,14 @@ async def project_archive(
         str | None,
         "For export, new .gns3project path under GNS3_PROJECT_EXPORT_ALLOWED_DIRS; existing files are never overwritten",
     ] = None,
-    include_images: Annotated[bool, "For export, include base images; false by default"] = False,
-    include_snapshots: Annotated[bool, "For export, include snapshots; false by default"] = False,
+    include_images: Annotated[StrictBool, "For export, include base images; false by default"] = False,
+    include_snapshots: Annotated[StrictBool, "For export, include snapshots; false by default"] = False,
     name: Annotated[str | None, "For import, requested new project name; defaults to the archive name"] = None,
     new_project_id: Annotated[str | None, "For import, repeat the exact new UUID v4 returned by preview"] = None,
-    allow_image_import: Annotated[bool, "For import, explicitly accept possible controller-wide image catalog changes"] = False,
-    confirm: Annotated[bool, "Repeat the reviewed export/import preview with true to apply it"] = False,
+    allow_image_import: Annotated[
+        StrictBool, "For import, explicitly accept possible controller-wide image catalog changes"
+    ] = False,
+    confirm: Annotated[StrictBool, "Repeat the reviewed export/import preview with true to apply it"] = False,
     expected_plan_hmac_sha256: Annotated[
         str | None,
         "Exact process-local confirmation HMAC returned by the latest export/import preview",
@@ -3602,9 +3619,12 @@ async def snapshot(
     project_id: Annotated[str, "Exact canonical project UUID; required for every snapshot operation"],
     snapshot_id: Annotated[str | None, "Exact canonical snapshot UUID; required for get/delete/restore"] = None,
     name: Annotated[str | None, "Safe ASCII snapshot name; required for create"] = None,
-    confirm: Annotated[bool, "Repeat a reviewed create/delete/restore preview with true to apply"] = False,
+    confirm: Annotated[StrictBool, "Repeat a reviewed create/delete/restore preview with true to apply"] = False,
     expected_plan_sha256: Annotated[str | None, "Exact process-local plan fingerprint returned by the preview"] = None,
-    allow_without_checkpoint: Annotated[bool, "Explicitly accept restore without a checkpoint when running nodes prevent checkpoint creation"] = False,
+    allow_without_checkpoint: Annotated[
+        StrictBool,
+        "Explicitly accept restore without a checkpoint when running nodes prevent checkpoint creation",
+    ] = False,
     checkpoint_name: Annotated[str | None, "Optional safe name for the automatic pre-restore checkpoint"] = None,
 ) -> str:
     """List/read snapshot metadata, or preview and confirm snapshot create/delete/restore."""
@@ -3630,7 +3650,7 @@ async def lab_plan(
     ctx: Context,
     action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare topology/runtime/workflow readiness, or apply confirmed structural, lifecycle, and supported guest-workflow intents"],
     plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan; nodes may declare runtime dependencies and E1 configuration/verification intents"],
-    confirm: Annotated[bool, "Required as true to apply changes after reviewing the latest global diff"] = False,
+    confirm: Annotated[StrictBool, "Required as true to apply changes after reviewing the latest global diff"] = False,
     expected_diff_sha256: Annotated[str | None, "Exact process-local fingerprint returned by the latest lab_plan diff"] = None,
 ) -> str:
     """Validate, diff, or globally confirm declarative topology, lifecycle, and supported guest workflows with redacted evidence."""
@@ -3770,7 +3790,7 @@ async def workflow_run(
         "The data-interface, admin-state, and OSPF runners also require an exact Ethernet port/interface name match. "
         "Alpine SSH also requires package_repository_reachable=true and ssh_account_provisioned=true",
     ],
-    confirm: Annotated[bool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
+    confirm: Annotated[StrictBool, "Apply only after reviewing the exact preview and its plan_sha256"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
@@ -3938,8 +3958,10 @@ async def docker_image_pull(
     ctx: Context,
     compute_id: Annotated[str, "Explicit compute ID from compute_inventory(action='list')"],
     image: Annotated[str, "Exact Docker image reference, preferably pinned by digest for reproducibility"],
-    confirm: Annotated[bool, "Set true only after reviewing the preview"] = False,
-    update_existing: Annotated[bool, "Required true to explicitly update this exact reference when already installed"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the preview"] = False,
+    update_existing: Annotated[
+        StrictBool, "Required true to explicitly update this exact reference when already installed"
+    ] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
@@ -3968,7 +3990,7 @@ async def docker_image_pull_status(
     compute_id: Annotated[str, "Same explicit compute ID used by docker_image_pull"],
     image: Annotated[str, "Exact Docker image reference supplied to docker_image_pull"],
     operation_id: Annotated[str, "Local operation ID returned by docker_image_pull"],
-    wait_seconds: Annotated[float, "Optional bounded wait while polling inventory, from 0 to 30 seconds"] = 0,
+    wait_seconds: Annotated[MCPFloat, "Optional bounded wait while polling inventory, from 0 to 30 seconds"] = 0,
 ) -> str:
     """Compare compute inventory with the pre-pull snapshot; no causal completion claim is made."""
     app: AppContext = ctx.request_context.lifespan_context
@@ -3995,9 +4017,11 @@ async def docker_image_load(
         str,
         "Local docker save tar/tar.gz archive under GNS3_IMAGE_UPLOAD_ALLOWED_DIRS",
     ],
-    confirm: Annotated[bool, "Set true only after reviewing the file, compute, size, and checksum preview"] = False,
+    confirm: Annotated[
+        StrictBool, "Set true only after reviewing the file, compute, size, and checksum preview"
+    ] = False,
     allow_replace: Annotated[
-        bool,
+        StrictBool,
         "Set true only after reviewing manifest tag collisions; requires a fresh preview",
     ] = False,
     expected_plan_sha256: Annotated[
@@ -4026,9 +4050,9 @@ async def docker_image_delete(
     ctx: Context,
     compute_id: Annotated[str, "Explicit compute ID from compute_inventory(action='list')"],
     image: Annotated[str, "Exact Docker image reference returned by docker_image_inventory"],
-    confirm: Annotated[bool, "Set true only after reviewing the image and template references"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the image and template references"] = False,
     force: Annotated[
-        bool,
+        StrictBool,
         "Set true only to bypass GNS3's template-reference guard; it cannot bypass container usage",
     ] = False,
     expected_plan_sha256: Annotated[
@@ -4096,7 +4120,7 @@ async def image_catalog_sync(
         "Use preview for a global dry-run, status to poll one exact job, or start to confirm a clean preview",
     ],
     force_checksum: Annotated[
-        bool,
+        StrictBool,
         "For preview only; true can re-read and checksum every image file under all controller roots",
     ] = False,
     job_id: Annotated[str | None, "Exact job UUID from preview or a previous status response"] = None,
@@ -4129,8 +4153,8 @@ async def image_catalog_sync(
 )
 async def symbol_inventory(
     ctx: Context,
-    include_builtin: Annotated[bool, "Include GNS3 built-in symbols"] = True,
-    include_custom: Annotated[bool, "Include controller custom symbols"] = True,
+    include_builtin: Annotated[StrictBool, "Include GNS3 built-in symbols"] = True,
+    include_custom: Annotated[StrictBool, "Include controller custom symbols"] = True,
 ) -> SymbolInventoryOutput:
     """List bounded metadata for built-in and custom controller symbols."""
     app: IAppContext = ctx.request_context.lifespan_context
@@ -4168,7 +4192,7 @@ async def symbol_export(
         str,
         "New .svg/.png/.gif/.jpg/.jpeg path beneath GNS3_SYMBOL_EXPORT_ALLOWED_DIRS",
     ],
-    confirm: Annotated[bool, "Confirm local file creation after reviewing the preview"] = False,
+    confirm: Annotated[StrictBool, "Confirm local file creation after reviewing the preview"] = False,
     expected_plan_hmac_sha256: Annotated[
         str | None, "Exact plan_hmac_sha256 returned by the symbol export preview"
     ] = None,
@@ -4192,7 +4216,7 @@ async def symbol_export(
 async def symbol_delete(
     ctx: Context,
     symbol_id: Annotated[str, "Exact custom symbol_id copied from symbol_inventory"],
-    confirm: Annotated[bool, "Confirm deletion after reviewing the controller-wide impact"] = False,
+    confirm: Annotated[StrictBool, "Confirm deletion after reviewing the controller-wide impact"] = False,
     expected_plan_hmac_sha256: Annotated[
         str | None, "Exact plan_hmac_sha256 returned by the symbol delete preview"
     ] = None,
@@ -4222,13 +4246,15 @@ async def qemu_image_create(
         Literal["qcow2", "qcow", "vpc", "vdi", "raw"],
         "Blank disk format. The broken server enum spelling for VMDK is deliberately not exposed.",
     ],
-    size_mb: Annotated[int, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
+    size_mb: Annotated[StrictInt, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
     preallocation: Annotated[
         Literal["off", "metadata", "falloc", "full"] | None,
         "Optional format-specific allocation policy; full may consume the entire disk size immediately",
     ] = None,
-    cluster_size: Annotated[int | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"] = None,
-    refcount_bits: Annotated[int | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
+    cluster_size: Annotated[
+        StrictInt | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"
+    ] = None,
+    refcount_bits: Annotated[StrictInt | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
     lazy_refcounts: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
     subformat: Annotated[
         Literal[
@@ -4245,7 +4271,7 @@ async def qemu_image_create(
     ] = None,
     static: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
     zeroed_grain: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
-    confirm: Annotated[bool, "Set true only after reviewing the image name, size, format, and warnings"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the image name, size, format, and warnings"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
@@ -4286,13 +4312,15 @@ async def qemu_node_disk_create(
         Literal["qcow2", "qcow", "vpc", "vdi", "raw"],
         "Blank disk format. VMDK is omitted because the server passes its broken 'vdmk' enum to qemu-img.",
     ],
-    size_mb: Annotated[int, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
+    size_mb: Annotated[StrictInt, "Virtual disk size in MiB; MCP limit is 1048576 MiB"],
     preallocation: Annotated[
         Literal["off", "metadata", "falloc", "full"] | None,
         "Optional format-specific allocation policy; full may consume the entire disk size immediately",
     ] = None,
-    cluster_size: Annotated[int | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"] = None,
-    refcount_bits: Annotated[int | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
+    cluster_size: Annotated[
+        StrictInt | None, "Optional power-of-two cluster size in bytes, from 512 to 2097152"
+    ] = None,
+    refcount_bits: Annotated[StrictInt | None, "Optional qcow2 refcount bits, from 1 to 64"] = None,
     lazy_refcounts: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
     subformat: Annotated[
         Literal[
@@ -4309,7 +4337,9 @@ async def qemu_node_disk_create(
     ] = None,
     static: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
     zeroed_grain: Annotated[Literal["on", "off"] | None, "Optional format-specific setting"] = None,
-    confirm: Annotated[bool, "Set true only after reviewing the stopped node, filename, size, and warnings"] = False,
+    confirm: Annotated[
+        StrictBool, "Set true only after reviewing the stopped node, filename, size, and warnings"
+    ] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
@@ -4345,8 +4375,11 @@ async def qemu_node_disk_resize(
     ctx: Context,
     node_name: Annotated[str, "Exact name of a stopped QEMU node in the current project; operation requires a GNS3 superadmin identity"],
     disk_name: Annotated[str, "Safe filename-only basename of an existing disk in that node's working directory"],
-    extend_mb: Annotated[int, "Positive additive extension in MiB; the MCP limit is 1048576 MiB per operation"],
-    confirm: Annotated[bool, "Set true only after reviewing the superadmin-wide reference scan, file, and extension preview"] = False,
+    extend_mb: Annotated[StrictInt, "Positive additive extension in MiB; the MCP limit is 1048576 MiB per operation"],
+    confirm: Annotated[
+        StrictBool,
+        "Set true only after reviewing the superadmin-wide reference scan, file, and extension preview",
+    ] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=true",
@@ -4374,7 +4407,10 @@ async def qemu_node_disk_delete(
     ctx: Context,
     node_name: Annotated[str, "Exact name of a stopped QEMU node in the current project; operation requires a GNS3 superadmin identity"],
     disk_name: Annotated[str, "Safe filename-only basename of an existing disk in that node's working directory"],
-    confirm: Annotated[bool, "Set true only after reviewing the superadmin-wide reference scan, file, and sidecar"] = False,
+    confirm: Annotated[
+        StrictBool,
+        "Set true only after reviewing the superadmin-wide reference scan, file, and sidecar",
+    ] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=true",
@@ -4428,15 +4464,15 @@ async def image_upload(
         "Local path readable by the MCP process and inside GNS3_IMAGE_UPLOAD_ALLOWED_DIRS",
     ],
     confirm: Annotated[
-        bool,
+        StrictBool,
         "False returns a preflight preview; True performs the image upload",
     ] = False,
     overwrite: Annotated[
-        bool,
+        StrictBool,
         "Compatibility flag only; GNS3 cannot overwrite an existing image through this API",
     ] = False,
     install_appliances: Annotated[
-        bool,
+        StrictBool,
         "Ask GNS3 to install matching appliance templates during upload; requires confirm=True",
     ] = False,
     expected_plan_sha256: Annotated[
@@ -4496,7 +4532,7 @@ async def appliance(
         StrictInt, Field(ge=1, le=200, description="Maximum results for 'list' (1 to 200)")
     ] = 50,
     confirm: Annotated[
-        bool,
+        StrictBool,
         "False previews template creation; True creates the appliance template",
     ] = False,
 ) -> ApplianceReadOutput | str:
@@ -4530,7 +4566,7 @@ async def appliance(
 async def image_template_install(
     ctx: Context,
     confirm: Annotated[
-        bool,
+        StrictBool,
         "False previews matching images; True creates templates for the confirmed checksum set",
     ] = False,
     expected_checksums: Annotated[
@@ -4582,9 +4618,9 @@ async def qemu_template_create(
         str | None, "Optional exact QEMU BIOS image path from image_inventory"
     ] = None,
     version: Annotated[str | None, "Optional template version"] = None,
-    ram: Annotated[int, "Template RAM in MB (1 to 1048576)"] = 1024,
-    cpus: Annotated[int, "Number of virtual CPUs (1 to 255)"] = 1,
-    adapters: Annotated[int, "Number of network adapters (0 to 275)"] = 2,
+    ram: Annotated[StrictInt, "Template RAM in MB (1 to 1048576)"] = 1024,
+    cpus: Annotated[StrictInt, "Number of virtual CPUs (1 to 255)"] = 1,
+    adapters: Annotated[StrictInt, "Number of network adapters (0 to 275)"] = 2,
     adapter_type: Annotated[str, "GNS3 QEMU adapter type, for example e1000 or virtio"] = "e1000",
     platform: Annotated[str, "QEMU platform from the GNS3 API platform enum"] = "x86_64",
     console_type: Annotated[
@@ -4617,16 +4653,16 @@ async def qemu_template_create(
         "QEMU boot priority sequence",
     ] = "c",
     kernel_command_line: Annotated[str, "Optional QEMU kernel command line"] = "",
-    uefi: Annotated[bool | None, "Enable UEFI boot, when needed"] = None,
-    tpm: Annotated[bool | None, "Enable a TPM device, when needed"] = None,
-    linked_clone: Annotated[bool, "Whether nodes should use linked clones of the disk"] = True,
+    uefi: Annotated[StrictBool | None, "Enable UEFI boot, when needed"] = None,
+    tpm: Annotated[StrictBool | None, "Enable a TPM device, when needed"] = None,
+    linked_clone: Annotated[StrictBool, "Whether nodes should use linked clones of the disk"] = True,
     category: Annotated[
         Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
     ] = "guest",
     usage: Annotated[str, "Optional setup or usage notes for this template"] = "",
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
     confirm: Annotated[
-        bool, "False previews; True creates the template after a matching preview"
+        StrictBool, "False previews; True creates the template after a matching preview"
     ] = False,
     expected_plan_sha256: Annotated[
         str | None,
@@ -4691,9 +4727,9 @@ async def dynamips_template_create(
         str | None,
         "Optional default compute ID; omit to select the compute when creating each node",
     ] = None,
-    ram: Annotated[int | None, "Optional RAM in MB; GNS3 defaults depend on platform"] = None,
-    nvram: Annotated[int | None, "Optional NVRAM in KB; GNS3 defaults depend on platform"] = None,
-    iomem: Annotated[int | None, "Optional I/O memory percentage (not applicable to c7200)"] = None,
+    ram: Annotated[StrictInt | None, "Optional RAM in MB; GNS3 defaults depend on platform"] = None,
+    nvram: Annotated[StrictInt | None, "Optional NVRAM in KB; GNS3 defaults depend on platform"] = None,
+    iomem: Annotated[StrictInt | None, "Optional I/O memory percentage (not applicable to c7200)"] = None,
     chassis: Annotated[str | None, "Optional chassis for c3600, c2600, or c1700"] = None,
     npe: Annotated[
         Literal["npe-100", "npe-150", "npe-175", "npe-200", "npe-225", "npe-300", "npe-400", "npe-g2"]
@@ -4711,18 +4747,18 @@ async def dynamips_template_create(
     ] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional console type"] = None,
     aux_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional AUX console type"] = None,
-    mmap: Annotated[bool | None, "Optional MMAP setting"] = None,
-    sparsemem: Annotated[bool | None, "Optional sparse memory setting"] = None,
-    exec_area: Annotated[int | None, "Optional exec area size in MB"] = None,
+    mmap: Annotated[StrictBool | None, "Optional MMAP setting"] = None,
+    sparsemem: Annotated[StrictBool | None, "Optional sparse memory setting"] = None,
+    exec_area: Annotated[StrictInt | None, "Optional exec area size in MB"] = None,
     idlepc: Annotated[str | None, "Optional Dynamips Idle-PC value, e.g. 0x60000000"] = None,
-    idlemax: Annotated[int | None, "Optional Dynamips idlemax setting"] = None,
-    idlesleep: Annotated[int | None, "Optional Dynamips idlesleep setting"] = None,
-    disk0: Annotated[int | None, "Optional disk0 size in MB"] = None,
-    disk1: Annotated[int | None, "Optional disk1 size in MB"] = None,
-    auto_delete_disks: Annotated[bool | None, "Optional automatic deletion of node disks"] = None,
+    idlemax: Annotated[StrictInt | None, "Optional Dynamips idlemax setting"] = None,
+    idlesleep: Annotated[StrictInt | None, "Optional Dynamips idlesleep setting"] = None,
+    disk0: Annotated[StrictInt | None, "Optional disk0 size in MB"] = None,
+    disk1: Annotated[StrictInt | None, "Optional disk1 size in MB"] = None,
+    auto_delete_disks: Annotated[StrictBool | None, "Optional automatic deletion of node disks"] = None,
     mac_addr: Annotated[str | None, "Optional base MAC in Cisco dotted format"] = None,
     system_id: Annotated[str | None, "Optional Dynamips system ID"] = None,
-    console_auto_start: Annotated[bool | None, "Whether to auto-start the console"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Whether to auto-start the console"] = None,
     startup_config: Annotated[str | None, "Optional safe basename of the template startup config file"] = None,
     private_config: Annotated[str | None, "Optional safe basename of the template private config file"] = None,
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
@@ -4731,7 +4767,7 @@ async def dynamips_template_create(
     ] = "router",
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after a matching preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after a matching preview"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -4800,23 +4836,23 @@ async def iou_template_create(
         str | None,
         "Optional default compute ID; omit to select the compute when creating each node",
     ] = None,
-    ram: Annotated[int | None, "Optional RAM in MB; GNS3 default is 1024 MB"] = None,
-    nvram: Annotated[int | None, "Optional NVRAM in KB; GNS3 default is 256 KB"] = None,
-    ethernet_adapters: Annotated[int | None, "Optional Ethernet adapter count"] = None,
-    serial_adapters: Annotated[int | None, "Optional serial adapter count"] = None,
-    use_default_iou_values: Annotated[bool | None, "Use GNS3's default IOU values"] = None,
+    ram: Annotated[StrictInt | None, "Optional RAM in MB; GNS3 default is 1024 MB"] = None,
+    nvram: Annotated[StrictInt | None, "Optional NVRAM in KB; GNS3 default is 256 KB"] = None,
+    ethernet_adapters: Annotated[StrictInt | None, "Optional Ethernet adapter count"] = None,
+    serial_adapters: Annotated[StrictInt | None, "Optional serial adapter count"] = None,
+    use_default_iou_values: Annotated[StrictBool | None, "Use GNS3's default IOU values"] = None,
     startup_config: Annotated[str | None, "Optional safe basename of the startup config file"] = None,
     private_config: Annotated[str | None, "Optional safe basename of the private config file"] = None,
-    l1_keepalives: Annotated[bool | None, "Enable IOU Layer 1 keepalives"] = None,
+    l1_keepalives: Annotated[StrictBool | None, "Enable IOU Layer 1 keepalives"] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional console type"] = None,
-    console_auto_start: Annotated[bool | None, "Whether to auto-start the console"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Whether to auto-start the console"] = None,
     category: Annotated[
         Literal["router", "switch", "guest", "firewall"], "GNS3 template category"
     ] = "router",
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after a matching preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after a matching preview"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -4864,12 +4900,12 @@ async def vpcs_template_create(
         "Optional safe basename for this template's startup script; manage the content with template_base_config",
     ] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional VPCS console type"] = None,
-    console_auto_start: Annotated[bool | None, "Automatically start the console when the node starts"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Automatically start the console when the node starts"] = None,
     category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "guest",
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after matching preview"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -4916,7 +4952,7 @@ async def ethernet_hub_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after matching preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
 ) -> str:
     """Preview or create an Ethernet hub template with a custom port layout."""
@@ -4968,7 +5004,7 @@ async def ethernet_switch_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after matching preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after matching preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
 ) -> str:
     """Preview or create an Ethernet switch template with VLAN and QinQ port settings."""
@@ -5017,7 +5053,7 @@ async def cloud_template_create(
     ],
     version: Annotated[str | None, "Optional template version"] = None,
     remote_console_host: Annotated[str | None, "Optional remote console host name or IP"] = None,
-    remote_console_port: Annotated[int | None, "Optional remote console TCP port, 1 to 65535"] = None,
+    remote_console_port: Annotated[StrictInt | None, "Optional remote console TCP port, 1 to 65535"] = None,
     remote_console_type: Annotated[
         Literal["telnet", "ssh", "vnc", "spice", "http", "https", "none"] | None,
         "Optional Cloud remote console type",
@@ -5027,7 +5063,7 @@ async def cloud_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after matching compute/interface preview"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after matching compute/interface preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
 ) -> str:
     """Preview or create a Cloud template after checking mappings on its target compute."""
@@ -5074,9 +5110,9 @@ async def docker_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    adapters: Annotated[int | None, "Optional Docker network adapter count (0 to 100)"] = None,
-    memory: Annotated[int | None, "Optional Docker memory limit in MB (0 means unlimited)"] = None,
-    cpus: Annotated[float | None, "Optional Docker CPU limit (0 means unlimited)"] = None,
+    adapters: Annotated[StrictInt | None, "Optional Docker network adapter count (0 to 100)"] = None,
+    memory: Annotated[StrictInt | None, "Optional Docker memory limit in MB (0 means unlimited)"] = None,
+    cpus: Annotated[MCPFloat | None, "Optional Docker CPU limit (0 means unlimited)"] = None,
     mac_address: Annotated[str | None, "Optional base MAC address, colon-separated"] = None,
     start_command: Annotated[str | None, "Optional Docker CMD override"] = None,
     environment: Annotated[
@@ -5086,8 +5122,8 @@ async def docker_template_create(
     console_type: Annotated[
         Literal["telnet", "vnc", "http", "https", "none"] | None, "Optional Docker console type"
     ] = None,
-    console_auto_start: Annotated[bool | None, "Whether to auto-start the Docker console"] = None,
-    console_http_port: Annotated[int | None, "Internal HTTP/HTTPS console port, 1 to 65535"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Whether to auto-start the Docker console"] = None,
+    console_http_port: Annotated[StrictInt | None, "Internal HTTP/HTTPS console port, 1 to 65535"] = None,
     console_http_path: Annotated[str | None, "Optional path for an HTTP/HTTPS console"] = None,
     console_resolution: Annotated[str | None, "Optional VNC resolution, for example 1024x768"] = None,
     aux_type: Annotated[Literal["telnet", "ssh", "none"] | None, "Optional auxiliary console type"] = None,
@@ -5116,7 +5152,7 @@ async def docker_template_create(
             ),
         ),
     ] = None,
-    confirm: Annotated[bool, "False previews; True creates after rechecking compute and image"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after rechecking compute and image"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -5173,10 +5209,12 @@ async def virtualbox_template_create(
     vmname: Annotated[str, "Exact VM name returned by compute_vm_inventory(vm_type='virtualbox')"],
     compute_id: Annotated[str, "Explicit compute ID where that VM is inventoried"],
     version: Annotated[str | None, "Optional template version"] = None,
-    ram: Annotated[int | None, "Optional template RAM in MB; omitted values use the GNS3 schema default"] = None,
-    linked_clone: Annotated[bool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"] = None,
-    adapters: Annotated[int | None, "VirtualBox network adapters, 0 to 36"] = None,
-    use_any_adapter: Annotated[bool | None, "Allow GNS3 to use any VirtualBox adapter"] = None,
+    ram: Annotated[StrictInt | None, "Optional template RAM in MB; omitted values use the GNS3 schema default"] = None,
+    linked_clone: Annotated[
+        StrictBool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"
+    ] = None,
+    adapters: Annotated[StrictInt | None, "VirtualBox network adapters, 0 to 36"] = None,
+    use_any_adapter: Annotated[StrictBool | None, "Allow GNS3 to use any VirtualBox adapter"] = None,
     adapter_type: Annotated[
         Literal[
             "PCnet-PCI II (Am79C970A)",
@@ -5190,14 +5228,14 @@ async def virtualbox_template_create(
     ] = None,
     first_port_name: Annotated[str | None, "Optional first port label"] = None,
     port_name_format: Annotated[str | None, "Optional network port naming format"] = None,
-    port_segment_size: Annotated[int | None, "Optional adapter port segment size, 0 to 65535"] = None,
-    headless: Annotated[bool | None, "Run the VirtualBox VM headless"] = None,
+    port_segment_size: Annotated[StrictInt | None, "Optional adapter port segment size, 0 to 65535"] = None,
+    headless: Annotated[StrictBool | None, "Run the VirtualBox VM headless"] = None,
     on_close: Annotated[
         Literal["power_off", "shutdown_signal", "save_vm_state"] | None,
         "Action when the VM is closed",
     ] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VirtualBox console type"] = None,
-    console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Automatically start the console"] = None,
     custom_adapters: Annotated[
         List[VirtualBoxCustomAdapter] | None,
         Field(
@@ -5212,7 +5250,7 @@ async def virtualbox_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after rechecking compute and VM inventory"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after rechecking compute and VM inventory"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -5265,23 +5303,25 @@ async def vmware_template_create(
     vmx_path: Annotated[str, "Exact compute-side VMX path returned by compute_vm_inventory(vm_type='vmware')"],
     compute_id: Annotated[str, "Explicit compute ID where that VMX path is inventoried"],
     version: Annotated[str | None, "Optional template version"] = None,
-    linked_clone: Annotated[bool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"] = None,
-    adapters: Annotated[int | None, "VMware network adapters, 0 to 10"] = None,
+    linked_clone: Annotated[
+        StrictBool | None, "Whether nodes use linked clones; omitted value uses the GNS3 default"
+    ] = None,
+    adapters: Annotated[StrictInt | None, "VMware network adapters, 0 to 10"] = None,
     adapter_type: Annotated[
         Literal["default", "e1000", "e1000e", "flexible", "vlance", "vmxnet", "vmxnet2", "vmxnet3"] | None,
         "Optional VMware adapter type from GNS3 3.1 schema",
     ] = None,
-    use_any_adapter: Annotated[bool | None, "Allow GNS3 to use any VMware adapter"] = None,
+    use_any_adapter: Annotated[StrictBool | None, "Allow GNS3 to use any VMware adapter"] = None,
     first_port_name: Annotated[str | None, "Optional first port label"] = None,
     port_name_format: Annotated[str | None, "Optional network port naming format"] = None,
-    port_segment_size: Annotated[int | None, "Optional adapter port segment size, 0 to 65535"] = None,
-    headless: Annotated[bool | None, "Run the VMware VM headless"] = None,
+    port_segment_size: Annotated[StrictInt | None, "Optional adapter port segment size, 0 to 65535"] = None,
+    headless: Annotated[StrictBool | None, "Run the VMware VM headless"] = None,
     on_close: Annotated[
         Literal["power_off", "shutdown_signal", "save_vm_state"] | None,
         "Action when the VM is closed",
     ] = None,
     console_type: Annotated[Literal["telnet", "ssh", "none"] | None, "VMware console type"] = None,
-    console_auto_start: Annotated[bool | None, "Automatically start the console"] = None,
+    console_auto_start: Annotated[StrictBool | None, "Automatically start the console"] = None,
     custom_adapters: Annotated[
         List[VMwareCustomAdapter] | None,
         Field(
@@ -5296,7 +5336,7 @@ async def vmware_template_create(
     usage: Annotated[str, "Optional setup or usage notes"] = "",
     default_name_format: Annotated[str | None, "Optional default node-name format"] = None,
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
-    confirm: Annotated[bool, "False previews; True creates after rechecking compute and VM inventory"] = False,
+    confirm: Annotated[StrictBool, "False previews; True creates after rechecking compute and VM inventory"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -5363,7 +5403,7 @@ async def template_manage(
     tags: Annotated[
         List[str] | None, "Optional replacement list of template tags (action='update')"
     ] = None,
-    confirm: Annotated[bool, "False previews; True applies the matching plan"] = False,
+    confirm: Annotated[StrictBool, "False previews; True applies the matching plan"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -5406,7 +5446,7 @@ async def template_base_config(
         str | None,
         "New UTF-8 text for update (up to 256 KiB); may contain credentials",
     ] = None,
-    confirm: Annotated[bool, "False previews writes; True applies the same plan"] = False,
+    confirm: Annotated[StrictBool, "False previews writes; True applies the same plan"] = False,
     expected_plan_sha256: Annotated[
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
@@ -5545,7 +5585,7 @@ async def ssh_file_upload(
     node_id: Annotated[str, "Exact GNS3 node UUID from the selected project"],
     filename: Annotated[str, "New safe basename; remote directories and overwrite are unsupported"],
     content_base64: Annotated[str, "Base64-encoded file bytes, up to 4 MiB before encoding"],
-    confirm: Annotated[bool, "Set true only after reviewing the upload preview"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the upload preview"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 returned by the latest preview"
     ] = None,
@@ -5581,7 +5621,7 @@ async def project_docs(
     ],
     content: Annotated[str | None, "Markdown content or block (required for 'update' and 'append')"] = None,
     project_id: Annotated[str | None, "Project ID (uses current project if not specified)"] = None,
-    confirm: Annotated[bool, "Set true only after reviewing the write preview"] = False,
+    confirm: Annotated[StrictBool, "Set true only after reviewing the write preview"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 from the latest update or append preview"
     ] = None,
@@ -5698,26 +5738,26 @@ async def drawing(
         str | None,
         "Shape type for 'create': 'rectangle' (box), 'ellipse' (circle/oval), 'line' (connector), 'text' (label)",
     ] = None,
-    x: Annotated[int | None, "X coordinate (start point for line, top-left for others)"] = None,
-    y: Annotated[int | None, "Y coordinate (start point for line, top-left for others)"] = None,
-    z: Annotated[int | None, "Z-order/layer (default: 0 for shapes, 1 for text)"] = None,
-    width: Annotated[int | None, "Width in pixels (rectangle/ellipse only)"] = None,
-    height: Annotated[int | None, "Height in pixels (rectangle/ellipse only)"] = None,
-    rx: Annotated[int | None, "Horizontal radius (ellipse only)"] = None,
-    ry: Annotated[int | None, "Vertical radius (ellipse only)"] = None,
+    x: Annotated[StrictInt | None, "X coordinate (start point for line, top-left for others)"] = None,
+    y: Annotated[StrictInt | None, "Y coordinate (start point for line, top-left for others)"] = None,
+    z: Annotated[StrictInt | None, "Z-order/layer (default: 0 for shapes, 1 for text)"] = None,
+    width: Annotated[StrictInt | None, "Width in pixels (rectangle/ellipse only)"] = None,
+    height: Annotated[StrictInt | None, "Height in pixels (rectangle/ellipse only)"] = None,
+    rx: Annotated[StrictInt | None, "Horizontal radius (ellipse only)"] = None,
+    ry: Annotated[StrictInt | None, "Vertical radius (ellipse only)"] = None,
     fill_color: Annotated[str, "Fill color hex code"] = "#ffffff",
     border_color: Annotated[str, "Border color hex code"] = "#000000",
-    border_width: Annotated[int, "Border width in pixels"] = 2,
-    x2: Annotated[int | None, "End X coordinate (line only)"] = None,
-    y2: Annotated[int | None, "End Y coordinate (line only)"] = None,
+    border_width: Annotated[StrictInt, "Border width in pixels"] = 2,
+    x2: Annotated[StrictInt | None, "End X coordinate (line only)"] = None,
+    y2: Annotated[StrictInt | None, "End Y coordinate (line only)"] = None,
     text: Annotated[str | None, "Text content (text only)"] = None,
-    font_size: Annotated[int, "Font size in points (text only)"] = 10,
+    font_size: Annotated[StrictInt, "Font size in points (text only)"] = 10,
     font_weight: Annotated[str, "Font weight: 'normal' or 'bold' (text only)"] = "normal",
     font_family: Annotated[str, "Font family name (text only)"] = "TypeWriter",
     color: Annotated[str, "Text color hex code (text only)"] = "#000000",
-    rotation: Annotated[int | None, "Rotation angle in degrees (for 'update')"] = None,
+    rotation: Annotated[StrictInt | None, "Rotation angle in degrees (for 'update')"] = None,
     svg: Annotated[str | None, "Safe-subset SVG content (for 'update'); validated and redacted from output"] = None,
-    locked: Annotated[bool | None, "Lock/unlock drawing (for 'update')"] = None,
+    locked: Annotated[StrictBool | None, "Lock/unlock drawing (for 'update')"] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
     drawings: Annotated[
         List[DrawingOperation] | None,
@@ -5727,7 +5767,7 @@ async def drawing(
             max_length=MAX_DRAWING_BATCH_OPERATIONS,
         ),
     ] = None,
-    confirm: Annotated[bool, "Apply the mutation only after reviewing its preview (default: false)"] = False,
+    confirm: Annotated[StrictBool, "Apply the mutation only after reviewing its preview (default: false)"] = False,
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 returned by the latest drawing preview"
     ] = None,
@@ -5889,8 +5929,8 @@ from tools.ssh_tools import (
 @mcp.tool(name="proxy_ping", tags={"ssh", "diagnostics", "network", "read-only"})
 async def proxy_ping(
     target: Annotated[str, "Literal IPv4 or IPv6 address; hostnames and URLs are rejected"],
-    count: Annotated[int, "ICMP echo count, from 1 to 5"] = 2,
-    timeout_seconds: Annotated[int, "Per-packet timeout in seconds, from 1 to 5"] = 1,
+    count: Annotated[StrictInt, "ICMP echo count, from 1 to 5"] = 2,
+    timeout_seconds: Annotated[StrictInt, "Per-packet timeout in seconds, from 1 to 5"] = 1,
     proxy: Annotated[str, "'host' or a proxy_id from query_resource('proxies://')"] = "host",
 ) -> str:
     """Test reachability from an authenticated SSH proxy using bounded ICMP."""
@@ -6024,7 +6064,7 @@ async def tftp(
     ],
     filename: Annotated[str | None, "Safe single-component ASCII filename for upload/download/delete"] = None,
     content: Annotated[bytes | None, "File content for upload (raw bytes)"] = None,
-    overwrite: Annotated[bool, "Set true only when the previewed target file is intended to be replaced"] = False,
+    overwrite: Annotated[StrictBool, "Set true only when the previewed target file is intended to be replaced"] = False,
 ) -> str:
     """Manage TFTP server files (CRUD-style)
 
@@ -6101,8 +6141,11 @@ async def http_client(
     ctx: Context,
     action: Annotated[str, "Action: 'get' (HTTP GET request), 'status' (check reachability)"],
     url: Annotated[str, "http/https URL using a literal IP inside HTTP_EGRESS_ALLOWED_CIDRS and an allowed scheme port"],
-    timeout: Annotated[int, "Request timeout in seconds; server maximum is configurable and capped"] = 10,
-    verify_ssl: Annotated[bool, "Verify the upstream certificate by default; disable only for an explicitly trusted lab device"] = True,
+    timeout: Annotated[StrictInt, "Request timeout in seconds; server maximum is configurable and capped"] = 10,
+    verify_ssl: Annotated[
+        StrictBool,
+        "Verify the upstream certificate by default; disable only for an explicitly trusted lab device",
+    ] = True,
     headers: Annotated[
         HTTPClientHeaders | None,
         "Optional bounded text-to-text HTTP headers; proxy policy applies configured limits and forbidden names",

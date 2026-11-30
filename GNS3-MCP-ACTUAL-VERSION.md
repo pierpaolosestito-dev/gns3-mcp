@@ -2970,3 +2970,38 @@ Aggiornati README e instructions. Verifiche statiche: compileall, AST/source ass
 I consumer rimanenti conservano precondizioni conservative e non inferiscono che uno stato transitorio equivalga a `stopped` o `started`. `project_duplicate` richiede `stopped` per nodi emulati e ammette solo `started`/`stopped` per i tipi sempre attivi. `snapshot` consente operazioni sui nodi emulati solo da `stopped`; `started`/`suspended` sono blocker runtime e `starting`/`stopping`/missing restano blocker unknown. `project_archive_export` riconosce i cinque status ma richiede che gli emulati siano gia stopped. Le operazioni QEMU disk richiedono stopped; guest workflow e SSH upload richiedono started. `lab_inventory` trasporta status attraverso JsonValue senza imporre un enum ridotto. Nessuna modifica funzionale richiesta a questi gate. Aggiornato il commento `NodeStateError` ai cinque valori.
 
 L'audit finale ha inoltre trovato e corretto il riepilogo in Sequenza di lavoro, che riportava H2g7 incompleta e H2g8 pending dopo la loro chiusura. H2g9-audit/H2g9a-e sono chiuse. Nessun test/import runtime/controller live.
+
+## H2h1 - Strict scalar input dei tool MCP (2026-11-30)
+
+FastMCP 3.1.1 convalida i parametri delle funzioni con `TypeAdapter.validate_python(arguments)` senza strict mode globale. Ora i 62 parametri `int` prima lax nei tool decorati sono `StrictInt`; i quattro interi/crop del `export_topology_diagram` registrato manualmente sono strict. Gli 82 parametri `bool` dei tool usano `StrictBool`. I quattro `StrictInt` gia presenti restano invariati. I tre parametri decimali usano `MCPFloat`, che accetta numeri JSON integer o decimal, li normalizza a float e rifiuta stringhe numeriche, booleani, overflow, NaN e infinito.
+
+La strictness si applica ai soli input tool. `lab_setup.device_count` e `topology_discovery.include_export` restano `int`/`bool` per compatibilita con gli argomenti prompt MCP, che sono stringhe; le URI resource restano parametri `str`. Nessuna strictness globale e stata attivata e nessun output model e stato modificato.
+
+Aggiornati `main.py`, `topology_diagram.py`, nuovo `mcp_input_types.py`, README, instructions e backlog. Verifica statica: compileall dei tre moduli, AST assertions (77 tool decorati, 41 resource, 5 prompt, 66 interi convertiti + 4 export, 82 booleani, 3 `MCPFloat`, zero `int`/`bool`/`float` lax nelle firme tool), e `git diff --check`. Nessun test, import/runtime o controller/guest live. Riferimenti: [FastMCP 3.1.1 FunctionTool](https://raw.githubusercontent.com/PrefectHQ/fastmcp/v3.1.1/src/fastmcp/tools/function_tool.py), [Pydantic strict mode](https://docs.pydantic.dev/latest/concepts/strict_mode/), [MCP Python SDK prompts](https://py.sdk.modelcontextprotocol.io/servers/prompts/).
+
+## H2h2 - Semantica input opzionali, null e modelli (2026-11-30)
+
+L'audit conferma che la normalizzazione resta per modello e azione; non viene introdotto un mapper generico. Gli argomenti tool opzionali top-level dichiarati `T | None = None` ricevono `None` sia se omessi sia se inviati come JSON `null`. Nei modelli patch, `exclude_unset=True` conserva invece la differenza tra campo omesso e campo esplicitamente inviato.
+
+- `ProjectMetadataChanges` e strict, richiede almeno un campo fornito e rifiuta esplicitamente null su ogni campo metadata.
+- `LinkStylePatch` e strict: i campi omessi restano invariati, un campo esplicitamente nullo rimuove solo quella chiave di stile; patch vuota non valida.
+- `GNS3VMSettingsPatch` e strict: campi omessi non cambiano lo snapshot e solo `vmname` puo essere azzerato con null.
+- `link.filters`: omitted/null lascia intatti i filtri; `{}` sostituisce la mappa con quella vuota e li rimuove.
+- `node.properties`: omitted, top-level null e `{}` non introducono override; un null annidato e un valore JSON che viene inoltrato come proprieta, non una direttiva MCP di clear.
+- I parametri e le attestazioni workflow sono union server-owned strict con extra vietati; i campi interni sono required/non-null. `workflow_catalog.parameters` puo essere assente/null, mentre `workflow_run.parameters` e richiesto.
+- I batch Console/SSH/Link/Drawing usano union strict e `exclude_unset=True`; omissione/null sono trattati secondo lo specifico operation model. `JSONProperties`/header map restano modelli open-key ma bounded e strict sui valori ammessi.
+- `LabNodeCandidate` normalizza gli spazi delle stringhe identita e usa `JSONProperties`; `LabLinkEndpointCandidate` accetta la UUID come stringa JSON e la parse a `UUID`, mentre adapter/port sono `StrictInt`. Attivare strict mode globale romperebbe questa rappresentazione MCP e non e necessario.
+
+Aggiornate le descrizioni schema di `project_metadata.changes`, `node.properties`, `link.filters`, `link_style` e la sezione README sulle patch. Nessuna discrepanza funzionale riproducibile ha richiesto codice nuovo; gli output strict restano fuori dalla policy input. Verifica statica: compileall `main.py`, AST/source assertions per i predicati null sopra e `git diff --check`; nessun test/import/runtime/controller/guest live.
+
+## H2h3 - Compatibilita e lock FastMCP/Pydantic/FastAPI (2026-12-01)
+
+La revisione statica dei 159 moduli Python individua cinque import FastMCP (`FastMCP` e `Context`) e questi punti API: registrazione di 77 tool decorati piu il tool `export_topology_diagram` registrato esplicitamente, 41 resource, 5 prompt, `FastMCP(..., lifespan=..., instructions=...)`, `run()`, `http_app()`, `custom_route()` e `Context.report_progress()`. I 96 accessi `ctx.request_context.lifespan_context` leggono solo il contesto lifespan. Non risultano gli import, metodi, parametri o modelli indicati come rimossi o cambiati nelle guide FastMCP 2->3 e 3->4: nessun `ctx.elicit/sample/state`, `McpError(ErrorData(...))`, component `.get_*`, accesso ai campi MCP camelCase o client/factory httpx passati ai transport FastMCP. Gli accessi raw al contesto sono registrati come superficie da ricontrollare a ogni futura migrazione dell'SDK.
+
+La baseline supporta Python >=3.10, mentre FastMCP 4.2.x richiede Python >=3.11. Le dipendenze ora dichiarano pin FastMCP esatti per interpreter: `3.1.1` per Python <3.11 e `4.2.1` per Python >=3.11. `FastAPI` e limitato a `>=0.133.0,<1`, il cui floor ammette Starlette 1.x; Pydantic e limitato a `>=2.12.3,<3`. Il plugin dichiara gli stessi floor e pin diretto FastMCP `4.2.1`, cosi il metadata pubblicato di `gns3-mcp==0.61.0` non allarga il runtime plugin oltre il target controllato.
+
+Il root `uv.lock` contiene FastMCP `3.1.1` per l'ambiente Python sotto 3.11 e `4.2.1` per Python 3.11+; il lock plugin pinna `4.2.1`, FastAPI `0.163.0`, Pydantic `2.14.3` e Starlette `1.10.0`. Il lock root mantiene FastAPI `0.135.1`, Pydantic `2.12.5`; i resolver marker scelgono la versione Starlette appropriata. Entrambi i lock rispettano i vincoli del proprio manifest. Il salto 2.x e escluso: le API 2->3 non sono dichiarate supportate implicitamente.
+
+Fonti primarie: guide [FastMCP 2->3](https://github.com/PrefectHQ/fastmcp/blob/main/docs/getting-started/upgrading/from-fastmcp-2.mdx) e [FastMCP 3->4](https://github.com/PrefectHQ/fastmcp/blob/main/docs/getting-started/upgrading/from-fastmcp-3.mdx); metadata [FastMCP 4.2.1 su PyPI](https://pypi.org/pypi/fastmcp/4.2.1/json). Le guide v4 richiedono Pydantic >=2.12 e FastAPI >=0.133 per Starlette 1.x; la policy FastMCP raccomanda lock o pin esatti per la compatibilita riproducibile.
+
+Verifiche statiche: `uv lock --check` root e plugin; parsing TOML di entrambi i manifest e lock; assertions sui marker Python, versioni lock e schema tool; `python -m compileall -q gns3_mcp/server`; `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/proxy/guest.

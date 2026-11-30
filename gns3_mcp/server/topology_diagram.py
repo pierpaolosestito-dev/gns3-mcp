@@ -16,6 +16,7 @@ from typing import Any
 from uuid import UUID
 
 from fastmcp import Context
+from pydantic import StrictInt
 
 _PROJECT_BODY_MAX_BYTES = 1024 * 1024
 _TOPOLOGY_BODY_MAX_BYTES = 8 * 1024 * 1024
@@ -720,10 +721,10 @@ async def export_topology_diagram(
     ctx: Context,
     output_path: str,
     format: str = "both",
-    crop_x: int | None = None,
-    crop_y: int | None = None,
-    crop_width: int | None = None,
-    crop_height: int | None = None,
+    crop_x: StrictInt | None = None,
+    crop_y: StrictInt | None = None,
+    crop_width: StrictInt | None = None,
+    crop_height: StrictInt | None = None,
 ) -> str:
     """Generate a complete topology and write requested SVG/PNG files locally.
 

@@ -27,11 +27,14 @@ classifiers = [
 ]
 
 dependencies = [
-    "fastmcp>=2.13.0.2",
-    "fastapi>=0.115.0",
+    # FastMCP 4 requires Python 3.11+. Keep the existing Python 3.10 support
+    # on the audited 3.x line and use the plugin's audited 4.x runtime above it.
+    "fastmcp==3.1.1; python_version < '3.11'",
+    "fastmcp==4.2.1; python_version >= '3.11'",
+    "fastapi>=0.133.0,<1",
     "httpx>=0.28.1",
     "telnetlib3>=2.0.8",
-    "pydantic>=2.12.3",
+    "pydantic>=2.12.3,<3",
     "python-dotenv>=1.2.1",
     "regex>=2024.11.6",
     "cairosvg>=2.8.2",

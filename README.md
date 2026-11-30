@@ -138,6 +138,8 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 
 Error responses and application error logs omit upstream response bodies, full request URLs, and raw exception messages. Updated validation paths and error contexts avoid echoing rejected values, credentials, config bodies, and local paths when they are not needed. Observable HTTP status and each operation's existing outcome are retained, including `partial` and `uncertain`; a status alone does not prove whether a route, schema, or resource caused the error. Successful tool results still return their documented data.
 
+Tool arguments follow the MCP JSON schema exactly: integer and boolean fields require JSON integers and booleans, and decimal fields accept only finite JSON numbers (integers are accepted too). Numeric strings are not coerced. Prompt arguments remain strings. For patches, omission means no change; nested `null` follows the specific field contract: project metadata rejects it, `link_style` clears only the supplied style key, GNS3 VM settings allow it only for `vmname`, and an empty `filters` object clears all link filters. Top-level `node.properties: null` or `{}` adds no overrides; nested null values remain raw JSON values.
+
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
