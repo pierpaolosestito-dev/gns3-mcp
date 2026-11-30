@@ -10,7 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from uuid import UUID
 
-from exceptions import GNS3ProjectCreateResponseError
+from exceptions import GNS3ProjectCreateResponseError, GNS3ProjectOpenResponseError
 from error_utils import (
     create_error_response,
     project_not_found_error,
@@ -191,6 +191,27 @@ async def list_projects_impl(gns3: "IGns3Client", format: str = "table") -> str:
         )
 
 
+def _project_open_uncertain_response(
+    project_id: str,
+    *,
+    failure_category: str,
+    http_status: int | None = None,
+) -> str:
+    response: dict[str, Any] = {
+        "status": "uncertain",
+        "operation": "project.open",
+        "project_id": project_id,
+        "failure_category": failure_category,
+        "message": (
+            "The open request may have completed, but its response did not confirm a usable "
+            "Project identity. MCP selection was not changed; inspect project status before retrying."
+        ),
+    }
+    if http_status is not None:
+        response["http_status"] = http_status
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
 async def open_project_impl(
     gns3: "IGns3Client", project_name: str | None = None, project_id: str | None = None
 ) -> tuple[str, str]:
@@ -259,19 +280,79 @@ async def open_project_impl(
                 "",
             )
         project = matches[0]
+        raw_target_project_id = project.get("project_id")
+        try:
+            if not isinstance(raw_target_project_id, str):
+                raise ValueError("project inventory ID is not a string")
+            target_project_id = str(UUID(raw_target_project_id))
+        except (ValueError, TypeError, AttributeError):
+            return (
+                create_error_response(
+                    error="Project inventory returned an invalid project UUID",
+                    error_code=ErrorCode.GNS3_API_ERROR.value,
+                    suggested_action="Refresh project(action='list') and inspect the controller inventory",
+                ),
+                "",
+            )
 
         # Open it
-        result = await gns3.open_project(project["project_id"])
-        new_project_id = project["project_id"]
+        try:
+            result = await gns3.open_project(target_project_id)
+        except GNS3ProjectOpenResponseError as exc:
+            return (
+                _project_open_uncertain_response(
+                    target_project_id,
+                    failure_category=exc.failure_category,
+                    http_status=exc.status_code,
+                ),
+                "",
+            )
+        if not isinstance(result, dict):
+            return (
+                _project_open_uncertain_response(
+                    target_project_id, failure_category="response_schema_mismatch"
+                ),
+                "",
+            )
+        raw_response_id = result.get("project_id")
+        try:
+            if not isinstance(raw_response_id, str):
+                raise ValueError("response project_id is not a string")
+            response_project_id = str(UUID(raw_response_id))
+        except (ValueError, TypeError, AttributeError):
+            return (
+                _project_open_uncertain_response(
+                    target_project_id, failure_category="resource_identity_invalid"
+                ),
+                "",
+            )
+        if response_project_id != target_project_id:
+            return (
+                _project_open_uncertain_response(
+                    target_project_id, failure_category="response_identity_mismatch"
+                ),
+                "",
+            )
+        if (
+            not isinstance(result.get("name"), str)
+            or len(result["name"]) > 4_096
+            or result.get("status") not in {"opened", "closed"}
+        ):
+            return (
+                _project_open_uncertain_response(
+                    target_project_id, failure_category="response_schema_mismatch"
+                ),
+                "",
+            )
 
         # Return ProjectInfo
         project_info = ProjectInfo(
-            project_id=result["project_id"],
+            project_id=response_project_id,
             name=result["name"],
             status=result["status"],
         )
 
-        return (json.dumps(project_info.model_dump(), indent=2), new_project_id)
+        return (json.dumps(project_info.model_dump(), indent=2), target_project_id)
 
     except Exception as e:
         error_response = create_error_response(

@@ -147,6 +147,15 @@ class GNS3ProjectCreateResponseError(ValueError):
         super().__init__("GNS3 project-create response was invalid")
 
 
+class GNS3ProjectOpenResponseError(ValueError):
+    """A project-open response violated its documented response contract."""
+
+    def __init__(self, failure_category: str, status_code: int):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 project-open response was invalid")
+
+
 class GNS3AuthError(GNS3Error):
     """Authentication or authorization failed.
 

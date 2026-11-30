@@ -16,7 +16,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import httpx
-from exceptions import GNS3ProjectCreateResponseError
+from exceptions import GNS3ProjectCreateResponseError, GNS3ProjectOpenResponseError
 from interfaces import IGns3Client
 from models import (
     ProjectMetadata,
@@ -47,6 +47,7 @@ _MAX_SYMBOL_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
 _SYMBOL_RAW_TIMEOUT_SECONDS = 60.0
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _PROJECT_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
+_PROJECT_OPEN_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
 
@@ -1147,11 +1148,43 @@ class GNS3Client(IGns3Client):
     @guard_controller_mutation
     async def open_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/open - open a project"""
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/open", headers=self._headers(), json={}
-        )
-        response.raise_for_status()
-        return response.json()
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/open",
+                headers=self._headers(),
+                max_response_bytes=_PROJECT_OPEN_RESPONSE_MAX_BYTES,
+                json_body={},
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3ProjectOpenResponseError(
+                    "unexpected_success_status", status
+                ),
+                expected_content_type="application/json",
+            )
+        except GNS3ProjectOpenResponseError:
+            raise
+        except GNS3ResponseTooLargeError as exc:
+            raise GNS3ProjectOpenResponseError("response_too_large", 200) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise GNS3ProjectOpenResponseError("response_parse_error", 200) from exc
+        except ValueError as exc:
+            raise GNS3ProjectOpenResponseError(
+                "response_representation_invalid", 200
+            ) from exc
+        if not isinstance(data, dict):
+            raise GNS3ProjectOpenResponseError("response_schema_mismatch", 200)
+        raw_response_id = data.get("project_id")
+        if not isinstance(raw_response_id, str):
+            raise GNS3ProjectOpenResponseError("resource_identity_invalid", 200)
+        try:
+            response_project_id = str(UUID(raw_response_id))
+        except ValueError as exc:
+            raise GNS3ProjectOpenResponseError("resource_identity_invalid", 200) from exc
+        if response_project_id != project_id:
+            raise GNS3ProjectOpenResponseError("response_identity_mismatch", 200)
+        data["project_id"] = response_project_id
+        return data
 
     @guard_controller_mutation
     async def close_project(self, project_id: str) -> Dict[str, Any]:

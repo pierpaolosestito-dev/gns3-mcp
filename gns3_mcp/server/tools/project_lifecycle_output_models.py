@@ -49,6 +49,23 @@ class ProjectOpenOutput(_ProjectLifecycleOutputModel):
     auto_open: StrictBool
 
 
+class ProjectOpenUncertainOutput(_ProjectLifecycleOutputModel):
+    status: Literal["uncertain"]
+    operation: Literal["project.open"]
+    project_id: ProjectLifecycleProjectId
+    failure_category: Literal[
+        "response_parse_error",
+        "response_representation_invalid",
+        "response_too_large",
+        "response_schema_mismatch",
+        "resource_identity_invalid",
+        "response_identity_mismatch",
+        "unexpected_success_status",
+    ]
+    message: ProjectLifecycleText
+    http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
+
+
 class ProjectCloseOutput(_ProjectLifecycleOutputModel):
     message: Literal["Project closed successfully"]
     project_id: ProjectLifecycleProjectId
@@ -80,6 +97,7 @@ class ProjectLifecycleInvalidResponseOutput(_ProjectLifecycleOutputModel):
 
 ProjectLifecycleOutput = Union[
     ProjectOpenOutput,
+    ProjectOpenUncertainOutput,
     ProjectCloseOutput,
     ProjectLifecycleErrorOutput,
     ProjectLifecycleInvalidResponseOutput,
@@ -96,6 +114,18 @@ def structure_project_lifecycle_output(action: str, value: str) -> ProjectLifecy
         if not isinstance(payload, dict):
             raise ValueError
         if action == "open":
+            uncertain_fields = {
+                "status",
+                "operation",
+                "project_id",
+                "failure_category",
+                "message",
+            }
+            if set(payload) in {
+                uncertain_fields,
+                uncertain_fields | {"http_status"},
+            }:
+                return ProjectOpenUncertainOutput.model_validate(payload, strict=True)
             expected_fields = {
                 "project_id",
                 "name",

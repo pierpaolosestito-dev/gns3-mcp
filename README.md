@@ -238,7 +238,7 @@ The MCP validates `node(action="create")` preview, error, and result JSON into s
 
 ### Create a project
 
-`project(action="create", name=...)` previews creation and automatic opening; confirm with the exact `expected_plan_sha256`. The create response is streamed with a 512 KiB cap and must include a valid project UUID before MCP sends the separate open request. If GNS3 reports a successful HTTP response with malformed JSON, an invalid Project object, an oversized response, or an unusable UUID, the result is `unknown`: inspect `project(action="list", format="json")` before retrying. MCP does not expose the response body or retry the create.
+`project(action="create", name=...)` previews creation and automatic opening; confirm with the exact `expected_plan_sha256`. The create response is streamed with a 512 KiB cap and must include a valid project UUID before MCP sends the separate open request. If GNS3 reports a successful HTTP response with malformed JSON, an invalid Project object, an oversized response, or an unusable UUID, the result is `unknown`: inspect `project(action="list", format="json")` before retrying. `project(action="open")` also checks that the response UUID matches the exact selected project; if the response is invalid or mismatched, the result is `uncertain` and MCP leaves its current selection unchanged. Inspect project status before retrying either action. MCP does not expose response bodies or repeat writes.
 
 ### Create a project in a resource pool
 

@@ -227,7 +227,7 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def open_project(self, project_id: str) -> Dict[str, Any]:
-        """POST /v3/projects/{id}/open - open a project"""
+        """POST /v3/projects/{project_id}/open; validate the bounded Project response identity."""
         pass
 
     @abstractmethod

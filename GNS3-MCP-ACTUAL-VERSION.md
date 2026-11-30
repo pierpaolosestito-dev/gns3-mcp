@@ -2871,3 +2871,11 @@ Il client accetta soltanto status 201 e streamma la risposta con limite di 512 K
 Nel flusso standard, una risposta success malformata, oltre il limite o senza UUID viene esposta come `status=unknown`, `created=unknown`, categoria allowlistata e, quando noto, status HTTP; non viene inviato `/open`, non viene eseguito un retry e non sono aggiunti read-back. Anche i risultati restituiti da implementazioni `IGns3Client` alternative sono ricontrollati prima dell'uso dell'identità. Il ramo pool conserva il suo outcome `uncertain` e non espone il body. La selezione MCP cambia solo dopo open riuscito o dopo che il read-back già previsto conferma il progetto aperto.
 
 README e instructions aggiornati con l'esito `unknown` e l'ispezione richiesta prima di riprovare. Verifiche statiche registrate nel backlog; nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+## H2g2 - Identità della risposta project-open (2026-11-30)
+
+Il client canonicalizza e quota l'UUID del progetto in path, richiede status 200 e content type JSON, streamma la risposta con limite di 512 KiB e valida `Project` come object con `project_id` UUID corrispondente al target. Parse, representation, oversize, schema, identità invalida/mismatched e 2xx inatteso producono `GNS3ProjectOpenResponseError` con categoria fissa e status, senza conservare il body. Status non-2xx resta nel percorso esistente.
+
+`open_project_impl` ricontrolla il target e la correlazione per client `IGns3Client` alternativi; un target UUID non valido viene bloccato prima della write. Una risposta success non utilizzabile o con ID differente produce `status=uncertain` con ID target, categoria allowlistata e messaggio redatto. Il wrapper non aggiorna la selezione MCP su tale risultato e non avvia read-back aggiuntivi. I due flussi interni di `project(create)` e create-in-pool continuano invece a usare i propri read-back esistenti quando l'open solleva un errore.
+
+L'output `ProjectOpenUncertainOutput` è strict/extra-forbid e ammette soltanto ID target, categoria, eventuale HTTP status e messaggio fisso. README, instructions e backlog aggiornati. Verifiche statiche registrate nel backlog; nessun test/import runtime o contatto con controller, compute, proxy o guest.
