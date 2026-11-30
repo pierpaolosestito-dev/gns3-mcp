@@ -251,11 +251,15 @@ async def node_wait_impl(
         "started",
         "stopped",
         "suspended",
+        "starting",
+        "stopping",
     }:
         return create_error_response(
             error="Invalid target node status",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details="target_status must be started, stopped, or suspended.",
+            details=(
+                "target_status must be started, stopped, suspended, starting, or stopping."
+            ),
         )
     if (
         isinstance(timeout_seconds, bool)

@@ -148,7 +148,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `notification` | Subscribe/read controller or project events; variable fields are redacted before MCP buffering and output, while GNS3's upstream broadcast is unchanged. |
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; mutations require an exact preview hash, and restore uses a pre-restore checkpoint when safe |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console`, `duplicate`, `isolate`, and `restore_connectivity` (mutations use preview and exact `expected_plan_sha256`; open-key node properties accept bounded JSON values only) |
-| `node_wait` | Read-only bounded wait for an exact project/node UUID and controller-reported state; use after a lifecycle timeout without repeating the mutation |
+| `node_wait` | Read-only bounded wait for an exact project/node UUID and any controller `NodeStatus` (`started`, `stopped`, `suspended`, `starting`, `stopping`); use after a lifecycle timeout without repeating the mutation |
 | `link` | `list`, `detail`, `filters`, `batch` (connect / disconnect), `update` (one conditional per-link branch), and `reset` (one non-conditional exact-link reset); mutations use exact plan confirmation and strict action-specific structured output |
 | `link_markers` | Bounded marker inventory; preview/confirm private per-link marker mutations and project-wide definition create/update/pause/resume/delete |
 | `link_capture` | Preview and confirm capture `start`/`stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture to a new allowlisted local file; read capture state through `link(action="detail")` |

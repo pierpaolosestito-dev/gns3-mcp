@@ -2399,7 +2399,10 @@ async def node_wait(
     ctx: Context,
     project_id: Annotated[str, "Exact GNS3 project UUID; this call does not change project selection"],
     node_id: Annotated[str, "Exact GNS3 node UUID inside project_id"],
-    target_status: Annotated[Literal["started", "stopped", "suspended"], "Controller-reported node state to observe"],
+    target_status: Annotated[
+        Literal["started", "stopped", "suspended", "starting", "stopping"],
+        "Exact controller-reported NodeStatus to observe",
+    ],
     timeout_seconds: Annotated[float, "Maximum polling wait in seconds (0-300); a bounded final read follows"] = 60,
 ) -> str:
     """Wait read-only for an exact node state without sending a lifecycle request."""

@@ -2933,3 +2933,10 @@ Il contratto upstream v3.1.0a7 definisce `NodeStatus` come `stopped`, `started`,
 `_validate_created_node` ora riconosce i cinque valori upstream e lascia assente/null lo status non fornito invece di inferire `stopped`. NodeSummary, NodeInfo e lo structured output del create ammettono gli stati transitori e `null`. Il GET exact-node bounded per il wait/recovery accetta solo i cinque valori noti e conserva `starting`/`stopping` nel risultato; non li tratta come `started` o `stopped`. Prima del PUT il fresh GET/ETag deve ancora riportare `stopped`, e prima dello start l'ultimo snapshot esatto deve riportare `stopped`. Per altri stati non si invia lifecycle start; il follow-up strict espone `observed_lifecycle_state` quando noto e separa stato richiesto e restart.
 
 README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/source assertions su enum/API status, null senza default, stati di read-back, gate stop/restart, output strict e docs, righe Python aggiunte <=120 e `git diff --check`. Nessun test, import runtime o contatto con controller/compute/proxy/guest live. H2g9 e stato aggiunto al backlog per auditare `node_wait`, renderer, marker e gli altri consumer che ancora assumono tre stati.
+
+
+## H2g9a - Attesa read-only dei cinque stati node (2026-11-30)
+
+`node_wait` espone nel suo schema MCP tutti i NodeStatus supportati da GNS3 v3.1.0a7: `started`, `stopped`, `suspended`, `starting`, `stopping`. La validazione server-side applica lo stesso insieme; il waiter esistente confronta il valore esatto e restituisce `observed_status`, read count e stato raggiunto/timeout. La funzionalita resta read-only: non invia start/stop/suspend e non interpreta un timeout come mutazione fallita. UUID espliciti e timeout 0-300 secondi restano invariati. Aggiornati README e instructions.
+
+Verifiche statiche: compileall, AST/source assertions su schema/enum/waiter, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.

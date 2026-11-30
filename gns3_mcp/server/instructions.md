@@ -55,7 +55,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `project_lock` | `get` returns a JSON string; `lock` and `unlock` return strict structured content and require preview plus exact `expected_plan_sha256` confirmation, followed by bounded read-back |
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
-| `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
+| `node_wait` | Read-only wait for an exact node UUID in an explicit project UUID; target any controller `NodeStatus` (`started`, `stopped`, `suspended`, `starting`, `stopping`), timeout 0-300 s |
 | `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation, with strict action-specific structured outputs |
 | `link_markers` | Bounded marker inventory; preview/confirm private per-link mutations and project-wide definition create/update/pause/resume/delete |
 | `link_capture` | Preview and confirm `start` / `stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture; state is read through link detail |
