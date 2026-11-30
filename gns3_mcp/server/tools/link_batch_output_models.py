@@ -225,7 +225,28 @@ class LinkBatchApiErrorOutcomeOutput(LinkBatchOutcomeBase):
     status: Literal["failed_no_change", "effect_observed_after_api_error", "uncertain"]
     link_id: LinkBatchUuid | None
     api_error_type: Annotated[StrictStr, Field(min_length=1, max_length=128)]
+    api_failure_category: Literal[
+        "unexpected_success_status",
+        "response_too_large",
+        "response_parse_error",
+        "response_representation_invalid",
+        "response_schema_mismatch",
+        "resource_identity_invalid",
+    ] | None = None
+    api_http_status: StrictInt | None = Field(default=None, ge=100, le=599)
     reason: LinkBatchText
+
+    @model_validator(mode="after")
+    def validate_response_error_metadata(self):
+        is_response_error = self.api_error_type == "GNS3LinkCreateResponseError"
+        has_response_metadata = (
+            self.api_failure_category is not None or self.api_http_status is not None
+        )
+        if is_response_error and self.api_failure_category is None:
+            raise ValueError("link-create response errors require a fixed failure category")
+        if not is_response_error and has_response_metadata:
+            raise ValueError("response metadata is only valid for link-create response errors")
+        return self
 
 
 LinkBatchOutcomeOutput = Union[

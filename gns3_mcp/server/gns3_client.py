@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 from exceptions import (
+    GNS3LinkCreateResponseError,
     GNS3NodeCreateResponseError,
     GNS3ProjectCreateResponseError,
     GNS3ProjectOpenResponseError,
@@ -53,6 +54,7 @@ _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _PROJECT_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _PROJECT_OPEN_RESPONSE_MAX_BYTES = 512 * 1024
 _NODE_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
+_LINK_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
 
@@ -2044,27 +2046,47 @@ class GNS3Client(IGns3Client):
             project_id: Project ID
             link_spec: Link specification with nodes and ports
             timeout: Operation timeout in seconds
-            max_response_bytes: Optional decoded JSON response limit
+            max_response_bytes: Decoded response limit; defaults to 512 KiB
+
+        Successful responses require HTTP 201, a JSON object, and a valid link_id UUID.
         """
+        response_limit = (
+            _LINK_CREATE_RESPONSE_MAX_BYTES
+            if max_response_bytes is None
+            else max_response_bytes
+        )
         try:
-            if max_response_bytes is not None:
-                payload, _etag = await self._request_bounded_json_with_etag(
-                    "POST",
-                    f"{self.base_url}/v3/projects/{project_id}/links",
-                    headers=self._headers(),
-                    max_response_bytes=max_response_bytes,
-                    json_body=link_spec,
-                    timeout=timeout,
-                )
-                return payload
-            response = await self.client.post(
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "POST",
                 f"{self.base_url}/v3/projects/{project_id}/links",
                 headers=self._headers(),
-                json=link_spec,
+                max_response_bytes=response_limit,
+                json_body=link_spec,
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3LinkCreateResponseError(
+                    "unexpected_success_status", status
+                ),
+                expected_content_type="application/json",
                 timeout=timeout,
             )
-            response.raise_for_status()
-            return response.json()
+            if not isinstance(payload, dict):
+                raise GNS3LinkCreateResponseError("response_schema_mismatch", 201)
+            raw_link_id = payload.get("link_id")
+            if not isinstance(raw_link_id, str):
+                raise GNS3LinkCreateResponseError("resource_identity_invalid", 201)
+            try:
+                payload["link_id"] = str(UUID(raw_link_id))
+            except ValueError as exc:
+                raise GNS3LinkCreateResponseError("resource_identity_invalid", 201) from exc
+            return payload
+        except GNS3LinkCreateResponseError:
+            raise
+        except GNS3ResponseTooLargeError as exc:
+            raise GNS3LinkCreateResponseError("response_too_large", 201) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise GNS3LinkCreateResponseError("response_parse_error", 201) from exc
+        except ValueError as exc:
+            raise GNS3LinkCreateResponseError("response_representation_invalid", 201) from exc
         except Exception as e:
             raise RuntimeError(f"Failed to create link: {self._extract_error(e)}") from e
 

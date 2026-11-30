@@ -404,6 +404,8 @@ console(operations=[{"type": "send_and_wait", "node_name": "ops1",
                      "wait_pattern": "login:", "timeout": 180}])  # wait-only, sends nothing
 ```
 
+The ordered link planner requires every create response to be HTTP 201 JSON with a `link_id` UUID; the client streams at most 512 KiB by default. A malformed successful response is read back against the expected topology change and reported as `effect_observed_after_api_error`, `failed_no_change`, or `uncertain`, with no retry. That outcome includes a fixed `api_failure_category` and the HTTP status when available; non-2xx errors keep their existing outcome handling. The planner still verifies the exact endpoint delta and stops the batch after any failed or uncertain operation.
+
 Console sends report `not_sent`, `sent`, or `uncertain`; `sent` means the local writer drain completed and does not confirm guest receipt. The MCP never replays a payload after `writer.write` is invoked. An uncertain operation stops the batch, marks remaining operations `not_attempted`, and requires inspecting the guest before a new request.
 
 Console batches use action-specific typed inputs, reject extra fields, and are validated before console access or writes. Bounds are 32 operations, 256 KiB aggregate UTF-8 text, 16 KiB per send/command, 256-character patterns, at most 8 pagination patterns, 1-100 pages/context lines, and 300 seconds of aggregate `send_and_wait` timeout. Caller-supplied console regex matching has a 50 ms per-match limit, with 250 ms aggregate for a `read` filter and 1 second aggregate for `send_and_wait`/pagination or pattern-based keystrokes. Read timeouts return a redacted error; a timeout after guest input was sent returns `uncertain` and stops the rest of the batch.

@@ -165,6 +165,15 @@ class GNS3NodeCreateResponseError(ValueError):
         super().__init__("GNS3 node-create response was invalid")
 
 
+class GNS3LinkCreateResponseError(ValueError):
+    """A successful link-create response violated its documented identity contract."""
+
+    def __init__(self, failure_category: str, status_code: int | None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 link-create response was invalid")
+
+
 class GNS3AuthError(GNS3Error):
     """Authentication or authorization failed.
 

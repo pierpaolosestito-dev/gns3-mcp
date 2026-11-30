@@ -506,7 +506,9 @@ class IGns3Client(ABC):
             project_id: Project ID
             link_spec: Link specification with nodes and ports
             timeout: Operation timeout in seconds
-            max_response_bytes: Optional decoded JSON response limit
+            max_response_bytes: Decoded response limit; the client always applies a 512 KiB default
+
+        Successful responses require HTTP 201, a JSON object, and a valid link_id UUID.
         """
         pass
 

@@ -11,6 +11,7 @@ import time
 from typing import Any
 from uuid import UUID
 
+from exceptions import GNS3LinkCreateResponseError
 from link_validator import LinkValidator
 from models import ConnectOperation, DisconnectOperation, validate_connection_operations
 from operation_receipts import active_operation_receipt
@@ -701,6 +702,8 @@ async def link_batch_plan_impl(
             break
 
         api_error_type: str | None = None
+        api_failure_category: str | None = None
+        api_http_status: int | None = None
         response_link_id: str | None = None
         request_timeout = execution_deadline - time.monotonic()
         if request_timeout <= 0:
@@ -741,10 +744,22 @@ async def link_batch_plan_impl(
                     timeout=request_timeout,
                     max_response_bytes=_LINK_PLAN_CREATE_RESPONSE_MAX_BYTES,
                 )
-                if isinstance(response, dict) and isinstance(response.get("link_id"), str):
-                    response_link_id = response["link_id"]
+                if not isinstance(response, dict):
+                    raise GNS3LinkCreateResponseError("response_schema_mismatch", None)
+                raw_link_id = response.get("link_id")
+                if not isinstance(raw_link_id, str):
+                    raise GNS3LinkCreateResponseError("resource_identity_invalid", None)
+                try:
+                    response_link_id = str(UUID(raw_link_id))
+                except ValueError as exc:
+                    raise GNS3LinkCreateResponseError(
+                        "resource_identity_invalid", None
+                    ) from exc
         except Exception as exc:
             api_error_type = type(exc).__name__
+            if isinstance(exc, GNS3LinkCreateResponseError):
+                api_failure_category = exc.failure_category
+                api_http_status = exc.status_code
 
         if receipt is not None and receipt.scope == "link_mutation":
             receipt.set_phase("readback")
@@ -772,16 +787,29 @@ async def link_batch_plan_impl(
             no_change = hmac.compare_digest(
                 _snapshot_fingerprint(before), _snapshot_fingerprint(after)
             )
-            outcomes.append(
-                {
-                    "index": operation["index"],
-                    "action": operation["action"],
-                    "status": "failed_no_change" if no_change else "effect_observed_after_api_error" if changed else "uncertain",
-                    "link_id": observed_link_id or response_link_id or operation.get("link_id"),
-                    "api_error_type": api_error_type,
-                    "reason": verification if changed else "The API call failed; inspect the current topology before retrying.",
-                }
-            )
+            api_error_outcome = {
+                "index": operation["index"],
+                "action": operation["action"],
+                "status": (
+                    "failed_no_change"
+                    if no_change
+                    else "effect_observed_after_api_error"
+                    if changed
+                    else "uncertain"
+                ),
+                "link_id": observed_link_id or response_link_id or operation.get("link_id"),
+                "api_error_type": api_error_type,
+                "reason": (
+                    verification
+                    if changed
+                    else "The API call failed; inspect the current topology before retrying."
+                ),
+            }
+            if api_failure_category is not None:
+                api_error_outcome["api_failure_category"] = api_failure_category
+            if api_http_status is not None:
+                api_error_outcome["api_http_status"] = api_http_status
+            outcomes.append(api_error_outcome)
             outcomes.extend(
                 _remaining_not_attempted(operations, position + 1, "A preceding API call failed or could not be attributed safely.")
             )
