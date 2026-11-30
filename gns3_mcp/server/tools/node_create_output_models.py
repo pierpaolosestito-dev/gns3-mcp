@@ -268,8 +268,10 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
     created: Literal[True]
     node_id: NodeCreateUuid
     stage: Literal["name_position", "properties"]
-    verification_source: Literal["put_response", "readback", "unavailable"]
-    requested_state_status: Literal["not_observed", "unknown"]
+    verification_source: Literal[
+        "create_response", "put_response", "readback", "unavailable"
+    ]
+    requested_state_status: Literal["observed", "not_observed", "unknown"]
     unapplied_fields: list[NodeCreatePropertyKey] = Field(max_length=_MAX_CREATE_FOLLOWUP_FIELDS)
     failure_category: Literal[
         "unexpected_success_status",
@@ -285,12 +287,28 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
         "etag_unavailable",
         "precondition_read_error",
         "prior_stage_state_changed",
+        "initial_lifecycle_state_unsupported",
+        "stop_request_blocked",
+        "stop_request_error",
+        "stop_response_invalid",
+        "stop_not_observed",
+        "stop_readback_error",
+        "node_lifecycle_state_unavailable",
+        "node_not_stopped_before_update",
+        "restart_state_not_stopped",
+        "restart_request_error",
+        "restart_not_observed",
+        "restart_state_unknown",
     ] | None = None
     http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
     restart_status: Literal["started", "not_started", "uncertain"] | None = None
     message: Literal[
         "Node was created, but the follow-up update was incomplete; inspect it before retrying.",
         "Node was created, but the follow-up outcome is uncertain; inspect it before retrying.",
+        "Node was created and the requested name/position fields were observed, "
+        "but its original started state was not restored; inspect it before retrying.",
+        "Node was created and the requested name/position fields were observed, "
+        "but its original started state is uncertain; inspect it before retrying.",
     ]
 
     @model_validator(mode="after")
@@ -299,18 +317,41 @@ class NodeCreateFollowupOutput(_NodeCreateOutputModel):
             raise ValueError("unapplied field names must be unique")
         if self.stage != "name_position" and self.restart_status is not None:
             raise ValueError("only name/position outcomes can include restart status")
-        if self.status == "partial":
+        if self.requested_state_status == "observed":
+            expected_message = (
+                "Node was created and the requested name/position fields were observed, "
+                "but its original started state was not restored; inspect it before retrying."
+                if self.restart_status == "not_started"
+                else "Node was created and the requested name/position fields were observed, "
+                "but its original started state is uncertain; inspect it before retrying."
+            )
             if (
-                self.verification_source == "unavailable"
-                or self.requested_state_status != "not_observed"
+                self.status != ("partial" if self.restart_status == "not_started" else "uncertain")
+                or self.verification_source == "unavailable"
+                or self.unapplied_fields
+                or self.restart_status not in {"not_started", "uncertain"}
+                or self.failure_category
+                not in {
+                    "restart_state_not_stopped",
+                    "restart_request_error",
+                    "restart_not_observed",
+                    "restart_state_unknown",
+                }
+                or self.message != expected_message
+            ):
+                raise ValueError("lifecycle follow-up output has inconsistent evidence")
+        elif self.requested_state_status == "not_observed":
+            if (
+                self.status != "partial"
+                or self.verification_source == "unavailable"
                 or not self.unapplied_fields
                 or self.message
                 != "Node was created, but the follow-up update was incomplete; inspect it before retrying."
             ):
                 raise ValueError("partial follow-up output has inconsistent evidence")
         elif (
-            self.verification_source != "unavailable"
-            or self.requested_state_status != "unknown"
+            self.status != "uncertain"
+            or self.verification_source != "unavailable"
             or self.unapplied_fields
             or self.message
             != "Node was created, but the follow-up outcome is uncertain; inspect it before retrying."

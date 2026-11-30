@@ -19,6 +19,7 @@ import httpx
 from exceptions import (
     GNS3LinkCreateResponseError,
     GNS3NodeCreateResponseError,
+    GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
     GNS3ProjectCreateResponseError,
     GNS3ProjectOpenResponseError,
@@ -55,6 +56,7 @@ _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _PROJECT_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _PROJECT_OPEN_RESPONSE_MAX_BYTES = 512 * 1024
 _NODE_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
+_NODE_LIFECYCLE_RESPONSE_MAX_BYTES = 512 * 1024
 _LINK_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
@@ -1963,33 +1965,115 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 returned an empty live PCAP stream")
         return total, digest.hexdigest(), termination_reason, source_error_type
 
-    @guard_controller_mutation
-    async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
-        """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/start",
-            headers=self._headers(),
-            json={},
+    async def _post_node_lifecycle(
+        self,
+        action: str,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None,
+        max_response_bytes: int | None,
+        timeout: float | None,
+    ) -> Dict[str, Any]:
+        if expected_node_id is None:
+            if max_response_bytes is not None or timeout is not None:
+                raise ValueError("Bounded node lifecycle calls require an expected_node_id")
+            response = await self.client.post(
+                f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/{action}",
+                headers=self._headers(),
+                json={},
+            )
+            response.raise_for_status()
+            if response.status_code == 204 or not response.content:
+                return {}
+            return response.json()
+
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        node_id = _canonical_snapshot_uuid(node_id, "node_id")
+        expected_node_id = _canonical_snapshot_uuid(expected_node_id, "expected_node_id")
+        if node_id != expected_node_id:
+            raise ValueError("The expected node identity does not match the lifecycle target")
+        response_limit = (
+            _NODE_LIFECYCLE_RESPONSE_MAX_BYTES
+            if max_response_bytes is None
+            else max_response_bytes
         )
-        response.raise_for_status()
-        # Handle empty response (204 No Content)
-        if response.status_code == 204 or not response.content:
-            return {}
-        return response.json()
+        try:
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+                f"/nodes/{quote(node_id, safe='')}/{action}",
+                headers=self._headers(),
+                max_response_bytes=response_limit,
+                json_body={},
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3NodeLifecycleResponseError(
+                    "unexpected_success_status", status
+                ),
+                expected_content_type="application/json",
+                timeout=timeout,
+            )
+        except GNS3NodeLifecycleResponseError:
+            raise
+        except GNS3ResponseTooLargeError as exc:
+            raise GNS3NodeLifecycleResponseError("response_too_large", 200) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise GNS3NodeLifecycleResponseError("response_parse_error", 200) from exc
+        except ValueError as exc:
+            raise GNS3NodeLifecycleResponseError("response_representation_invalid", 200) from exc
+        if not isinstance(payload, dict):
+            raise GNS3NodeLifecycleResponseError("response_schema_mismatch", 200)
+        raw_node_id = payload.get("node_id")
+        if not isinstance(raw_node_id, str):
+            raise GNS3NodeLifecycleResponseError("resource_identity_invalid", 200)
+        try:
+            response_node_id = str(UUID(raw_node_id))
+        except ValueError as exc:
+            raise GNS3NodeLifecycleResponseError("resource_identity_invalid", 200) from exc
+        if response_node_id != expected_node_id:
+            raise GNS3NodeLifecycleResponseError("response_identity_mismatch", 200)
+        payload["node_id"] = response_node_id
+        return payload
 
     @guard_controller_mutation
-    async def stop_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
-        """POST /v3/projects/{id}/nodes/{node_id}/stop - stop a node"""
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/stop",
-            headers=self._headers(),
-            json={},
+    async def start_node(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
+        """POST node start; optionally bound and validate one exact Node response."""
+        return await self._post_node_lifecycle(
+            "start",
+            project_id,
+            node_id,
+            expected_node_id=expected_node_id,
+            max_response_bytes=max_response_bytes,
+            timeout=timeout,
         )
-        response.raise_for_status()
-        # Handle empty response (204 No Content)
-        if response.status_code == 204 or not response.content:
-            return {}
-        return response.json()
+
+    @guard_controller_mutation
+    async def stop_node(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
+        """POST node stop; optionally bound and validate one exact Node response."""
+        return await self._post_node_lifecycle(
+            "stop",
+            project_id,
+            node_id,
+            expected_node_id=expected_node_id,
+            max_response_bytes=max_response_bytes,
+            timeout=timeout,
+        )
 
     @guard_controller_mutation
     async def suspend_node(self, project_id: str, node_id: str) -> Dict[str, Any]:

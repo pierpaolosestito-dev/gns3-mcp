@@ -174,6 +174,15 @@ class GNS3NodeUpdateResponseError(ValueError):
         super().__init__("GNS3 node-update response was invalid")
 
 
+class GNS3NodeLifecycleResponseError(ValueError):
+    """A successful node lifecycle response violated its bounded identity contract."""
+
+    def __init__(self, failure_category: str, status_code: int | None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 node lifecycle response was invalid")
+
+
 class GNS3LinkCreateResponseError(ValueError):
     """A successful link-create response violated its documented identity contract."""
 

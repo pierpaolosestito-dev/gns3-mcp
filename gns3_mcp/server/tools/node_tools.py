@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
 import httpx
-from exceptions import GNS3NodeCreateResponseError, GNS3NodeUpdateResponseError
+from exceptions import (
+    GNS3NodeCreateResponseError,
+    GNS3NodeLifecycleResponseError,
+    GNS3NodeUpdateResponseError,
+)
 from error_utils import (
     create_error_response,
     node_not_found_error,
@@ -59,6 +63,9 @@ _NODE_CREATE_INVENTORY_TIMEOUT_SECONDS = 20.0
 _NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
 _NODE_CREATE_UPDATE_TIMEOUT_SECONDS = 30.0
 _NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS = 20.0
+_NODE_CREATE_LIFECYCLE_RESPONSE_MAX_BYTES = 512 * 1024
+_NODE_CREATE_LIFECYCLE_TIMEOUT_SECONDS = 30.0
+_NODE_CREATE_LIFECYCLE_WAIT_SECONDS = 60
 
 
 def _begin_node_mutation_receipt(
@@ -150,6 +157,50 @@ async def _wait_for_node_state(
         except Exception:
             pass
     return result
+
+
+async def _wait_for_exact_node_state(
+    gns3: "IGns3Client",
+    project_id: str,
+    node_id: str,
+    target_state: str,
+    timeout_seconds: int | float,
+) -> tuple[StateWaitResult, Dict[str, Any] | None]:
+    """Poll one exact bounded Node GET and retain its final verified representation."""
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.set_phase("readback")
+    last_node: Dict[str, Any] | None = None
+
+    async def read_exact_state() -> StateObservation:
+        nonlocal last_node
+        raw_node, _etag = await gns3.get_node_with_etag(
+            project_id,
+            node_id,
+            expected_node_id=node_id,
+            max_response_bytes=_NODE_CREATE_INVENTORY_MAX_BYTES,
+            timeout=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+        )
+        observed_node = _validate_node_update_response(raw_node, node_id)
+        status = observed_node.get("status")
+        if status not in {"started", "stopped", "suspended"}:
+            raise ValueError("Exact node response has no supported lifecycle state")
+        last_node = observed_node
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(True)
+        return StateObservation(found=True, state=status)
+
+    result = await wait_for_state(
+        read_exact_state,
+        target_state,
+        timeout_seconds,
+        read_timeout_seconds=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+    )
+    if result.status in {"not_found", "unknown", "read_error"}:
+        last_node = None
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(None)
+    return result, last_node
 
 
 def _node_wait_warning(label: str, result: StateWaitResult) -> str:
@@ -2345,6 +2396,18 @@ def _node_update_failure_metadata(error: Exception) -> tuple[str, int | None]:
     return "http_request_error", status_code
 
 
+def _node_stop_failure_metadata(error: Exception) -> tuple[str, int | None]:
+    if isinstance(error, MutationPolicyError):
+        return "stop_request_blocked", None
+    if isinstance(error, GNS3NodeLifecycleResponseError):
+        return "stop_response_invalid", error.status_code
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if type(status_code) is not int or not 100 <= status_code <= 599:
+        status_code = None
+    return "stop_request_error", status_code
+
+
 def _is_strong_node_etag(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -2454,6 +2517,37 @@ def _node_create_followup_failure(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _node_create_lifecycle_failure(
+    *,
+    node_id: str,
+    verification_source: str,
+    restart_status: str,
+    failure_category: str,
+) -> str:
+    not_started = restart_status == "not_started"
+    return json.dumps(
+        {
+            "status": "partial" if not_started else "uncertain",
+            "created": True,
+            "node_id": node_id,
+            "stage": "name_position",
+            "verification_source": verification_source,
+            "requested_state_status": "observed",
+            "unapplied_fields": [],
+            "failure_category": failure_category,
+            "restart_status": restart_status,
+            "message": (
+                "Node was created and the requested name/position fields were observed, "
+                "but its original started state was not restored; inspect it before retrying."
+                if not_started
+                else "Node was created and the requested name/position fields were observed, "
+                "but its original started state is uncertain; inspect it before retrying."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
 def _node_create_uncertain_response(
     project_id: str,
     template_id: str,
@@ -2556,23 +2650,108 @@ async def _apply_name_and_position(
     """PUT name/x/y the template endpoint did not apply; renaming needs a stopped node"""
     node_id = node["node_id"]
     status = node.get("status", "stopped")
+    original_status = status
     needs_stop = (
         "name" in fix
         and node.get("node_type", "") not in _STATELESS_NODE_TYPES
         and status != "stopped"
     )
-    if needs_stop:
-        await gns3.stop_node(project_id, node_id)
-        stop_wait = await _wait_for_node_state(
-            gns3, project_id, node_id, "stopped"
-        )
-        if stop_wait.status != "reached":
-            raise RuntimeError(
-                "Rename stopped before update because the exact node was not observed stopped"
-            )
-
     warnings: List[str] = []
     failure_result: str | None = None
+    should_restart = False
+    requested_state_source: str | None = None
+    if needs_stop:
+        if original_status != "started":
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="create_response",
+                unapplied_fields=list(fix),
+                failure_category="initial_lifecycle_state_unsupported",
+                http_status=None,
+            )
+            return node, warnings, failure_result
+        try:
+            await asyncio.wait_for(
+                gns3.stop_node(
+                    project_id,
+                    node_id,
+                    expected_node_id=node_id,
+                    max_response_bytes=_NODE_CREATE_LIFECYCLE_RESPONSE_MAX_BYTES,
+                    timeout=_NODE_CREATE_LIFECYCLE_TIMEOUT_SECONDS,
+                ),
+                timeout=_NODE_CREATE_LIFECYCLE_TIMEOUT_SECONDS,
+            )
+        except MutationPolicyError:
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="create_response",
+                unapplied_fields=list(fix),
+                failure_category="stop_request_blocked",
+                http_status=None,
+            )
+            return node, warnings, failure_result
+        except Exception as stop_error:
+            stop_failure_category, stop_http_status = _node_stop_failure_metadata(
+                stop_error
+            )
+        else:
+            stop_failure_category = None
+            stop_http_status = None
+
+        stop_wait, stopped_node = await _wait_for_exact_node_state(
+            gns3,
+            project_id,
+            node_id,
+            "stopped",
+            _NODE_CREATE_LIFECYCLE_WAIT_SECONDS,
+        )
+        if stop_wait.status != "reached":
+            if stopped_node is not None:
+                node = {**node, **stopped_node}
+                status = stopped_node["status"]
+                unapplied = _find_unapplied_properties(fix, {}, stopped_node)
+                if not unapplied:
+                    warnings.append(
+                        "The requested name and position were observed on the exact node, "
+                        "so no rename update was sent. Causality is not established."
+                    )
+                    return node, warnings, None
+                failure_result = _node_create_followup_failure(
+                    node_id=node_id,
+                    stage="name_position",
+                    verification_source="readback",
+                    unapplied_fields=list(unapplied),
+                    failure_category=(
+                        stop_failure_category or "stop_not_observed"
+                    ),
+                    http_status=stop_http_status,
+                    restart_status=(
+                        "started" if status == "started" else "uncertain"
+                    ),
+                )
+            else:
+                failure_result = _node_create_followup_failure(
+                    node_id=node_id,
+                    stage="name_position",
+                    verification_source="unavailable",
+                    unapplied_fields=[],
+                    failure_category=(
+                        "stop_readback_error"
+                        if stop_wait.status in {"read_error", "not_found", "unknown"}
+                        else stop_failure_category or "stop_not_observed"
+                    ),
+                    http_status=stop_http_status,
+                )
+            return node, warnings, failure_result
+        should_restart = True
+        if stop_failure_category is not None:
+            warnings.append(
+                "The stop request returned an unusable outcome, but the exact node was "
+                "observed stopped; rename will proceed without retrying the stop."
+            )
+
     current_node, etag, precondition_error, precondition_status = (
         await _read_node_update_precondition(gns3, project_id, node_id)
     )
@@ -2587,12 +2766,39 @@ async def _apply_name_and_position(
         )
     else:
         node = {**node, **current_node}
-        status = current_node.get("status", status)
+        current_status = current_node.get("status")
+        if current_status not in {"started", "stopped", "suspended"}:
+            should_restart = False
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="unavailable",
+                unapplied_fields=[],
+                failure_category="node_lifecycle_state_unavailable",
+                http_status=None,
+            )
+            return node, warnings, failure_result
+        status = current_status
+        if needs_stop:
+            should_restart = original_status == "started" and status == "stopped"
         precondition_unapplied = _find_unapplied_properties(fix, {}, current_node)
         if not precondition_unapplied:
+            requested_state_source = "readback"
             warnings.append(
                 "The requested name and position were already observed on the exact node; "
                 "no conditional update was sent. Causality is not established."
+            )
+        elif needs_stop and current_status != "stopped":
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="readback",
+                unapplied_fields=list(precondition_unapplied),
+                failure_category="node_not_stopped_before_update",
+                http_status=None,
+                restart_status=(
+                    "started" if current_status == "started" else "uncertain"
+                ),
             )
         elif etag is None:
             failure_result = _node_create_followup_failure(
@@ -2629,6 +2835,8 @@ async def _apply_name_and_position(
                         failure_category="requested_state_not_observed",
                         http_status=200,
                     )
+                else:
+                    requested_state_source = "put_response"
             except Exception as exc:
                 readback, unapplied = await _readback_node_update(
                     gns3, project_id, node_id, fix, {}
@@ -2637,6 +2845,7 @@ async def _apply_name_and_position(
                 if readback is not None:
                     node = {**node, **readback}
                 if readback is not None and not unapplied:
+                    requested_state_source = "readback"
                     warnings.append(
                         "GNS3 returned an unusable update response; the requested name and position "
                         "were observed on the exact node. Causality is not proven."
@@ -2653,40 +2862,119 @@ async def _apply_name_and_position(
 
     lifecycle_warning = None
     restart_status = None
-    if needs_stop:
-        try:
-            await gns3.start_node(project_id, node_id)
-        except Exception as exc:
-            start_wait = await _wait_for_node_state(
-                gns3, project_id, node_id, "started", timeout_seconds=0
+    restart_failure_category = None
+    if should_restart:
+        before_start, before_start_node = await _wait_for_exact_node_state(
+            gns3, project_id, node_id, "started", timeout_seconds=0
+        )
+        before_start_status = (
+            before_start_node.get("status") if before_start_node is not None else None
+        )
+        if before_start.status == "reached" and before_start_node is not None:
+            status = "started"
+            node = {**node, **before_start_node}
+            restart_status = "started"
+        elif before_start_status != "stopped":
+            status = (
+                before_start_status
+                if before_start_status in {"started", "stopped", "suspended"}
+                else node.get("status", original_status)
             )
-            status = start_wait.observed_state or "unknown"
-            lifecycle_warning = (
-                "Node name/position was updated, but the restart request outcome is "
-                f"uncertain ({type(exc).__name__}); final observed state is "
-                f"'{status}'."
-            )
+            if before_start_node is not None:
+                node = {**node, **before_start_node}
             restart_status = (
-                "started"
-                if status == "started"
-                else "not_started"
-                if status in {"stopped", "suspended"}
-                else "uncertain"
+                "not_started" if before_start_status == "suspended" else "uncertain"
+            )
+            restart_failure_category = (
+                "restart_state_not_stopped"
+                if before_start_status is not None
+                else "restart_state_unknown"
+            )
+            lifecycle_warning = (
+                "No restart request was sent because the exact current state was not "
+                "verified as stopped; observed state is "
+                f"'{before_start_status or 'unknown'}'."
             )
         else:
-            start_wait = await _wait_for_node_state(
-                gns3, project_id, node_id, "started"
-            )
-            status = start_wait.observed_state or "unknown"
-            if start_wait.status != "reached":
-                lifecycle_warning = _node_wait_warning(
-                    "Rename restart request", start_wait
+            try:
+                await asyncio.wait_for(
+                    gns3.start_node(
+                        project_id,
+                        node_id,
+                        expected_node_id=node_id,
+                        max_response_bytes=_NODE_CREATE_LIFECYCLE_RESPONSE_MAX_BYTES,
+                        timeout=_NODE_CREATE_LIFECYCLE_TIMEOUT_SECONDS,
+                    ),
+                    timeout=_NODE_CREATE_LIFECYCLE_TIMEOUT_SECONDS,
                 )
-            restart_status = "started" if start_wait.status == "reached" else (
-                "not_started"
-                if status in {"stopped", "suspended"}
-                else "uncertain"
-            )
+            except Exception as exc:
+                start_wait, started_node = await _wait_for_exact_node_state(
+                    gns3, project_id, node_id, "started", timeout_seconds=0
+                )
+                observed_status = start_wait.observed_state
+                if observed_status in {"started", "stopped", "suspended"}:
+                    status = observed_status
+                if started_node is not None:
+                    node = {**node, **started_node}
+                restart_status = (
+                    "started"
+                    if start_wait.status == "reached"
+                    else "not_started"
+                    if observed_status in {"stopped", "suspended"}
+                    else "uncertain"
+                )
+                lifecycle_warning = (
+                    "The restart response was unusable, but the exact node was observed "
+                    "started; no second start was sent."
+                    if restart_status == "started"
+                    else "The restart request outcome is "
+                    f"uncertain ({type(exc).__name__}); final observed state is "
+                    f"'{observed_status or 'unknown'}'."
+                )
+                if restart_status != "started":
+                    restart_failure_category = (
+                        "restart_request_error"
+                        if observed_status in {"stopped", "suspended"}
+                        else "restart_state_unknown"
+                    )
+            else:
+                start_wait, started_node = await _wait_for_exact_node_state(
+                    gns3,
+                    project_id,
+                    node_id,
+                    "started",
+                    _NODE_CREATE_LIFECYCLE_WAIT_SECONDS,
+                )
+                observed_status = start_wait.observed_state
+                if observed_status in {"started", "stopped", "suspended"}:
+                    status = observed_status
+                if started_node is not None:
+                    node = {**node, **started_node}
+                if start_wait.status != "reached":
+                    lifecycle_warning = _node_wait_warning("Restart request", start_wait)
+                restart_status = "started" if start_wait.status == "reached" else (
+                    "not_started"
+                    if observed_status in {"stopped", "suspended"}
+                    else "uncertain"
+                )
+                if restart_status != "started":
+                    restart_failure_category = (
+                        "restart_not_observed"
+                        if observed_status in {"stopped", "suspended"}
+                        else "restart_state_unknown"
+                    )
+
+    if (
+        failure_result is None
+        and requested_state_source is not None
+        and restart_status in {"not_started", "uncertain"}
+    ):
+        failure_result = _node_create_lifecycle_failure(
+            node_id=node_id,
+            verification_source=requested_state_source,
+            restart_status=restart_status,
+            failure_category=restart_failure_category or "restart_state_unknown",
+        )
 
     node = {**node, **fix, "status": status}
     if lifecycle_warning:
@@ -2697,11 +2985,6 @@ async def _apply_name_and_position(
         failure_payload = json.loads(failure_result)
         if restart_status is not None:
             failure_payload["restart_status"] = restart_status
-        failure_payload["message"] = (
-            "Node was created, but the follow-up update was incomplete; inspect it before retrying."
-            if failure_payload["status"] == "partial"
-            else "Node was created, but the follow-up outcome is uncertain; inspect it before retrying."
-        )
         failure_result = json.dumps(failure_payload, ensure_ascii=False)
     return node, warnings, failure_result
 

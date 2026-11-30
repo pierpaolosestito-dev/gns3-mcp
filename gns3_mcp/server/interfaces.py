@@ -296,12 +296,28 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def start_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
+    async def start_node(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/start - start a node"""
         pass
 
     @abstractmethod
-    async def stop_node(self, project_id: str, node_id: str) -> Dict[str, Any]:
+    async def stop_node(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/nodes/{node_id}/stop - stop a node"""
         pass
 
