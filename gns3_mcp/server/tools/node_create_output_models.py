@@ -177,7 +177,7 @@ class NodeCreateSuccessOutput(_NodeCreateOutputModel):
     applied_properties: list[NodeCreatePropertyKey] | None = Field(
         default=None, max_length=_MAX_CREATE_PROPERTY_KEYS
     )
-    warnings: list[NodeCreateText] | None = Field(default=None, max_length=2)
+    warnings: list[NodeCreateText] | None = Field(default=None, max_length=4)
     unapplied_properties: dict[
         NodeCreatePropertyKey, NodeCreateUnappliedPropertyOutput
     ] | None = Field(default=None, max_length=_MAX_CREATE_PROPERTY_KEYS)
@@ -259,6 +259,56 @@ class NodeCreateUncertainOutput(_NodeCreateOutputModel):
             self.candidate_count != 1 or len(self.candidate_node_ids) != 1
         ):
             raise ValueError("candidate-unusable reconciliation requires one identified candidate")
+        return self
+
+
+class NodeCreateFollowupOutput(_NodeCreateOutputModel):
+    status: Literal["partial", "uncertain"]
+    created: Literal[True]
+    node_id: NodeCreateUuid
+    stage: Literal["name_position", "properties"]
+    verification_source: Literal["put_response", "readback", "unavailable"]
+    requested_state_status: Literal["not_observed", "unknown"]
+    unapplied_fields: list[NodeCreatePropertyKey] = Field(max_length=_MAX_CREATE_PROPERTY_KEYS)
+    failure_category: Literal[
+        "unexpected_success_status",
+        "response_too_large",
+        "response_parse_error",
+        "response_representation_invalid",
+        "response_schema_mismatch",
+        "resource_identity_invalid",
+        "response_identity_mismatch",
+        "http_request_error",
+        "requested_state_not_observed",
+    ] | None = None
+    http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
+    restart_status: Literal["started", "not_started", "uncertain"] | None = None
+    message: Literal[
+        "Node was created, but the follow-up update was incomplete; inspect it before retrying.",
+        "Node was created, but the follow-up outcome is uncertain; inspect it before retrying.",
+    ]
+
+    @model_validator(mode="after")
+    def validate_followup_outcome(self) -> "NodeCreateFollowupOutput":
+        if self.stage != "name_position" and self.restart_status is not None:
+            raise ValueError("only name/position outcomes can include restart status")
+        if self.status == "partial":
+            if (
+                self.verification_source == "unavailable"
+                or self.requested_state_status != "not_observed"
+                or not self.unapplied_fields
+                or self.message
+                != "Node was created, but the follow-up update was incomplete; inspect it before retrying."
+            ):
+                raise ValueError("partial follow-up output has inconsistent evidence")
+        elif (
+            self.verification_source != "unavailable"
+            or self.requested_state_status != "unknown"
+            or self.unapplied_fields
+            or self.message
+            != "Node was created, but the follow-up outcome is uncertain; inspect it before retrying."
+        ):
+            raise ValueError("uncertain follow-up output has inconsistent evidence")
         return self
 
 
@@ -371,6 +421,7 @@ NodeCreateOutput = Union[
     NodeCreatePreviewOutput,
     NodeCreateSuccessOutput,
     NodeCreateUncertainOutput,
+    NodeCreateFollowupOutput,
     NodeCreateErrorOutput,
     NodeCreateInvalidRequestOutput,
     NodeCreateInvalidResponseOutput,
@@ -419,6 +470,8 @@ def structure_node_create_output(value: str) -> NodeCreateOutput:
             return NodeCreateErrorOutput.model_validate(payload, strict=True)
         if fields == {"status", "message"} and payload.get("status") == "invalid_request":
             return NodeCreateInvalidRequestOutput.model_validate(payload, strict=True)
+        if payload.get("status") in {"partial", "uncertain"} and "stage" in payload:
+            return NodeCreateFollowupOutput.model_validate(payload, strict=True)
         if payload.get("status") == "uncertain":
             return NodeCreateUncertainOutput.model_validate(payload, strict=True)
         success_fields = {

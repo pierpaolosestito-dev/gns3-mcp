@@ -277,6 +277,7 @@ class IGns3Client(ABC):
         node_id: str,
         *,
         max_response_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> Dict[str, Any]:
         """GET /v3/projects/{project_id}/nodes/{node_id} - read one exact node."""
         pass
@@ -320,7 +321,15 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def update_node(
-        self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
+        self,
+        project_id: str,
+        node_id: str,
+        properties: Dict[str, Any],
+        if_match: str | None = None,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/nodes/{node_id} - update node properties
 
@@ -329,6 +338,9 @@ class IGns3Client(ABC):
             node_id: Node ID
             properties: Dict with properties to update (x, y, z, locked, ports, etc.)
             if_match: Optional ETag precondition from GET /nodes/{node_id}
+
+        When expected_node_id is provided, the response is bounded and must be HTTP 200
+        JSON with a matching node_id UUID. The default call path preserves legacy behavior.
         """
         pass
 

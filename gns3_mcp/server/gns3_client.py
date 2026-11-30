@@ -19,6 +19,7 @@ import httpx
 from exceptions import (
     GNS3LinkCreateResponseError,
     GNS3NodeCreateResponseError,
+    GNS3NodeUpdateResponseError,
     GNS3ProjectCreateResponseError,
     GNS3ProjectOpenResponseError,
 )
@@ -1297,11 +1298,29 @@ class GNS3Client(IGns3Client):
         node_id: str,
         *,
         max_response_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> Dict[str, Any]:
-        """GET one exact node with an optional decoded-body cap."""
+        """GET one exact node with optional decoded-body and time limits."""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
         node_id = _canonical_snapshot_uuid(node_id, "node_id")
         await self._ensure_authenticated()
+        if max_response_bytes is not None or timeout is not None:
+            response_limit = (
+                8 * 1024 * 1024
+                if max_response_bytes is None
+                else max_response_bytes
+            )
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "GET",
+                f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+                f"/nodes/{quote(node_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=response_limit,
+                expected_status=200,
+                expected_content_type="application/json",
+                timeout=timeout,
+            )
+            return payload
         return await self._get_json(
             f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/{quote(node_id, safe='')}",
             headers=self._headers(),
@@ -2014,7 +2033,15 @@ class GNS3Client(IGns3Client):
 
     @guard_controller_mutation
     async def update_node(
-        self, project_id: str, node_id: str, properties: Dict[str, Any], if_match: str | None = None
+        self,
+        project_id: str,
+        node_id: str,
+        properties: Dict[str, Any],
+        if_match: str | None = None,
+        *,
+        expected_node_id: str | None = None,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> Dict[str, Any]:
         """PUT /v3/projects/{id}/nodes/{node_id} - update node properties
 
@@ -2023,6 +2050,56 @@ class GNS3Client(IGns3Client):
             node_id: Node ID
             properties: Dict with properties to update (x, y, z, locked, ports, etc.)
         """
+        if expected_node_id is not None:
+            project_id = _canonical_snapshot_uuid(project_id, "project_id")
+            node_id = _canonical_snapshot_uuid(node_id, "node_id")
+            expected_node_id = _canonical_snapshot_uuid(expected_node_id, "expected_node_id")
+            if node_id != expected_node_id:
+                raise ValueError("The expected node identity does not match the update target")
+            response_limit = (
+                8 * 1024 * 1024
+                if max_response_bytes is None
+                else max_response_bytes
+            )
+            try:
+                payload, _etag = await self._request_bounded_json_with_etag(
+                    "PUT",
+                    f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+                    f"/nodes/{quote(node_id, safe='')}",
+                    headers=self._headers(if_match=if_match),
+                    max_response_bytes=response_limit,
+                    json_body=properties,
+                    expected_status=200,
+                    expected_status_error_factory=lambda status: GNS3NodeUpdateResponseError(
+                        "unexpected_success_status", status
+                    ),
+                    expected_content_type="application/json",
+                    timeout=timeout,
+                )
+            except GNS3NodeUpdateResponseError:
+                raise
+            except GNS3ResponseTooLargeError as exc:
+                raise GNS3NodeUpdateResponseError("response_too_large", 200) from exc
+            except (json.JSONDecodeError, UnicodeError) as exc:
+                raise GNS3NodeUpdateResponseError("response_parse_error", 200) from exc
+            except ValueError as exc:
+                raise GNS3NodeUpdateResponseError("response_representation_invalid", 200) from exc
+            if not isinstance(payload, dict):
+                raise GNS3NodeUpdateResponseError("response_schema_mismatch", 200)
+            raw_node_id = payload.get("node_id")
+            if not isinstance(raw_node_id, str):
+                raise GNS3NodeUpdateResponseError("resource_identity_invalid", 200)
+            try:
+                response_node_id = str(UUID(raw_node_id))
+            except ValueError as exc:
+                raise GNS3NodeUpdateResponseError("resource_identity_invalid", 200) from exc
+            if response_node_id != expected_node_id:
+                raise GNS3NodeUpdateResponseError("response_identity_mismatch", 200)
+            payload["node_id"] = response_node_id
+            return payload
+
+        if max_response_bytes is not None or timeout is not None:
+            raise ValueError("Bounded node updates require an expected_node_id")
         response = await self.client.put(
             f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}",
             headers=self._headers(if_match=if_match),

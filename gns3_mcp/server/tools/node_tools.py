@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
 import httpx
-from exceptions import GNS3NodeCreateResponseError
+from exceptions import GNS3NodeCreateResponseError, GNS3NodeUpdateResponseError
 from error_utils import (
     create_error_response,
     node_not_found_error,
@@ -56,6 +56,9 @@ _NODE_STATE_WAIT_TIMEOUT_SECONDS = 60
 _NODE_CREATE_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
 _NODE_CREATE_INVENTORY_MAX_RECORDS = 20_000
 _NODE_CREATE_INVENTORY_TIMEOUT_SECONDS = 20.0
+_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
+_NODE_CREATE_UPDATE_TIMEOUT_SECONDS = 30.0
+_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS = 20.0
 
 
 def _begin_node_mutation_receipt(
@@ -2314,6 +2317,97 @@ def _validate_created_node(result: Any) -> Dict[str, Any]:
     return result
 
 
+def _validate_node_update_response(result: Any, expected_node_id: str) -> Dict[str, Any]:
+    """Require a follow-up update response to identify the exact created node."""
+    if not isinstance(result, dict):
+        raise GNS3NodeUpdateResponseError("response_schema_mismatch", None)
+    raw_node_id = result.get("node_id")
+    if not isinstance(raw_node_id, str):
+        raise GNS3NodeUpdateResponseError("resource_identity_invalid", None)
+    try:
+        response_node_id = str(UUID(raw_node_id))
+    except ValueError as exc:
+        raise GNS3NodeUpdateResponseError("resource_identity_invalid", None) from exc
+    if response_node_id != expected_node_id:
+        raise GNS3NodeUpdateResponseError("response_identity_mismatch", None)
+    return {**result, "node_id": response_node_id}
+
+
+def _node_update_failure_metadata(error: Exception) -> tuple[str, int | None]:
+    if isinstance(error, GNS3NodeUpdateResponseError):
+        return error.failure_category, error.status_code
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if type(status_code) is not int or not 100 <= status_code <= 599:
+        status_code = None
+    return "http_request_error", status_code
+
+
+async def _readback_node_update(
+    gns3: "IGns3Client",
+    project_id: str,
+    node_id: str,
+    requested_top: Dict[str, Any],
+    requested_nested: Dict[str, Any],
+) -> tuple[Dict[str, Any] | None, Dict[str, Dict[str, Any]] | None]:
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.set_phase("readback")
+    try:
+        raw_node = await asyncio.wait_for(
+            gns3.get_node(
+                project_id,
+                node_id,
+                max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                timeout=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+            ),
+            timeout=_NODE_CREATE_UPDATE_READBACK_TIMEOUT_SECONDS,
+        )
+        observed_node = _validate_node_update_response(raw_node, node_id)
+    except Exception:
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(None)
+        return None, None
+    unapplied = _find_unapplied_properties(requested_top, requested_nested, observed_node)
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.mark_readback(True)
+    return observed_node, unapplied
+
+
+def _node_create_followup_failure(
+    *,
+    node_id: str,
+    stage: str,
+    verification_source: str,
+    unapplied_fields: List[str],
+    failure_category: str | None,
+    http_status: int | None,
+    restart_status: str | None = None,
+) -> str:
+    partial = verification_source != "unavailable"
+    payload = {
+        "status": "partial" if partial else "uncertain",
+        "created": True,
+        "node_id": node_id,
+        "stage": stage,
+        "verification_source": verification_source,
+        "requested_state_status": "not_observed" if partial else "unknown",
+        "unapplied_fields": sorted(unapplied_fields) if partial else [],
+        "message": (
+            "Node was created, but the follow-up update was incomplete; inspect it before retrying."
+            if partial
+            else "Node was created, but the follow-up outcome is uncertain; inspect it before retrying."
+        ),
+    }
+    if failure_category is not None:
+        payload["failure_category"] = failure_category
+    if http_status is not None:
+        payload["http_status"] = http_status
+    if restart_status is not None:
+        payload["restart_status"] = restart_status
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _node_create_uncertain_response(
     project_id: str,
     template_id: str,
@@ -2412,7 +2506,7 @@ def _late_create_error(
 
 async def _apply_name_and_position(
     gns3: "IGns3Client", project_id: str, node: Dict[str, Any], fix: Dict[str, Any]
-) -> Dict[str, Any]:
+) -> tuple[Dict[str, Any], List[str], str | None]:
     """PUT name/x/y the template endpoint did not apply; renaming needs a stopped node"""
     node_id = node["node_id"]
     status = node.get("status", "stopped")
@@ -2431,9 +2525,56 @@ async def _apply_name_and_position(
                 "Rename stopped before update because the exact node was not observed stopped"
             )
 
-    await gns3.update_node(project_id, node_id, fix)
+    warnings: List[str] = []
+    failure_result: str | None = None
+    try:
+        raw_response = await asyncio.wait_for(
+            gns3.update_node(
+                project_id,
+                node_id,
+                fix,
+                expected_node_id=node_id,
+                max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+            ),
+            timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+        )
+        update_response = _validate_node_update_response(raw_response, node_id)
+        unapplied = _find_unapplied_properties(fix, {}, update_response)
+        node = {**node, **update_response}
+        if unapplied:
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="put_response",
+                unapplied_fields=list(unapplied),
+                failure_category="requested_state_not_observed",
+                http_status=200,
+            )
+    except Exception as exc:
+        readback, unapplied = await _readback_node_update(
+            gns3, project_id, node_id, fix, {}
+        )
+        category, http_status = _node_update_failure_metadata(exc)
+        if readback is not None:
+            node = {**node, **readback}
+        if readback is not None and not unapplied:
+            warnings.append(
+                "GNS3 returned an unusable update response; the requested name and position "
+                "were observed on the exact node. Causality is not proven."
+            )
+        else:
+            failure_result = _node_create_followup_failure(
+                node_id=node_id,
+                stage="name_position",
+                verification_source="readback" if readback is not None else "unavailable",
+                unapplied_fields=list(unapplied or {}),
+                failure_category=category,
+                http_status=http_status,
+            )
 
     lifecycle_warning = None
+    restart_status = None
     if needs_stop:
         try:
             await gns3.start_node(project_id, node_id)
@@ -2447,6 +2588,13 @@ async def _apply_name_and_position(
                 f"uncertain ({type(exc).__name__}); final observed state is "
                 f"'{status}'."
             )
+            restart_status = (
+                "started"
+                if status == "started"
+                else "not_started"
+                if status in {"stopped", "suspended"}
+                else "uncertain"
+            )
         else:
             start_wait = await _wait_for_node_state(
                 gns3, project_id, node_id, "started"
@@ -2456,13 +2604,28 @@ async def _apply_name_and_position(
                 lifecycle_warning = _node_wait_warning(
                     "Rename restart request", start_wait
                 )
+            restart_status = "started" if start_wait.status == "reached" else (
+                "not_started"
+                if status in {"stopped", "suspended"}
+                else "uncertain"
+            )
 
     node = {**node, **fix, "status": status}
     if lifecycle_warning:
-        node["_lifecycle_warning"] = lifecycle_warning
+        warnings.append(lifecycle_warning)
     if "name" in fix and isinstance(node.get("label"), dict):
         node["label"] = {**node["label"], "text": fix["name"]}
-    return node
+    if failure_result is not None and needs_stop:
+        failure_payload = json.loads(failure_result)
+        if restart_status is not None:
+            failure_payload["restart_status"] = restart_status
+        failure_payload["message"] = (
+            "Node was created, but the follow-up update was incomplete; inspect it before retrying."
+            if failure_payload["status"] == "partial"
+            else "Node was created, but the follow-up outcome is uncertain; inspect it before retrying."
+        )
+        failure_result = json.dumps(failure_payload, ensure_ascii=False)
+    return node, warnings, failure_result
 
 
 def _node_create_preview(
@@ -3109,7 +3272,9 @@ async def create_node_impl(
             fix.update(x=x, y=y)
         if fix:
             try:
-                result = await _apply_name_and_position(gns3, current_project_id, result, fix)
+                result, followup_warnings, followup_error = await _apply_name_and_position(
+                    gns3, current_project_id, result, fix
+                )
             except Exception as e:
                 return create_error_response(
                     error=(
@@ -3127,9 +3292,9 @@ async def create_node_impl(
                         "warnings": warnings,
                     },
                 )
-            lifecycle_warning = result.pop("_lifecycle_warning", None)
-            if lifecycle_warning:
-                warnings.append(lifecycle_warning)
+            warnings.extend(followup_warnings)
+            if followup_error is not None:
+                return followup_error
 
         unapplied: Dict[str, Dict[str, Any]] = {}
         if properties:
@@ -3142,24 +3307,53 @@ async def create_node_impl(
             if nested:
                 update_payload["properties"] = nested
             try:
-                result = await gns3.update_node(
-                    current_project_id, result["node_id"], update_payload
+                raw_updated_node = await asyncio.wait_for(
+                    gns3.update_node(
+                        current_project_id,
+                        result["node_id"],
+                        update_payload,
+                        expected_node_id=result["node_id"],
+                        max_response_bytes=_NODE_CREATE_UPDATE_RESPONSE_MAX_BYTES,
+                        timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
+                    ),
+                    timeout=_NODE_CREATE_UPDATE_TIMEOUT_SECONDS,
                 )
             except Exception as e:
-                return create_error_response(
-                    error=f"Node '{result.get('name')}' created, but properties were not applied",
-                    error_code=ErrorCode.OPERATION_FAILED.value,
-                    details=_node_property_error_detail(e, props),
-                    suggested_action=(
-                        "Fix the values and retry with node(action='set', properties=...), "
-                        "or delete the node"
-                    ),
-                    context={
-                        "node_id": result.get("node_id"),
-                        "node_name": result.get("name"),
-                        "properties": _node_properties_summary(props),
-                    },
+                update_response_error = e
+                updated_node = None
+            else:
+                try:
+                    updated_node = _validate_node_update_response(
+                        raw_updated_node, result["node_id"]
+                    )
+                except GNS3NodeUpdateResponseError as exc:
+                    update_response_error = exc
+                    updated_node = None
+
+            if updated_node is None:
+                readback, readback_unapplied = await _readback_node_update(
+                    gns3, current_project_id, result["node_id"], top, nested
                 )
+                category, http_status = _node_update_failure_metadata(
+                    update_response_error
+                )
+                if readback is not None and not readback_unapplied:
+                    result = {**result, **readback}
+                    warnings.append(
+                        "GNS3 returned an unusable properties-update response; the requested "
+                        "state was observed on the exact node. Causality is not proven."
+                    )
+                else:
+                    return _node_create_followup_failure(
+                        node_id=result["node_id"],
+                        stage="properties",
+                        verification_source="readback" if readback is not None else "unavailable",
+                        unapplied_fields=list(readback_unapplied or {}),
+                        failure_category=category,
+                        http_status=http_status,
+                    )
+            else:
+                result = {**result, **updated_node}
             unapplied = _find_unapplied_properties(top, nested, result)
 
         # Convert to NodeSummary for clean output
