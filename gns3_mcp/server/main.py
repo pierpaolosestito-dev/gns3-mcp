@@ -253,6 +253,10 @@ from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
+from tools.project_duplicate_output_models import (
+    ProjectDuplicateOutput,
+    structure_project_duplicate_output,
+)
 from tools.project_manifest_tools import project_manifest_impl
 from tools.project_manifest_output_models import (
     ProjectManifestOutput,
@@ -1543,7 +1547,7 @@ async def project(
         str | None,
         "Fingerprint from the latest create/delete/duplicate preview; required with confirm=True",
     ] = None,
-) -> ProjectLifecycleOutput | ProjectCreateOutput | ProjectDeleteOutput | str:
+) -> ProjectLifecycleOutput | ProjectCreateOutput | ProjectDeleteOutput | ProjectDuplicateOutput | str:
     """Manage GNS3 projects
 
     CRUD-style project management tool.
@@ -1613,7 +1617,7 @@ async def project(
     elif action == "duplicate":
         if path is not None:
             raise ValueError("path is not valid for 'duplicate'; GNS3 chooses the project directory")
-        return await project_duplicate_impl(
+        result = await project_duplicate_impl(
             app.gns3,
             project_id=project_id,
             name=name,
@@ -1621,6 +1625,7 @@ async def project(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_project_duplicate_output(result)
 
     elif reset_mac_addresses:
         raise ValueError("reset_mac_addresses is only valid for 'duplicate' action")
