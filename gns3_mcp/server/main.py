@@ -245,6 +245,7 @@ from tools.workflow_catalog_tools import (
     structure_workflow_catalog_output,
     workflow_catalog_impl,
 )
+from workflow_run_output_models import WorkflowRunOutput, structure_workflow_run_output
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.ios_ospf_adjacency_tools import (
     IOSOSPFAdjacencyWaitParameters,
@@ -3412,29 +3413,38 @@ async def workflow_run(
         str | None,
         "Exact process-local HMAC fingerprint returned by the latest preview; required with confirm=True",
     ] = None,
-) -> str:
+) -> WorkflowRunOutput:
     """Preview or run mapped IOS, RouterOS, and restricted Alpine workflows."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_parameters = normalize_workflow_parameters(parameters)
         validated_attestations = normalize_workflow_attestations(prerequisite_attestations)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Workflow inputs do not match the registered schemas."}
+        return structure_workflow_run_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Workflow inputs do not match the registered schemas.",
+                }
+            )
         )
     if validated_parameters is None:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Workflow parameters are required."}
+        return structure_workflow_run_output(
+            json.dumps(
+                {"status": "invalid_request", "message": "Workflow parameters are required."}
+            )
         )
-    return await workflow_run_impl(
-        app,
-        workflow_id=workflow_id,
-        project_id=project_id,
-        node_id=node_id,
-        parameters=validated_parameters,
-        prerequisite_attestations=validated_attestations,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    return structure_workflow_run_output(
+        await workflow_run_impl(
+            app,
+            workflow_id=workflow_id,
+            project_id=project_id,
+            node_id=node_id,
+            parameters=validated_parameters,
+            prerequisite_attestations=validated_attestations,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
     )
 
 

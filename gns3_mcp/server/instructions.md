@@ -121,6 +121,10 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 
 Workflow prerequisite attestations are operator claims unless a runner explicitly checks them against guest read-back. Management workflow platform/release/interface values remain operator claims. The IOS static-route, routed-interface IPv4, interface admin-state, and OSPF workflows require `platform_variant="cisco_ios"` and an exact release that the runner independently reads from `show version`; the template UUID is bound into their confirmation plan. Alpine SSH additionally requires `package_repository_reachable=true` and `ssh_account_provisioned=true`; those claims are not independently established by the runner, which neither provisions accounts nor verifies remote login. Other SSH variants remain catalog-only unless `workflow_catalog` lists an executable runner.
 
+### Structured guest-workflow results
+
+`workflow_run` returns strict bounded structured content for recognized shared validation, policy, target, preflight and console-lock responses. Per-runner preview and execution payloads retain the existing JSON text response while their distinct schemas are added in H2f4c and H2f4d. A confirmed run cancelled after dispatch propagates cancellation; inspect its bounded receipt with `operation_receipt(scope="workflow_run", fingerprint=<exact plan_sha256>)`.
+
 ### Snapshot lifecycle
 
 - `snapshot(action="list", project_id=...)` lists snapshots for one canonical project UUID. `get` requires the exact canonical snapshot UUID and resolves it from that list because GNS3 v3.1.0a7 has no item GET route. The matching resources are `projects://{project_id}/snapshots/` and `projects://{project_id}/snapshots/{snapshot_id}`. Read requires `Snapshot.Audit`.

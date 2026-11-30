@@ -2495,3 +2495,12 @@ Il wrapper MCP `workflow_catalog` valida ora il JSON testuale generato dall'impl
 L'implementazione `workflow_catalog_impl -> str` e il suo JSON restano invariati; solo il wrapper MCP converte il risultato in un modello. Non cambiano validazione parametri, registry, chiamate GNS3, console, SSH o proxy.
 
 Verifiche statiche H2f4a: `python -m compileall -q gns3_mcp/server`; AST/source assertions su parità esatta delle enum del registry, conteggio definizioni/profili, copertura di tutti gli status, parità delle chiavi serializzate e dei messaggi fissi, configurazione strict e output typing del wrapper; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+
+## H2f4b - Output strutturati per gli errori comuni di workflow_run (2026-11-30)
+
+La union di output strict/extra-forbid copre le risposte comuni di input/parametri/attestazioni, workflow sconosciuto o non eseguibile, target, fingerprint di conferma, policy, preflight, timeout e lock console. L'output del wrapper ha forma `WorkflowRunOutput`: converte in modello solo una combinazione status/chiavi conosciuta, preservando il JSON testuale per i payload non ancora modellati dei singoli runner. Messaggi non riconosciuti con lo stesso status restano testuali, così una collisione tra status comuni e output specifici non viene scambiata per una risposta malformata.
+
+La cancellazione di una run confermata continua a propagare `CancelledError` e a registrare il receipt bounded già servito da `operation_receipt`; non è introdotto un secondo risultato di cancellazione. I runner e il loro comportamento guest non sono modificati.
+
+Verifiche statiche H2f4b: `python -m compileall -q gns3_mcp/server`; AST/source assertions su status/field set dei modelli, messaggi fissi censiti nei runner, fallback per collisioni, wiring wrapper e propagazione/cancellazione receipt; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
