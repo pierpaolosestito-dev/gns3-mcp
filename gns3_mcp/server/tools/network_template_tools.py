@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeNetworkInterfaceInfo, ErrorCode
+from batch_models import MAX_TEMPLATE_PORTS
 from pydantic import ValidationError
 
 if TYPE_CHECKING:
@@ -166,8 +167,8 @@ def _validate_host_or_ip(value: Any, field: str) -> str:
 
 
 def _validated_cloud_ports(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list) or not 1 <= len(value) <= 64:
-        raise ValueError("ports_mapping must contain between 1 and 64 port objects")
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_TEMPLATE_PORTS:
+        raise ValueError(f"ports_mapping must contain between 1 and {MAX_TEMPLATE_PORTS} port objects")
     ports: list[dict[str, Any]] = []
     used_numbers: set[int] = set()
     used_names: set[str] = set()
@@ -178,7 +179,7 @@ def _validated_cloud_ports(value: Any) -> list[dict[str, Any]]:
         port_type = item.get("type")
         number = item.get("port_number")
         name = _validate_text(item.get("name"), "port name", required=True, maximum=64)
-        if type(number) is not int or not 0 <= number < 64 or number in used_numbers:
+        if type(number) is not int or not 0 <= number < MAX_TEMPLATE_PORTS or number in used_numbers:
             raise ValueError("Cloud port_number values must be unique integers from 0 to 63")
         if name.casefold() in used_names:
             raise ValueError("Cloud port names must be unique, case-insensitively")
@@ -479,7 +480,7 @@ async def create_vpcs_template_impl(
     )
 
 
-def _validate_ports_identity(ports: list[dict[str, Any]], *, maximum: int = 64) -> None:
+def _validate_ports_identity(ports: list[dict[str, Any]], *, maximum: int = MAX_TEMPLATE_PORTS) -> None:
     if not ports or len(ports) > maximum:
         raise ValueError(f"ports_mapping must contain between 1 and {maximum} ports")
     numbers = [port["port_number"] for port in ports]
@@ -500,7 +501,7 @@ def _validated_hub_ports(value: Any) -> list[dict[str, Any]]:
         if set(item) != {"port_number", "name"}:
             raise ValueError("hub ports accept only port_number and name")
         number = item["port_number"]
-        if type(number) is not int or not 0 <= number < 64:
+        if type(number) is not int or not 0 <= number < MAX_TEMPLATE_PORTS:
             raise ValueError("hub port_number must be an integer from 0 to 63")
         name = _validate_text(item["name"], "port name", required=True, maximum=64)
         ports.append({"port_number": number, "name": name})
@@ -522,7 +523,7 @@ def _validated_switch_ports(value: Any) -> list[dict[str, Any]]:
         number = item["port_number"]
         vlan = item["vlan"]
         port_type = item["type"]
-        if type(number) is not int or not 0 <= number < 64:
+        if type(number) is not int or not 0 <= number < MAX_TEMPLATE_PORTS:
             raise ValueError("switch port_number must be an integer from 0 to 63")
         if type(vlan) is not int or not 1 <= vlan <= 4094:
             raise ValueError("switch vlan must be an integer from 1 to 4094")

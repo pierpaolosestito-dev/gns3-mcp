@@ -1,13 +1,13 @@
 """Input models for batch tools.
 
-Console, SSH, and link operation models are used at the MCP boundary. Drawing models
-remain documentation until their backlog item wires them to the live tool.
+Console, SSH, link, and drawing batch models are used at the MCP boundary.
 """
 
 from typing import Annotated, Literal, Union
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictInt,
@@ -35,6 +35,13 @@ MAX_SSH_PATTERN_CHARS = 256
 MAX_SSH_BATCH_OUTPUT_BYTES = 512 * 1024
 MAX_SSH_BATCH_DURATION_SECONDS = 300
 MAX_LINK_BATCH_OPERATIONS = 64
+MAX_DRAWING_BATCH_OPERATIONS = 64
+MAX_DRAWING_TEXT_CHARS = 8192
+MAX_TEMPLATE_PORTS = 64
+_DRAWING_COLOR_PATTERN = r"^(?:#[0-9A-Fa-f]{3,4}|#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{8}|[A-Za-z]{1,32})$"
+_DRAWING_FONT_PATTERN = r"^[A-Za-z0-9 _,-]{1,64}$"
+_DrawingColor = Annotated[StrictStr, Field(pattern=_DRAWING_COLOR_PATTERN)]
+_DrawingFont = Annotated[StrictStr, Field(pattern=_DRAWING_FONT_PATTERN)]
 
 
 class _ConsoleOperationModel(BaseModel):
@@ -416,31 +423,208 @@ def normalize_link_operations(operations: list[object]) -> list[dict[str, object
     return normalized
 
 
-# ============================================================================
-# Network Connection Operations
-# ============================================================================
+class _DrawingCreateModel(BaseModel):
+    """Shared drawing fields; fields from other shapes may be present only as null."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    x: StrictInt = Field(ge=-1_000_000, le=1_000_000)
+    y: StrictInt = Field(ge=-1_000_000, le=1_000_000)
+    z: StrictInt = Field(default=0, ge=-100_000, le=100_000)
+    width: None = None
+    height: None = None
+    rx: None = None
+    ry: None = None
+    fill_color: None = None
+    border_color: None = None
+    border_width: None = None
+    x2: None = None
+    y2: None = None
+    text: None = None
+    font_size: None = None
+    font_weight: None = None
+    font_family: None = None
+    color: None = None
 
 
-class ConnectionDef(BaseModel):
-    """Network connection definition"""
-
-    action: Literal["create", "delete"]
-    node_a: str
-    port_a: int
-    node_b: str
-    port_b: int
-
-
-# ============================================================================
-# Drawing Batch Operations
-# ============================================================================
+class DrawingRectangle(_DrawingCreateModel):
+    drawing_type: Literal["rectangle"]
+    width: StrictInt = Field(ge=1, le=100_000)
+    height: StrictInt = Field(ge=1, le=100_000)
+    fill_color: _DrawingColor = "#ffffff"
+    border_color: _DrawingColor = "#000000"
+    border_width: StrictInt = Field(default=2, ge=0, le=1000)
 
 
-class DrawingDef(BaseModel):
-    """Drawing object definition"""
+class DrawingEllipse(_DrawingCreateModel):
+    drawing_type: Literal["ellipse"]
+    rx: StrictInt = Field(ge=1, le=50_000)
+    ry: StrictInt = Field(ge=1, le=50_000)
+    fill_color: _DrawingColor = "#ffffff"
+    border_color: _DrawingColor = "#000000"
+    border_width: StrictInt = Field(default=2, ge=0, le=1000)
 
-    svg: str
-    x: int
-    y: int
-    z: int = 1
-    rotation: int = 0
+
+class DrawingLine(_DrawingCreateModel):
+    drawing_type: Literal["line"]
+    x2: StrictInt = Field(ge=-100_000, le=100_000)
+    y2: StrictInt = Field(ge=-100_000, le=100_000)
+    color: _DrawingColor = "#000000"
+    border_width: StrictInt = Field(default=2, ge=1, le=1000)
+
+
+class DrawingText(_DrawingCreateModel):
+    drawing_type: Literal["text"]
+    text: StrictStr = Field(min_length=1, max_length=MAX_DRAWING_TEXT_CHARS)
+    font_size: StrictInt = Field(default=10, ge=1, le=1000)
+    font_weight: Literal["normal", "bold"] = "normal"
+    font_family: _DrawingFont = "TypeWriter"
+    color: _DrawingColor = "#000000"
+
+
+def _normalize_drawing_type(value: object) -> object:
+    if isinstance(value, dict):
+        drawing_type = value.get("drawing_type")
+        if isinstance(drawing_type, str):
+            return {**value, "drawing_type": drawing_type.lower()}
+    return value
+
+
+_DrawingCreateUnion = Annotated[
+    Union[DrawingRectangle, DrawingEllipse, DrawingLine, DrawingText],
+    Field(discriminator="drawing_type"),
+]
+DrawingOperation = Annotated[
+    _DrawingCreateUnion,
+    BeforeValidator(_normalize_drawing_type),
+]
+_DRAWING_OPERATION_ADAPTER = TypeAdapter(DrawingOperation)
+
+
+def normalize_drawing_operations(drawings: list[object]) -> list[dict[str, object]]:
+    """Validate a drawing create batch and preserve builder defaults/nullable cross-fields."""
+    if not isinstance(drawings, list):
+        raise ValueError("drawings must be a list")
+    if not drawings:
+        raise ValueError("drawings must contain at least one definition")
+    if len(drawings) > MAX_DRAWING_BATCH_OPERATIONS:
+        raise ValueError("drawing batch exceeds the 64 drawing limit")
+
+    normalized: list[dict[str, object]] = []
+    for drawing in drawings:
+        candidate = _normalize_drawing_type(drawing)
+        try:
+            parsed = (
+                candidate
+                if isinstance(candidate, _DrawingCreateModel)
+                else _DRAWING_OPERATION_ADAPTER.validate_python(candidate, strict=True)
+            )
+        except ValidationError:
+            raise ValueError("a drawing definition does not match its supported schema") from None
+        normalized.append(parsed.model_dump(exclude_unset=True))
+    return normalized
+
+
+class _TemplatePortModel(BaseModel):
+    """Strict base for custom template port mappings."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    port_number: StrictInt = Field(ge=0, le=MAX_TEMPLATE_PORTS - 1)
+    name: StrictStr = Field(min_length=1, max_length=64)
+
+
+class EthernetHubPort(_TemplatePortModel):
+    """One Ethernet hub port mapping."""
+
+
+class EthernetSwitchPort(_TemplatePortModel):
+    """One Ethernet switch port mapping."""
+
+    type: Literal["access", "dot1q", "qinq"]
+    vlan: StrictInt = Field(ge=1, le=4094)
+    ethertype: Literal["0x8100", "0x88A8", "0x9100", "0x9200"] = "0x8100"
+
+
+class CloudEthernetPort(_TemplatePortModel):
+    """One Cloud mapping to a host Ethernet interface."""
+
+    type: Literal["ethernet"]
+    interface: StrictStr = Field(min_length=1, max_length=255)
+
+
+class CloudTapPort(_TemplatePortModel):
+    """One Cloud mapping to a TAP interface and optional bridge."""
+
+    type: Literal["tap"]
+    interface: StrictStr = Field(min_length=1, max_length=255)
+    bridge: StrictStr | None = Field(default=None, min_length=1, max_length=15)
+
+
+class CloudUdpPort(_TemplatePortModel):
+    """One Cloud UDP tunnel mapping."""
+
+    type: Literal["udp"]
+    lport: StrictInt = Field(ge=1, le=65535)
+    rhost: StrictStr = Field(min_length=1, max_length=253)
+    rport: StrictInt = Field(ge=1, le=65535)
+
+
+CloudPort = Annotated[
+    Union[CloudEthernetPort, CloudTapPort, CloudUdpPort],
+    Field(discriminator="type"),
+]
+
+_HUB_PORT_ADAPTER = TypeAdapter(EthernetHubPort)
+_SWITCH_PORT_ADAPTER = TypeAdapter(EthernetSwitchPort)
+_CLOUD_PORT_ADAPTER = TypeAdapter(CloudPort)
+
+
+def _normalize_template_ports(
+    ports: list[object],
+    *,
+    adapter: TypeAdapter,
+    expected_models: tuple[type[BaseModel], ...],
+    kind: str,
+) -> list[dict[str, object]]:
+    if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_TEMPLATE_PORTS:
+        raise ValueError(f"{kind} ports_mapping must contain between 1 and {MAX_TEMPLATE_PORTS} ports")
+
+    normalized: list[dict[str, object]] = []
+    for port in ports:
+        try:
+            parsed = port if isinstance(port, expected_models) else adapter.validate_python(port, strict=True)
+        except ValidationError:
+            raise ValueError(f"a {kind} port does not match its supported schema") from None
+        normalized.append(parsed.model_dump(mode="json", exclude_unset=True))
+    return normalized
+
+
+def normalize_ethernet_hub_ports(ports: list[object]) -> list[dict[str, object]]:
+    """Validate hub port field shapes while leaving cross-port checks to the template validator."""
+    return _normalize_template_ports(
+        ports,
+        adapter=_HUB_PORT_ADAPTER,
+        expected_models=(EthernetHubPort,),
+        kind="Ethernet hub",
+    )
+
+
+def normalize_ethernet_switch_ports(ports: list[object]) -> list[dict[str, object]]:
+    """Validate switch port field shapes while leaving cross-port checks to the template validator."""
+    return _normalize_template_ports(
+        ports,
+        adapter=_SWITCH_PORT_ADAPTER,
+        expected_models=(EthernetSwitchPort,),
+        kind="Ethernet switch",
+    )
+
+
+def normalize_cloud_ports(ports: list[object]) -> list[dict[str, object]]:
+    """Validate Cloud port variants while leaving environment checks to the template validator."""
+    return _normalize_template_ports(
+        ports,
+        adapter=_CLOUD_PORT_ADAPTER,
+        expected_models=(CloudEthernetPort, CloudTapPort, CloudUdpPort),
+        kind="Cloud",
+    )

@@ -18,6 +18,7 @@ Model Context Protocol (MCP) server for GNS3 network lab automation. Control GNS
 - **Console Access**: Batch telnet automation with pattern waits, wait-only mode, pagination handling, grep filtering
 - **SSH Automation**: Network device automation via Netmiko (200+ device types) through the authenticated SSH proxy; bounded `proxy_ping` is disabled in standard deployments because they grant no `CAP_NET_RAW`
 - **Network Topology**: Preview and confirm ordered link batches with topology reconciliation, drawings, SVG/PNG export
+- **Drawing Batches**: Strict batches of 1-64 rectangles, ellipses, lines, or text labels; only null fields from other shapes are allowed.
 - **Notifications**: Live GNS3 event stream (node/link/drawing changes, logs, compute events)
 - **Docker**: Configure Docker nodes and files; inspect, pull, load, and safely remove per-compute images
 - **Lab Services**: bounded, authenticated TFTP file management; UDP TFTP is opt-in and read-only by default
@@ -164,7 +165,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
 | `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine; resource URI at `gns3vm://` |
-| `gns3vm_settings_update` | Preview and confirm a superadmin-only full-state GNS3 VM settings update |
+| gns3vm_settings_update | Preview and confirm a superadmin-only strict typed patch; vmname alone accepts null |
 | `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
 | `lab_inventory` | Read-only aggregate snapshot; project nodes include sanitized port type/name/coordinates, completeness and observed occupancy; explicit compute adds per-compute inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |
@@ -216,6 +217,8 @@ Error responses and application error logs omit upstream response bodies, full r
 | `proxy_ping` | Bounded ICMP diagnostics (literal IP only; disabled in standard proxy deployments) |
 | `tftp`, `http_client` | SSH proxy lab services |
 | `query_resource`, `search_tools`, `export_topology_diagram` | resource access, tool discovery, diagram export |
+
+Hub, switch, and Cloud template port mappings use separate strict input schemas. They accept 1 to 64 ports and reject unknown or cross-type fields. Cloud ports are discriminated as Ethernet, TAP, or UDP; contiguous indexes, case-insensitive unique names, UDP local-port uniqueness, host/interface validation, and compute interface preflight remain enforced by the template implementation.
 
 `diagrams://<project_id>/topology` and `export_topology_diagram` share a bounded renderer. It verifies the exact project, caps node/link/drawing reads and symbol downloads, validates drawing SVG before embedding, escapes labels, and returns/writes only a complete diagram. The SVG resource is capped at 4 MiB; local PNG output is capped at 16 MiB. See the server instructions for all count, deadline, geometry, and symbol budgets.
 

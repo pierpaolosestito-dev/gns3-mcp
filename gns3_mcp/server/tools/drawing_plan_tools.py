@@ -9,10 +9,11 @@ import xml.etree.ElementTree as ET
 from typing import Any
 from uuid import UUID
 
+from batch_models import MAX_DRAWING_BATCH_OPERATIONS
 from export_tools import create_ellipse_svg, create_line_svg, create_rectangle_svg, create_text_svg
 
 _DRAWING_PLAN_KEY = secrets.token_bytes(32)
-_MAX_DRAWING_BATCH = 64
+_MAX_DRAWING_BATCH = MAX_DRAWING_BATCH_OPERATIONS
 _MAX_SVG_BYTES = 256 * 1024
 _MAX_TEXT_CHARS = 8192
 _SVG_NS = "http://www.w3.org/2000/svg"

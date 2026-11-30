@@ -40,12 +40,22 @@ if __name__ == "__main__":
 
 from app import AppContext, app_lifespan, refresh_current_project
 from batch_models import (
+    MAX_DRAWING_BATCH_OPERATIONS,
     MAX_LINK_BATCH_OPERATIONS,
     MAX_SSH_BATCH_OPERATIONS,
+    MAX_TEMPLATE_PORTS,
+    CloudPort,
     ConsoleOperation,
+    DrawingOperation,
+    EthernetHubPort,
+    EthernetSwitchPort,
     LinkOperation,
     SSHOperation,
+    normalize_cloud_ports,
     normalize_console_operations,
+    normalize_drawing_operations,
+    normalize_ethernet_hub_ports,
+    normalize_ethernet_switch_ports,
     normalize_link_operations,
     normalize_ssh_operations,
 )
@@ -58,6 +68,7 @@ from fastmcp import Context, FastMCP
 from interfaces import IAppContext
 from models import (
     ErrorResponse,
+    GNS3VMSettingsPatch,
     LinkStylePatch,
     ProjectMetadataChanges,
     TrafficMarkerDefinitionCreateRequest,
@@ -3003,8 +3014,8 @@ async def gns3vm_inventory(ctx: Context) -> str:
 async def gns3vm_settings_update(
     ctx: Context,
     settings_patch: Annotated[
-        dict[str, Any],
-        "Non-empty JSON object with only GNS3 VM settings fields; null is allowed only for vmname",
+        GNS3VMSettingsPatch,
+        Field(description="Non-empty strict GNS3 VM settings patch; only vmname accepts null"),
     ],
     confirm: Annotated[bool, "Apply only after reviewing the complete settings preview"] = False,
     expected_plan_sha256: Annotated[
@@ -3014,9 +3025,10 @@ async def gns3vm_settings_update(
 ) -> str:
     """Preview and confirm a safe full-state GNS3 VM settings update."""
     app: IAppContext = ctx.request_context.lifespan_context
+    normalized_patch = settings_patch.model_dump(mode="json", exclude_unset=True)
     return await gns3vm_settings_update_impl(
         app.gns3,
-        settings_patch=settings_patch,
+        settings_patch=normalized_patch,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -4385,7 +4397,14 @@ async def vpcs_template_create(
 async def ethernet_hub_template_create(
     ctx: Context,
     name: Annotated[str, "New GNS3 Ethernet hub template name"],
-    ports_mapping: Annotated[List[Dict[str, Any]], "Ordered port objects with only port_number and name; 1 to 64 contiguous ports"],
+    ports_mapping: Annotated[
+        List[EthernetHubPort],
+        Field(
+            min_length=1,
+            max_length=MAX_TEMPLATE_PORTS,
+            description="Ordered port objects with only port_number and name; 1 to 64 contiguous ports",
+        ),
+    ],
     version: Annotated[str | None, "Optional template version"] = None,
     compute_id: Annotated[str | None, "Optional default compute ID"] = None,
     category: Annotated[Literal["router", "switch", "guest", "firewall"], "GNS3 template category"] = "switch",
@@ -4397,10 +4416,16 @@ async def ethernet_hub_template_create(
 ) -> str:
     """Preview or create an Ethernet hub template with a custom port layout."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_ports = normalize_ethernet_hub_ports(ports_mapping)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Hub ports do not match the supported schema."}
+        )
     return await create_ethernet_hub_template_impl(
         app.gns3,
         name=name,
-        ports_mapping=ports_mapping,
+        ports_mapping=validated_ports,
         version=version,
         compute_id=compute_id,
         category=category,
@@ -4421,8 +4446,15 @@ async def ethernet_switch_template_create(
     ctx: Context,
     name: Annotated[str, "New GNS3 Ethernet switch template name"],
     ports_mapping: Annotated[
-        List[Dict[str, Any]],
-        "Port objects with port_number, name, type (access/dot1q/qinq), vlan, and optional ethertype; 1 to 64 contiguous ports",
+        List[EthernetSwitchPort],
+        Field(
+            min_length=1,
+            max_length=MAX_TEMPLATE_PORTS,
+            description=(
+                "Port objects with port_number, name, type (access/dot1q/qinq), vlan, "
+                "and optional ethertype; 1 to 64 contiguous ports"
+            ),
+        ),
     ],
     version: Annotated[str | None, "Optional template version"] = None,
     compute_id: Annotated[str | None, "Optional default compute ID"] = None,
@@ -4436,10 +4468,16 @@ async def ethernet_switch_template_create(
 ) -> str:
     """Preview or create an Ethernet switch template with VLAN and QinQ port settings."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_ports = normalize_ethernet_switch_ports(ports_mapping)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Switch ports do not match the supported schema."}
+        )
     return await create_ethernet_switch_template_impl(
         app.gns3,
         name=name,
-        ports_mapping=ports_mapping,
+        ports_mapping=validated_ports,
         version=version,
         compute_id=compute_id,
         console_type=console_type,
@@ -4462,8 +4500,15 @@ async def cloud_template_create(
     name: Annotated[str, "New GNS3 Cloud template name"],
     compute_id: Annotated[str, "Explicit compute ID whose host interfaces are checked before creation"],
     ports_mapping: Annotated[
-        List[Dict[str, Any]],
-        "Ethernet, TAP, or UDP port objects with type-specific fields; indexes must be unique and contiguous",
+        List[CloudPort],
+        Field(
+            min_length=1,
+            max_length=MAX_TEMPLATE_PORTS,
+            description=(
+                "Ethernet, TAP, or UDP port objects with type-specific fields; "
+                "indexes must be unique and contiguous"
+            ),
+        ),
     ],
     version: Annotated[str | None, "Optional template version"] = None,
     remote_console_host: Annotated[str | None, "Optional remote console host name or IP"] = None,
@@ -4482,11 +4527,17 @@ async def cloud_template_create(
 ) -> str:
     """Preview or create a Cloud template after checking mappings on its target compute."""
     app: IAppContext = ctx.request_context.lifespan_context
+    try:
+        validated_ports = normalize_cloud_ports(ports_mapping)
+    except ValueError:
+        return json.dumps(
+            {"status": "invalid_request", "message": "Cloud ports do not match the supported schema."}
+        )
     return await create_cloud_template_impl(
         app.gns3,
         name=name,
         compute_id=compute_id,
-        ports_mapping=ports_mapping,
+        ports_mapping=validated_ports,
         version=version,
         remote_console_host=remote_console_host,
         remote_console_port=remote_console_port,
@@ -5115,7 +5166,12 @@ async def drawing(
     locked: Annotated[bool | None, "Lock/unlock drawing (for 'update')"] = None,
     format: Annotated[str, "Output format: 'table' (default) or 'json' (for 'list')"] = "table",
     drawings: Annotated[
-        list[dict] | None, "List of 1-64 drawing definitions (required for 'batch')"
+        List[DrawingOperation] | None,
+        Field(
+            description="List of 1-64 typed drawing definitions (required for 'batch')",
+            min_length=1,
+            max_length=MAX_DRAWING_BATCH_OPERATIONS,
+        ),
     ] = None,
     confirm: Annotated[bool, "Apply the mutation only after reviewing its preview (default: false)"] = False,
     expected_plan_sha256: Annotated[
@@ -5216,8 +5272,18 @@ async def drawing(
         )
 
     if action == "batch":
+        try:
+            normalized_drawings = normalize_drawing_operations(drawings)
+        except ValueError:
+            return json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "One or more drawing definitions do not match the supported schema.",
+                },
+                indent=2,
+            )
         return await drawing_plan_impl(
-            app.gns3, target_project_id, action, {"drawings": drawings},
+            app.gns3, target_project_id, action, {"drawings": normalized_drawings},
             confirm=confirm, expected_plan_sha256=expected_plan_sha256,
         )
 

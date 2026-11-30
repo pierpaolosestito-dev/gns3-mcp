@@ -186,15 +186,15 @@ class GNS3VMSettings(BaseModel):
 class GNS3VMSettingsPatch(BaseModel):
     """Allowlisted strict patch; the tool merges it into a complete settings snapshot."""
 
-    enable: bool | None = Field(default=None, strict=True)
+    enable: bool = Field(default_factory=lambda: None, strict=True)
     vmname: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
-    when_exit: GNS3VMWhenExit | None = Field(default=None, strict=True)
-    headless: bool | None = Field(default=None, strict=True)
-    engine: GNS3VMEngine | None = Field(default=None, strict=True)
-    allocate_vcpus_ram: bool | None = Field(default=None, strict=True)
-    vcpus: int | None = Field(default=None, strict=True, ge=0, le=2_147_483_647)
-    ram: int | None = Field(default=None, strict=True, ge=0, le=2_147_483_647)
-    port: int | None = Field(default=None, strict=True, gt=0, le=65535)
+    when_exit: GNS3VMWhenExit = Field(default_factory=lambda: None, strict=True)
+    headless: bool = Field(default_factory=lambda: None, strict=True)
+    engine: GNS3VMEngine = Field(default_factory=lambda: None, strict=True)
+    allocate_vcpus_ram: bool = Field(default_factory=lambda: None, strict=True)
+    vcpus: int = Field(default_factory=lambda: None, strict=True, ge=0, le=2_147_483_647)
+    ram: int = Field(default_factory=lambda: None, strict=True, ge=0, le=2_147_483_647)
+    port: int = Field(default_factory=lambda: None, strict=True, gt=0, le=65535)
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
