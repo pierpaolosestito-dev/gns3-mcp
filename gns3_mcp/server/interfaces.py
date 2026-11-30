@@ -68,6 +68,13 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_server_statistics(
+        self, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET bounded controller-wide statistics from /v3/statistics."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:

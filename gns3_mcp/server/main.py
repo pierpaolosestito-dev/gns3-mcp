@@ -283,6 +283,10 @@ from tools.project_stats_output_models import (
     ProjectStatsOutput,
     structure_project_stats_output,
 )
+from tools.server_statistics_output_models import (
+    ServerStatisticsOutput,
+    structure_server_statistics_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -331,6 +335,7 @@ from tools.project_tools import (
     open_project_impl,
     project_stats_impl,
 )
+from tools.server_statistics_tools import server_statistics_impl
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -1870,6 +1875,21 @@ async def project_stats(
     app: AppContext = ctx.request_context.lifespan_context
     result = await project_stats_impl(app.gns3, project_id)
     return structure_project_stats_output(result)
+
+
+@mcp.tool(
+    name="server_statistics",
+    tags={"controller", "statistics", "read-only", "admin"},
+    annotations={"read_only": True},
+)
+async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
+    """Read bounded controller-wide resource and lab statistics as a verified superadmin."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await server_statistics_impl(
+        app.gns3,
+        admin_profile_enabled=app.admin_profile_enabled,
+    )
+    return structure_server_statistics_output(result)
 
 
 @mcp.tool(
@@ -6288,6 +6308,16 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only", "bounded", "project-state-aware"],
         "resources": ["projects://{project_id}/stats"],
         "description": "Read native project object counts for an exact open project; closed projects return unavailable rather than misleading zero counts",
+        "actions": ["get"],
+    },
+    "server_statistics": {
+        "categories": ["controller", "statistics", "admin"],
+        "capabilities": ["read-only", "bounded", "strict-output", "coverage-aware"],
+        "resources": [],
+        "description": (
+            "Read allowlisted controller-wide compute, project, node, link, and Web Wireshark statistics; "
+            "requires the admin profile and verified superadmin identity"
+        ),
         "actions": ["get"],
     },
     "project_metadata": {

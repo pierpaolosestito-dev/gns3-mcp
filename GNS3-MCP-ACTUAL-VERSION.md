@@ -3038,6 +3038,14 @@ Il MCP usa `compute_inventory` / `GET /v3/computes` come fonte distinta per osse
 
 Fonte primaria: [route controller v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/controller.py) e [schema statistiche v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/statistics.py).
 
+## G1b1 - Tool `server_statistics` (2026-12-01)
+
+Aggiunto il client `get_server_statistics(max_response_bytes=...)` e il tool read-only `server_statistics()`. Il tool richiede `GNS3_MCP_ADMIN_PROFILE_ENABLED=true` e verifica l identita superadmin con il guard G1a prima di leggere le statistiche. Usa `/v3/computes` bounded prima e dopo `/v3/statistics`; inventari non leggibili o mutati e stati di connessione unknown producono `partial`, non una dichiarazione di completezza.
+
+La proiezione conserva solo i campi noti di `ServerStatistics` v3.1.0a7; campi upstream aggiunti e campi non allowlistati sono omessi. L output strict MCP distingue `complete`, `partial`, `error` e `invalid_response`. `complete` richiede inventario compute invariato, stati noti, tutti i compute connected presenti nelle statistiche e nessuna omissione dovuta a cap di record/output. `partial` include i conteggi restituiti/omessi e una lista limitata di ID compute mancanti/inattesi. I dati dei compute disconnessi sono mostrati solo se l endpoint li restituisce. Ogni body controller e limitato a 8 MiB, gli array statistiche compute e container a 20.000 record, le mappe nodo a 1.024 chiavi, gli ID diagnostici a 256 record e 256 caratteri, le stringhe a 256 caratteri, le chiavi mappa a 128 caratteri, il deadline complessivo a 90 secondi e l output a 4 MiB. Se l output e troppo grande il tool riduce deterministici prefissi di record e marca `partial`; se anche il summary eccede il limite, restituisce un errore fisso. Anche `complete` descrive assenza di omissioni note, non uno snapshot atomico del server.
+
+Aggiornati client/interface, `main.py` registry/tool wrapper, README e instructions. Verifiche statiche: `compileall`, AST parse/assertions su route client, tool/registry, guard admin e bounds; linee nuove nei due moduli <=120 caratteri; `git diff --check`. Nessun test, import/runtime o controller/compute/proxy/guest live.
+
 ## G1a - Profilo amministrativo opt-in (2026-12-01)
 
 `GNS3_MCP_ADMIN_PROFILE_ENABLED` e letto e validato durante l'avvio: `false` e il default; gli unici valori ammessi sono `true` e `false`, altrimenti il server si ferma prima di inizializzare il contesto. `AppContext` mantiene il valore selezionato per tutta la vita del processo. Il log startup riporta solo enabled/disabled e `gns3_connection(action="check")` espone `admin_profile_enabled` insieme alla policy mutazioni esistente.

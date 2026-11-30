@@ -520,6 +520,20 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 project stats response must be a JSON object")
         return ProjectStats.model_validate(response)
 
+    async def get_server_statistics(
+        self, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET controller-wide statistics with an optional decoded-body cap."""
+        await self._ensure_authenticated()
+        response = await self._get_json(
+            f"{self.base_url}/v3/statistics",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(response, dict):
+            raise ValueError("GNS3 server statistics response must be a JSON object")
+        return response
+
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:
