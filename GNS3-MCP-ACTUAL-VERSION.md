@@ -3005,3 +3005,26 @@ Il root `uv.lock` contiene FastMCP `3.1.1` per l'ambiente Python sotto 3.11 e `4
 Fonti primarie: guide [FastMCP 2->3](https://github.com/PrefectHQ/fastmcp/blob/main/docs/getting-started/upgrading/from-fastmcp-2.mdx) e [FastMCP 3->4](https://github.com/PrefectHQ/fastmcp/blob/main/docs/getting-started/upgrading/from-fastmcp-3.mdx); metadata [FastMCP 4.2.1 su PyPI](https://pypi.org/pypi/fastmcp/4.2.1/json). Le guide v4 richiedono Pydantic >=2.12 e FastAPI >=0.133 per Starlette 1.x; la policy FastMCP raccomanda lock o pin esatti per la compatibilita riproducibile.
 
 Verifiche statiche: `uv lock --check` root e plugin; parsing TOML di entrambi i manifest e lock; assertions sui marker Python, versioni lock e schema tool; `python -m compileall -q gns3_mcp/server`; `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/proxy/guest.
+
+
+## G1-audit - Route globali controller v3.1.0a7 (2026-12-01)
+
+L'audit statico ha confrontato il client MCP con le route ufficiali del controller GNS3 tag v3.1.0a7. Non e stata effettuata alcuna richiesta a un controller.
+
+| Route upstream | Contratto/privilegio | Effetto o dato | Baseline MCP |
+|---|---|---|---|
+| `GET /v3/version` | Nessun `Depends` esplicito; restituisce versione, flag `local` e host controller | Lettura globale | Gia usata da `gns3_connection(action="check")`, manifest e archive; non duplicare |
+| `POST /v3/version` | Verifica che la versione client corrisponda | Check senza mutazione | Nessun gap operativo che richieda un tool dedicato |
+| `GET /v3/statistics` | Solo `get_current_active_user`; `ServerStatistics` | Aggrega statistiche di tutti i compute raggiunti, progetti/nodi/link e container Web Wireshark; chiamata globale senza snapshot atomico | Assente; `project_stats` e invece per singolo progetto |
+| `GET /v3/settings` | `Server.Audit`; risposta settings con segreti mascherati, `Controller.jwt_secret_key` esclusa e sezioni VirtualBox/VMware deprecate escluse | Espone configurazione server/controller/emulator, inclusi percorsi e parametri di rete | Assente; `GET /v3/gns3vm` e tool F4 coprono una risorsa diversa |
+| `PUT /v3/settings` | `Server.Modify`; patch parziale, campi omessi invariati, `null` rimuove dal file e ripristina il default; password vuota/mascherata e invariata | Persiste config; alcune chiavi richiedono riavvio, callback aggiorna almeno le credenziali compute live; emette `settings.updated` senza valori | Assente; non inviare un modello intero per una modifica |
+| `GET /v3/iou_license` | Solo utente attivo; modello restituisce `iourc_content` raw e `license_check` | Legge contenuto segreto della licenza IOU | Assente; lo stato nel project manifest e `unknown_not_exposed_by_project_manifest_api` |
+| `PUT /v3/iou_license` | Solo utente attivo; body `IOULicense` | Aggiorna stato in memoria e chiama `Controller.save()`, che scrive `secrets_dir/iou_license` e controller vars; gli errori filesystem sono loggati/catturati dal save upstream | Assente; non riflettere o loggare `iourc_content` |
+| `POST /v3/reload` | Solo utente attivo; HTTP 204 | Rilegge controller vars, rimuove dalla memoria i progetti cancellati o vuoti e rilancia `load_projects`; non e un restart processo | Assente; nessuna route di reload generico MCP |
+| `POST /v3/shutdown` | Solo utente attivo; 403 se `Server.local=false`; HTTP 204 dichiarato | Chiude tutti i progetti e invia SIGTERM al processo server | Assente; azione globale ad alto impatto |
+
+`GET /v3/notifications` e il WebSocket controller risultano gia consumati da `notification(action="subscribe")`; `GET /v3/projects/{id}/stats` e `projects://{id}/stats` coprono solo il progetto; `/v3/access/users/me` e gia usata per l'identita e le mutazioni GNS3 VM. La configurazione GNS3 VM (`/v3/gns3vm`) e distincta dalle impostazioni generali `/v3/settings`. Nessuna duplicazione e stata aggiunta.
+
+La policy attuale del MCP offre solo `GNS3_MCP_MUTATION_POLICY=allow|read_only` e default `allow`; non esiste un profilo amministrativo disabilitato per default. Le route globali statistiche, IOU, reload e shutdown hanno una dependency di autenticazione ma non una verifica `has_privilege`, quindi la decomposizione G1 richiede un profilo admin separato, identita superadmin verificata e policy mutazioni per ogni write. Il GET della licenza IOU non puo esporre `iourc_content`; il futuro output dovra riportare solo presenza e flag. Per una modifica licenza, il contenuto deve provenire da una sorgente segreta esterna agli argomenti/output del modello.
+
+Fonti primarie: [OpenAPI v3.1.0a7](https://apiv3.gns3.net/), [controller.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/controller.py), [settings.py](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/settings.py), [schema settings](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/settings.py), [schema IOULicense](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/iou_license.py), [schema statistiche](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/statistics.py). L'ordine di implementazione e i criteri di accettazione sono in [backlog.md](backlog.md).
