@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import active_operation_receipt
 from tools.link_update_tools import (
     _LINK_UPDATE_DETAIL_MAX_BYTES,
     _STRONG_ETAG,
@@ -612,13 +613,47 @@ async def _execute(
     results: list[dict[str, Any]] = []
     terminal_status: str | None = None
     terminal_reason: str | None = None
+    receipt = active_operation_receipt()
+
+    def finish_link_receipt_target() -> None:
+        if (
+            receipt is None
+            or receipt.scope != "node_mutation"
+            or receipt.current_operation != "node_mutation"
+            or receipt.current_action not in {"isolate", "restore_connectivity"}
+            or receipt.current_target_id is None
+        ):
+            return
+        target_id = receipt.current_target_id
+        outcome = next(
+            (item for item in reversed(results) if item.get("link_id") == target_id),
+            None,
+        )
+        status = outcome.get("status") if isinstance(outcome, dict) else None
+        if status in {"suspended_and_verified", "restored_and_verified"}:
+            receipt.finish("completed")
+        elif status == "restored_state_observed":
+            receipt.finish("partial")
+        elif status is not None:
+            receipt.finish("uncertain")
+        elif receipt.current_dispatched:
+            receipt.finish("uncertain")
+        else:
+            receipt.finish("not_attempted")
 
     if plan["action"] == "restore_connectivity" and isolation_id:
         already_restored = set(plan["original_link_ids"]).difference(plan["operation_link_ids"])
         if already_restored:
             _remove_isolated_links(isolation_id, already_restored)
 
-    for link_id in plan["operation_link_ids"]:
+    for index, link_id in enumerate(plan["operation_link_ids"], start=1):
+        finish_link_receipt_target()
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.begin_node_target(
+                plan["action"],
+                target_id=link_id,
+                target_index=index,
+            )
         remaining_seconds = _OPERATION_TIMEOUT_SECONDS - (time.monotonic() - started)
         if remaining_seconds <= 0:
             terminal_status, terminal_reason = "partial_or_uncertain", "operation_deadline_exceeded"
@@ -697,6 +732,8 @@ async def _execute(
             error_type = type(exc).__name__
             response_status = getattr(getattr(exc, "response", None), "status_code", None)
 
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.set_phase("readback")
         readback_task = asyncio.create_task(
             _read_link(gns3, plan["project"]["project_id"], link_id)
         )
@@ -711,6 +748,10 @@ async def _execute(
                 )
             except Exception:
                 observed = None
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.mark_readback(
+                    observed is not None and observed["suspend"] is desired_suspend
+                )
             if observed is not None and observed["endpoints"] == before["endpoints"]:
                 if (
                     desired_suspend
@@ -740,6 +781,8 @@ async def _execute(
                 }
             )
             break
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(observed["suspend"] is desired_suspend)
         if request_cancelled is not None:
             if desired_suspend is False and observed["suspend"] is False:
                 _remove_isolated_links(isolation_id or "", {link_id})
@@ -830,6 +873,7 @@ async def _execute(
         )
         break
 
+    finish_link_receipt_target()
     remaining = _current_handle_links(isolation_id) if isolation_id else []
     if plan["action"] == "isolate" and isolation_id and not remaining:
         with _REGISTRY_LOCK:

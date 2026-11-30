@@ -8,20 +8,24 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-ReceiptScope = Literal["lab_plan", "workflow_run", "image_upload"]
+ReceiptScope = Literal["lab_plan", "workflow_run", "image_upload", "node_mutation"]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
 MAX_OPERATION_RECEIPTS = 128
 OPERATION_RECEIPT_TTL_SECONDS = 15 * 60
 MAX_RECEIPT_OPERATIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_SCOPES = frozenset({"lab_plan", "workflow_run", "image_upload"})
+_SCOPES = frozenset({"lab_plan", "workflow_run", "image_upload", "node_mutation"})
+_NODE_MUTATION_ACTIONS = frozenset(
+    {"create", "set", "delete", "reset_console", "duplicate", "isolate", "restore_connectivity"}
+)
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -93,8 +97,34 @@ class _ImageUploadReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _NodeMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["node_mutation"]
+    action: Literal[
+        "create",
+        "set",
+        "delete",
+        "reset_console",
+        "duplicate",
+        "isolate",
+        "restore_connectivity",
+    ]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    target_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    target_index: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
-    Union[_StandardReceiptOperation, _ImageUploadReceiptOperation],
+    Union[
+        _StandardReceiptOperation,
+        _ImageUploadReceiptOperation,
+        _NodeMutationReceiptOperation,
+    ],
     Field(discriminator="operation"),
 ]
 
@@ -107,7 +137,7 @@ class RecordedOperationReceipt(_ReceiptOutputModel):
     expires_in_seconds: int = Field(ge=0, le=OPERATION_RECEIPT_TTL_SECONDS)
     resume: str
     operations: list[ReceiptOperationOutput]
-    later_steps_status: Literal["not_attempted"]
+    later_steps_status: Literal["not_attempted", "unknown"]
     operation_count_truncated: bool
 
 
@@ -135,6 +165,14 @@ class ActiveOperationReceipt:
     current_dispatched: bool = False
     current_dispatch_uncertain: bool = False
     current_readback: Literal["observed", "not_observed", "unknown"] = "unknown"
+    current_action: str | None = None
+    current_target_id: str | None = None
+    current_target_index: int | None = None
+    later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
+    expected_node_target_count: int | None = None
+    _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
+    _children: list[ActiveOperationReceipt] = field(default_factory=list, repr=False)
+    _tracked: bool = field(default=True, repr=False)
 
     def begin(self, operation: str) -> None:
         self.current_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
@@ -142,6 +180,74 @@ class ActiveOperationReceipt:
         self.current_dispatch_uncertain = False
         self.current_readback = "unknown"
         self.current_phase = "preflight"
+        self.current_action = None
+        self.current_target_id = None
+        self.current_target_index = None
+
+    def begin_node_target(
+        self,
+        action: str,
+        *,
+        target_id: str | None = None,
+        target_index: int | None = None,
+    ) -> None:
+        """Begin one redacted, bounded node-mutation target operation."""
+        if self.scope != "node_mutation" or action not in _NODE_MUTATION_ACTIONS:
+            return
+        if target_id is not None and (
+            not isinstance(target_id, str)
+            or re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                target_id,
+            )
+            is None
+        ):
+            target_id = None
+        self.current_operation = "node_mutation"
+        self.current_action = action
+        self.current_target_id = target_id
+        self.current_target_index = (
+            target_index if type(target_index) is int and target_index > 0 else None
+        )
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def new_node_target(
+        self,
+        action: str,
+        *,
+        target_id: str | None = None,
+        target_index: int | None = None,
+    ) -> ActiveOperationReceipt:
+        """Create a task-local target view while retaining a capped root ledger."""
+        root = self._parent or self
+        child = ActiveOperationReceipt(
+            scope=root.scope,
+            fingerprint=root.fingerprint,
+            _parent=root,
+            _tracked=len(root._children) < MAX_RECEIPT_OPERATIONS,
+        )
+        if child._tracked:
+            root._children.append(child)
+        else:
+            root.operation_count_truncated = True
+        child.begin_node_target(
+            action,
+            target_id=target_id,
+            target_index=target_index,
+        )
+        return child
+
+    def set_node_target_id(self, target_id: str | None) -> None:
+        if self.current_operation != "node_mutation":
+            return
+        if isinstance(target_id, str) and re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            target_id,
+        ):
+            self.current_target_id = target_id
 
     def mark_dispatch(self) -> None:
         if self.current_operation is not None:
@@ -185,8 +291,23 @@ class ActiveOperationReceipt:
         self.current_dispatch_uncertain = False
         self.current_readback = "unknown"
         self.current_phase = "preflight"
+        self.current_action = None
+        self.current_target_id = None
+        self.current_target_index = None
 
     def _append(self, operation: str, status: str) -> None:
+        if operation == "node_mutation" and self.current_action is not None:
+            root = self._parent or self
+            root._append_node_operation(
+                action=self.current_action,
+                status=status,
+                phase=self.current_phase,
+                target_id=self.current_target_id,
+                target_index=self.current_target_index,
+                readback_status=self.current_readback,
+                tracked=self._tracked,
+            )
+            return
         safe_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
         safe_status = status if status in _OPERATION_STATUSES else "uncertain"
         if len(self.operations) < MAX_RECEIPT_OPERATIONS:
@@ -229,6 +350,8 @@ class ActiveOperationReceipt:
         self._append(name, safe_status)
 
     def cancellation_snapshot(self) -> dict[str, object]:
+        if self.scope == "node_mutation":
+            return self._node_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -259,6 +382,103 @@ class ActiveOperationReceipt:
             "operation_count_truncated": self.operation_count_truncated,
         }
 
+    def _append_node_operation(
+        self,
+        *,
+        action: str,
+        status: str,
+        phase: str,
+        target_id: str | None,
+        target_index: int | None,
+        readback_status: str,
+        tracked: bool = True,
+    ) -> None:
+        root = self._parent or self
+        if not tracked or len(root.operations) >= MAX_RECEIPT_OPERATIONS:
+            root.operation_count_truncated = True
+            return
+        row: dict[str, object] = {
+            "operation": "node_mutation",
+            "action": action if action in _NODE_MUTATION_ACTIONS else "set",
+            "status": status if status in _OPERATION_STATUSES else "uncertain",
+            "phase": phase if phase in {"preflight", "dispatch", "readback"} else "dispatch",
+            "readback_status": (
+                readback_status
+                if readback_status in {"observed", "not_observed", "unknown"}
+                else "unknown"
+            ),
+            "causality_established": False,
+        }
+        if target_id is not None:
+            row["target_id"] = target_id
+        if target_index is not None:
+            row["target_index"] = target_index
+        root.operations.append(row)
+
+    def _node_current_row(self) -> dict[str, object] | None:
+        if self.current_operation != "node_mutation" or self.current_action is None:
+            return None
+        if self.current_dispatched:
+            status = (
+                "partial"
+                if self.current_readback == "observed"
+                and not self.current_dispatch_uncertain
+                else "uncertain"
+            )
+        else:
+            status = "not_attempted"
+        row: dict[str, object] = {
+            "operation": "node_mutation",
+            "action": self.current_action,
+            "status": status,
+            "phase": self.current_phase,
+            "readback_status": self.current_readback,
+            "causality_established": False,
+        }
+        if self.current_target_id is not None:
+            row["target_id"] = self.current_target_id
+        if self.current_target_index is not None:
+            row["target_index"] = self.current_target_index
+        return row
+
+    def _node_cancellation_snapshot(self) -> dict[str, object]:
+        root = self._parent or self
+        if (
+            root.later_steps_status == "unknown"
+            and root.expected_node_target_count is not None
+            and root.expected_node_target_count > len(root._children)
+        ):
+            root.operation_count_truncated = True
+        operations = list(root.operations)
+        active_rows = [
+            row
+            for child in root._children
+            if (row := child._node_current_row()) is not None
+        ]
+        if not root._children:
+            current = root._node_current_row()
+            if current is not None:
+                active_rows.append(current)
+        for row in active_rows:
+            if len(operations) < MAX_RECEIPT_OPERATIONS:
+                operations.append(row)
+            else:
+                root.operation_count_truncated = True
+
+        statuses = {item.get("status") for item in operations}
+        if root.operation_count_truncated or "uncertain" in statuses:
+            overall: ReceiptStatus = "uncertain"
+        elif "partial" in statuses or "completed" in statuses:
+            overall = "partial"
+        else:
+            overall = "not_attempted"
+        return {
+            "status": overall,
+            "operations": operations,
+            "later_steps_status": root.later_steps_status,
+            "operation_count_truncated": root.operation_count_truncated,
+        }
+
 
 _ACTIVE_RECEIPT: contextvars.ContextVar[ActiveOperationReceipt | None] = contextvars.ContextVar(
     "gns3_mcp_active_operation_receipt", default=None
@@ -285,6 +505,31 @@ def reset_active_operation_receipt(
     token: contextvars.Token[ActiveOperationReceipt | None],
 ) -> None:
     _ACTIVE_RECEIPT.reset(token)
+
+
+@contextmanager
+def node_mutation_target_context(
+    action: str,
+    *,
+    target_id: str | None = None,
+    target_index: int | None = None,
+):
+    """Give one node target its own receipt state, including in parallel batches."""
+    receipt = active_operation_receipt()
+    if receipt is None or receipt.scope != "node_mutation":
+        yield None
+        return
+    root = receipt._parent or receipt
+    child = root.new_node_target(
+        action,
+        target_id=target_id,
+        target_index=target_index,
+    )
+    token = set_active_operation_receipt(child)
+    try:
+        yield child
+    finally:
+        reset_active_operation_receipt(token)
 
 
 def mark_operation_dispatch() -> None:
@@ -332,6 +577,19 @@ def mark_operation_dispatch_result(status: str) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if receipt is not None:
         receipt.mark_dispatch_result(status)
+
+
+def mark_node_controller_mutation_response(method: str, request_path: str) -> None:
+    """Record that a confirmed node write received an HTTP response."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "node_mutation"
+        and method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        and not request_path.endswith("/access/users/authenticate")
+    ):
+        receipt.mark_dispatch_result("sent")
 
 
 class CancellationReceiptStore:
@@ -383,7 +641,11 @@ class CancellationReceiptStore:
             "resume": (
                 "Inspect image_inventory and request a fresh image_upload preview before another upload."
                 if scope == "image_upload"
-                else "Read a fresh lab diff or workflow preview before any new confirmation."
+                else (
+                    "Inspect node/project state and request a fresh node-action preview before another mutation."
+                    if scope == "node_mutation"
+                    else "Read a fresh lab diff or workflow preview before any new confirmation."
+                )
             ),
         }
 

@@ -31,7 +31,10 @@ from models import (
     is_safe_project_name,
 )
 from mutation_policy import guard_controller_mutation
-from operation_receipts import mark_controller_mutation_dispatch
+from operation_receipts import (
+    mark_controller_mutation_dispatch,
+    mark_node_controller_mutation_response,
+)
 from error_utils import redacted_exception_summary
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,14 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
         "/access/users/authenticate"
     ):
         mark_controller_mutation_dispatch()
+
+
+def _track_confirmed_controller_response(response: httpx.Response) -> None:
+    """Record a response only for a confirmed node-mutation receipt context."""
+    mark_node_controller_mutation_response(
+        response.request.method,
+        response.request.url.path,
+    )
 
 
 class GNS3ResponseTooLargeError(ValueError):
@@ -158,7 +169,10 @@ class GNS3Client(IGns3Client):
             timeout=30.0,
             verify=verify_ssl,
             transport=_ExplainTimeouts(httpx.AsyncHTTPTransport(verify=verify_ssl)),
-            event_hooks={"request": [_track_confirmed_controller_dispatch]},
+            event_hooks={
+                "request": [_track_confirmed_controller_dispatch],
+                "response": [_track_confirmed_controller_response],
+            },
         )
 
     async def authenticate(

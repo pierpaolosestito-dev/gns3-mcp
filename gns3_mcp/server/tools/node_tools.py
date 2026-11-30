@@ -28,6 +28,7 @@ from console_operation_locks import serialized_console_operation
 from fastmcp import Context
 from models import ErrorCode, NodeInfo, NodeSummary
 from mutation_policy import MutationPolicyError
+from operation_receipts import active_operation_receipt, node_mutation_target_context
 from ssh_proxy_client import create_ssh_proxy_client
 from ssh_proxy_state import (
     disconnect_ssh_proxy_session,
@@ -51,6 +52,23 @@ _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
 _NODE_CREATE_PLAN_KEY = secrets.token_bytes(32)
 _NODE_STATE_WAIT_TIMEOUT_SECONDS = 60
+
+
+def _begin_node_mutation_receipt(
+    action: str,
+    *,
+    target_id: str | None = None,
+    target_index: int | None = None,
+):
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.begin_node_target(
+            action,
+            target_id=target_id,
+            target_index=target_index,
+        )
+        return receipt
+    return None
 
 
 async def _read_node_state(
@@ -1770,6 +1788,9 @@ async def _apply_node_set_target(
             state_error = exc
             state_attempted = True
 
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.set_phase("readback")
     try:
         after, _ = await gns3.get_node_with_etag(project_id, node_id)
     except Exception as exc:
@@ -1830,6 +1851,8 @@ async def _apply_node_set_target(
     }.get(action)
     observed_status = after.get("status")
     state_ok = action is None or (state_attempted and observed_status == expected_status)
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.mark_readback(config_ok and state_ok)
     if action is None:
         state_status = "not_requested"
     elif not state_attempted:
@@ -1881,6 +1904,42 @@ async def _apply_node_set_target(
     if helper_warnings:
         result["warnings"] = ["GNS3 returned a configuration or lifecycle warning; inspect the observed state."]
     return result
+
+
+async def _apply_node_set_target_with_receipt(
+    gns3: "IGns3Client",
+    project_id: str,
+    target: Dict[str, Any],
+    request: Dict[str, Any],
+    *,
+    ctx: Context | None,
+    target_index: int,
+) -> Dict[str, Any]:
+    """Run one set target with task-local receipt state for parallel batches."""
+    node_id = target["summary"]["node_id"]
+    with node_mutation_target_context(
+        "set",
+        target_id=node_id,
+        target_index=target_index,
+    ) as receipt:
+        outcome = await _apply_node_set_target(
+            gns3,
+            project_id,
+            target,
+            request,
+            ctx=ctx,
+        )
+    if receipt is not None:
+        status = outcome.get("status")
+        if status in {"success", "success_with_warning"}:
+            receipt.finish("completed")
+        elif status == "partial_success":
+            receipt.finish("partial")
+        elif receipt.current_dispatched:
+            receipt.finish("uncertain")
+        else:
+            receipt.finish("not_attempted")
+    return outcome
 
 
 async def set_node_plan_impl(
@@ -1985,30 +2044,40 @@ async def set_node_plan_impl(
         )
 
     parallel_mode = plan["execution_mode"] == "parallel per node"
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.later_steps_status = "unknown" if parallel_mode else "not_attempted"
+        receipt.expected_node_target_count = (
+            len(plan["nodes"]) if parallel_mode else None
+        )
     outcomes: list[Dict[str, Any]] = []
     if parallel_mode:
         outcomes = list(
             await asyncio.gather(
                 *(
-                    _apply_node_set_target(
+                    _apply_node_set_target_with_receipt(
                         gns3,
                         current_project_id,
                         target,
                         plan["request"],
                         ctx=None,
+                        target_index=index,
                     )
-                    for target in plan["nodes"]
+                    for index, target in enumerate(plan["nodes"], start=1)
                 )
             )
         )
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.later_steps_status = "not_attempted"
     else:
         for index, target in enumerate(plan["nodes"]):
-            outcome = await _apply_node_set_target(
+            outcome = await _apply_node_set_target_with_receipt(
                 gns3,
                 current_project_id,
                 target,
                 plan["request"],
                 ctx=ctx if len(plan["nodes"]) == 1 else None,
+                target_index=index + 1,
             )
             outcomes.append(outcome)
             if outcome["status"] in {"plan_changed_before_attempt", "unknown_before_attempt"}:
@@ -2638,6 +2707,7 @@ async def node_create_plan_impl(
             message="Project, template, compute, node inventory, or requested properties changed since preview; nothing was created.",
         )
 
+    _begin_node_mutation_receipt("create", target_index=1)
     return await create_node_impl(
         gns3,
         project_id,
@@ -2793,9 +2863,15 @@ async def create_node_impl(
             result = await gns3.create_node_from_template(
                 current_project_id, template["template_id"], payload, timeout=create_timeout
             )
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.set_node_target_id(result.get("node_id"))
         except Exception as e:
             if not _create_may_still_finish(e):
                 raise
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.set_phase("readback")
             wait = _env_seconds("GNS3_NODE_CREATE_RECOVERY_WAIT", DEFAULT_NODE_CREATE_RECOVERY_WAIT)
             logger.warning(
                 f"Create from '{template_name}' got no answer within {create_timeout:g}s, "
@@ -2804,9 +2880,13 @@ async def create_node_impl(
             late = await _find_late_nodes(
                 gns3, current_project_id, template["template_id"], known_ids, wait
             )
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.mark_readback(len(late) == 1)
             if len(late) != 1:
                 return _late_create_error(e, template_name, node_name, x, y, late, wait)
             result = late[0]
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.set_node_target_id(result.get("node_id"))
             warnings.append(
                 f"GNS3 took longer than {create_timeout:g}s to create the node (busy, e.g. "
                 "reading large disk images on first use of the template); the node appeared "
@@ -3457,11 +3537,55 @@ async def delete_node_plan_impl(
     final_nodes: list[dict[str, Any]] | None = None
     final_links: list[dict[str, Any]] | None = None
     attributed_removed_link_ids: set[str] = set()
+    receipt = active_operation_receipt()
+
+    def finish_delete_receipt_target() -> None:
+        if (
+            receipt is None
+            or receipt.scope != "node_mutation"
+            or receipt.current_operation != "node_mutation"
+            or receipt.current_action != "delete"
+            or receipt.current_target_id is None
+        ):
+            return
+        if not receipt.current_dispatched:
+            receipt.finish("not_attempted")
+            return
+        target_id = receipt.current_target_id
+        outcome = next(
+            (
+                item
+                for item in reversed(results)
+                if item.get("node_id") == target_id
+            ),
+            None,
+        )
+        status = outcome.get("status") if isinstance(outcome, dict) else None
+        if status == "deleted":
+            receipt.finish("completed")
+        elif status in {
+            "absent_before_attempt",
+            "plan_changed_before_attempt",
+            "unknown_before_attempt",
+            "not_attempted",
+        }:
+            receipt.finish("not_attempted")
+        elif status is not None:
+            receipt.finish("uncertain")
+        else:
+            receipt.finish("uncertain")
 
     for index, target in enumerate(plan["nodes"]):
+        finish_delete_receipt_target()
         node = target["record"]
         node_id = node["node_id"]
         name = node["name"]
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.begin_node_target(
+                "delete",
+                target_id=node_id,
+                target_index=index + 1,
+            )
 
         # After the first deletion, verify each remaining target and its expected links
         # against the approved snapshot before touching it.
@@ -3550,6 +3674,8 @@ async def delete_node_plan_impl(
         except Exception as exc:
             delete_error = exc
 
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.set_phase("readback")
         try:
             _project_after, nodes_after, links_after = await _read_node_delete_snapshot(
                 gns3, current_project_id
@@ -3580,6 +3706,8 @@ async def delete_node_plan_impl(
         final_nodes, final_links = nodes_after, links_after
         node_still_present = any(item["node_id"] == node_id for item in nodes_after)
         remaining_links = _node_delete_links_for(node_id, links_after)
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(not node_still_present and not remaining_links)
         planned_target_link_ids = {
             link_id
             for link_id, link_plan in planned_links_by_id.items()
@@ -3652,6 +3780,8 @@ async def delete_node_plan_impl(
                     }
                 )
             break
+
+    finish_delete_receipt_target()
 
     for missing_name in plan["missing_requested_names"]:
         results.append(
@@ -4354,6 +4484,11 @@ async def reset_node_console_plan_impl(
             message="Project, node, console or MCP session state changed during recheck; no reset was requested.",
         )
 
+    _begin_node_mutation_receipt(
+        "reset_console",
+        target_id=fresh_plan["node"]["node_id"],
+        target_index=1,
+    )
     session_id = fresh_plan["console_session_id"]
     try:
         await app.gns3.reset_node_console(
@@ -4950,6 +5085,11 @@ async def duplicate_node_plan_impl(
             error_type="InvalidMutationPolicy",
         )
 
+    _begin_node_mutation_receipt(
+        "duplicate",
+        target_id=fresh_plan["source"]["node_id"],
+        target_index=1,
+    )
     request_error_type: str | None = None
     response_status: int | None = None
     response_node_id: str | None = None
@@ -4994,6 +5134,9 @@ async def duplicate_node_plan_impl(
     except Exception as exc:
         request_error_type = type(exc).__name__
 
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.set_phase("readback")
     readback_task = asyncio.create_task(
         _read_node_duplicate_candidates(app, fresh_plan, response_node_id)
     )
@@ -5005,13 +5148,20 @@ async def duplicate_node_plan_impl(
         # Preserve a read-back already in progress if the caller cancels while
         # reconciliation is running. A second cancellation still propagates.
         try:
-            await asyncio.wait_for(asyncio.shield(readback_task), timeout=25.0)
+            exact_record, candidates = await asyncio.wait_for(
+                asyncio.shield(readback_task), timeout=25.0
+            )
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.mark_readback(exact_record is not None)
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            if receipt is not None and receipt.scope == "node_mutation":
+                receipt.mark_readback(None)
         raise request_cancelled or exc
     except Exception as exc:
+        if receipt is not None and receipt.scope == "node_mutation":
+            receipt.mark_readback(None)
         if request_cancelled is not None:
             raise request_cancelled
         return _node_duplicate_result(
@@ -5029,6 +5179,8 @@ async def duplicate_node_plan_impl(
             readback_error_type=type(exc).__name__,
         )
 
+    if receipt is not None and receipt.scope == "node_mutation":
+        receipt.mark_readback(exact_record is not None)
     if request_cancelled is not None:
         raise request_cancelled
 

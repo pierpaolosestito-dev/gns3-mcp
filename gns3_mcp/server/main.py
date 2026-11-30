@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import secrets
 from functools import wraps
 from pathlib import Path
@@ -196,7 +197,17 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
-from operation_receipts import OperationReceiptResult, operation_receipt_impl
+from operation_receipts import (
+    ActiveOperationReceipt,
+    OperationReceiptResult,
+    active_operation_receipt,
+    operation_receipt_impl,
+    record_cancelled_operation,
+    reset_active_operation_receipt,
+    reset_controller_mutation_dispatch_enabled,
+    set_active_operation_receipt,
+    set_controller_mutation_dispatch_enabled,
+)
 from json_property_models import JSONProperties, normalize_json_properties
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.lab_preflight_output_models import (
@@ -416,6 +427,34 @@ logger = logging.getLogger(__name__)
 
 # Create MCP server (v0.39.0: Added instructions for AI guidance)
 mcp = FastMCP("GNS3 Lab Controller", lifespan=app_lifespan, instructions=SERVER_INSTRUCTIONS)
+
+
+async def _run_node_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a bounded receipt when a direct confirmed node action is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("node_mutation", fingerprint.casefold())
+    receipt.begin_node_target(action, target_index=1)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
 
 
 def _bounded_resource_result(mime_type: str):
@@ -2081,14 +2120,19 @@ async def node(
             raise ValueError(f"project_id is required for '{action}' action")
         if not node_id:
             raise ValueError(f"node_id is required for '{action}' action")
-        result = await node_connectivity_plan_impl(
-            app.gns3,
-            project_id,
-            node_id,
-            action=action,
-            isolation_id=isolation_id,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            node_connectivity_plan_impl(
+                app.gns3,
+                project_id,
+                node_id,
+                action=action,
+                isolation_id=isolation_id,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_connectivity_output(result)
 
@@ -2113,27 +2157,37 @@ async def node(
     elif action == "duplicate":
         if not node_name:
             raise ValueError("node_name is required for 'duplicate' action")
-        result = await duplicate_node_plan_impl(
-            app,
-            node_name,
-            project_id=project_id,
-            x=x,
-            y=y,
-            z=z,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            duplicate_node_plan_impl(
+                app,
+                node_name,
+                project_id=project_id,
+                x=x,
+                y=y,
+                z=z,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_duplicate_output(result)
 
     elif action == "reset_console":
         if not node_name:
             raise ValueError("node_name is required for 'reset_console' action")
-        result = await reset_node_console_plan_impl(
-            app,
-            node_name,
-            project_id=project_id,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            reset_node_console_plan_impl(
+                app,
+                node_name,
+                project_id=project_id,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_console_reset_output(result)
 
@@ -2148,7 +2202,12 @@ async def node(
         if x is None or y is None:
             raise ValueError("x and y coordinates are required for 'create' action")
 
-        error = await validate_current_project(app)
+        error = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            validate_current_project(app),
+        )
         if error:
             return error
 
@@ -2166,18 +2225,23 @@ async def node(
         }
         create_props = {**(raw_properties or {}), **create_props} or None
 
-        result = await node_create_plan_impl(
-            app.gns3,
-            app.current_project_id,
-            template_name,
-            x,
-            y,
-            node_name,
-            compute_id,
-            create_props,
-            template_id=template_id,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            node_create_plan_impl(
+                app.gns3,
+                app.current_project_id,
+                template_name,
+                x,
+                y,
+                node_name,
+                compute_id,
+                create_props,
+                template_id=template_id,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_create_output(result)
 
@@ -2186,17 +2250,27 @@ async def node(
         if not node_name:
             raise ValueError("node_name is required for 'delete' action")
 
-        error = await validate_current_project(app)
+        error = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            validate_current_project(app),
+        )
         if error:
             return structure_node_delete_output(error)
 
-        result = await delete_node_plan_impl(
-            app.gns3,
-            app.current_project_id,
-            app.ssh_proxy_mapping,
-            node_name,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            delete_node_plan_impl(
+                app.gns3,
+                app.current_project_id,
+                app.ssh_proxy_mapping,
+                node_name,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_delete_output(result)
 
@@ -2205,31 +2279,41 @@ async def node(
         if not node_name:
             raise ValueError("node_name is required for 'set' action")
 
-        error = await validate_current_project(app)
+        error = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            validate_current_project(app),
+        )
         if error:
             return structure_node_set_output(error)
 
-        result = await set_node_plan_impl(
-            app.gns3,
-            app.current_project_id,
-            node_name,
-            action=state_action,
-            x=x,
-            y=y,
-            z=z,
-            locked=locked,
-            ports=ports,
-            name=name,
-            ram=ram,
-            cpus=cpus,
-            hdd_disk_image=hdd_disk_image,
-            adapters=adapters,
-            console_type=console_type,
-            ctx=ctx,
-            parallel=parallel,
-            properties=raw_properties,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_node_mutation_with_receipt(
+            action,
+            confirm,
+            expected_plan_sha256,
+            set_node_plan_impl(
+                app.gns3,
+                app.current_project_id,
+                node_name,
+                action=state_action,
+                x=x,
+                y=y,
+                z=z,
+                locked=locked,
+                ports=ports,
+                name=name,
+                ram=ram,
+                cpus=cpus,
+                hdd_disk_image=hdd_disk_image,
+                adapters=adapters,
+                console_type=console_type,
+                ctx=ctx,
+                parallel=parallel,
+                properties=raw_properties,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_node_set_output(result)
 
@@ -3470,12 +3554,12 @@ async def lab_plan(
 )
 def operation_receipt(
     scope: Annotated[
-        Literal["lab_plan", "workflow_run", "image_upload"],
+        Literal["lab_plan", "workflow_run", "image_upload", "node_mutation"],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
     fingerprint: Annotated[
         str,
-        "The exact 64-character diff_sha256 or plan_sha256 shown for confirmation; image_upload uses plan_sha256",
+        "The exact 64-character diff_sha256 or plan_sha256/expected_plan_sha256 shown for confirmation",
     ],
 ) -> OperationReceiptResult:
     """Read the bounded process-local receipt for a cancelled confirmed operation."""
