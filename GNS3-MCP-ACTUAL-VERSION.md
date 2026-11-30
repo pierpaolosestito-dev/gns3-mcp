@@ -2147,3 +2147,89 @@ H3a e stata avviata come censimento statico dell output di tutte le famiglie too
 ## H3a - Census iniziale dei confini tool (2026-11-30)
 
 Un AST statico del confine `main.py` trova 76 funzioni decorate con `@mcp.tool`; insieme alla registrazione esplicita di `export_topology_diagram`, il registry descrive 77 tool. Solo tre wrapper hanno localmente `try/except` (due `except Exception`); nessun wrapper intercetta esplicitamente `HTTPStatusError` o legge `status_code`, e uno converte un eccezione con `str(exc)`. Questo censimento non copre i moduli/helper delegati: la classificazione degli errori deve seguire la catena wrapper -> callable -> client/resource e resta da completare per ogni tool/action.
+
+Census statico dei delegate: 103 definizioni helper risolte in 62 moduli. Nell AST di queste funzioni, 99 contengono almeno un handler `except`, 86 un catch `Exception`, 4 un catch `HTTPStatusError`, 6 leggono `status_code`, 45 chiamano `str(exc/e/error)`. Sono indizi strutturali, non conteggi di errori esposti: un `str(exc)` puo essere una validazione locale o un dettaglio upstream e va esaminato nel controllo di flusso e nel risultato MCP. L audit per-action deve verificare questa semantica e il trattamento di cancellation/reconciliation.
+
+### Registry descriptor, actions e delegate statici (H3a)
+
+La tabella collega ogni descriptor registrato alle action dichiarate e ai callable importati invocati dal wrapper. `main.py inline` indica gestione locale o accesso diretto allo stato app/client; il diagramma e registrato esplicitamente. E una mappa di call-site statica: non afferma che una risposta controller/guest sia stata esercitata dal vivo.
+
+| Tool | Actions | Delegate/callable nel repository |
+|---|---|---|
+| `gns3_connection` | check, retry, reconnect | `mutation_policy:policy_status`; `update_check:update_notice`; `app:refresh_current_project` |
+| `project` | list, open, create, close, delete, duplicate | `tools.resource_tools:list_projects`; `tools.project_duplicate_tools:project_duplicate_impl`; `tools.project_tools:open_project_impl`; `tools.project_tools:create_project_impl`; `tools.project_tools:close_project_impl`; `tools.project_tools:delete_project_plan_impl`; `ssh_proxy_state:cleanup_ssh_sessions_for_project` |
+| `project_stats` | get | `tools.project_tools:project_stats_impl` |
+| `project_metadata` | get, update | `tools.project_metadata_tools:project_metadata_impl` |
+| `project_lock` | get, lock, unlock | `tools.project_lock_tools:project_lock_impl` |
+| `node` | list, create, delete, set, reset_console, duplicate, isolate, restore_connectivity | `tools.node_connectivity_tools:node_connectivity_plan_impl`; `tools.resource_tools:list_nodes`; `tools.node_tools:duplicate_node_plan_impl`; `tools.node_tools:reset_node_console_plan_impl`; `context:validate_current_project`; `tools.node_tools:node_create_plan_impl`; `tools.node_tools:delete_node_plan_impl`; `tools.node_tools:set_node_plan_impl` |
+| `node_wait` | wait | `tools.node_tools:node_wait_impl` |
+| `link` | list, detail, filters, batch, update, reset | `tools.resource_tools:query_resource`; `tools.link_tools:get_link_detail_impl`; `tools.link_tools:get_link_available_filters_impl`; `tools.link_update_tools:link_update_plan_impl`; `tools.link_reset_tools:link_reset_plan_impl`; `tools.link_plan_tools:link_batch_plan_impl` |
+| `link_markers` | link, project, definitions, create, update, delete, definition_create, definition_update, definition_pause, definition_resume, definition_delete | `tools.marker_tools:link_markers_inventory_impl`; `tools.marker_tools:link_markers_definition_create_impl`; `tools.marker_tools:link_markers_definition_update_impl`; `tools.marker_tools:link_markers_definition_state_impl`; `tools.marker_tools:link_markers_definition_delete_impl`; `tools.marker_tools:link_markers_create_impl`; `tools.marker_tools:link_markers_update_impl`; `tools.marker_tools:link_markers_delete_impl` |
+| `link_capture` | start, stop, download, restart_viewer, stream | `tools.link_capture_tools:link_capture_plan_impl`; `tools.link_capture_export_tools:link_capture_file_export_impl`; `tools.link_capture_stream_tools:link_capture_stream_impl`; `tools.link_capture_tools:link_capture_viewer_restart_impl` |
+| `pcap_timeline` | timeline | `tools.pcap_analysis_tools:pcap_timeline_impl` |
+| `pcap_frame_search` | search | `tools.pcap_analysis_tools:pcap_frame_search_impl` |
+| `drawing` | list, create, update, delete, batch | `tools.resource_tools:query_resource`; `tools.drawing_plan_tools:drawing_plan_impl` |
+| `node_file` | read, write, configure_network | `context:validate_current_project`; `tools.node_tools:get_node_file_impl`; `tools.node_tools:write_node_file_impl`; `tools.node_tools:configure_node_network_impl` |
+| `node_file_inventory` | list | `tools.node_file_tools:node_file_inventory_impl` |
+| `ssh_file_upload` | preview, upload | `tools.ssh_file_upload_tools:ssh_file_upload_impl` |
+| `docker_image_inventory` | list | `tools.docker_image_tools:docker_image_inventory_impl` |
+| `image_inventory` | list | `tools.image_tools:list_images_impl` |
+| `image_catalog_sync` | preview, status, start | `tools.image_sync_tools:image_catalog_sync_impl` |
+| `image_compatibility` | catalog, check | `tools.image_compatibility_tools:image_compatibility_impl` |
+| `image_upload` | preview, upload | `tools.image_upload_tools:upload_image_impl` |
+| `appliance` | list, get, install | `tools.appliance_tools:appliance_impl` |
+| `image_template_install` | preview, create | `tools.appliance_tools:install_image_templates_impl` |
+| `symbol_inventory` | list | `tools.symbol_tools:symbol_inventory_impl` |
+| `symbol_dimensions` | get | `tools.symbol_tools:symbol_dimensions_impl` |
+| `symbol_export` | preview, export | `tools.symbol_export_tools:symbol_export_impl` |
+| `symbol_delete` | preview, delete | `tools.symbol_delete_tools:symbol_delete_impl` |
+| `qemu_image_create` | preview, create | `tools.qemu_disk_tools:qemu_image_create_impl` |
+| `qemu_node_disk_create` | preview, create | `tools.qemu_disk_tools:qemu_node_disk_create_impl` |
+| `qemu_node_disk_resize` | preview, resize | `tools.qemu_disk_tools:qemu_node_disk_resize_impl` |
+| `qemu_node_disk_delete` | preview, delete | `tools.qemu_disk_tools:qemu_node_disk_delete_impl` |
+| `compute_vm_inventory` | list | `tools.compute_vm_tools:compute_vm_inventory_impl` |
+| `compute_inventory` | list, get | `tools.compute_tools:compute_inventory_impl` |
+| `gns3vm_inventory` | list | `tools.gns3vm_tools:gns3vm_inventory_impl` |
+| `gns3vm_settings_update` | preview, update | `tools.gns3vm_settings_tools:gns3vm_settings_update_impl` |
+| `resource_pool_inventory` | list, get | `tools.resource_pool_tools:resource_pool_inventory_impl` |
+| `resource_pool_manage` | create, rename, add_project, remove_project, delete | `tools.resource_pool_tools:resource_pool_manage_impl` |
+| `compute_network_interface_inventory` | list | `tools.compute_network_tools:compute_network_interface_inventory_impl` |
+| `lab_inventory` | snapshot | `tools.lab_inventory_tools:lab_inventory_impl` |
+| `project_manifest` | manifest | `tools.project_manifest_tools:project_manifest_impl` |
+| `lab_report` | report | `tools.lab_report_tools:lab_report_impl` |
+| `lab_report_export` | preview, confirm | `tools.lab_report_export_tools:lab_report_export_impl` |
+| `project_archive` | inspect, export, import | `tools.project_archive_export_tools:project_archive_export_impl`; `tools.project_archive_tools:project_archive_inspect_impl`; `tools.project_archive_import_tools:project_archive_import_impl` |
+| `snapshot` | list, get, create, delete, restore | `tools.snapshot_tools:snapshot_impl` |
+| `lab_plan` | validate, diff, apply | `tools.lab_plan_tools:lab_plan_validate_impl`; `tools.lab_plan_tools:lab_plan_diff_impl`; `tools.lab_plan_tools:lab_plan_apply_impl` |
+| `workflow_catalog` | list, detail, validate | `tools.workflow_catalog_tools:workflow_catalog_impl` |
+| `workflow_run` | preview, confirm | `tools.workflow_runner_tools:workflow_run_impl` |
+| `ios_ospf_adjacency_wait` | observe, wait | `tools.ios_ospf_adjacency_tools:ios_ospf_adjacency_wait_impl` |
+| `ios_bgp_neighbor_wait` | observe, wait | `tools.ios_bgp_adjacency_tools:ios_bgp_neighbor_wait_impl` |
+| `lab_preflight` | check | `tools.lab_preflight_tools:lab_preflight_impl` |
+| `lab_link_preflight` | check | `tools.lab_link_preflight_tools:lab_link_preflight_impl` |
+| `qemu_template_create` | preview, create | `tools.template_management_tools:create_qemu_template_impl` |
+| `dynamips_template_create` | preview, create | `tools.dynamips_template_tools:create_dynamips_template_impl` |
+| `iou_template_create` | preview, create | `tools.iou_template_tools:create_iou_template_impl` |
+| `vpcs_template_create` | preview, create | `tools.network_template_tools:create_vpcs_template_impl` |
+| `ethernet_hub_template_create` | preview, create | `tools.network_template_tools:create_ethernet_hub_template_impl` |
+| `ethernet_switch_template_create` | preview, create | `tools.network_template_tools:create_ethernet_switch_template_impl` |
+| `cloud_template_create` | preview, create | `tools.network_template_tools:create_cloud_template_impl` |
+| `virtualbox_template_create` | preview, create | `tools.vm_template_tools:create_virtualbox_template_impl` |
+| `vmware_template_create` | preview, create | `tools.vm_template_tools:create_vmware_template_impl` |
+| `docker_image_pull` | preview, pull | `tools.docker_image_tools:docker_image_pull_impl` |
+| `docker_image_pull_status` | status | `tools.docker_image_tools:docker_image_pull_status_impl` |
+| `docker_image_load` | preview, load | `tools.docker_image_tools:docker_image_load_impl` |
+| `docker_image_delete` | preview, delete | `tools.docker_image_tools:docker_image_delete_impl` |
+| `docker_template_create` | preview, create | `tools.docker_template_tools:create_docker_template_impl` |
+| `template_manage` | update, duplicate, delete | `tools.template_management_tools:manage_template_impl` |
+| `template_base_config` | list, get, update | `tools.template_base_config_tools:template_base_config_impl` |
+| `project_docs` | get, update, append | `context:validate_current_project`; `tools.project_docs_plan_tools:project_docs_plan_impl` |
+| `console` | batch | `tools.console_tools:console_batch_impl` |
+| `ssh` | batch | `tools.ssh_tools:ssh_batch_impl` |
+| `proxy_ping` | ping | `tools.ssh_tools:proxy_ping_impl` |
+| `tftp` | list, upload, download, delete, status | `tools.tftp_tools:tftp_impl` |
+| `http_client` | get, status | `tools.http_client_tools:http_client_impl` |
+| `notification` | subscribe, read, unsubscribe, status | `main.py` inline |
+| `search_tools` | search | `main.py` inline |
+| `query_resource` | - | `tools.resource_tools:query_resource` |
+| `export_topology_diagram` | - | `topology_diagram:export_topology_diagram (explicit registration)` |
