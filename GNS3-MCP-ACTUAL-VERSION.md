@@ -2947,3 +2947,10 @@ Verifiche statiche: compileall, AST/source assertions su schema/enum/waiter, rig
 Il renderer SVG ora conserva i cinque `NodeStatus` upstream; status assente o `null` diventa esplicitamente `unknown`, mentre un valore stringa non previsto rende il topology input invalido. Nessuno status transitorio o sconosciuto viene coercito a `stopped`. L'indicatore sul nodo e il suo `<title>` accessibile riportano il valore esatto anche quando viene usata un'icona scaricata. `started` usa verde, `stopped` rosso, `suspended` ambra e `starting`/`stopping`/`unknown` grigio neutro. Le linee di link distinguono attivo (verde), sospeso (rosso) e inattivo (grigio); gli indicatori endpoint seguono lo stato nodo, salvo link sospeso che resta rosso.
 
 Aggiornati README, instructions e prompt topology/troubleshooting. Verifiche statiche: compileall, AST/source assertions su valori/mapping/fallback/colori/wiring/documentazione, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.
+
+
+## H2g9c - NodeStatus negli snapshot marker (2026-11-30)
+
+I riepiloghi degli endpoint raccolti da `_marker_endpoint_nodes` conservano i cinque valori upstream `NodeStatus`, normalizzati a lowercase. Il campo e nullable: status omesso o esplicitamente null resta null nel piano, nel fingerprint SHA-256 e nell'output di preview. Un valore stringa non previsto o un tipo malformato continua a fallire il preflight invece di essere assimilato a uno stato noto. Il lifecycle non e un marker eligibility gate: i blocker continuano a dipendere da progetto/link, endpoint, tipo marker-capable e DLT della porta.
+
+Aggiornati README, instructions e backlog. Verifiche statiche: compileall, AST/source assertions su valori/null/output/fingerprint e assenza di status gate, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.

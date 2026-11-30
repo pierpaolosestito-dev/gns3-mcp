@@ -74,6 +74,7 @@ _DEFINITION_OPERATION_TIMEOUT_SECONDS = 480.0
 _MARKER_CAPABLE_TYPES = frozenset(
     {"vpcs", "qemu", "docker", "iou", "dynamips", "cloud", "ethernet_switch"}
 )
+_NODE_STATUS_VALUES = frozenset({"started", "stopped", "suspended", "starting", "stopping"})
 _SERIAL_DLT_TYPES = frozenset(
     {"DLT_C_HDLC", "DLT_PPP_SERIAL", "DLT_FRELAY", "DLT_ATM_RFC1483"}
 )
@@ -299,7 +300,11 @@ def _marker_endpoint_nodes(
         status = raw.get("status")
         if not isinstance(node_type, str) or not 1 <= len(node_type) <= 64:
             raise ValueError("node inventory contains an invalid type")
-        if not isinstance(status, str) or status.casefold() not in {"started", "stopped", "suspended"}:
+        if status is None:
+            observed_status = None
+        elif isinstance(status, str) and status.casefold() in _NODE_STATUS_VALUES:
+            observed_status = status.casefold()
+        else:
             raise ValueError("node inventory contains an unknown endpoint state")
         ports = raw.get("ports")
         if not isinstance(ports, list) or len(ports) > 512:
@@ -307,7 +312,7 @@ def _marker_endpoint_nodes(
         records[node_id] = {
             "node_id": node_id,
             "node_type": node_type,
-            "status": status.casefold(),
+            "status": observed_status,
             "ports": ports,
         }
 
