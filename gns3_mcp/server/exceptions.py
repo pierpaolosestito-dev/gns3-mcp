@@ -156,6 +156,15 @@ class GNS3ProjectOpenResponseError(ValueError):
         super().__init__("GNS3 project-open response was invalid")
 
 
+class GNS3NodeCreateResponseError(ValueError):
+    """A successful node-create response could not provide a usable node identity."""
+
+    def __init__(self, failure_category: str, status_code: int | None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 node-create response was invalid")
+
+
 class GNS3AuthError(GNS3Error):
     """Authentication or authorization failed.
 

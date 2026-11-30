@@ -16,7 +16,11 @@ from urllib.parse import quote
 from uuid import UUID
 
 import httpx
-from exceptions import GNS3ProjectCreateResponseError, GNS3ProjectOpenResponseError
+from exceptions import (
+    GNS3NodeCreateResponseError,
+    GNS3ProjectCreateResponseError,
+    GNS3ProjectOpenResponseError,
+)
 from interfaces import IGns3Client
 from models import (
     ProjectMetadata,
@@ -48,6 +52,7 @@ _SYMBOL_RAW_TIMEOUT_SECONDS = 60.0
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _PROJECT_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _PROJECT_OPEN_RESPONSE_MAX_BYTES = 512 * 1024
+_NODE_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
 
@@ -2864,15 +2869,38 @@ class GNS3Client(IGns3Client):
 
         timeout: read timeout for this request in seconds (None = client default)
         """
-        extra: Dict[str, Any] = {} if timeout is None else {"timeout": timeout}
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/templates/{template_id}",
-            headers=self._headers(),
-            json=payload,
-            **extra,
-        )
-        response.raise_for_status()
-        return response.json()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/projects/{project_id}/templates/{template_id}",
+                headers=self._headers(),
+                max_response_bytes=_NODE_CREATE_RESPONSE_MAX_BYTES,
+                json_body=payload,
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3NodeCreateResponseError(
+                    "unexpected_success_status", status
+                ),
+                expected_content_type="application/json",
+                timeout=timeout,
+            )
+        except GNS3NodeCreateResponseError:
+            raise
+        except GNS3ResponseTooLargeError as exc:
+            raise GNS3NodeCreateResponseError("response_too_large", 201) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise GNS3NodeCreateResponseError("response_parse_error", 201) from exc
+        except ValueError as exc:
+            raise GNS3NodeCreateResponseError("response_representation_invalid", 201) from exc
+        if not isinstance(data, dict):
+            raise GNS3NodeCreateResponseError("response_schema_mismatch", 201)
+        raw_node_id = data.get("node_id")
+        if not isinstance(raw_node_id, str):
+            raise GNS3NodeCreateResponseError("resource_identity_invalid", 201)
+        try:
+            data["node_id"] = str(UUID(raw_node_id))
+        except ValueError as exc:
+            raise GNS3NodeCreateResponseError("resource_identity_invalid", 201) from exc
+        return data
 
     async def get_drawings(
         self, project_id: str, *, max_response_bytes: int | None = None

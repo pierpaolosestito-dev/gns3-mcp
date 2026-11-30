@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
 import httpx
+from exceptions import GNS3NodeCreateResponseError
 from error_utils import (
     create_error_response,
     node_not_found_error,
@@ -52,6 +53,9 @@ _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
 _NODE_CREATE_PLAN_KEY = secrets.token_bytes(32)
 _NODE_STATE_WAIT_TIMEOUT_SECONDS = 60
+_NODE_CREATE_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
+_NODE_CREATE_INVENTORY_MAX_RECORDS = 20_000
+_NODE_CREATE_INVENTORY_TIMEOUT_SECONDS = 20.0
 
 
 def _begin_node_mutation_receipt(
@@ -2225,28 +2229,141 @@ def _create_may_still_finish(e: Exception) -> bool:
 
 
 async def _find_late_nodes(
-    gns3: "IGns3Client", project_id: str, template_id: str, known_ids: set, wait: float
-) -> List[Dict[str, Any]]:
-    """Poll for nodes of this template that were not there before the create request"""
+    gns3: "IGns3Client",
+    project_id: str,
+    template_id: str,
+    known_ids: set[str],
+    wait: float,
+    *,
+    compute_id: str,
+) -> tuple[List[Dict[str, Any]], bool]:
+    """Poll a bounded inventory for new nodes matching the requested template target."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait
+    inventory_complete = False
     while True:
+        remaining = max(0.01, deadline - loop.time())
         try:
-            nodes = await gns3.get_nodes(project_id)
+            nodes = await asyncio.wait_for(
+                gns3.get_nodes(
+                    project_id,
+                    max_response_bytes=_NODE_CREATE_INVENTORY_MAX_BYTES,
+                ),
+                timeout=min(_NODE_CREATE_INVENTORY_TIMEOUT_SECONDS, remaining),
+            )
+            if (
+                not isinstance(nodes, list)
+                or len(nodes) > _NODE_CREATE_INVENTORY_MAX_RECORDS
+                or any(not isinstance(node, dict) for node in nodes)
+            ):
+                raise ValueError("GNS3 node inventory is incomplete")
         except Exception as e:  # server still busy - keep waiting
+            inventory_complete = False
             logger.debug(f"Waiting for late node, node list failed: {_http_error_detail(e)}")
         else:
-            new = [
-                n
-                for n in nodes
-                if n.get("node_id") not in known_ids and n.get("template_id") in (template_id, None)
-            ]
+            inventory_complete = True
+            new: List[Dict[str, Any]] = []
+            for node in nodes:
+                raw_node_id = node.get("node_id")
+                try:
+                    node_id = str(UUID(raw_node_id)) if isinstance(raw_node_id, str) else None
+                except ValueError:
+                    node_id = None
+                if node_id is not None and node_id in known_ids:
+                    continue
+                if node.get("template_id") not in (template_id, None):
+                    continue
+                if "compute_id" in node and node.get("compute_id") != compute_id:
+                    continue
+                new.append(node)
             if new:
-                return new
+                return new, inventory_complete
         remaining = deadline - loop.time()
         if remaining <= 0:
-            return []
+            return [], inventory_complete
         await asyncio.sleep(min(_LATE_NODE_POLL_INTERVAL, remaining))
+
+
+def _validate_created_node(result: Any) -> Dict[str, Any]:
+    """Enforce the identity and fields needed by the local node-create continuation."""
+    if not isinstance(result, dict):
+        raise GNS3NodeCreateResponseError("response_schema_mismatch", None)
+    raw_node_id = result.get("node_id")
+    if not isinstance(raw_node_id, str):
+        raise GNS3NodeCreateResponseError("resource_identity_invalid", None)
+    try:
+        result["node_id"] = str(UUID(raw_node_id))
+    except ValueError as exc:
+        raise GNS3NodeCreateResponseError("resource_identity_invalid", None) from exc
+    name = result.get("name")
+    node_type = result.get("node_type")
+    status = result.get("status", "stopped")
+    console_type = result.get("console_type")
+    console = result.get("console")
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 512
+        or not isinstance(node_type, str)
+        or not 1 <= len(node_type) <= 128
+        or not isinstance(status, str)
+        or status not in {"started", "stopped", "suspended"}
+        or (console_type is not None and (not isinstance(console_type, str) or len(console_type) > 64))
+        or (console is not None and type(console) is not int)
+    ):
+        raise GNS3NodeCreateResponseError("response_schema_mismatch", None)
+    return result
+
+
+def _node_create_uncertain_response(
+    project_id: str,
+    template_id: str,
+    template_name: str,
+    failure_category: str,
+    http_status: int | None,
+    candidates: List[Dict[str, Any]],
+    inventory_complete: bool,
+) -> str:
+    """Return a redacted outcome when a successful create cannot be attributed safely."""
+    project_id = str(UUID(project_id))
+    candidate_ids: List[str] = []
+    candidate_id_set: set[str] = set()
+    for candidate in candidates:
+        try:
+            node_id = str(UUID(candidate.get("node_id")))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if node_id not in candidate_id_set:
+            candidate_id_set.add(node_id)
+            candidate_ids.append(node_id)
+    if not inventory_complete:
+        reconciliation_status = "inventory_unavailable"
+    elif not candidates:
+        reconciliation_status = "not_found"
+    elif len(candidates) > 1:
+        reconciliation_status = "ambiguous"
+    elif not candidate_ids:
+        reconciliation_status = "identity_unavailable"
+    else:
+        reconciliation_status = "candidate_unusable"
+    visible_ids = candidate_ids[:64]
+    response: Dict[str, Any] = {
+        "status": "uncertain",
+        "created": "unknown",
+        "project_id": project_id,
+        "template_id": template_id,
+        "template_name": template_name,
+        "failure_category": failure_category,
+        "reconciliation_status": reconciliation_status,
+        "candidate_count": len(candidates),
+        "candidate_node_ids": visible_ids,
+        "omitted_candidate_ids": max(0, len(candidate_ids) - len(visible_ids)),
+        "message": (
+            "Node creation may have completed; inspect the project before retrying."
+        ),
+    }
+    if http_status is not None:
+        response["http_status"] = http_status
+    return json.dumps(response, indent=2)
 
 
 def _late_create_error(
@@ -2838,9 +2955,17 @@ async def create_node_impl(
 
         # Nodes that exist now: a node of this template that appears after a timed-out
         # create is the one we asked for (GM-98)
-        current_nodes = await gns3.get_nodes(current_project_id)
-        if not isinstance(current_nodes, list) or any(
-            not isinstance(n, dict) for n in current_nodes
+        current_nodes = await asyncio.wait_for(
+            gns3.get_nodes(
+                current_project_id,
+                max_response_bytes=_NODE_CREATE_INVENTORY_MAX_BYTES,
+            ),
+            timeout=_NODE_CREATE_INVENTORY_TIMEOUT_SECONDS,
+        )
+        if (
+            not isinstance(current_nodes, list)
+            or len(current_nodes) > _NODE_CREATE_INVENTORY_MAX_RECORDS
+            or any(not isinstance(n, dict) for n in current_nodes)
         ):
             raise ValueError("GNS3 node inventory is incomplete before create")
         if requested_name and any(
@@ -2854,44 +2979,127 @@ async def create_node_impl(
                 suggested_action="Choose another node_name and request a fresh create preview.",
                 context={"project_id": current_project_id},
             )
-        known_ids = {
-            n["node_id"] for n in current_nodes if isinstance(n.get("node_id"), str)
-        }
+        known_ids: set[str] = set()
+        for node in current_nodes:
+            raw_node_id = node.get("node_id")
+            try:
+                node_id = str(UUID(raw_node_id)) if isinstance(raw_node_id, str) else None
+            except ValueError:
+                node_id = None
+            if node_id is None or node_id in known_ids:
+                raise ValueError("GNS3 node inventory has an invalid or duplicate node_id")
+            known_ids.add(node_id)
         create_timeout = _env_seconds("GNS3_NODE_CREATE_TIMEOUT", DEFAULT_NODE_CREATE_TIMEOUT)
         warnings: List[str] = []
+        receipt = active_operation_receipt()
+        response_error: GNS3NodeCreateResponseError | None = None
+        timeout_error: Exception | None = None
         try:
-            result = await gns3.create_node_from_template(
+            raw_result = await gns3.create_node_from_template(
                 current_project_id, template["template_id"], payload, timeout=create_timeout
             )
-            receipt = active_operation_receipt()
-            if receipt is not None and receipt.scope == "node_mutation":
-                receipt.set_node_target_id(result.get("node_id"))
+            try:
+                result = _validate_created_node(raw_result)
+            except GNS3NodeCreateResponseError as exc:
+                response_error = exc
+            else:
+                if result["node_id"] in known_ids:
+                    response_error = GNS3NodeCreateResponseError(
+                        "response_identity_mismatch", None
+                    )
+                elif receipt is not None and receipt.scope == "node_mutation":
+                    receipt.set_node_target_id(result["node_id"])
         except Exception as e:
-            if not _create_may_still_finish(e):
+            if isinstance(e, GNS3NodeCreateResponseError):
+                response_error = e
+            elif _create_may_still_finish(e):
+                timeout_error = e
+            else:
                 raise
-            receipt = active_operation_receipt()
+        if response_error is not None or timeout_error is not None:
             if receipt is not None and receipt.scope == "node_mutation":
                 receipt.set_phase("readback")
-            wait = _env_seconds("GNS3_NODE_CREATE_RECOVERY_WAIT", DEFAULT_NODE_CREATE_RECOVERY_WAIT)
-            logger.warning(
-                f"Create from '{template_name}' got no answer within {create_timeout:g}s, "
-                f"waiting up to {wait:g}s for the node to appear"
+            wait = min(
+                _env_seconds("GNS3_NODE_CREATE_RECOVERY_WAIT", DEFAULT_NODE_CREATE_RECOVERY_WAIT),
+                DEFAULT_NODE_CREATE_RECOVERY_WAIT,
             )
-            late = await _find_late_nodes(
-                gns3, current_project_id, template["template_id"], known_ids, wait
+            if timeout_error is not None:
+                logger.warning(
+                    f"Create from '{template_name}' got no answer within {create_timeout:g}s, "
+                    f"waiting up to {wait:g}s for the node to appear"
+                )
+            late, inventory_complete = await _find_late_nodes(
+                gns3,
+                current_project_id,
+                template["template_id"],
+                known_ids,
+                wait,
+                compute_id=compute_id,
             )
-            if receipt is not None and receipt.scope == "node_mutation":
-                receipt.mark_readback(len(late) == 1)
-            if len(late) != 1:
-                return _late_create_error(e, template_name, node_name, x, y, late, wait)
-            result = late[0]
-            if receipt is not None and receipt.scope == "node_mutation":
-                receipt.set_node_target_id(result.get("node_id"))
-            warnings.append(
-                f"GNS3 took longer than {create_timeout:g}s to create the node (busy, e.g. "
-                "reading large disk images on first use of the template); the node appeared "
-                "afterwards and was named and placed as requested"
-            )
+            unique_candidate: Dict[str, Any] | None = None
+            if len(late) == 1:
+                try:
+                    unique_candidate = _validate_created_node(late[0])
+                except GNS3NodeCreateResponseError:
+                    unique_candidate = None
+                if unique_candidate is not None and unique_candidate["node_id"] in known_ids:
+                    unique_candidate = None
+            if response_error is not None:
+                observed = (
+                    True
+                    if unique_candidate is not None
+                    else False
+                    if inventory_complete and not late
+                    else None
+                )
+                if receipt is not None and receipt.scope == "node_mutation":
+                    receipt.mark_readback(observed)
+                if unique_candidate is None:
+                    return _node_create_uncertain_response(
+                        current_project_id,
+                        template["template_id"],
+                        template_name,
+                        response_error.failure_category,
+                        response_error.status_code,
+                        late,
+                        inventory_complete,
+                    )
+                result = unique_candidate
+                if receipt is not None and receipt.scope == "node_mutation":
+                    receipt.set_node_target_id(result["node_id"])
+                warnings.append(
+                    "GNS3 returned an unusable create response; one new node matching the "
+                    "selected template, compute, and position was found and will be used. "
+                    "Inspect the project before retrying."
+                )
+            else:
+                observed = (
+                    True
+                    if unique_candidate is not None
+                    else False
+                    if inventory_complete and not late
+                    else None
+                )
+                if receipt is not None and receipt.scope == "node_mutation":
+                    receipt.mark_readback(observed)
+                if unique_candidate is None:
+                    return _late_create_error(
+                        timeout_error,
+                        template_name,
+                        node_name,
+                        x,
+                        y,
+                        late,
+                        wait,
+                    )
+                result = unique_candidate
+                if receipt is not None and receipt.scope == "node_mutation":
+                    receipt.set_node_target_id(result["node_id"])
+                warnings.append(
+                    f"GNS3 took longer than {create_timeout:g}s to create the node (busy, e.g. "
+                    "reading large disk images on first use of the template); the node appeared "
+                    "afterwards and was named and placed as requested"
+                )
 
         # The template endpoint ignores 'name' (and x/y may be missing on a late node)
         fix: Dict[str, Any] = {}

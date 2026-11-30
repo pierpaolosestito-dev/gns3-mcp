@@ -23,6 +23,7 @@ from tools.lab_preflight_output_models import LabPreflightCheckOutput
 
 
 _NODE_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+NodeCreateUuid = Annotated[StrictStr, Field(pattern=_NODE_ID_PATTERN, min_length=36, max_length=36)]
 _NODE_URI_PATTERN = rf"^nodes://{_NODE_ID_PATTERN[1:-1]}/{_NODE_ID_PATTERN[1:-1]}$"
 _PLAN_SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _MAX_NODE_CREATE_OUTPUT_BYTES = 1024 * 1024
@@ -210,6 +211,57 @@ class NodeCreateSuccessOutput(_NodeCreateOutputModel):
         return self
 
 
+class NodeCreateUncertainOutput(_NodeCreateOutputModel):
+    status: Literal["uncertain"]
+    created: Literal["unknown"]
+    project_id: NodeCreateUuid
+    template_id: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    template_name: NodeCreateName
+    failure_category: Literal[
+        "unexpected_success_status",
+        "response_too_large",
+        "response_parse_error",
+        "response_representation_invalid",
+        "response_schema_mismatch",
+        "resource_identity_invalid",
+        "response_identity_mismatch",
+    ]
+    http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
+    reconciliation_status: Literal[
+        "inventory_unavailable",
+        "not_found",
+        "identity_unavailable",
+        "ambiguous",
+        "candidate_unusable",
+    ]
+    candidate_count: Annotated[StrictInt, Field(ge=0, le=20_000)]
+    candidate_node_ids: list[NodeCreateUuid] = Field(max_length=64)
+    omitted_candidate_ids: Annotated[StrictInt, Field(ge=0, le=20_000)]
+    message: Literal[
+        "Node creation may have completed; inspect the project before retrying."
+    ]
+
+    @model_validator(mode="after")
+    def validate_reconciliation_summary(self) -> "NodeCreateUncertainOutput":
+        if len(self.candidate_node_ids) != len(set(self.candidate_node_ids)):
+            raise ValueError("candidate node identities must be unique")
+        if len(self.candidate_node_ids) + self.omitted_candidate_ids > self.candidate_count:
+            raise ValueError("candidate identity counts exceed the observed candidate count")
+        if self.reconciliation_status == "not_found" and self.candidate_count != 0:
+            raise ValueError("not-found reconciliation cannot contain candidates")
+        if self.reconciliation_status == "ambiguous" and self.candidate_count < 2:
+            raise ValueError("ambiguous reconciliation requires multiple candidates")
+        if self.reconciliation_status == "identity_unavailable" and (
+            self.candidate_count == 0 or self.candidate_node_ids
+        ):
+            raise ValueError("identity-unavailable reconciliation has an invalid summary")
+        if self.reconciliation_status == "candidate_unusable" and (
+            self.candidate_count != 1 or len(self.candidate_node_ids) != 1
+        ):
+            raise ValueError("candidate-unusable reconciliation requires one identified candidate")
+        return self
+
+
 class NodeCreateErrorFixOutput(_NodeCreateOutputModel):
     name: NodeCreateName | None = None
     x: StrictInt | None = None
@@ -318,6 +370,7 @@ class NodeCreateInvalidResponseOutput(_NodeCreateOutputModel):
 NodeCreateOutput = Union[
     NodeCreatePreviewOutput,
     NodeCreateSuccessOutput,
+    NodeCreateUncertainOutput,
     NodeCreateErrorOutput,
     NodeCreateInvalidRequestOutput,
     NodeCreateInvalidResponseOutput,
@@ -366,6 +419,8 @@ def structure_node_create_output(value: str) -> NodeCreateOutput:
             return NodeCreateErrorOutput.model_validate(payload, strict=True)
         if fields == {"status", "message"} and payload.get("status") == "invalid_request":
             return NodeCreateInvalidRequestOutput.model_validate(payload, strict=True)
+        if payload.get("status") == "uncertain":
+            return NodeCreateUncertainOutput.model_validate(payload, strict=True)
         success_fields = {
             frozenset({"message", "node"}),
             frozenset({"message", "node", "applied_properties"}),

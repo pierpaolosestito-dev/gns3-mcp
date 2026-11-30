@@ -236,6 +236,8 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 
 The MCP validates `node(action="create")` preview, error, and result JSON into strict `structuredContent` while retaining the action's status, redaction, and confirmation fields. The `node(action="list")` output and all other `node` actions retain their existing output contract.
 
+After confirmation, node creation accepts only HTTP 201 with a JSON object no larger than 512 KiB and a usable `node_id` UUID; the UUID is normalized before it can enter a receipt or a follow-up update. The pre-create inventory and any recovery reads are capped at 8 MiB, 20,000 records, and 20 seconds per request. If GNS3 returns a successful response without a usable identity, MCP checks for a single new node matching the template and, when reported, the compute. A unique usable candidate can continue through the requested name/position/property updates; otherwise the strict result is `uncertain`, with a fixed failure category and up to 64 candidate UUIDs. Inspect the project before retrying an uncertain create. Recovery polling is bounded by `GNS3_NODE_CREATE_RECOVERY_WAIT`, with a hard maximum of 60 seconds; matching a new candidate does not prove which client created it.
+
 ### Create a project
 
 `project(action="create", name=...)` previews creation and automatic opening; confirm with the exact `expected_plan_sha256`. The create response is streamed with a 512 KiB cap and must include a valid project UUID before MCP sends the separate open request. If GNS3 reports a successful HTTP response with malformed JSON, an invalid Project object, an oversized response, or an unusable UUID, the result is `unknown`: inspect `project(action="list", format="json")` before retrying. `project(action="open")` also checks that the response UUID matches the exact selected project; if the response is invalid or mismatched, the result is `uncertain` and MCP leaves its current selection unchanged. Inspect project status before retrying either action. MCP does not expose response bodies or repeat writes.
@@ -984,7 +986,7 @@ docker-compose up -d
 | `GNS3_VERIFY_SSL` | No | `true` | Verify SSL certs |
 | `GNS3_MCP_MUTATION_POLICY` | No | `allow` | `read_only`: allow previews and reads while blocking GNS3 writes, guest input/commands, confirmed SFTP guest uploads, arbitrary HTTP client requests, TFTP upload/delete, and local diagram/archive/PCAP export; invalid values prevent startup |
 | `GNS3_NODE_CREATE_TIMEOUT` | No | `180` | Seconds `node create` waits for GNS3 (first use of a template with big images is slow) |
-| `GNS3_NODE_CREATE_RECOVERY_WAIT` | No | `60` | Seconds to keep looking for the node after that timeout, then name and place it |
+| `GNS3_NODE_CREATE_RECOVERY_WAIT` | No | `60` | Seconds to keep looking for the node after a timeout or unusable successful response (hard maximum 60), then name and place it |
 | `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS` | No | Disabled | Local directories the MCP may read for GNS3 image uploads and Docker archive loads; separated by the OS path separator |
 | `GNS3_IMAGE_UPLOAD_MAX_BYTES` | No | `21474836480` | Maximum size in bytes (20 GiB) for a GNS3 image or Docker archive upload |
 | `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
