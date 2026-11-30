@@ -2678,3 +2678,24 @@ README e instructions aggiornati. Verifiche statiche: `python -m compileall -q g
 Il solo wrapper MCP `project` ora aggiunge output strict/extra-forbid alle action `open` e `close`. Open valida l'identita allowlistata `ProjectInfo`; close valida il messaggio di successo, UUID e nome. Entrambe preservano il JSON legacy; gli `ErrorResponse` mantengono campi, categoria e timestamp con contesto limitato ai dati del progetto, mentre una risposta non riconosciuta produce `invalid_response` senza riportare il body. Il parser accetta al massimo 256 KiB e il testo del nome/contesto al massimo 4 KiB. Il wrapper aggiorna selezione e cleanup come prima e solo dopo il risultato positivo. `list` resta format-dependent; `create`, `delete` e `duplicate` non sono stati modificati e seguono H2f6b.
 
 Aggiornati README, instructions e backlog. Verifiche statiche: compileall, AST/source assertions per import/annotazione/wiring, exact field-set e limiti parser, righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/guest live.
+
+
+## H2f6b1a - Output strutturato per project create standard (2026-11-30)
+
+Il wrapper MCP struttura ora il ramo `project(action="create")` senza `resource_pool_id`. Il parser strict/extra-forbid riconosce la preview e i suoi status `preview|confirmation_required|plan_changed`, `ProjectInfo` dopo create+open, `success_with_warning` dopo open-error con read-back positivo, `partial_success` quando create e certa ma l'apertura resta chiusa/ignota, `unknown` quando manca un UUID valido e `ErrorResponse`. I field-set sono action-specific; output non valido/nuovo diventa `invalid_response` senza esporre il body. Il JSON legacy e l'ordine create, open, selezione MCP non cambiano. Input JSON parser limitato a 512 KiB e stringhe a 4 KiB; il nome progetto resta limitato dalla policy safe-name esistente. `project(create, resource_pool_id=...)` rimane testo legacy fino a H2f6b1b.
+
+README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/source assertions per field-set, strict models, parser cap e wiring solo del ramo non-pool; righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/guest live.
+
+
+## H2f6b1b - Output strutturato per project create in resource pool (2026-11-30)
+
+Il ramo `project(action="create", resource_pool_id=...)` ora ha modelli strict/extra-forbid distinti dalla create standard. La preview valida i campi baseline e i privilegi richiesti; gli output post-dispatch distinguono ErrorResponse pre-write, creazione UUID non verificabile, ID preesistente, membership parziale/incerta e membership/open completati con eventuali warning/errori di fase. I read-back pre-membership e completi hanno nested shape separate e correlano presence con il record effettivamente osservato. Status `success|success_with_warning|partial_success|uncertain` e `opened` bool/closed/unknown non vengono appiattiti. Parser UTF-8 <=512 KiB; pool scan bounds rispettati (64 pool, 10.000 membri, 1.000 membri nel target); nessun retry/rollback o semantica controller modificati.
+
+README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/source assertions su result variants/read-back, strict field-set, cap/wiring al solo ramo pool e righe Python aggiunte <=120; `git diff --check`. Nessun test/import runtime o controller/compute/guest live.
+
+
+## H2f6b2 - Output strutturato per project delete (2026-11-30)
+
+Il wrapper MCP `project(action="delete")` restituisce ora output strict/extra-forbid per preview/blockers, `ErrorResponse`, esito post-DELETE e cleanup delle sole sessioni SSH associate al progetto quando l'inventario controller conferma l'assenza del progetto. Gli esiti distinguono `unknown` dopo read-back incerto, `success|success_with_warning` dopo assenza verificata, `failed_or_partial` quando il progetto resta visibile dopo errore e `unverified` quando resta visibile senza errore DELETE. Error context ammette solo nome/ID progetto e `fix_command`; il fallback filesystem malformato ha un proprio schema. Cleanup modella inventory incompleta o complete/partial fino a 65 proxy e 1.040 sessioni, con record per proxy. Selezione MCP, invalidazione e cleanup mantengono l'ordine del wrapper; il JSON testuale legacy non cambia. Il parser limita l'output UTF-8 a 1 MiB e non include il body in `invalid_response`.
+
+README, instructions e backlog aggiornati. Verifiche statiche: compileall, AST/source assertions su varianti/field-set/caps/wiring, linee Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/proxy/guest live.

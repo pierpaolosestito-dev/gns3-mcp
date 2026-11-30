@@ -264,6 +264,15 @@ from tools.project_stats_output_models import (
     structure_project_stats_output,
 )
 from tools.project_lock_tools import project_lock_impl
+from tools.project_create_output_models import (
+    ProjectCreateOutput,
+    structure_project_create_output,
+    structure_project_create_pool_output,
+)
+from tools.project_delete_output_models import (
+    ProjectDeleteOutput,
+    structure_project_delete_output,
+)
 from tools.project_lifecycle_output_models import (
     ProjectLifecycleOutput,
     structure_project_lifecycle_output,
@@ -1534,7 +1543,7 @@ async def project(
         str | None,
         "Fingerprint from the latest create/delete/duplicate preview; required with confirm=True",
     ] = None,
-) -> ProjectLifecycleOutput | str:
+) -> ProjectLifecycleOutput | ProjectCreateOutput | ProjectDeleteOutput | str:
     """Manage GNS3 projects
 
     CRUD-style project management tool.
@@ -1638,7 +1647,9 @@ async def project(
         )
         if new_project_id:  # Only update if successful
             await _select_current_project(app, new_project_id)
-        return result
+        if resource_pool_id is None:
+            return structure_project_create_output(result)
+        return structure_project_create_pool_output(result)
 
     elif action == "close":
         if name:
@@ -1686,7 +1697,7 @@ async def project(
                 None if deleted_id == app.current_project_id else app.current_project_id,
                 invalidated_project_id=deleted_id,
             )
-        return result
+        return structure_project_delete_output(result)
 
 
 @mcp.tool(
