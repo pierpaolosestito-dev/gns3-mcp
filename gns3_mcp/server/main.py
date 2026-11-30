@@ -39,7 +39,16 @@ if __name__ == "__main__":
     load_config_env()
 
 from app import AppContext, app_lifespan, refresh_current_project
-from batch_models import ConsoleOperation, normalize_console_operations
+from batch_models import (
+    MAX_LINK_BATCH_OPERATIONS,
+    MAX_SSH_BATCH_OPERATIONS,
+    ConsoleOperation,
+    LinkOperation,
+    SSHOperation,
+    normalize_console_operations,
+    normalize_link_operations,
+    normalize_ssh_operations,
+)
 from context import get_app, validate_current_project
 from export_tools import (
     export_topology_diagram,
@@ -2192,7 +2201,12 @@ async def link(
         str | None, "Exact link UUID required for 'detail', 'filters', 'update', and 'reset'"
     ] = None,
     connections: Annotated[
-        List[Dict[str, Any]] | None, "One to 64 ordered connect/disconnect operations for 'batch'"
+        List[LinkOperation] | None,
+        Field(
+            description="One to 64 ordered connect/disconnect operations for 'batch'",
+            min_length=1,
+            max_length=MAX_LINK_BATCH_OPERATIONS,
+        ),
     ] = None,
     suspend: Annotated[bool | None, "For 'update', set whether this link is suspended; provide exactly one update field"] = None,
     filters: Annotated[
@@ -2345,10 +2359,20 @@ async def link(
         target_project_id = project_id or app.current_project_id
         if not target_project_id:
             raise ValueError("Select or provide a project_id before planning link changes")
+        try:
+            normalized_connections = normalize_link_operations(connections)
+        except ValueError:
+            return json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "One or more connection operations do not match the supported schema.",
+                },
+                indent=2,
+            )
         return await link_batch_plan_impl(
             app.gns3,
             target_project_id,
-            connections,
+            normalized_connections,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
@@ -5223,12 +5247,17 @@ async def proxy_ping(
 async def ssh(
     ctx: Context,
     operations: Annotated[
-        list[dict],
-        "Ordered SSH operations: configure, command, read, job_status, job_wait, or disconnect. "
-        "Maximum 32 operations and 256 KiB text; 300-second wall-clock deadline and 512 KiB aggregate output cap. "
-        "Job and buffer outputs cap at 256 KiB; job_status reports output_truncated even when output is omitted, and job_wait polls terminal state for up to 120 seconds plus one bounded final read (max 10 seconds), without output. Truncated diff reads expose whether the cursor advanced. "
-        "The proxy serializes Netmiko work, allows one active command/config job per session, and requires force to replace a different SSH target/config; conflicts are returned explicitly. "
-        "The batch stops after failed, pending, or uncertain outcomes; it does not roll back earlier effects.",
+        List[SSHOperation],
+        Field(
+            description=(
+                "Typed ordered operations: configure, command, read, job_status, job_wait, or disconnect. "
+                "Configure accepts only non-secret device_dict fields and server-mounted secret references; "
+                "raw passwords/secrets are rejected. Max 32 operations and 256 KiB text; 300-second wall "
+                "deadline and 512 KiB aggregate output cap. The batch stops after failed, pending, or "
+                "uncertain outcomes and does not roll back earlier effects."
+            ),
+            max_length=MAX_SSH_BATCH_OPERATIONS,
+        ),
     ],
 ) -> str:
     """Execute SSH operations (BATCH-ONLY)
@@ -5257,6 +5286,9 @@ async def ssh(
     Job status always reports output_truncated, including when output content is omitted.
     expect_string accepts only a conservative regex subset because Netmiko has no
     per-match timeout; read_timeout is bounded but cannot interrupt one regex match.
+
+    The operation list is a strict discriminated union. Extra fields are rejected before
+    the existing parser validates aggregate budgets and transport/secret preflight.
 
     Supported operation types:
     - "configure": Configure SSH using device_dict fields device_type, host, username, and optional
@@ -5310,7 +5342,18 @@ async def ssh(
         >>> proxy_ping(target="10.1.1.1", count=2, timeout_seconds=1, proxy="host")
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await ssh_batch_impl(app, operations)
+    try:
+        validated_operations = normalize_ssh_operations(operations)
+    except ValueError as exc:
+        return json.dumps(
+            {
+                "status": "invalid_request",
+                "error": "invalid_ssh_batch",
+                "message": str(exc),
+            },
+            indent=2,
+        )
+    return await ssh_batch_impl(app, validated_operations)
 
 
 # ============================================================================

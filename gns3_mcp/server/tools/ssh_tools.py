@@ -22,6 +22,18 @@ from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import httpx
+from batch_models import (
+    MAX_SSH_BATCH_DURATION_SECONDS,
+    MAX_SSH_BATCH_OPERATIONS,
+    MAX_SSH_BATCH_OUTPUT_BYTES,
+    MAX_SSH_BATCH_TEXT_BYTES,
+    MAX_SSH_COMMAND_BYTES,
+    MAX_SSH_CONFIG_COMMANDS,
+    MAX_SSH_CONFIG_LINE_BYTES,
+    MAX_SSH_CONFIG_TOTAL_BYTES,
+    MAX_SSH_NODE_NAME_CHARS,
+    MAX_SSH_PATTERN_CHARS,
+)
 from error_utils import create_error_response, validation_error
 from fastmcp import Context
 from guest_secrets import (
@@ -50,16 +62,6 @@ if TYPE_CHECKING:
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
 
-MAX_SSH_BATCH_OPERATIONS = 32
-MAX_SSH_BATCH_TEXT_BYTES = 256 * 1024
-MAX_SSH_NODE_NAME_CHARS = 128
-MAX_SSH_COMMAND_BYTES = 16 * 1024
-MAX_SSH_CONFIG_COMMANDS = 128
-MAX_SSH_CONFIG_LINE_BYTES = 4096
-MAX_SSH_CONFIG_TOTAL_BYTES = 64 * 1024
-MAX_SSH_PATTERN_CHARS = 256
-MAX_SSH_BATCH_OUTPUT_BYTES = 512 * 1024
-MAX_SSH_BATCH_DURATION_SECONDS = 300
 SSH_BATCH_OUTPUT_TRUNCATION_MARKER = "\n[SSH batch output truncated at 524288 UTF-8 bytes]\n"
 
 

@@ -314,6 +314,7 @@ link(action="batch", connections=[{"action": "connect", "node_a": "R1",
 ```
 
 A batch first returns a process-local HMAC plan; no link changes happen until the exact `plan_sha256` is sent with `confirm=True`. It can target an explicit `project_id`, otherwise it uses the selected project. The plan simulates connect/disconnect operations in order, rereads project/nodes/links before each request, and verifies each result. A port name in `adapter_*` fixes adapter and port (`port_*` ignored); with numbers the link uses (`adapter_*`, `port_*`) - switches keep all ports on adapter 0. Names are case-sensitive. GNS3 create/delete requests have no conditional fingerprint and no rollback; if a result is uncertain, inspect the topology before retrying.
+The MCP input schema accepts 1-64 strict batch entries. Connect entries require action, node_a, node_b, port_a, and port_b; adapter fields are optional strings or integers and default to adapter 0. Disconnect entries require only action and link_id. Extra fields, booleans used as port/adapter numbers, and negative ports are rejected before topology reads; adapter-name/port resolution and all topology checks remain in the link planner.
 
 `detail` returns a bounded typed projection and whether GNS3 supplied an ETag; it omits the controller's local `capture_file_path` and marker bodies. `filters` returns the available per-link filter capabilities. Both reads require canonical project/link UUIDs and the GNS3 `Link.Audit` privilege. The existing link list and `links://` resource also omit `capture_file_path`.
 
@@ -363,6 +364,20 @@ console commands, or tool results. The MCP resolves every reference before begin
 SSH batch and fails closed when a provider/file is missing or invalid. Use the example
 `docker-compose.guest-secrets.example.yml` to grant Compose secrets only to `gns3-mcp`.
 The external manager owns secret lifecycle; this MCP does not store or rotate them.
+
+The MCP `ssh` input is a strict, extra-forbid union discriminated by `type` and accepts
+at most 32 operations. `configure.device_dict` allows only `device_type`, `host`,
+`username`, and optional `port`; configure credentials are secret references, never raw
+values. `command` accepts a string up to 16 KiB or 1-128 configuration lines up to 4 KiB
+each and 64 KiB total; its optional `expect_string` is limited to 256 characters and
+Netmiko's conservative pattern subset, `read_timeout` is 0.1-900 seconds, and
+`wait_timeout` is 0-120 seconds. `read` accepts `diff`, `last_page`, `num_pages`, or `all`,
+1-100 pages, 0-100 context lines, an optional 256-character pattern, and an optional
+proxy override. `job_status` and `job_wait` require canonical lowercase job UUIDs;
+`include_output` defaults to false and `job_wait` never returns output. Extra action
+fields and raw password/secret fields are rejected. The parser remains authoritative for
+aggregate input, wait/deadline and output budgets and validates the full batch before
+proxy requests or secret resolution.
 
 Guest credentials are sent only over verified HTTPS to non-loopback SSH proxies; HTTP is
 allowed only for a loopback URL. The SSH proxy key uses HTTP Basic and does not encrypt
