@@ -1,5 +1,6 @@
 """Read-only GNS3 compute inventory and capability details."""
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 _MAX_COMPUTE_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_COMPUTE_RECORDS = 20_000
 _MAX_COMPUTE_OUTPUT_BYTES = 4 * 1024 * 1024
+_COMPUTE_INVENTORY_DEADLINE_SECONDS = 45
 _COMPUTE_SUMMARY_FIELDS = (
     "compute_id",
     "name",
@@ -27,8 +29,15 @@ _COMPUTE_SUMMARY_FIELDS = (
 )
 
 
-def _bounded_compute_json(payload: dict[str, Any]) -> str | None:
-    encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+def _bounded_compute_output(
+    payload: dict[str, Any], *, ensure_ascii: bool, indent: int | None = None
+) -> str | None:
+    encoder = json.JSONEncoder(
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+        indent=indent,
+        separators=None if indent is not None else (",", ":"),
+    )
     chunks: list[str] = []
     size = 0
     for chunk in encoder.iterencode(payload):
@@ -37,6 +46,14 @@ def _bounded_compute_json(payload: dict[str, Any]) -> str | None:
             return None
         chunks.append(chunk)
     return "".join(chunks)
+
+
+def _bounded_compute_json(payload: dict[str, Any]) -> str | None:
+    return _bounded_compute_output(payload, ensure_ascii=True)
+
+
+def _bounded_compute_inventory_output(payload: dict[str, Any]) -> str | None:
+    return _bounded_compute_output(payload, ensure_ascii=False, indent=2)
 
 
 def _compute_resource_error(action: str, exc: Exception) -> str:
@@ -237,8 +254,17 @@ async def compute_inventory_impl(
 ) -> str:
     """List known computes or inspect one compute's runtime state and capabilities."""
     if action not in {"list", "get"}:
-        return _error("Invalid compute inventory action", action, ErrorCode.INVALID_PARAMETER)
-    if name is not None and (not name.strip() or len(name) > 255):
+        return _error(
+            "Invalid compute inventory action",
+            "action must be 'list' or 'get'.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if name is not None and (
+        not isinstance(name, str)
+        or not name.strip()
+        or len(name) > 255
+        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+    ):
         return _error("Invalid compute name", "name must contain 1 to 255 non-whitespace characters.", ErrorCode.INVALID_PARAMETER)
 
     if action == "list":
@@ -249,11 +275,22 @@ async def compute_inventory_impl(
                 ErrorCode.INVALID_PARAMETER,
             )
         try:
-            raw_computes: Any = await gns3.get_computes(name=name.strip() if name else None)
+            raw_computes: Any = await asyncio.wait_for(
+                gns3.get_computes(
+                    name=name.strip() if name else None,
+                    max_response_bytes=_MAX_COMPUTE_RESPONSE_BYTES,
+                ),
+                timeout=_COMPUTE_INVENTORY_DEADLINE_SECONDS,
+            )
             if not isinstance(raw_computes, list):
                 raise ValueError("GNS3 compute inventory response must be a JSON array")
+            if len(raw_computes) > _MAX_COMPUTE_RECORDS:
+                return _error(
+                    "Compute inventory exceeds the record limit",
+                    "The complete list contains more than 20,000 computes; no partial inventory was returned.",
+                )
             computes = [_safe_compute(item) for item in raw_computes]
-            return json.dumps(
+            output = _bounded_compute_inventory_output(
                 {
                     "action": "list",
                     "count": len(computes),
@@ -262,9 +299,18 @@ async def compute_inventory_impl(
                         "Use action='get' for per-compute capabilities. Listing reports connected state and "
                         "resource usage when available; configured credentials are never returned."
                     ),
-                },
-                indent=2,
-                ensure_ascii=False,
+                }
+            )
+            if output is None:
+                return _error(
+                    "Compute inventory exceeds the output limit",
+                    "The complete list exceeds the 4 MiB output budget; no partial inventory was returned.",
+                )
+            return output
+        except asyncio.TimeoutError:
+            return _error(
+                "Unable to list GNS3 computes",
+                "The bounded compute inventory read exceeded its aggregate deadline.",
             )
         except Exception as exc:
             return _error(
@@ -278,6 +324,15 @@ async def compute_inventory_impl(
             "compute_id is required for action='get'; use the ID returned by action='list'.",
             ErrorCode.MISSING_PARAMETER,
         )
+    if (
+        len(compute_id.strip()) > 255
+        or any(ord(char) < 32 or ord(char) == 127 for char in compute_id)
+    ):
+        return _error(
+            "Invalid compute ID",
+            "compute_id must contain 1 to 255 characters without control characters.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     if name is not None:
         return _error(
             "Unexpected compute name",
@@ -285,9 +340,14 @@ async def compute_inventory_impl(
             ErrorCode.INVALID_PARAMETER,
         )
     try:
-        raw_compute: Any = await gns3.get_compute(compute_id.strip())
+        raw_compute: Any = await asyncio.wait_for(
+            gns3.get_compute(
+                compute_id.strip(), max_response_bytes=_MAX_COMPUTE_RESPONSE_BYTES
+            ),
+            timeout=_COMPUTE_INVENTORY_DEADLINE_SECONDS,
+        )
         compute = _safe_compute(raw_compute)
-        return json.dumps(
+        output = _bounded_compute_inventory_output(
             {
                 "action": "get",
                 "compute": compute,
@@ -297,9 +357,18 @@ async def compute_inventory_impl(
                     "this tool does not infer or convert their units."
                 ),
                 "last_error_note": "Only has_last_error is exposed; the raw error text is omitted.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
+        )
+        if output is None:
+            return _error(
+                "Compute detail exceeds the output limit",
+                "The complete compute detail exceeds the 4 MiB output budget; no partial detail was returned.",
+            )
+        return output
+    except asyncio.TimeoutError:
+        return _error(
+            "Unable to read GNS3 compute",
+            "The bounded compute detail read exceeded its aggregate deadline.",
         )
     except Exception as exc:
         return _error(

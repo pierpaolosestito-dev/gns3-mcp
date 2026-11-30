@@ -160,13 +160,13 @@ Error responses and application error logs omit upstream response bodies, full r
 | `node_file` | `read`, `write`, `configure_network` (Docker nodes) |
 | `node_file_inventory` | Read-only bounded top-level metadata for an exact project/node UUID on supported node types; lists GNS3 working-directory files, not guest files or VM disks |
 | `ssh_file_upload` | Preview and confirm a base64 file upload (max 4 MiB) over an existing Linux-labeled SSH/SFTP session; new basename only, no overwrite or caller-selected remote directory |
-| `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; bounded resource views at `computes://` and `computes://{compute_id}` |
-| `resource_pool_inventory` | Read-only pool list or exact pool membership; resource URIs at `pools://` and `pools://{pool_id}` |
+| `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; 8 MiB response, 45 s deadline, 20,000-record and 4 MiB output caps; strict structured list/get output; bounded resource views at `computes://` and `computes://{compute_id}` |
+| `resource_pool_inventory` | Read-only bounded pool list or exact pool membership with strict structured list/get output; resource URIs at `pools://` and `pools://{pool_id}` |
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
-| `compute_vm_inventory` | Read-only VirtualBox or VMware VM inventory on an explicit compute; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
-| `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine; resource URI at `gns3vm://` |
+| `compute_vm_inventory` | Read-only bounded VirtualBox or VMware VM inventory with strict structured output; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
+| `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine with strict structured output; resource URI at `gns3vm://` |
 | gns3vm_settings_update | Preview and confirm a superadmin-only strict typed patch; vmname alone accepts null |
-| `compute_network_interface_inventory` | Read-only safe host-interface inventory on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
+| `compute_network_interface_inventory` | Read-only bounded safe host-interface inventory with strict structured output on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
 | `lab_inventory` | Read-only aggregate snapshot; project nodes include sanitized port type/name/coordinates, completeness and observed occupancy; explicit compute adds per-compute inventories |
 | `project_manifest` | Read-only, redacted manifest of one exact project's topology, template/image references, actual compute state, and API coverage |
 | `lab_report` | Bounded, redacted operational JSON report with topology, snapshot IDs, prerequisite evidence, explicit coverage limits, and MCP structured content |
@@ -180,7 +180,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `ios_bgp_neighbor_wait` | Read-only bounded observation of one planned IOS 15.x BGP peer and local/remote AS using strict bounded parameters and a 60 s default timeout; returns strict status/evidence structured content and does not configure BGP or verify prefixes, policy, or reachability |
 | `lab_preflight` | Read-only template/compute/asset preflight for up to 32 candidate nodes, with JSON-bounded, readiness-allowlisted asset/resource overrides; compare a template across explicit compute targets |
 | `lab_link_preflight` | Read-only explicit project/node/port preflight; detects occupied/conflicting ports and can recheck an endpoint's expected link type without creating links |
-| `docker_image_inventory` | Read-only bounded Docker image list on an explicit compute; resource at `computes://{compute_id}/docker/images` |
+| `docker_image_inventory` | Read-only bounded Docker image list with strict structured output on an explicit compute; resource at `computes://{compute_id}/docker/images` |
 | `docker_image_pull` | Preview and submit a confirmed Docker pull; an installed reference needs explicit update consent |
 | `docker_image_pull_status` | Compare inventory with a local pre-pull snapshot; notifications are advisory and completion is not causally verified |
 | `docker_image_load` | Preview Docker archive tags/collisions, then stream with explicit replace consent |
@@ -242,7 +242,7 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 
 `query_resource("pools://")` lists bounded pool IDs and names; `query_resource("pools://<pool_id>")` reads one exact pool and its project members. Both use `Pool.Audit`. Each upstream JSON body is capped at 2 MiB, the combined detail read has a 45 second deadline, and MCP output is capped at 4 MiB. The list returns at most 500 pools and the detail at most 1,000 members; output truncation is reported with total, returned, and omitted counts. These resources do not expose ACLs, compute placement, or project topology.
 
-`query_resource("gns3vm://")` returns the same bounded, read-only controller GNS3 VM inventory as `gns3vm_inventory`. Source responses are capped at 64 KiB for settings, 128 KiB for engines, and 512 KiB per engine VM list; reads share a 90-second deadline, with at most 8 engines and 2,000 VMs per engine. Output is capped at 4 MiB and returns a deterministic prefix with explicit partial counts if necessary.
+`query_resource("gns3vm://")` returns the same bounded, read-only controller GNS3 VM inventory text as `gns3vm_inventory`; the tool also returns strict `structuredContent`. Source responses are capped at 64 KiB for settings, 128 KiB for engines, and 512 KiB per engine VM list; reads share a 90-second deadline, with at most 8 engines and 2,000 VMs per engine. Output is capped at 4 MiB and returns a deterministic prefix with explicit partial counts if necessary.
 
 Per-compute resources require an explicit compute ID from `compute_inventory(action="list")`: `computes://<compute_id>/docker/images`, `/virtualbox/vms`, `/vmware/vms`, and `/network/interfaces`. The upstream lists are unpaginated. Each inventory GET uses an 8 MiB body cap, compute detail checks use 1 MiB, requests time out after 20 seconds within one 45-second deadline, records are limited to 20,000 and serialized MCP output to 4 MiB. Truncation returns a deterministic prefix with total, returned, and omitted counts. Interface results omit IP addresses, MAC addresses, and netmasks; Docker and VM errors omit raw upstream details. GNS3 v3.1.0a7's Docker image response schema guarantees the `image` reference; optional daemon metadata is retained only if the controller returns it.
 

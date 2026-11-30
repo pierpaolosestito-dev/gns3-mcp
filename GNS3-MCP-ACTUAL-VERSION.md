@@ -2571,3 +2571,35 @@ Il boundary MCP struttura il workflow `gns3.guest.ssh_service.enable.linux_alpin
 Evidence di mutation correlano step/operation/target/version e fingerprint; i cinque read-back finali distinguono release, package, servizio/config, boot membership e host key. Flag false impediscono claim di login remoto, reachability o output console grezzo. Le attestazioni `package_repository_reachable` e `ssh_account_provisioned` restano claim operatore; il runner non crea account/chiavi, non modifica firewall e non verifica un login remoto. Il parser lascia invariati `workflow_run_impl -> str`, JSON interno, comandi, retry/cancellazione e semantica guest; output sconosciuti restano JSON testuale e shape riconosciute ma non valide producono `invalid_response` redatto.
 
 README, instructions e backlog aggiornati. Verifiche statiche H2f4d3: `python -m compileall -q gns3_mcp/server`; AST/source assertions su 18 field-set runner, messaggi, step/read-back evidence, riferimenti self, mappe status/shape senza collisioni e parser chain; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
+
+## H2f5a - Output bounded e strutturati per compute_inventory (2026-11-30)
+
+`compute_inventory` mantiene le shape JSON esistenti per `action=list|get` e aggiunge output MCP strict: il parser modella la lista completa o il dettaglio esatto, l'envelope comune di errore e un fallback fisso `invalid_response`. Il testo JSON legacy resta compatibile. Il payload `list` richiede che `count` coincida con la lista completa; `get` vincola `capabilities_available` alla presenza del dato nel record.
+
+Le due letture passano ora dal cap di 8 MiB e dalla deadline di 45 secondi; l'inventario `list` rifiuta snapshot oltre 20.000 record e ogni risultato e serializzato incrementando entro 4 MiB. In caso di superamento non si restituisce un prefisso che potrebbe sembrare completo. Il serializer bounded e condiviso con le resource computes://, mentre la proiezione tool continua a usare `ComputeInfo` e non restituisce credenziali configurate. Nessuna chiamata live.
+
+Verifiche statiche H2f5a: `python -m compileall -q gns3_mcp/server`; AST/source assertions su entrambi i call path response cap/deadline, limiti record/output, schema e chiavi list/get, parser e annotazione/wiring MCP; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller/compute live.
+
+## H2f5b1 - Output strutturati per resource_pool_inventory (2026-11-30)
+
+Il wrapper MCP restituisce ora modelli strict/extra-forbid per `action=list|get`, l'ErrorResponse comune, il fallback di output-limit dichiarato dal serializer e un errore `invalid_response` redatto. Le liste pool e membership mantengono le chiavi JSON esistenti e vincolano `count`/`member_count`, `total_*`, `returned_count`, `omitted_count`, `truncated`, status e numero di record effettivamente serializzati. UUID di pool/membership e `resource_type=project` sono validati; scope note e cap output sono costanti.
+
+Il reader, i cap risposta/deadline/output, i record limit, i messaggi JSON e la semantica di partial restano invariati. Non vengono aggiunti accessi ACE o mutazioni; le resource pool URI continuano a essere route distinte e non fanno parte del parser del tool.
+
+Verifiche statiche H2f5b1: `python -m compileall -q gns3_mcp/server`; AST/source assertions su le due action, chiavi output, correlazioni conteggi/truncation/status, record bounds, schema ErrorResponse/limite, parser e wiring MCP; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
+## H2f5b2 - Output per-compute tipizzati (2026-11-30)
+
+`compute_vm_inventory`, `compute_network_interface_inventory` e `docker_image_inventory` convertono ora il JSON legacy in output strict al boundary MCP. Le union preservano i result `compute_disconnected`/`emulator_unsupported`, success `ok|partial`, ErrorResponse comune, fallback noto del serializer quando neppure un record rientra nel limite e un errore `invalid_response` senza raw body. I record VM restano distinti per VirtualBox (`vmname`, `ram`) e VMware (`vmname`, `vmx_path`); le interfacce mantengono il modello che ignora host IP/MAC/netmask; Docker mantiene metadata e `mutated=false`.
+
+Il parser verifica che count sia il totale observed e returned/omitted, status, truncation, record-limit/output-limit flag e lunghezza della lista siano coerenti. Il nested `limits` deve corrispondere ai cap gia applicati: 8 MiB response, 1 MiB compute detail, request timeout 20 s, aggregate deadline 45 s, 20.000 record e output 4 MiB. Nessuna logica runtime/controller/compute o resource URI e stata duplicata o cambiata.
+
+README, instructions e backlog aggiornati. Verifiche statiche H2f5b2: compileall; AST/source assertions per i tre parser/wrapper, status e modelli, coerenza conteggi/limiti; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller/compute live.
+
+## H2f5b3a - Output strutturato per gns3vm_inventory (2026-11-30)
+
+Il tool `gns3vm_inventory` ora espone structured output strict/extra-forbid per l'inventario globale; il reader JSON, le resource route e il loro testo restano invariati. `settings` e un subset dinamico dei nove campi allowlist con tipi/limiti specifici. Gli engine hanno ID/name/description bounded, feature boolean e description gia sanitizzata. La lista per engine distingue `ok`, `ambiguous` (empty list non distinguibile da driver error quando la VM e disabilitata), `error` con codice/tipo e `partial` quando il budget globale riduce i VM names.
+
+Il modello valida contatori per-engine, prefix returned/omitted, engine ID univoci, `engine_count`, status aggregato e `output_truncated`. I limiti dichiarati corrispondono ai cap esistenti: settings 64 KiB, engines 128 KiB, VM 512 KiB per engine, otto engines, 2.000 nomi per engine, quattro letture concorrenti, timeout 20 s, deadline aggregata 90 s e output 4 MiB. Errori di lettura mantengono ErrorResponse; il fallback noto di output-limit e tipizzato; risposte malformate diventano `invalid_response` fissa.
+
+README, instructions e backlog aggiornati. Verifiche statiche H2f5b3a: compileall, AST/source assertions per schema/wiring e status/limiti/correlazioni, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller live.

@@ -119,10 +119,30 @@ from tools.appliance_tools import (
 )
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
+from tools.compute_inventory_output_models import (
+    ComputeInventoryOutput,
+    structure_compute_inventory_output,
+)
+from tools.compute_resource_inventory_output_models import (
+    ComputeNetworkInventoryResult,
+    ComputeVMInventoryResult,
+    DockerImageInventoryResult,
+    structure_compute_network_inventory_output,
+    structure_compute_vm_inventory_output,
+    structure_docker_image_inventory_output,
+)
 from tools.compute_vm_tools import compute_vm_inventory_impl
 from tools.gns3vm_tools import gns3vm_inventory_impl
+from tools.gns3vm_inventory_output_models import (
+    GNS3VMInventoryResult,
+    structure_gns3vm_inventory_output,
+)
 from tools.gns3vm_settings_tools import gns3vm_settings_update_impl
 from tools.resource_pool_tools import resource_pool_inventory_impl, resource_pool_manage_impl
+from tools.resource_pool_inventory_output_models import (
+    ResourcePoolInventoryOutput,
+    structure_resource_pool_inventory_output,
+)
 from tools.console_tools import (
     console_batch_impl,
 )
@@ -2954,15 +2974,13 @@ async def compute_inventory(
         str | None,
         "For action='list', optional exact case-sensitive compute name filter",
     ] = None,
-) -> str:
+) -> ComputeInventoryOutput:
     """Read compute status, usage, and reported capabilities without changing compute state."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await compute_inventory_impl(
-        app.gns3,
-        action=action,
-        compute_id=compute_id,
-        name=name,
+    result_text = await compute_inventory_impl(
+        app.gns3, action=action, compute_id=compute_id, name=name
     )
+    return structure_compute_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -2980,14 +2998,13 @@ async def resource_pool_inventory(
         str | None,
         "For action='get', a canonical pool UUID returned by action='list'",
     ] = None,
-) -> str:
+) -> ResourcePoolInventoryOutput:
     """Read controller resource pools and project memberships without changing them."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await resource_pool_inventory_impl(
-        app.gns3,
-        action=action,
-        resource_pool_id=resource_pool_id,
+    result_text = await resource_pool_inventory_impl(
+        app.gns3, action=action, resource_pool_id=resource_pool_id
     )
+    return structure_resource_pool_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -3041,10 +3058,11 @@ async def compute_vm_inventory(
     ctx: Context,
     compute_id: Annotated[str, "Explicit compute ID returned by compute_inventory(action='list')"],
     vm_type: Annotated[Literal["virtualbox", "vmware"], "VM inventory type to query on that compute"],
-) -> str:
+) -> ComputeVMInventoryResult:
     """List VirtualBox or VMware VMs reported by one explicit GNS3 compute."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await compute_vm_inventory_impl(app.gns3, compute_id=compute_id, vm_type=vm_type)
+    result_text = await compute_vm_inventory_impl(app.gns3, compute_id=compute_id, vm_type=vm_type)
+    return structure_compute_vm_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -3052,10 +3070,11 @@ async def compute_vm_inventory(
     tags={"gns3vm", "virtualization", "inventory", "read-only"},
     annotations={"read_only": True},
 )
-async def gns3vm_inventory(ctx: Context) -> str:
+async def gns3vm_inventory(ctx: Context) -> GNS3VMInventoryResult:
     """Read GNS3 VM settings, supported engines, and available VMs for each engine."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await gns3vm_inventory_impl(app.gns3)
+    result_text = await gns3vm_inventory_impl(app.gns3)
+    return structure_gns3vm_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -3093,10 +3112,11 @@ async def gns3vm_settings_update(
 async def compute_network_interface_inventory(
     ctx: Context,
     compute_id: Annotated[str, "Exact compute ID returned by compute_inventory(action='list')"],
-) -> str:
+) -> ComputeNetworkInventoryResult:
     """Read host network interface names and safe metadata on one GNS3 compute."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await compute_network_interface_inventory_impl(app.gns3, compute_id=compute_id)
+    result_text = await compute_network_interface_inventory_impl(app.gns3, compute_id=compute_id)
+    return structure_compute_network_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -3557,10 +3577,11 @@ async def docker_image_inventory(
         str,
         "Explicit GNS3 compute ID from compute_inventory(action='list'); use 'local' only when listed",
     ],
-) -> str:
+) -> DockerImageInventoryResult:
     """List Docker images installed on one explicitly selected GNS3 compute."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await docker_image_inventory_impl(app.gns3, compute_id)
+    result_text = await docker_image_inventory_impl(app.gns3, compute_id)
+    return structure_docker_image_inventory_output(result_text)
 
 
 @mcp.tool(
