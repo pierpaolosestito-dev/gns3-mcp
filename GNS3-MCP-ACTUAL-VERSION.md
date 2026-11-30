@@ -2619,3 +2619,15 @@ Il manifest esistente mantiene JSON testuale e route resource; il wrapper MCP re
 I modelli rappresentano source summary senza duplicare payload `data`, node/link/drawing/snapshot projections, riferimenti immagine, compute e Cloud, capability allowlist, file scope e coverage. Il dynamic map dei compute puo contenere fino a 2.000 ID distinti perché segue i nodi del progetto; soltanto 32 compute detail sono richiesti. La forma fallback mantiene fino a 32 compute summary, tronca `partial_sources` a 64 con conteggio, richiede topology vuota e valida i conteggi omessi. L'emergency branch conserva solo target e coverage. Le source record list sono boundate dal reader: nodes 2.000, links 10.000, drawings 5.000, snapshots 500, templates e immagini/type 20.000, cloud map 64; source body e deadline restano 8 MiB, 20 s/read, 180 s aggregate e concorrenza 8.
 
 README, instructions e backlog aggiornati. Verifiche statiche H2f5c2: compileall; AST/source assertions su branch, schema bounds, parser, wrapper e input cap; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
+## H2f5d1 - Output strutturato per image_inventory (2026-11-30)
+
+Il wrapper MCP `image_inventory` converte ora il JSON esistente in output strict/extra-forbid per risultati `available`/`partial`, ErrorResponse e fallback `invalid_response`. Il modello convalida record allowlistati, filtri, cap dichiarati, conteggi e correlazione delle flag di truncation; parser e output structured rifiutano JSON oltre 4 MiB. Il testo JSON legacy e la resource `images://` restano invariati.
+
+L'operazione completa ha un deadline tool-side di 45 secondi; `name` e limitato a 1.024 caratteri sia dal wrapper MCP sia dall'implementazione. Restano 8 MiB per il body controller, 20.000 record e 4 MiB output. Nessun `compute_id` e inferito: il catalogo e controller-wide. README e instructions aggiornati. Verifiche statiche: compileall, AST/source assertions per parser/wiring/input/deadline/cap/count invariants, righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
+## H2f5d2 - Output strutturato per symbol_inventory (2026-11-30)
+
+Il wrapper MCP `symbol_inventory` ora valida il JSON esistente in output strict/extra-forbid per inventory completa, errore bounded e `invalid_response`. Il modello riusa `SymbolInfo` (ID, filename, theme e builtin bounded), verifica filtri/returned count e le due limitazioni dichiarate; non presenta inventari parziali. Il testo JSON legacy resta invariato.
+
+Lettura, filtro, ordinamento e serializzazione condividono un deadline di 45 secondi. Restano cap di 2 MiB per response e output, 5.000 record e parser JSON max 2 MiB. README/instructions/actual-version aggiornati. Verifiche statiche: compileall, AST/source assertions per schema/wiring/count invariants/deadline/cap, righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime/controller live.

@@ -188,10 +188,10 @@ Error responses and application error logs omit upstream response bodies, full r
 | `docker_template_create` | Preview and create a Docker template after checking that its exact image is installed on the selected compute |
 | `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
 | `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
-| `image_inventory` | Controller image inventory at `images://`; 8 MiB body, 20,000 records, 4 MiB JSON output, with explicit partial/truncation counts and optional filters |
+| `image_inventory` | Strict structured controller image inventory at `images://`; 8 MiB body, 20,000 records, 4 MiB JSON output, 45-second deadline and explicit partial/truncation counts |
 | `appliance` | Local appliance summaries at `appliances://` and bounded schema-filtered definitions at `appliances://{appliance_id}`; `update=false`, no registry refresh/download, URLs omitted |
 | `image_catalog_sync` | Preview a controller-wide image catalog dry-run, poll a bounded job page, and confirm one clean result |
-| `symbol_inventory` | Bounded metadata inventory for built-in and custom controller symbols; the API returns one unpaginated list |
+| `symbol_inventory` | Strict structured inventory for built-in and custom controller symbols; 2 MiB response/output, 5,000 records and a 45-second deadline |
 | `symbol_dimensions` | Read one exact inventoried symbol within byte/time limits and calculate GIF/PNG/JPEG/UTF-8 SVG dimensions locally |
 | `symbol_export` | Preview and confirm a bounded symbol export to a new allowlisted local image file |
 | `symbol_delete` | Preview and confirm deletion of one exact custom controller symbol; warns that project references are not scanned |

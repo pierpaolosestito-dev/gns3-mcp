@@ -20,6 +20,7 @@ _MAX_SYMBOL_RECORDS = 5_000
 _MAX_SYMBOL_OUTPUT_BYTES = 2 * 1024 * 1024
 _MAX_SYMBOL_RAW_BYTES = 8 * 1024 * 1024
 _MAX_SYMBOL_DIMENSION = 1_000_000
+_SYMBOL_INVENTORY_DEADLINE_SECONDS = 45.0
 _SVG_DIMENSION = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(px|pt|pc|mm|cm|in|%)?$")
 _SVG_UNITS = {"pt": 1.25, "pc": 15.0, "mm": 3.543307, "cm": 35.43307, "in": 90.0, "px": 1.0}
 
@@ -190,7 +191,7 @@ async def symbol_inventory_impl(
     if type(include_builtin) is not bool or type(include_custom) is not bool:
         raise ValueError("include_builtin and include_custom must be booleans")
 
-    try:
+    async def read_inventory() -> str:
         symbols = await _read_symbol_inventory(gns3)
         filtered = [
             symbol
@@ -225,6 +226,11 @@ async def symbol_inventory_impl(
         if len(output.encode("utf-8")) > _MAX_SYMBOL_OUTPUT_BYTES:
             raise ValueError("GNS3 symbol inventory exceeds the supported output limit")
         return output
+
+    try:
+        return await asyncio.wait_for(
+            read_inventory(), timeout=_SYMBOL_INVENTORY_DEADLINE_SECONDS
+        )
     except Exception as exc:
         return json.dumps(
             {

@@ -162,6 +162,10 @@ from tools.http_client_tools import (
     normalize_http_client_headers,
 )
 from tools.image_compatibility_tools import image_compatibility_impl
+from tools.image_inventory_output_models import (
+    ImageInventoryOutput,
+    structure_image_inventory_output,
+)
 from tools.image_tools import list_images_impl
 from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
@@ -261,6 +265,10 @@ from tools.resource_tools import (
 )
 from tools.snapshot_tools import snapshot_impl
 from tools.symbol_tools import symbol_dimensions_impl, symbol_inventory_impl
+from tools.symbol_inventory_output_models import (
+    SymbolInventoryOutput,
+    structure_symbol_inventory_output,
+)
 from tools.symbol_export_tools import symbol_export_impl
 from tools.symbol_delete_tools import symbol_delete_impl
 from tools.template_base_config_tools import template_base_config_impl
@@ -3743,9 +3751,12 @@ async def image_inventory(
     ] = None,
     name: Annotated[
         str | None,
-        "Optional exact, case-sensitive image filename filter",
+        Field(
+            max_length=1_024,
+            description="Optional exact, case-sensitive image filename filter",
+        ),
     ] = None,
-) -> str:
+) -> ImageInventoryOutput:
     """List images indexed by the GNS3 controller.
 
     This is a read-only inventory. The public API response does not include a
@@ -3753,12 +3764,10 @@ async def image_inventory(
     compute.
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await list_images_impl(
-        app.gns3,
-        image_type=image_type,
-        availability=availability,
-        name=name,
+    result_text = await list_images_impl(
+        app.gns3, image_type=image_type, availability=availability, name=name
     )
+    return structure_image_inventory_output(result_text)
 
 
 @mcp.tool(
@@ -3808,14 +3817,15 @@ async def symbol_inventory(
     ctx: Context,
     include_builtin: Annotated[bool, "Include GNS3 built-in symbols"] = True,
     include_custom: Annotated[bool, "Include controller custom symbols"] = True,
-) -> str:
+) -> SymbolInventoryOutput:
     """List bounded metadata for built-in and custom controller symbols."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await symbol_inventory_impl(
+    result_text = await symbol_inventory_impl(
         app.gns3,
         include_builtin=include_builtin,
         include_custom=include_custom,
     )
+    return structure_symbol_inventory_output(result_text)
 
 
 @mcp.tool(

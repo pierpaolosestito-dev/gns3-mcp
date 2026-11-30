@@ -1,5 +1,6 @@
 """Read-only tools for inspecting GNS3 image assets."""
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
 _MAX_IMAGE_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_IMAGE_RECORDS = 20_000
 _MAX_IMAGE_OUTPUT_BYTES = 4 * 1024 * 1024
+_IMAGE_INVENTORY_DEADLINE_SECONDS = 45.0
+_MAX_IMAGE_FILENAME_FILTER_LENGTH = 1_024
 
 
 def _bounded_inventory_json(payload: dict[str, Any]) -> str | None:
@@ -42,13 +45,16 @@ async def list_images_impl(
     if name is not None and (
         not isinstance(name, str)
         or not name
-        or len(name) > 1024
+        or len(name) > _MAX_IMAGE_FILENAME_FILTER_LENGTH
         or any(ord(char) < 32 for char in name)
     ):
         return create_error_response(
             error="Invalid image filename filter",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details="name must be a non-empty exact filename of at most 1024 characters.",
+            details=(
+                "name must be a non-empty exact filename of at most "
+                f"{_MAX_IMAGE_FILENAME_FILTER_LENGTH} characters."
+            ),
             suggested_action="Pass an exact filename returned by image_inventory without control characters.",
             context={"scope": "controller_image_inventory"},
         )
@@ -63,7 +69,7 @@ async def list_images_impl(
         if value is not None
     }
 
-    try:
+    async def read_inventory() -> str:
         images: Any = await gns3.get_images(
             image_type=image_type,
             availability=availability,
@@ -112,6 +118,11 @@ async def list_images_impl(
         if best is None:
             raise ValueError("Image inventory summary exceeded its output budget")
         return best
+
+    try:
+        return await asyncio.wait_for(
+            read_inventory(), timeout=_IMAGE_INVENTORY_DEADLINE_SECONDS
+        )
     except Exception as exc:
         return create_error_response(
             error="Failed to list GNS3 images",
