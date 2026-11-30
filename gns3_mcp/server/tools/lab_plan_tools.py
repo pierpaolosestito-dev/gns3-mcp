@@ -34,6 +34,7 @@ from tools.lab_preflight_tools import (
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.node_tools import node_create_plan_impl, set_node_plan_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
+from tools.console_tools import read_console_impl
 from tools.project_tools import create_project_impl, open_project_impl
 from tools.workflow_runner_tools import workflow_run_impl
 from mutation_policy import get_mutation_policy
@@ -46,6 +47,16 @@ from workflow_catalog import (
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
+from operation_receipts import (
+    ActiveOperationReceipt,
+    active_operation_receipt,
+    bounded_shielded,
+    record_cancelled_operation,
+    reset_controller_mutation_dispatch_enabled,
+    reset_active_operation_receipt,
+    set_controller_mutation_dispatch_enabled,
+    set_active_operation_receipt,
+)
 
 
 _MAX_PLAN_BYTES = 1_048_576
@@ -53,6 +64,20 @@ _LAB_PLAN_GUEST_WORKFLOW_DEADLINE_SECONDS = 360.0
 _MAX_WORKFLOW_EVIDENCE_ITEMS = 8
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PLAN_FINGERPRINT_KEY = os.urandom(32)
+
+
+class _TrackedOperationOutcomes(list[dict[str, Any]]):
+    """Preserve apply outcomes while copying only safe status/category to a receipt."""
+
+    def append(self, item: dict[str, Any]) -> None:
+        super().append(item)
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "lab_plan" and isinstance(item, dict):
+            receipt.record_outcome(item.get("kind"), item.get("status"))
+
+    def extend(self, items: Any) -> None:
+        for item in items:
+            self.append(item)
 
 
 class _StrictPlanModel(BaseModel):
@@ -1765,7 +1790,7 @@ async def _read_plan_diff(app: "IAppContext", plan: LabPlanV1) -> dict[str, Any]
         return None
 
 
-async def _apply_planned_step(
+async def _apply_planned_step_inner(
     app: "IAppContext",
     plan: LabPlanV1,
     baseline: dict[str, Any],
@@ -1805,14 +1830,55 @@ async def _apply_planned_step(
         return "not_attempted", fresh, {"planner_status": "global_diff_changed_before_confirm"}
 
     try:
-        applied_raw = await confirm_call(local_hash.casefold())
+        active_receipt = active_operation_receipt()
+        if active_receipt is not None:
+            active_receipt.set_phase("dispatch")
+        dispatch_token = set_controller_mutation_dispatch_enabled(True)
+        try:
+            applied_raw = await confirm_call(local_hash.casefold())
+        finally:
+            reset_controller_mutation_dispatch_enabled(dispatch_token)
+        if active_receipt is not None:
+            active_receipt.set_phase("readback")
         if isinstance(applied_raw, tuple) and applied_raw:
             applied_raw = applied_raw[0]
         applied = _json_record(applied_raw)
     except Exception as exc:
         applied = {"status": type(exc).__name__}
 
-    after = await _read_plan_diff(app, plan)
+    try:
+        after = await _read_plan_diff(app, plan)
+    except asyncio.CancelledError:
+        if active_receipt is not None and active_receipt.scope == "lab_plan":
+            settled = await bounded_shielded(
+                _read_plan_diff(app, plan), timeout_seconds=5.0
+            )
+            target_after_cancel = (
+                _diff_record(settled, section, key)
+                if isinstance(settled, dict)
+                else None
+            )
+            if (
+                target_after_cancel is not None
+                and target_after_cancel.get("status") in accepted_statuses
+                and not _unexpected_diff_delta(
+                    baseline,
+                    settled,
+                    kind=kind,
+                    key=key,
+                    dependent_link_keys=dependent_link_keys,
+                )
+            ):
+                runtime_after_cancel = target_after_cancel.get("runtime_state")
+                runtime_ok = accepted_runtime_statuses is None or (
+                    isinstance(runtime_after_cancel, dict)
+                    and runtime_after_cancel.get("status") in accepted_runtime_statuses
+                )
+                active_receipt.mark_readback(runtime_ok)
+                active_receipt.finish("completed" if runtime_ok else "uncertain")
+            else:
+                active_receipt.finish("uncertain")
+        raise
     after_hash = _diff_hash(after)
     if after is None or after_hash is None:
         return "uncertain", after, {"planner_status": _planner_status(applied), "readback": "unavailable"}
@@ -1863,6 +1929,77 @@ async def _apply_planned_step(
         "planner_status": _planner_status(applied),
         "target_status": target.get("status"),
     }
+
+
+async def _apply_planned_step(
+    app: "IAppContext",
+    plan: LabPlanV1,
+    baseline: dict[str, Any],
+    *,
+    kind: str,
+    key: str,
+    section: str,
+    preview_call: Callable[[], Awaitable[Any]],
+    confirm_call: Callable[[str], Awaitable[Any]],
+    accepted_statuses: set[str],
+    accepted_runtime_statuses: set[str] | None = None,
+    dependent_link_keys: set[str] | None = None,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    """Track one planner step and reconcile one cancelled controller mutation."""
+    receipt = active_operation_receipt()
+    if receipt is not None and receipt.scope == "lab_plan":
+        operation = "project_create" if kind == "project_create" else kind
+        if operation == "readme":
+            operation = "project_readme"
+        receipt.begin(operation)
+    try:
+        result = await _apply_planned_step_inner(
+            app,
+            plan,
+            baseline,
+            kind=kind,
+            key=key,
+            section=section,
+            preview_call=preview_call,
+            confirm_call=confirm_call,
+            accepted_statuses=accepted_statuses,
+            accepted_runtime_statuses=accepted_runtime_statuses,
+            dependent_link_keys=dependent_link_keys,
+        )
+    except asyncio.CancelledError:
+        if receipt is not None and receipt.scope == "lab_plan":
+            status = "not_attempted"
+            if receipt.current_dispatched:
+                status = "uncertain"
+                if receipt.current_phase == "dispatch":
+                    readback = await bounded_shielded(
+                        _read_plan_diff(app, plan), timeout_seconds=5.0
+                    )
+                    if isinstance(readback, dict):
+                        target = _diff_record(readback, section, key)
+                        if (
+                            target is not None
+                            and target.get("status") in accepted_statuses
+                            and not _unexpected_diff_delta(
+                                baseline,
+                                readback,
+                                kind=kind,
+                                key=key,
+                                dependent_link_keys=dependent_link_keys,
+                            )
+                        ):
+                            runtime_state = target.get("runtime_state")
+                            if accepted_runtime_statuses is None or (
+                                isinstance(runtime_state, dict)
+                                and runtime_state.get("status") in accepted_runtime_statuses
+                            ):
+                                status = "completed"
+                                receipt.mark_readback(True)
+            receipt.finish(status)
+        raise
+    if receipt is not None and receipt.scope == "lab_plan":
+        receipt.clear_current()
+    return result
 
 
 def _operation_result(kind: str, key: str, status: str, **details: Any) -> dict[str, Any]:
@@ -1989,7 +2126,7 @@ def _workflow_payload_matches_target(
     )
 
 
-async def lab_plan_apply_impl(
+async def _lab_plan_apply_impl_inner(
     app: "IAppContext",
     value: LabPlanV1 | dict[str, Any],
     *,
@@ -2118,7 +2255,7 @@ async def lab_plan_apply_impl(
         )
 
     baseline = dict(current)
-    outcomes: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = _TrackedOperationOutcomes()
     steps: list[tuple[str, str]] = []
     if isinstance(plan.project, CreateProjectTarget):
         steps.append(("project.create", "project"))
@@ -2276,8 +2413,17 @@ async def lab_plan_apply_impl(
                     "global_diff_changed_before_select",
                     fresh,
                 )
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "lab_plan":
+                receipt.begin("project_open_select")
+                receipt.mark_dispatch()
+                receipt.set_phase("readback")
             try:
                 await select_current_project(app, project_id)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    receipt.finish("uncertain")
+                raise
             except Exception as exc:
                 return await stop(
                     project_step_index,
@@ -2288,7 +2434,14 @@ async def lab_plan_apply_impl(
                     type(exc).__name__,
                     baseline,
                 )
-            latest = await _read_plan_diff(app, plan)
+            try:
+                latest = await _read_plan_diff(app, plan)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    selected_locally = getattr(app, "current_project_id", None) == project_id
+                    receipt.mark_readback(selected_locally)
+                    receipt.finish("completed" if selected_locally else "uncertain")
+                raise
             latest_project = _diff_record(latest, "project")
             if (
                 latest_project
@@ -2298,6 +2451,9 @@ async def lab_plan_apply_impl(
                 baseline.clear()
                 baseline.update(latest)
                 outcomes.append(_operation_result("project.open_select", "project", "completed"))
+                if receipt is not None and receipt.scope == "lab_plan":
+                    receipt.mark_readback(True)
+                    receipt.clear_current()
             else:
                 return await stop(
                     project_step_index,
@@ -2320,14 +2476,73 @@ async def lab_plan_apply_impl(
                     "global_diff_changed_before_open",
                     fresh,
                 )
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "lab_plan":
+                receipt.begin("project_open_select")
+                receipt.set_phase("dispatch")
             try:
-                _, opened_id = await open_project_impl(app.gns3, project_id=project_id)
+                dispatch_token = set_controller_mutation_dispatch_enabled(True)
+                try:
+                    _, opened_id = await open_project_impl(app.gns3, project_id=project_id)
+                finally:
+                    reset_controller_mutation_dispatch_enabled(dispatch_token)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    status = "not_attempted"
+                    if receipt.current_dispatched:
+                        status = "uncertain"
+                        readback = await bounded_shielded(
+                            _read_plan_diff(app, plan), timeout_seconds=5.0
+                        )
+                        observed_project = (
+                            _diff_record(readback, "project")
+                            if isinstance(readback, dict)
+                            else None
+                        )
+                        if (
+                            observed_project is not None
+                            and observed_project.get("controller_status") == "opened"
+                            and _canonical_uuid(observed_project.get("project_id")) == project_id
+                        ):
+                            status = "partial"
+                            receipt.mark_readback(True)
+                    receipt.finish(status)
+                raise
             except Exception as exc:
                 opened_id = ""
                 open_error = type(exc).__name__
             else:
                 open_error = None
-            latest = await _read_plan_diff(app, plan)
+                if receipt is not None and receipt.scope == "lab_plan":
+                    receipt.mark_dispatch_result("sent")
+                    receipt.set_phase("readback")
+            try:
+                latest = await _read_plan_diff(app, plan)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    status = "not_attempted"
+                    if receipt.current_dispatched:
+                        status = "uncertain"
+                        settled = await bounded_shielded(
+                            _read_plan_diff(app, plan), timeout_seconds=5.0
+                        )
+                        settled_project = (
+                            _diff_record(settled, "project")
+                            if isinstance(settled, dict)
+                            else None
+                        )
+                        if (
+                            settled_project is not None
+                            and settled_project.get("controller_status") == "opened"
+                            and _canonical_uuid(settled_project.get("project_id")) == project_id
+                            and not _unexpected_diff_delta(
+                                baseline, settled, kind="project_open"
+                            )
+                        ):
+                            status = "partial"
+                            receipt.mark_readback(True)
+                    receipt.finish(status)
+                raise
             opened_project = _diff_record(latest, "project") if latest else None
             if (
                 not opened_project
@@ -2345,8 +2560,14 @@ async def lab_plan_apply_impl(
                     open_error or ("open_project_id_mismatch" if opened_id and _canonical_uuid(opened_id) != project_id else "open_readback_failed"),
                     latest,
                 )
+            if receipt is not None and receipt.scope == "lab_plan":
+                receipt.mark_readback(True)
             try:
                 await select_current_project(app, project_id)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    receipt.finish("partial")
+                raise
             except Exception as exc:
                 return await stop(
                     project_step_index,
@@ -2357,7 +2578,14 @@ async def lab_plan_apply_impl(
                     type(exc).__name__,
                     latest,
                 )
-            selected = await _read_plan_diff(app, plan)
+            try:
+                selected = await _read_plan_diff(app, plan)
+            except asyncio.CancelledError:
+                if receipt is not None and receipt.scope == "lab_plan":
+                    selected_locally = getattr(app, "current_project_id", None) == project_id
+                    receipt.mark_readback(selected_locally)
+                    receipt.finish("completed" if selected_locally else "partial")
+                raise
             selected_project = _diff_record(selected, "project") if selected else None
             if (
                 not selected_project
@@ -2376,6 +2604,8 @@ async def lab_plan_apply_impl(
             baseline.clear()
             baseline.update(selected)
             outcomes.append(_operation_result("project.open_select", "project", "completed"))
+            if receipt is not None and receipt.scope == "lab_plan":
+                receipt.clear_current()
         else:
             return await stop(
                 project_step_index,
@@ -3017,6 +3247,9 @@ async def lab_plan_apply_impl(
             }
 
         try:
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "lab_plan":
+                receipt.begin(intent_kind)
             applied_raw = await workflow_run_impl(
                 app,
                 intent.workflow_id,
@@ -3028,6 +3261,36 @@ async def lab_plan_apply_impl(
                 expected_plan_sha256=local_hash.casefold(),
                 _deadline=guest_deadline,
             )
+        except asyncio.CancelledError:
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "lab_plan":
+                if receipt.current_dispatched:
+                    readback = None
+                    sessions = getattr(app.console, "sessions", {})
+                    if isinstance(sessions, dict):
+                        session = next(
+                            (
+                                item
+                                for item in sessions.values()
+                                if getattr(item, "node_id", None) == node_id
+                            ),
+                            None,
+                        )
+                        node_name = getattr(session, "node_name", None)
+                        if isinstance(node_name, str):
+                            readback = await bounded_shielded(
+                                read_console_impl(app, node_name, mode="diff"),
+                                timeout_seconds=2.0,
+                            )
+                    receipt.mark_readback(isinstance(readback, str))
+                    receipt.finish(
+                        "partial"
+                        if isinstance(readback, str) and not receipt.current_dispatch_uncertain
+                        else "uncertain"
+                    )
+                else:
+                    receipt.finish("not_attempted")
+            raise
         except Exception:
             return "uncertain", {
                 "reason": "The confirmed workflow call raised an internal error; guest state requires inspection.",
@@ -3035,6 +3298,9 @@ async def lab_plan_apply_impl(
                 "workflow_version": definition.version,
             }
         applied = _json_record(applied_raw)
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "lab_plan":
+            receipt.set_phase("readback")
         if not isinstance(applied, dict) or not isinstance(applied.get("status"), str):
             return "uncertain", {
                 "reason": "The confirmed workflow response was malformed; guest state requires inspection.",
@@ -3077,6 +3343,8 @@ async def lab_plan_apply_impl(
                 "evidence_truncated": truncated,
             }
 
+        if receipt is not None and receipt.scope == "lab_plan":
+            receipt.mark_readback(True)
         after = await _read_plan_diff(app, plan)
         after_hash = _diff_hash(after)
         if after is None or after_hash is None:
@@ -3095,6 +3363,8 @@ async def lab_plan_apply_impl(
             }
         baseline.clear()
         baseline.update(after)
+        if receipt is not None and receipt.scope == "lab_plan":
+            receipt.clear_current()
         return "completed" if applied_status == "completed" else "already_satisfied", {
             "runner_status": applied_status,
             "workflow_version": definition.version,
@@ -3104,6 +3374,9 @@ async def lab_plan_apply_impl(
     for intent in plan.configurations:
         intent_index = configuration_indices[intent.key]
         status, detail = await run_guest_intent(intent, "configuration")
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "lab_plan":
+            receipt.clear_current()
         if status == "not_executable":
             outcomes.append(
                 _workflow_operation_result(
@@ -3155,6 +3428,9 @@ async def lab_plan_apply_impl(
     for intent in plan.verifications:
         intent_index = verification_indices[intent.key]
         status, detail = await run_guest_intent(intent, "verification")
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "lab_plan":
+            receipt.clear_current()
         if status == "not_executable":
             outcomes.append(
                 _workflow_operation_result(
@@ -3225,6 +3501,46 @@ async def lab_plan_apply_impl(
         ensure_ascii=False,
         indent=2,
     )
+
+
+async def lab_plan_apply_impl(
+    app: "IAppContext",
+    value: LabPlanV1 | dict[str, Any],
+    *,
+    confirm: bool,
+    expected_diff_sha256: str | None,
+    select_current_project: Callable[..., Awaitable[Any]],
+) -> str:
+    """Apply a lab plan and retain a bounded receipt if its caller cancels."""
+    if (
+        not confirm
+        or not isinstance(expected_diff_sha256, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", expected_diff_sha256) is None
+        or active_operation_receipt() is not None
+    ):
+        return await _lab_plan_apply_impl_inner(
+            app,
+            value,
+            confirm=confirm,
+            expected_diff_sha256=expected_diff_sha256,
+            select_current_project=select_current_project,
+        )
+
+    receipt = ActiveOperationReceipt("lab_plan", expected_diff_sha256.casefold())
+    token = set_active_operation_receipt(receipt)
+    try:
+        return await _lab_plan_apply_impl_inner(
+            app,
+            value,
+            confirm=confirm,
+            expected_diff_sha256=expected_diff_sha256,
+            select_current_project=select_current_project,
+        )
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_active_operation_receipt(token)
 
 
 def lab_plan_validate_impl(value: LabPlanV1 | dict[str, Any]) -> str:

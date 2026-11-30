@@ -145,6 +145,7 @@ async def _run_routeros_command(
     command: str,
     deadline: float,
     operation_token: object,
+    mutation: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     try:
         response = await _bounded(
@@ -157,6 +158,7 @@ async def _run_routeros_command(
                 raw=True,
                 handle_pagination=False,
                 _console_operation_token=operation_token,
+                _operation_mutation=mutation,
             ),
             deadline,
             _COMMAND_TIMEOUT_SECONDS + 2.0,
@@ -712,7 +714,8 @@ async def workflow_run_routeros_locked_impl(
         return _json({"status": "preflight_blocked", "reason": target_error or "target_changed_before_dispatch", "message": "The RouterOS target changed before dispatch; no command was sent."})
 
     command_result, command_error = await _run_routeros_command(
-        app, current_target, current_observed["prompt"], command, deadline, operation_token
+        app, current_target, current_observed["prompt"], command, deadline, operation_token,
+        mutation=True,
     )
     if command_error or command_result is None:
         if command_error == "blocked_by_policy":

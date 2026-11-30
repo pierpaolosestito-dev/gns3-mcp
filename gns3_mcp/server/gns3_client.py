@@ -31,6 +31,7 @@ from models import (
     is_safe_project_name,
 )
 from mutation_policy import guard_controller_mutation
+from operation_receipts import mark_controller_mutation_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,14 @@ _MAX_SYMBOL_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
 _SYMBOL_RAW_TIMEOUT_SECONDS = 60.0
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
+
+
+def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
+    """Mark controller writes inside an explicitly confirmed mutation call."""
+    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and not request.url.path.endswith(
+        "/access/users/authenticate"
+    ):
+        mark_controller_mutation_dispatch()
 
 
 class GNS3ResponseTooLargeError(ValueError):
@@ -153,6 +162,7 @@ class GNS3Client(IGns3Client):
             timeout=30.0,
             verify=verify_ssl,
             transport=_ExplainTimeouts(httpx.AsyncHTTPTransport(verify=verify_ssl)),
+            event_hooks={"request": [_track_confirmed_controller_dispatch]},
         )
 
     async def authenticate(

@@ -16,11 +16,22 @@ from typing import Any, Dict
 import telnetlib3
 from console_send import ConsoleSendResult
 from interfaces import IConsoleManager
+from operation_receipts import (
+    mark_console_mutation_dispatch,
+    mark_console_mutation_result,
+)
 
 logger = logging.getLogger(__name__)
 
 # ANSI escape sequence pattern
 ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _consume_console_task(task: asyncio.Task[Any]) -> None:
+    try:
+        task.exception()
+    except (asyncio.CancelledError, Exception):
+        pass
 
 
 def strip_ansi(text: str) -> str:
@@ -354,9 +365,11 @@ class ConsoleManager(IConsoleManager):
 
         # Send data as-is - telnetlib3 handles line endings. From invocation
         # onward, a synchronous error is conservatively treated as uncertain.
+        mark_console_mutation_dispatch()
         try:
             writer.write(data)
         except Exception as e:
+            mark_console_mutation_result("uncertain")
             session.last_error = f"send failed: {e}"
             session.notice = (
                 "Console write outcome is uncertain; the payload was not resent. "
@@ -365,9 +378,22 @@ class ConsoleManager(IConsoleManager):
             logger.error(f"Failed to send to console of {session.node_name}: {e}")
             return ConsoleSendResult("uncertain", "write_failed")
 
+        drain_task = asyncio.create_task(writer.drain())
         try:
-            await writer.drain()
+            await asyncio.shield(drain_task)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(asyncio.shield(drain_task), timeout=2.0)
+            except Exception:
+                if not drain_task.done():
+                    drain_task.cancel()
+                    drain_task.add_done_callback(_consume_console_task)
+                mark_console_mutation_result("uncertain")
+            else:
+                mark_console_mutation_result("sent")
+            raise
         except Exception as e:
+            mark_console_mutation_result("uncertain")
             session.last_error = f"send drain failed: {e}"
             session.notice = (
                 "Console write outcome is uncertain; the payload was not resent. "
@@ -376,6 +402,7 @@ class ConsoleManager(IConsoleManager):
             logger.error(f"Failed to drain console write for {session.node_name}: {e}")
             return ConsoleSendResult("uncertain", "drain_failed")
 
+        mark_console_mutation_result("sent")
         session.update_activity()
         return ConsoleSendResult("sent", "drain_completed")
 

@@ -116,6 +116,7 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
+from operation_receipts import operation_receipt_impl
 from tools.lab_preflight_tools import LabNodeCandidate, lab_preflight_impl
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_capture_tools import (
@@ -3185,6 +3186,25 @@ async def lab_plan(
 
 
 @mcp.tool(
+    name="operation_receipt",
+    tags={"operation", "receipt", "cancellation", "read-only", "process-local"},
+    annotations={"read_only": True},
+)
+def operation_receipt(
+    scope: Annotated[
+        Literal["lab_plan", "workflow_run"],
+        "Confirmed operation family whose cancellation receipt should be queried",
+    ],
+    fingerprint: Annotated[
+        str,
+        "The exact 64-character diff_sha256 or plan_sha256 shown for confirmation",
+    ],
+) -> str:
+    """Read the bounded process-local receipt for a cancelled confirmed operation."""
+    return operation_receipt_impl(scope, fingerprint)
+
+
+@mcp.tool(
     name="lab_preflight",
     tags={"lab", "project", "compute", "image", "template", "preflight", "read-only"},
     annotations={"read_only": True},
@@ -5835,6 +5855,16 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "Validate, diff, and globally confirm version 1.0 topology, runtime dependencies, and supported guest workflows; configuration uses E1 preview/confirmation and verification is preview-only with redacted evidence",
         "actions": ["validate", "diff", "apply"],
+    },
+    "operation_receipt": {
+        "categories": ["operation", "receipt", "cancellation"],
+        "capabilities": ["read-only", "query", "process-local", "bounded", "redacted"],
+        "resources": [],
+        "description": (
+            "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint; "
+            "missing, expired, and post-restart receipts are unknown"
+        ),
+        "actions": ["get"],
     },
     "workflow_catalog": {
         "categories": ["workflow", "setup", "catalog", "guest"],

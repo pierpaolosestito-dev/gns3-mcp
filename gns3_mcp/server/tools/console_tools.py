@@ -24,6 +24,10 @@ from models import ConsoleStatus, ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
 from console_operation_locks import serialized_console_operation
 from console_send import ConsoleSendResult
+from operation_receipts import (
+    reset_mutation_dispatch_enabled,
+    set_mutation_dispatch_enabled,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -565,6 +569,7 @@ async def send_and_wait_console_impl(
     handle_pagination: bool = False,
     pagination_patterns: list[str] | None = None,
     pagination_key: str = " ",
+    _operation_mutation: bool = False,
 ) -> str:
     """Send command and wait for specific prompt pattern
 
@@ -735,7 +740,11 @@ async def send_and_wait_console_impl(
             # Windows/Cisco devices handle LF correctly via telnet protocol
 
         # Send command
-        outcome = await app.console.send_by_node(node_name, command)
+        dispatch_token = set_mutation_dispatch_enabled(_operation_mutation)
+        try:
+            outcome = await app.console.send_by_node(node_name, command)
+        finally:
+            reset_mutation_dispatch_enabled(dispatch_token)
         if outcome.status != "sent":
             return _console_send_outcome_error(
                 app,

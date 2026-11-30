@@ -567,7 +567,8 @@ async def workflow_run_ios_static_route_locked_impl(
             else core._show_prompt_pattern(hostname)
         )
         result, command_error = await core._run_console_command(
-            app, target, command, wait_pattern, deadline, operation_token
+            app, target, command, wait_pattern, deadline, operation_token,
+            mutation=True,
         )
         if command_error or result is None:
             if index < 2:

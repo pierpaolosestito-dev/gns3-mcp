@@ -708,7 +708,8 @@ async def workflow_run_ios_interface_ipv4_locked_impl(
             )
         wait_pattern = rf"(?m)^{re.escape(hostname)}{prompts[index]}\s*$"
         result, command_error = await core._run_console_command(
-            app, target, command, wait_pattern, deadline, operation_token
+            app, target, command, wait_pattern, deadline, operation_token,
+            mutation=True,
         )
         if command_error or result is None:
             return _result(

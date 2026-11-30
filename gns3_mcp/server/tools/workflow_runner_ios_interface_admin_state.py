@@ -491,6 +491,7 @@ async def workflow_run_ios_interface_admin_state_locked_impl(
             rf"(?m)^{re.escape(hostname)}{prompt_suffix}\s*$",
             deadline,
             operation_token,
+            mutation=True,
         )
         if command_error or result is None:
             return _result(

@@ -17,6 +17,14 @@ from uuid import UUID
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from console_operation_locks import console_operation
 from tools.console_tools import read_console_impl, send_and_wait_console_impl
+from operation_receipts import (
+    ActiveOperationReceipt,
+    active_operation_receipt,
+    bounded_shielded,
+    record_cancelled_operation,
+    reset_active_operation_receipt,
+    set_active_operation_receipt,
+)
 from workflow_catalog import (
     ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
     ALPINE_SSH_SERVICE_WORKFLOW_ID,
@@ -432,6 +440,8 @@ async def _run_console_command(
     prompt_pattern: str,
     deadline: float,
     operation_token: object,
+    *,
+    mutation: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     try:
         response = await _bounded(
@@ -444,6 +454,7 @@ async def _run_console_command(
                 raw=True,
                 handle_pagination=False,
                 _console_operation_token=operation_token,
+                _operation_mutation=mutation,
             ),
             deadline,
             _COMMAND_TIMEOUT_SECONDS + 2.0,
@@ -720,7 +731,7 @@ def _command_prompt(hostname: str, step: str) -> str:
     return rf"(?m)^{re.escape(hostname)}{suffix}\s*$"
 
 
-async def workflow_run_impl(
+async def _workflow_run_impl_inner(
     app: Any,
     workflow_id: str,
     project_id: str,
@@ -1208,6 +1219,7 @@ async def workflow_run_impl(
             _command_prompt(observed["prompt_hostname"], step),
             deadline,
             _console_operation_token,
+            mutation=True,
         )
         if error or command_result is None:
             if error == "blocked_by_policy":
@@ -1379,3 +1391,89 @@ async def workflow_run_impl(
             ),
         }
     )
+
+
+async def workflow_run_impl(
+    app: Any,
+    workflow_id: str,
+    project_id: str,
+    node_id: str,
+    parameters: object,
+    prerequisite_attestations: object,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+    _console_operation_token: object | None = None,
+    _deadline: float | None = None,
+) -> str:
+    """Retain a redacted process-local receipt when a confirmed run is cancelled."""
+    existing = active_operation_receipt()
+    if (
+        not confirm
+        or not isinstance(expected_plan_sha256, str)
+        or _SHA256_RE.fullmatch(expected_plan_sha256) is None
+        or existing is not None
+    ):
+        return await _workflow_run_impl_inner(
+            app,
+            workflow_id,
+            project_id,
+            node_id,
+            parameters,
+            prerequisite_attestations,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            _console_operation_token=_console_operation_token,
+            _deadline=_deadline,
+        )
+
+    receipt = ActiveOperationReceipt("workflow_run", expected_plan_sha256.casefold())
+    receipt.begin("workflow_run")
+    token = set_active_operation_receipt(receipt)
+
+    async def _drain_exact_console() -> object:
+        deadline = time.monotonic() + 2.0
+        try:
+            target, error = await _target_snapshot(app, project_id, node_id, deadline)
+        except Exception:
+            return False
+        if error or target is None or not app.console.has_session(target["node_name"]):
+            return False
+        try:
+            raw = await read_console_impl(app, target["node_name"], mode="diff")
+        except Exception:
+            return False
+        payload = _parse_console_json(raw) if isinstance(raw, str) else None
+        return isinstance(payload, dict) and not payload.get("error")
+
+    try:
+        return await _workflow_run_impl_inner(
+            app,
+            workflow_id,
+            project_id,
+            node_id,
+            parameters,
+            prerequisite_attestations,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            _console_operation_token=_console_operation_token,
+            _deadline=_deadline,
+        )
+    except asyncio.CancelledError:
+        if receipt.current_dispatched:
+            try:
+                drained = await bounded_shielded(
+                    _drain_exact_console(), timeout_seconds=2.5
+                )
+                receipt.mark_readback(drained is True)
+            except asyncio.CancelledError:
+                receipt.mark_readback(False)
+        if not receipt.current_dispatched:
+            receipt.finish("not_attempted")
+        elif receipt.current_readback == "observed" and not receipt.current_dispatch_uncertain:
+            receipt.finish("partial")
+        else:
+            receipt.finish("uncertain")
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_active_operation_receipt(token)

@@ -155,6 +155,7 @@ async def _run_command(
     deadline: float,
     operation_token: object,
     timeout_seconds: int = _COMMAND_TIMEOUT_SECONDS,
+    mutation: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     wrapped, begin, rc_marker = _command_envelope(command)
     try:
@@ -168,6 +169,7 @@ async def _run_command(
                 raw=True,
                 handle_pagination=False,
                 _console_operation_token=operation_token,
+                _operation_mutation=mutation,
             ),
             deadline,
             timeout_seconds + 2.0,
@@ -649,6 +651,7 @@ async def workflow_run_alpine_locked_impl(
             planned["command"],
             deadline,
             operation_token,
+            mutation=True,
         )
         if command_error or result is None:
             if command_error == "console_send_not_sent":

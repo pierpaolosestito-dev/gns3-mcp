@@ -547,6 +547,7 @@ async def workflow_run_alpine_ssh_locked_impl(
             deadline,
             operation_token,
             timeout_seconds=timeout_seconds,
+            mutation=True,
         )
         if command_error == "blocked_by_policy":
             return _json(
