@@ -7,7 +7,7 @@ import asyncio
 import hashlib
 import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from uuid import UUID
 
 from error_utils import (
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 _PROJECT_STATS_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
 _PROJECT_STATS_INVENTORY_MAX_RECORDS = 5_000
+_PROJECT_STATS_DEADLINE_SECONDS = 45.0
 _PROJECT_CREATE_POOL_MAX_RECORDS = 10_000
 
 
@@ -73,7 +74,17 @@ async def project_stats_impl(gns3: "IGns3Client", project_id: str) -> str:
         )
 
     try:
-        initial_status = await _project_status_from_bounded_inventory(gns3, normalized_id)
+        deadline = asyncio.get_running_loop().time() + _PROJECT_STATS_DEADLINE_SECONDS
+
+        async def bounded(loader: Callable[[], Awaitable[Any]]) -> Any:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            return await asyncio.wait_for(loader(), timeout=remaining)
+
+        initial_status = await bounded(
+            lambda: _project_status_from_bounded_inventory(gns3, normalized_id)
+        )
         if initial_status == "not_found":
             return json.dumps(
                 {"status": "not_found", "project_id": normalized_id}, indent=2
@@ -94,8 +105,10 @@ async def project_stats_impl(gns3: "IGns3Client", project_id: str) -> str:
                 indent=2,
             )
 
-        counts = await gns3.get_project_stats(normalized_id)
-        final_status = await _project_status_from_bounded_inventory(gns3, normalized_id)
+        counts = await bounded(lambda: gns3.get_project_stats(normalized_id))
+        final_status = await bounded(
+            lambda: _project_status_from_bounded_inventory(gns3, normalized_id)
+        )
         if final_status != "opened":
             return json.dumps(
                 {

@@ -226,6 +226,11 @@ from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
 from tools.project_manifest_tools import project_manifest_impl
+from tools.project_stats_output_models import (
+    MAX_PROJECT_STATS_PROJECT_ID_LENGTH,
+    ProjectStatsOutput,
+    structure_project_stats_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_metadata_tools import project_metadata_impl
 from tools.project_tools import (
@@ -1643,8 +1648,14 @@ async def project(
 )
 async def project_stats(
     ctx: Context,
-    project_id: Annotated[str, "Canonical UUID of the exact GNS3 project to inspect"],
-) -> str:
+    project_id: Annotated[
+        str,
+        Field(
+            max_length=MAX_PROJECT_STATS_PROJECT_ID_LENGTH,
+            description="Canonical UUID of the exact GNS3 project to inspect",
+        ),
+    ],
+) -> ProjectStatsOutput:
     """Return bounded native node/link/drawing/snapshot/marker counts for an open project.
 
     Closed projects return unavailable because GNS3 v3.1.0a7 computes these counts from
@@ -1652,7 +1663,8 @@ async def project_stats(
     and after the stats request; GNS3 does not provide an atomic stats snapshot.
     """
     app: AppContext = ctx.request_context.lifespan_context
-    return await project_stats_impl(app.gns3, project_id)
+    result = await project_stats_impl(app.gns3, project_id)
+    return structure_project_stats_output(result)
 
 
 @mcp.tool(

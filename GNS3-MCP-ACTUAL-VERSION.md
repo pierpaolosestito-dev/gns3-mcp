@@ -2603,3 +2603,11 @@ Il tool `gns3vm_inventory` ora espone structured output strict/extra-forbid per 
 Il modello valida contatori per-engine, prefix returned/omitted, engine ID univoci, `engine_count`, status aggregato e `output_truncated`. I limiti dichiarati corrispondono ai cap esistenti: settings 64 KiB, engines 128 KiB, VM 512 KiB per engine, otto engines, 2.000 nomi per engine, quattro letture concorrenti, timeout 20 s, deadline aggregata 90 s e output 4 MiB. Errori di lettura mantengono ErrorResponse; il fallback noto di output-limit e tipizzato; risposte malformate diventano `invalid_response` fissa.
 
 README, instructions e backlog aggiornati. Verifiche statiche H2f5b3a: compileall, AST/source assertions per schema/wiring e status/limiti/correlazioni, nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
+## H2f5c1 - Output strutturato per project_stats (2026-11-30)
+
+Il wrapper MCP di `project_stats` converte ora il JSON esistente in output strict per `invalid_target`, `not_found`, `unavailable`, `available`, `error` e un fallback fisso `invalid_response`. I risultati `available` validano i cinque contatori nativi non negativi; `unavailable` mantiene l'identita canonical e i soli stati/motivi osservabili. L'input `project_id` MCP e limitato a 128 caratteri e l'output strutturato omette l'identificativo invalido, mentre il JSON testuale del reader resta invariato.
+
+Le letture progetto iniziale, stats nativa e recheck finale ora condividono un deadline esplicito totale di 45 secondi; ciascun inventory di stato mantiene response cap 8 MiB/5.000 progetti e stats native il cap client di 4 KiB. Il controllo opened-before/opened-after non e uno snapshot atomico; scaduto il deadline, il JSON esistente restituisce `error` con sola categoria dell'eccezione. Non cambiano route resource o conteggi.
+
+README, instructions e backlog aggiornati. Verifiche statiche H2f5c1: compileall; AST/source assertions su status/field set, limiti, deadline, parser e wiring MCP; nuove righe Python <=120 e `git diff --check`. Nessun test/import runtime/controller live.

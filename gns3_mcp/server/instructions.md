@@ -44,7 +44,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | Tool | Actions / operations |
 |---|---|
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete`, `duplicate` (native copy with preview/confirmation; source must be open, unlocked and stopped; duplicate stays closed) |
-| `project_stats` | Read-only bounded native counts for an exact canonical project UUID; only available while the project is observed open before and after the request, because closed-project native counts are in-memory zeros |
+| `project_stats` | Read-only bounded native counts for an exact canonical project UUID; strict structured output distinguishes invalid target, missing, unavailable, available and error; all three reads share a 45-second deadline |
 | `project_metadata` | `get` redacted allowlisted metadata; `update` requires preview/confirm, exact fingerprint and mandatory ETag. Blocks variable broadcasts; name changes preflight uniqueness and `.gns3` file collisions and verify the resulting file without exposing its path |
 | `project_lock` | `get`, `lock`, `unlock`; reads aggregate and bounded node/drawing lock state; bulk writes require preview and exact `expected_plan_sha256` confirmation, then bounded read-back |
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
