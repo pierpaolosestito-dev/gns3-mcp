@@ -1,5 +1,6 @@
 """Read local GNS3 appliance definitions and install them as templates."""
 
+import asyncio
 import json
 import re
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 _MAX_APPLIANCE_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_APPLIANCE_RECORDS = 20_000
 _MAX_APPLIANCE_OUTPUT_BYTES = 4 * 1024 * 1024
+_APPLIANCE_READ_DEADLINE_SECONDS = 45.0
+_MAX_APPLIANCE_SEARCH_LENGTH = 512
 _APPLIANCE_DETAIL_FIELDS = frozenset(
     {
         "appliance_id", "registry_version", "builtin", "name", "category", "description",
@@ -47,6 +50,22 @@ _APPLIANCE_DETAIL_FIELDS = frozenset(
 
 def _bounded_appliance_json(payload: dict[str, Any]) -> str | None:
     encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    chunks: list[str] = []
+    size = 0
+    for chunk in encoder.iterencode(payload):
+        size += len(chunk.encode("utf-8"))
+        if size > _MAX_APPLIANCE_OUTPUT_BYTES:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
+
+
+def _bounded_appliance_tool_json(
+    payload: dict[str, Any], *, ensure_ascii: bool
+) -> str | None:
+    encoder = json.JSONEncoder(
+        indent=2, ensure_ascii=ensure_ascii, allow_nan=False
+    )
     chunks: list[str] = []
     size = 0
     for chunk in encoder.iterencode(payload):
@@ -343,7 +362,7 @@ async def appliance_impl(
     confirm: bool = False,
 ) -> str:
     """List/get locally known appliance definitions or preview/install a template."""
-    if not 1 <= limit <= 200:
+    if type(limit) is not int or not 1 <= limit <= 200:
         return _error(
             "Invalid appliance result limit",
             "limit must be between 1 and 200",
@@ -351,42 +370,65 @@ async def appliance_impl(
         )
 
     if action == "list":
-        try:
-            appliances: Any = await gns3.get_appliances()
-            if not isinstance(appliances, list):
-                raise ValueError("GNS3 appliance catalog response must be a JSON array")
+        if search is not None and (
+            not isinstance(search, str)
+            or len(search) > _MAX_APPLIANCE_SEARCH_LENGTH
+            or any(ord(char) < 32 or ord(char) == 127 for char in search)
+        ):
+            return _error(
+                "Invalid appliance search filter",
+                f"search must be at most {_MAX_APPLIANCE_SEARCH_LENGTH} characters without control characters",
+                ErrorCode.INVALID_PARAMETER,
+            )
+
+        async def read_appliance_list() -> str:
+            appliances: Any = await gns3.get_appliances(
+                max_response_bytes=_MAX_APPLIANCE_RESPONSE_BYTES
+            )
+            if not isinstance(appliances, list) or any(
+                not isinstance(item, dict) for item in appliances
+            ):
+                raise ValueError("GNS3 appliance catalog response must be an array of objects")
+            if len(appliances) > _MAX_APPLIANCE_RECORDS:
+                raise ValueError("GNS3 appliance catalog exceeds the supported record limit")
             query = (search or "").strip().casefold()
             matching = [
                 item
                 for item in appliances
-                if isinstance(item, dict)
-                and (
-                    not query
-                    or query
-                    in " ".join(
-                        str(item.get(field, ""))
-                        for field in (
-                            "name",
-                            "description",
-                            "vendor_name",
-                            "product_name",
-                            "category",
-                        )
-                    ).casefold()
-                )
+                if not query
+                or query
+                in " ".join(
+                    str(item.get(field, ""))
+                    for field in (
+                        "name",
+                        "description",
+                        "vendor_name",
+                        "product_name",
+                        "category",
+                    )
+                ).casefold()
             ]
             summaries = [_summarize(item) for item in matching[:limit]]
-            return json.dumps(
-                {
-                    "scope": "local_controller_appliance_definitions",
-                    "registry_update_requested": False,
-                    "count": len(summaries),
-                    "total_matches": len(matching),
-                    "limit": limit,
-                    "search": search,
-                    "appliances": summaries,
-                },
-                indent=2,
+            payload = {
+                "scope": "local_controller_appliance_definitions",
+                "registry_update_requested": False,
+                "count": len(summaries),
+                "total_matches": len(matching),
+                "limit": limit,
+                "search": search,
+                "appliances": summaries,
+            }
+            serialized = _bounded_appliance_tool_json(payload, ensure_ascii=True)
+            if serialized is None:
+                return _error(
+                    "GNS3 appliance list output exceeds the local byte limit",
+                    f"The serialized result exceeded {_MAX_APPLIANCE_OUTPUT_BYTES} bytes.",
+                )
+            return serialized
+
+        try:
+            return await asyncio.wait_for(
+                read_appliance_list(), timeout=_APPLIANCE_READ_DEADLINE_SECONDS
             )
         except Exception as exc:
             return _error(
@@ -401,6 +443,57 @@ async def appliance_impl(
             ErrorCode.MISSING_PARAMETER,
         )
 
+    if action == "get":
+        if not isinstance(appliance_id, str) or len(appliance_id) != 36:
+            return _error(
+                "Invalid appliance ID",
+                "appliance_id must be a canonical UUID returned by the appliance catalog.",
+                ErrorCode.INVALID_PARAMETER,
+            )
+        try:
+            canonical_id = str(UUID(appliance_id))
+        except (ValueError, TypeError, AttributeError):
+            return _error(
+                "Invalid appliance ID",
+                "appliance_id must be a canonical UUID returned by the appliance catalog.",
+                ErrorCode.INVALID_PARAMETER,
+            )
+        if canonical_id.casefold() != appliance_id.casefold():
+            return _error(
+                "Invalid appliance ID",
+                "appliance_id must be a canonical UUID returned by the appliance catalog.",
+                ErrorCode.INVALID_PARAMETER,
+            )
+
+        async def read_appliance_detail() -> str:
+            appliance: Any = await gns3.get_appliance(
+                canonical_id, max_response_bytes=_MAX_APPLIANCE_RESPONSE_BYTES
+            )
+            if not isinstance(appliance, dict):
+                raise ValueError("GNS3 appliance detail response must be a JSON object")
+            response_id = appliance.get("appliance_id")
+            if not isinstance(response_id, str) or str(UUID(response_id)) != canonical_id:
+                raise ValueError("GNS3 appliance detail ID did not match the requested UUID")
+            serialized = _bounded_appliance_tool_json(
+                _without_download_urls(appliance), ensure_ascii=False
+            )
+            if serialized is None:
+                return _error(
+                    "GNS3 appliance definition output exceeds the local byte limit",
+                    f"The serialized result exceeded {_MAX_APPLIANCE_OUTPUT_BYTES} bytes.",
+                )
+            return serialized
+
+        try:
+            return await asyncio.wait_for(
+                read_appliance_detail(), timeout=_APPLIANCE_READ_DEADLINE_SECONDS
+            )
+        except Exception as exc:
+            return _error(
+                "Failed to read GNS3 appliance",
+                redacted_exception_summary(exc, label="GNS3 appliance detail"),
+            )
+
     try:
         appliance: Any = await gns3.get_appliance(appliance_id)
         if not isinstance(appliance, dict):
@@ -410,9 +503,6 @@ async def appliance_impl(
             "Failed to read GNS3 appliance",
             redacted_exception_summary(exc, label="GNS3 appliance detail"),
         )
-
-    if action == "get":
-        return json.dumps(_without_download_urls(appliance), indent=2, ensure_ascii=False)
 
     selected, version_names = _selected_version(appliance, version)
     if version_names and selected is None:

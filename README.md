@@ -189,7 +189,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
 | `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
 | `image_inventory` | Strict structured controller image inventory at `images://`; 8 MiB body, 20,000 records, 4 MiB JSON output, 45-second deadline and explicit partial/truncation counts |
-| `appliance` | Local appliance summaries at `appliances://` and bounded schema-filtered definitions at `appliances://{appliance_id}`; `update=false`, no registry refresh/download, URLs omitted |
+| `appliance` | Strict structured list/get with 8 MiB body, 20,000-record, 4 MiB output and 45-second caps; resources remain schema-filtered, no registry refresh/download, URLs omitted |
 | `image_catalog_sync` | Preview a controller-wide image catalog dry-run, poll a bounded job page, and confirm one clean result |
 | `symbol_inventory` | Strict structured inventory for built-in and custom controller symbols; 2 MiB response/output, 5,000 records and a 45-second deadline |
 | `symbol_dimensions` | Read one exact inventoried symbol within byte/time limits and calculate GIF/PNG/JPEG/UTF-8 SVG dimensions locally |
@@ -199,9 +199,9 @@ Error responses and application error logs omit upstream response bodies, full r
 | `qemu_node_disk_create` | Preview and create a blank QEMU disk in a stopped node's working directory |
 | `qemu_node_disk_resize` | Superadmin-only preview and extension of an existing node-local QEMU disk after a controller-wide reference scan |
 | `qemu_node_disk_delete` | Superadmin-only preview and deletion of an unreferenced node-local QEMU disk with file/sidecar reconciliation |
-| `image_compatibility` | Read-only appliance image-size catalog and MD5 compatibility matching |
+| `image_compatibility` | Strict structured read-only size catalog and MD5 matching; 8 MiB response, 4 MiB output, 1,000 checksums and bounded request/deadline |
 | `image_upload` | Hash and preview an allowed image, then stream once after exact confirmation; cancellation returns a queryable bounded receipt; GNS3 overwrite is unsupported |
-| `appliance` | Search/read local appliance definitions; preview or confirm template creation |
+| `appliance` | Strict structured local list/get; search/read definitions; preview or confirm template creation |
 | `image_template_install` | Preview and confirm template creation from matching images already in GNS3 |
 | `qemu_template_create` | Preview and create a QEMU template using available controller images |
 | `dynamips_template_create` | Preview and create a Dynamips template from an available controller IOS image |

@@ -2148,23 +2148,85 @@ class GNS3Client(IGns3Client):
             )
         return result
 
-    async def get_image_compatibility_catalog(self) -> Dict[str, Any]:
-        """GET /v3/images/compatibility/catalog - list known image sizes."""
-        response = await self.client.get(
-            f"{self.base_url}/v3/images/compatibility/catalog", headers=self._headers()
-        )
-        response.raise_for_status()
-        return response.json()
+    async def get_image_compatibility_catalog(
+        self,
+        *,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
+        """GET the compatibility catalog through the shared bounded JSON reader."""
+        if timeout is not None and (
+            not isinstance(timeout, int | float)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 60
+        ):
+            raise ValueError("Image compatibility request timeout must be between 1 and 60 seconds")
+        url = f"{self.base_url}/v3/images/compatibility/catalog"
+        headers = self._headers()
+        if max_response_bytes is None:
+            request_kwargs = {"headers": headers}
+            if timeout is not None:
+                request_kwargs["timeout"] = float(timeout)
+            response = await self.client.get(url, **request_kwargs)
+            response.raise_for_status()
+            payload = response.json()
+        else:
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "GET",
+                url,
+                headers=headers,
+                max_response_bytes=max_response_bytes,
+                timeout=float(timeout) if timeout is not None else None,
+            )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 image compatibility catalog must be a JSON object")
+        return payload
 
-    async def check_image_compatibility(self, checksums: List[str]) -> List[Dict[str, Any]]:
-        """POST /v3/images/compatibility - match MD5 checksums to appliance definitions."""
-        response = await self.client.post(
-            f"{self.base_url}/v3/images/compatibility",
-            headers=self._headers(),
-            json={"checksums": checksums},
-        )
-        response.raise_for_status()
-        return response.json()
+    async def check_image_compatibility(
+        self,
+        checksums: List[str],
+        *,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> List[Dict[str, Any]]:
+        """POST checksum compatibility lookup through the shared bounded JSON reader."""
+        if timeout is not None and (
+            not isinstance(timeout, int | float)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 60
+        ):
+            raise ValueError("Image compatibility request timeout must be between 1 and 60 seconds")
+        if (
+            type(checksums) is not list
+            or not 1 <= len(checksums) <= 1_000
+            or any(
+                not isinstance(checksum, str)
+                or re.fullmatch(r"[a-fA-F0-9]{32}", checksum) is None
+                for checksum in checksums
+            )
+        ):
+            raise ValueError("Image compatibility requires 1 to 1000 MD5 checksums")
+        url = f"{self.base_url}/v3/images/compatibility"
+        headers = self._headers()
+        if max_response_bytes is None:
+            request_kwargs = {"headers": headers, "json": {"checksums": checksums}}
+            if timeout is not None:
+                request_kwargs["timeout"] = float(timeout)
+            response = await self.client.post(url, **request_kwargs)
+            response.raise_for_status()
+            payload = response.json()
+        else:
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                url,
+                headers=headers,
+                max_response_bytes=max_response_bytes,
+                json_body={"checksums": checksums},
+                timeout=float(timeout) if timeout is not None else None,
+            )
+        if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+            raise ValueError("GNS3 image compatibility response must be an array of objects")
+        return payload
 
     @guard_controller_mutation
     async def upload_image(

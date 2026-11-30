@@ -117,6 +117,10 @@ from tools.appliance_tools import (
     install_image_templates_impl,
     list_appliances_resource_impl,
 )
+from tools.appliance_read_output_models import (
+    ApplianceReadOutput,
+    structure_appliance_read_output,
+)
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_inventory_output_models import (
@@ -162,6 +166,10 @@ from tools.http_client_tools import (
     normalize_http_client_headers,
 )
 from tools.image_compatibility_tools import image_compatibility_impl
+from tools.image_compatibility_output_models import (
+    ImageCompatibilityOutput,
+    structure_image_compatibility_output,
+)
 from tools.image_inventory_output_models import (
     ImageInventoryOutput,
     structure_image_inventory_output,
@@ -283,6 +291,14 @@ from tools.workflow_catalog_tools import (
     workflow_catalog_impl,
 )
 from workflow_run_output_models import WorkflowRunOutput, structure_workflow_run_output
+
+_ImageCompatibilityChecksum = Annotated[
+    StrictStr,
+    Field(min_length=32, max_length=32, pattern=r"^[a-fA-F0-9]{32}$"),
+]
+_ImageCompatibilityChecksums = Annotated[
+    List[_ImageCompatibilityChecksum], Field(min_length=1, max_length=1_000)
+]
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.ios_ospf_adjacency_tools import (
     IOSOSPFAdjacencyWaitParameters,
@@ -4090,13 +4106,16 @@ async def image_compatibility(
         "Use 'catalog' for known appliance image sizes or 'check' for MD5 checksum matches",
     ],
     checksums: Annotated[
-        List[str] | None,
+        _ImageCompatibilityChecksums | None,
         "For 'check', 1 to 1000 MD5 checksums, each exactly 32 hexadecimal characters",
     ] = None,
-) -> str:
+) -> ImageCompatibilityOutput:
     """Read GNS3 appliance image size/compatibility data without transferring files."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await image_compatibility_impl(app.gns3, action=action, checksums=checksums)
+    result_text = await image_compatibility_impl(
+        app.gns3, action=action, checksums=checksums
+    )
+    return structure_image_compatibility_output(result_text)
 
 
 @mcp.tool(
@@ -4156,26 +4175,36 @@ async def appliance(
         "List local definitions, read one appliance, or preview/install it as a template",
     ],
     appliance_id: Annotated[
-        str | None,
-        "Appliance UUID (required for 'get' and 'install')",
+        StrictStr | None,
+        Field(
+            max_length=36,
+            description="Appliance UUID (required for 'get' and 'install')",
+        ),
     ] = None,
     version: Annotated[
         str | None,
         "Exact appliance version to install; required when multiple versions exist",
     ] = None,
     search: Annotated[
-        str | None,
-        "Optional case-insensitive search across name, description, vendor, product, and category",
+        StrictStr | None,
+        Field(
+            max_length=512,
+            description=(
+                "Optional case-insensitive search across name, description, vendor, product, and category"
+            ),
+        ),
     ] = None,
-    limit: Annotated[int, "Maximum results for 'list' (1 to 200)"] = 50,
+    limit: Annotated[
+        StrictInt, Field(ge=1, le=200, description="Maximum results for 'list' (1 to 200)")
+    ] = 50,
     confirm: Annotated[
         bool,
         "False previews template creation; True creates the appliance template",
     ] = False,
-) -> str:
+) -> ApplianceReadOutput | str:
     """Inspect locally known appliance definitions or create their GNS3 template."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await appliance_impl(
+    result_text = await appliance_impl(
         app.gns3,
         action=action,
         appliance_id=appliance_id,
@@ -4184,6 +4213,15 @@ async def appliance(
         limit=limit,
         confirm=confirm,
     )
+    if action in {"list", "get"}:
+        return structure_appliance_read_output(
+            result_text,
+            action=action,
+            appliance_id=appliance_id,
+            limit=limit,
+            search=search,
+        )
+    return result_text
 
 
 @mcp.tool(

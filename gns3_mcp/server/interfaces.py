@@ -588,13 +588,24 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_image_compatibility_catalog(self) -> Dict[str, Any]:
-        """GET /v3/images/compatibility/catalog - list known image sizes"""
+    async def get_image_compatibility_catalog(
+        self,
+        *,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> Dict[str, Any]:
+        """GET the compatibility size catalog with explicit response and request bounds."""
         pass
 
     @abstractmethod
-    async def check_image_compatibility(self, checksums: List[str]) -> List[Dict[str, Any]]:
-        """POST /v3/images/compatibility - match MD5 checksums to appliance definitions"""
+    async def check_image_compatibility(
+        self,
+        checksums: List[str],
+        *,
+        max_response_bytes: int | None = None,
+        timeout: float | None = None,
+    ) -> List[Dict[str, Any]]:
+        """POST checksum compatibility lookup with explicit response and request bounds."""
         pass
 
     @abstractmethod
