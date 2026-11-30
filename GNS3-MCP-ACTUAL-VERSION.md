@@ -2954,3 +2954,19 @@ Aggiornati README, instructions e prompt topology/troubleshooting. Verifiche sta
 I riepiloghi degli endpoint raccolti da `_marker_endpoint_nodes` conservano i cinque valori upstream `NodeStatus`, normalizzati a lowercase. Il campo e nullable: status omesso o esplicitamente null resta null nel piano, nel fingerprint SHA-256 e nell'output di preview. Un valore stringa non previsto o un tipo malformato continua a fallire il preflight invece di essere assimilato a uno stato noto. Il lifecycle non e un marker eligibility gate: i blocker continuano a dipendere da progetto/link, endpoint, tipo marker-capable e DLT della porta.
 
 Aggiornati README, instructions e backlog. Verifiche statiche: compileall, AST/source assertions su valori/null/output/fingerprint e assenza di status gate, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.
+
+
+## H2g9d - Stati transitori in manifest, report e lab_plan (2026-11-30)
+
+Il filtro `_safe_node_record` e il modello strict `ProjectManifestNode.status` ora conservano anche `starting` e `stopping`, oltre agli stati stabili e alle stringhe compute preesistenti. Status assente/null o non supportato non diventa `stopped`; il manifest lascia il campo non disponibile. `lab_report` accetta i cinque `NodeStatus`, i due stati compute storici e `unknown` sia nei nodi sia in `node_status_counts_reported` (limite 8 categorie). Stato mancante/non supportato diventa esplicitamente `unknown` nel report.
+
+Nel `lab_plan` diff senza `desired_runtime_state`, un aggiornamento di proprieta compute-backed e applicabile solo da `stopped`. `started`, `suspended`, `starting` e `stopping` sono preservati come osservazione nota e marcati `blocked`; status mancante o sconosciuto resta `unknown`. Nei branch con runtime dichiarato, gli stati non stabili restano osservabili ma non azionabili, come prima. Nessuna sequenza implicita di stop/start e stata aggiunta.
+
+Aggiornati README e instructions. Verifiche statiche: compileall, AST/source assertions su filtri/modelli/count/gate, righe Python aggiunte <=120 e `git diff --check`; nessun test, import runtime o chiamata controller live.
+
+
+## H2g9e - Audit finale dei consumer lifecycle (2026-11-30)
+
+I consumer rimanenti conservano precondizioni conservative e non inferiscono che uno stato transitorio equivalga a `stopped` o `started`. `project_duplicate` richiede `stopped` per nodi emulati e ammette solo `started`/`stopped` per i tipi sempre attivi. `snapshot` consente operazioni sui nodi emulati solo da `stopped`; `started`/`suspended` sono blocker runtime e `starting`/`stopping`/missing restano blocker unknown. `project_archive_export` riconosce i cinque status ma richiede che gli emulati siano gia stopped. Le operazioni QEMU disk richiedono stopped; guest workflow e SSH upload richiedono started. `lab_inventory` trasporta status attraverso JsonValue senza imporre un enum ridotto. Nessuna modifica funzionale richiesta a questi gate. Aggiornato il commento `NodeStateError` ai cinque valori.
+
+L'audit finale ha inoltre trovato e corretto il riepilogo in Sequenza di lavoro, che riportava H2g7 incompleta e H2g8 pending dopo la loro chiusura. H2g9-audit/H2g9a-e sono chiuse. Nessun test/import runtime/controller live.

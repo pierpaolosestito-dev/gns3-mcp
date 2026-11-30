@@ -308,7 +308,7 @@ class NodeStateError(GNS3Error):
 
     Attributes:
         node_name: Name of the node
-        current_state: Current node state (started, stopped, suspended)
+        current_state: Current node state (started, stopped, suspended, starting, stopping)
         required_state: Required state for operation
 
     Example:

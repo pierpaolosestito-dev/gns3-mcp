@@ -35,6 +35,8 @@ _SAFE_NODE_STATUSES = {
     "started",
     "stopped",
     "suspended",
+    "starting",
+    "stopping",
     "started on compute",
     "stopped on compute",
 }
@@ -95,6 +97,8 @@ class LabReportNode(_LabReportOutputModel):
         "started",
         "stopped",
         "suspended",
+        "starting",
+        "stopping",
         "started on compute",
         "stopped on compute",
         "unknown",
@@ -237,13 +241,15 @@ class LabReportSummary(_LabReportOutputModel):
                 "started",
                 "stopped",
                 "suspended",
+                "starting",
+                "stopping",
                 "started on compute",
                 "stopped on compute",
                 "unknown",
             ],
             Annotated[StrictInt, Field(ge=0, le=_MAX_REPORT_NODES)],
         ],
-        Field(max_length=6),
+        Field(max_length=8),
     ]
     node_type_counts_reported: Annotated[
         dict[

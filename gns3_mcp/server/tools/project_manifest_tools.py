@@ -263,7 +263,15 @@ def _safe_node_record(raw: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key in ("node_id", "name", "node_type", "template_id", "compute_id", "status"):
         value = safe.get(key)
-        if key == "status" and isinstance(value, str) and value in {"started", "stopped", "suspended", "started on compute", "stopped on compute"}:
+        if key == "status" and isinstance(value, str) and value in {
+            "started",
+            "stopped",
+            "suspended",
+            "starting",
+            "stopping",
+            "started on compute",
+            "stopped on compute",
+        }:
             result[key] = value
         elif key != "status":
             result[key] = _safe_text(value, _MAX_ID_LENGTH if key.endswith("_id") or key == "node_id" else 512)

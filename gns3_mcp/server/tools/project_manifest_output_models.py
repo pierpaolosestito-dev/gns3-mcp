@@ -327,6 +327,8 @@ class ProjectManifestNode(_ProjectManifestOutputModel):
         "started",
         "stopped",
         "suspended",
+        "starting",
+        "stopping",
         "started on compute",
         "stopped on compute",
     ] | None = None

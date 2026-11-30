@@ -62,6 +62,7 @@ from operation_receipts import (
 _MAX_PLAN_BYTES = 1_048_576
 _LAB_PLAN_GUEST_WORKFLOW_DEADLINE_SECONDS = 360.0
 _MAX_WORKFLOW_EVIDENCE_ITEMS = 8
+_NODE_STATUS_VALUES = frozenset({"started", "stopped", "suspended", "starting", "stopping"})
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PLAN_FINGERPRINT_KEY = os.urandom(32)
 
@@ -479,10 +480,12 @@ def _runtime_state_diff(
     if desired.desired_runtime_state is None:
         if node_status == "update_candidate" and changed_property_keys:
             if isinstance(observed, str) and observed.casefold() != "stopped":
+                normalized = observed.casefold()
+                known_state = normalized in _NODE_STATUS_VALUES
                 return {
                     "desired": None,
-                    "observed": observed if observed.casefold() in {"started", "stopped", "suspended"} else "unknown",
-                    "status": "blocked" if observed.casefold() in {"started", "suspended"} else "unknown",
+                    "observed": normalized if known_state else "unknown",
+                    "status": "blocked" if known_state else "unknown",
                     "reason": "Compute-backed property updates require a stopped node; declare desired_runtime_state to authorize a stop and final state.",
                 }
             if not isinstance(observed, str):
@@ -519,7 +522,7 @@ def _runtime_state_diff(
     normalized = observed.casefold()
     if normalized not in {"started", "stopped"}:
         return base | {
-            "observed": normalized if normalized in {"suspended", "starting", "stopping"} else "unknown",
+            "observed": normalized if normalized in _NODE_STATUS_VALUES else "unknown",
             "status": "unknown",
             "reason": "Only stable started/stopped states can be reconciled by this plan.",
         }
