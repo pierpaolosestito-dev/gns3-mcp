@@ -214,7 +214,9 @@ from tools.lab_preflight_output_models import (
     LabPreflightOutput,
     structure_lab_preflight_output,
 )
+from tools.link_batch_output_models import structure_link_batch_output
 from tools.link_plan_tools import link_batch_plan_impl
+from tools.link_reset_output_models import structure_link_reset_output
 from tools.link_capture_tools import (
     link_capture_plan_impl,
     link_capture_viewer_restart_impl,
@@ -234,6 +236,7 @@ from tools.marker_tools import (
     link_markers_inventory_impl,
     link_markers_update_impl,
 )
+from tools.link_update_output_models import structure_link_update_output
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
     create_cloud_template_impl,
@@ -2529,7 +2532,7 @@ async def link(
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest 'batch', 'update', or 'reset' preview"
     ] = None,
-) -> str:
+):
     """Manage network connections (links)
 
     v0.47.0: Renamed from set_network_connections to link (CRUD consolidation).
@@ -2601,6 +2604,10 @@ async def link(
     no If-Match, so the final recheck is not atomic; bounded read-back follows every
     possible POST, and uncertain outcomes must not be retried blindly.
 
+    Mutating 'batch', 'update', and 'reset' actions return strict action-specific
+    structured content with their bounded JSON text. The 'list', 'detail', and 'filters'
+    action formats remain unchanged.
+
     Returns: detail/filter data for their read actions, preview/confirmed per-operation
     results for 'batch', a preview/reconciled result for 'update' or 'reset', or a list of links
     """
@@ -2625,7 +2632,7 @@ async def link(
     elif action == "update":
         if not project_id or not link_id:
             raise ValueError("project_id and link_id are required for 'update' action")
-        return await link_update_plan_impl(
+        result = await link_update_plan_impl(
             app.gns3,
             project_id,
             link_id,
@@ -2636,6 +2643,7 @@ async def link(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_link_update_output(result)
 
     elif action == "reset":
         if not project_id or not link_id:
@@ -2648,13 +2656,14 @@ async def link(
             or show_filters_icon is not None
         ):
             raise ValueError("reset does not accept batch or update fields")
-        return await link_reset_plan_impl(
+        result = await link_reset_plan_impl(
             app.gns3,
             project_id,
             link_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_link_reset_output(result)
 
     elif action == "batch":
         if connections is None:
@@ -2665,20 +2674,22 @@ async def link(
         try:
             normalized_connections = normalize_link_operations(connections)
         except ValueError:
-            return json.dumps(
+            invalid_request = json.dumps(
                 {
                     "status": "invalid_request",
                     "message": "One or more connection operations do not match the supported schema.",
                 },
                 indent=2,
             )
-        return await link_batch_plan_impl(
+            return structure_link_batch_output(invalid_request)
+        result = await link_batch_plan_impl(
             app.gns3,
             target_project_id,
             normalized_connections,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_link_batch_output(result)
 
 
 @mcp.tool(

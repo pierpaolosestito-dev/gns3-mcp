@@ -54,7 +54,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `snapshot` | `list`, `get`, `create`, `delete`, `restore`; all mutations require preview and exact `expected_plan_sha256` confirmation |
 | `node` | `list`, `create`, `delete`, `set`, `reset_console` and `duplicate` (writes use preview and exact fingerprint confirmation); `set` accepts properties and `state_action` start/stop/suspend/reload/restart |
 | `node_wait` | Read-only wait for a node UUID in an explicit project UUID; target `started`, `stopped`, or `suspended`, timeout 0-300 s |
-| `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation |
+| `link` | `list`, bounded UUID-exact `detail` / `filters`, `update` (single conditional branch), `reset` (single non-conditional exact-link reset), and `batch` of `connect` / `disconnect`; mutations require preview/confirmation and reconciliation, with strict action-specific structured outputs |
 | `link_markers` | Bounded marker inventory; preview/confirm private per-link mutations and project-wide definition create/update/pause/resume/delete |
 | `link_capture` | Preview and confirm `start` / `stop`, restart the Web Wireshark viewer, download a stopped PCAP, or save a bounded partial stream from an active capture; state is read through link detail |
 | `pcap_timeline` | Read-only timeline summary of a local classic PCAP beneath the configured export allowlist; payloads and PCAPNG are not parsed |
@@ -122,6 +122,10 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `tftp`, `http_client` | Bounded TFTP file operations and HTTP requests through the authenticated SSH proxy; `http_client.headers` is a strict text-to-text map with proxy-enforced policy |
 | `search_tools` | find tools by category or capability |
+
+### Link mutation outputs
+
+`link(action="batch"|"update"|"reset")` returns strict, bounded structured content alongside its JSON text. Batch output is capped at 1 MiB, update at 768 KiB with a 64 KiB request-body cap, and reset at 64 KiB. The parser rejects unknown fields, duplicate JSON keys, and non-finite numbers, and correlates targets and outcomes with their observed evidence. Batch execution is sequential, bounded to 64 operations and a 900-second execution deadline, and has no rollback. Update retains its conditional `If-Match` request and existing shielded read-back; reset retains one non-conditional POST and its existing read-back. Do not retry `partial_or_uncertain` or `uncertain` outcomes without inspecting the exact link. The `list`, `detail`, and `filters` actions keep their existing formats.
 
 Workflow prerequisite attestations are operator claims unless a runner explicitly checks them against guest read-back. Management workflow platform/release/interface values remain operator claims. The IOS static-route, routed-interface IPv4, interface admin-state, and OSPF workflows require `platform_variant="cisco_ios"` and an exact release that the runner independently reads from `show version`; the template UUID is bound into their confirmation plan. Alpine SSH additionally requires `package_repository_reachable=true` and `ssh_account_provisioned=true`; those claims are not independently established by the runner, which neither provisions accounts nor verifies remote login. Other SSH variants remain catalog-only unless `workflow_catalog` lists an executable runner.
 
