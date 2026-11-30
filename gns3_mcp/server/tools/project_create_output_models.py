@@ -103,6 +103,15 @@ class ProjectCreateUnknownOutput(_ProjectCreateOutputModel):
     opened: Literal[False]
     message: ProjectCreateText
     project_name: Annotated[StrictStr, Field(min_length=1, max_length=128)]
+    failure_category: Literal[
+        "response_parse_error",
+        "response_representation_invalid",
+        "response_too_large",
+        "response_schema_mismatch",
+        "resource_identity_invalid",
+        "unexpected_success_status",
+    ] | None = None
+    http_status: Annotated[StrictInt, Field(ge=100, le=599)] | None = None
 
 
 class ProjectCreateErrorContextOutput(_ProjectCreateOutputModel):
@@ -364,7 +373,12 @@ def structure_project_create_output(value: str) -> ProjectCreateOutput:
             "open_error",
         }:
             return ProjectCreatePartialOutput.model_validate(payload, strict=True)
-        if fields == {"status", "created", "opened", "message", "project_name"}:
+        unknown_fields = {"status", "created", "opened", "message", "project_name"}
+        if fields in {
+            unknown_fields,
+            unknown_fields | {"failure_category"},
+            unknown_fields | {"failure_category", "http_status"},
+        }:
             return ProjectCreateUnknownOutput.model_validate(payload, strict=True)
         raise ValueError
     except (RecursionError, UnicodeError, TypeError, ValueError, ValidationError):

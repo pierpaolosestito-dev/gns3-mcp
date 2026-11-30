@@ -11,11 +11,12 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, BinaryIO, Dict, List
+from typing import Any, BinaryIO, Callable, Dict, List
 from urllib.parse import quote
 from uuid import UUID
 
 import httpx
+from exceptions import GNS3ProjectCreateResponseError
 from interfaces import IGns3Client
 from models import (
     ProjectMetadata,
@@ -45,6 +46,7 @@ _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_SYMBOL_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
 _SYMBOL_RAW_TIMEOUT_SECONDS = 60.0
 _PROJECT_METADATA_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+_PROJECT_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 
 
@@ -341,6 +343,7 @@ class GNS3Client(IGns3Client):
         max_response_bytes: int,
         json_body: Dict[str, Any] | None = None,
         expected_status: int | None = None,
+        expected_status_error_factory: Callable[[int], Exception] | None = None,
         expected_content_type: str | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> tuple[Any, str | None]:
@@ -361,7 +364,11 @@ class GNS3Client(IGns3Client):
         async with self.client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
             if expected_status is not None and response.status_code != expected_status:
-                raise ValueError("GNS3 returned an unexpected status for the bounded JSON request")
+                if expected_status_error_factory is not None:
+                    raise expected_status_error_factory(response.status_code)
+                raise ValueError(
+                    "GNS3 returned an unexpected status for the bounded JSON request"
+                )
             if expected_content_type is not None:
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip()
                 if content_type.casefold() != expected_content_type.casefold():
@@ -1060,21 +1067,58 @@ class GNS3Client(IGns3Client):
             path: Optional project directory path
 
         Returns:
-            Created project data
+            The bounded Project response with a normalized UUID project_id.
         """
         payload = {"name": name}
         if path:
             payload["path"] = path
 
-        response = await self.client.post(
-            f"{self.base_url}/v3/projects", headers=self._headers(), json=payload
-        )
-        response.raise_for_status()
-        if response.status_code != 201:
-            raise ValueError("GNS3 create project endpoint returned an unexpected status")
-        data = response.json()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/projects",
+                headers=self._headers(),
+                max_response_bytes=_PROJECT_CREATE_RESPONSE_MAX_BYTES,
+                json_body=payload,
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3ProjectCreateResponseError(
+                    "unexpected_success_status", status
+                ),
+                expected_content_type="application/json",
+            )
+        except GNS3ProjectCreateResponseError:
+            raise
+        except GNS3ResponseTooLargeError as exc:
+            raise GNS3ProjectCreateResponseError(
+                "response_too_large", 201
+            ) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise GNS3ProjectCreateResponseError(
+                "response_parse_error", 201
+            ) from exc
+        except ValueError as exc:
+            raise GNS3ProjectCreateResponseError(
+                "response_representation_invalid", 201
+            ) from exc
         if not isinstance(data, dict):
-            raise ValueError("GNS3 create project response must be a JSON object")
+            raise GNS3ProjectCreateResponseError(
+                "response_schema_mismatch", response.status_code
+            )
+        if "name" in data and not isinstance(data["name"], str):
+            raise GNS3ProjectCreateResponseError(
+                "response_schema_mismatch", response.status_code
+            )
+        raw_project_id = data.get("project_id")
+        if not isinstance(raw_project_id, str):
+            raise GNS3ProjectCreateResponseError(
+                "resource_identity_invalid", response.status_code
+            )
+        try:
+            data["project_id"] = str(UUID(raw_project_id))
+        except ValueError as exc:
+            raise GNS3ProjectCreateResponseError(
+                "resource_identity_invalid", response.status_code
+            ) from exc
         return data
 
     @guard_controller_mutation

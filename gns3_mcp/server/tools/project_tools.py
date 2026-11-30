@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from uuid import UUID
 
+from exceptions import GNS3ProjectCreateResponseError
 from error_utils import (
     create_error_response,
     project_not_found_error,
@@ -409,6 +410,30 @@ def _project_create_preview(
             ]
         )
         response["message"] = message or "No project, pool membership, or project open operation was applied."
+    return json.dumps(response, indent=2, ensure_ascii=False)
+
+
+def _project_create_unknown_response(
+    project_name: str,
+    *,
+    failure_category: str | None = None,
+    http_status: int | None = None,
+) -> str:
+    response: dict[str, Any] = {
+        "status": "unknown",
+        "created": "unknown",
+        "opened": False,
+        "message": (
+            "The create request may have completed, but its response did not provide a "
+            "usable project identity. No open request was sent; inspect project inventory "
+            "before retrying."
+        ),
+        "project_name": project_name,
+    }
+    if failure_category is not None:
+        response["failure_category"] = failure_category
+    if http_status is not None:
+        response["http_status"] = http_status
     return json.dumps(response, indent=2, ensure_ascii=False)
 
 
@@ -1011,20 +1036,44 @@ async def create_project_impl(
             )
 
         # Create project
-        result = await gns3.create_project(name, path)
-        new_project_id = result.get("project_id") if isinstance(result, dict) else None
-        if not isinstance(new_project_id, str) or not new_project_id:
+        try:
+            result = await gns3.create_project(name, path)
+        except GNS3ProjectCreateResponseError as exc:
             return (
-                json.dumps(
-                    {
-                        "status": "unknown",
-                        "created": "unknown",
-                        "opened": False,
-                        "message": "GNS3 returned no project_id after the create request; inspect the project list before retrying.",
-                        "project_name": name,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
+                _project_create_unknown_response(
+                    name,
+                    failure_category=exc.failure_category,
+                    http_status=exc.status_code,
+                ),
+                "",
+            )
+        if not isinstance(result, dict):
+            return (
+                _project_create_unknown_response(
+                    name, failure_category="response_schema_mismatch"
+                ),
+                "",
+            )
+        if "name" in result and (
+            not isinstance(result["name"], str)
+            or not result["name"]
+            or len(result["name"]) > 128
+        ):
+            return (
+                _project_create_unknown_response(
+                    name, failure_category="response_schema_mismatch"
+                ),
+                "",
+            )
+        raw_project_id = result.get("project_id")
+        try:
+            if not isinstance(raw_project_id, str):
+                raise ValueError("project_id is not a string")
+            new_project_id = str(UUID(raw_project_id))
+        except (ValueError, TypeError, AttributeError):
+            return (
+                _project_create_unknown_response(
+                    name, failure_category="resource_identity_invalid"
                 ),
                 "",
             )

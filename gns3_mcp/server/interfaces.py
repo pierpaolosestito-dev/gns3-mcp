@@ -209,7 +209,8 @@ class IGns3Client(ABC):
             path: Optional project directory path
 
         Returns:
-            Created project data
+            Created Project data with a normalized UUID project_id. A malformed successful
+            response raises GNS3ProjectCreateResponseError; the create may still have applied.
         """
         pass
 

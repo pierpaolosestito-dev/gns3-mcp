@@ -236,6 +236,10 @@ For standalone `node(action="create")`, the preview now embeds `prerequisite_pre
 
 The MCP validates `node(action="create")` preview, error, and result JSON into strict `structuredContent` while retaining the action's status, redaction, and confirmation fields. The `node(action="list")` output and all other `node` actions retain their existing output contract.
 
+### Create a project
+
+`project(action="create", name=...)` previews creation and automatic opening; confirm with the exact `expected_plan_sha256`. The create response is streamed with a 512 KiB cap and must include a valid project UUID before MCP sends the separate open request. If GNS3 reports a successful HTTP response with malformed JSON, an invalid Project object, an oversized response, or an unusable UUID, the result is `unknown`: inspect `project(action="list", format="json")` before retrying. MCP does not expose the response body or retry the create.
+
 ### Create a project in a resource pool
 
 `project(action="create", name=..., resource_pool_id=...)` extends the existing create-and-open flow. It requires a verified GNS3 superadmin so the MCP can verify the complete project inventory and both `Project.Allocate` and `Pool.Modify` privileges. Review the project inventory digest, pool and full membership snapshot in the preview, then confirm with the exact `expected_plan_sha256`. GNS3 performs project creation, pool membership, and project opening as separate requests; the create and membership writes are not atomic. The API has no conditional membership token, so another client can still race after the final scan. If membership cannot be verified, the new project is preserved and the result includes its `project_id`; inspect inventories before recovery, and use `resource_pool_manage(action="add_project")` if the project is still outside the pool. MCP never deletes the project or retries an uncertain membership request automatically.
