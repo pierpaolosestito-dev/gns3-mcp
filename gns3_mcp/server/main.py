@@ -290,6 +290,11 @@ from tools.project_metadata_output_models import (
     ProjectMetadataUpdateOutput,
     structure_project_metadata_update_output,
 )
+from tools.node_create_output_models import (
+    NodeCreateOutput,
+    structure_node_create_output,
+)
+from tools.node_set_output_models import NodeSetOutput, structure_node_set_output
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
@@ -1928,7 +1933,7 @@ async def node(
             "and 'restore_connectivity'; required with confirm=True"
         ),
     ] = None,
-) -> str:
+) -> NodeCreateOutput | NodeSetOutput | str:
     """Manage GNS3 nodes (CRUD operations)
 
     v0.47.0: CRUD-style consolidation of create_node, delete_node, and set_node.
@@ -2033,9 +2038,14 @@ async def node(
     try:
         properties = normalize_json_properties(properties)
     except ValueError:
-        return json.dumps(
+        invalid_request = json.dumps(
             {"status": "invalid_request", "message": "Properties must be a bounded JSON object."}
         )
+        if action == "create":
+            return structure_node_create_output(invalid_request)
+        if action == "set":
+            return structure_node_set_output(invalid_request)
+        return invalid_request
 
     if action in {"isolate", "restore_connectivity"}:
         if not project_id:
@@ -2124,7 +2134,7 @@ async def node(
         }
         create_props = {**(raw_properties or {}), **create_props} or None
 
-        return await node_create_plan_impl(
+        result = await node_create_plan_impl(
             app.gns3,
             app.current_project_id,
             template_name,
@@ -2137,6 +2147,7 @@ async def node(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_create_output(result)
 
     elif action == "delete":
         # Delete node
@@ -2163,9 +2174,9 @@ async def node(
 
         error = await validate_current_project(app)
         if error:
-            return error
+            return structure_node_set_output(error)
 
-        return await set_node_plan_impl(
+        result = await set_node_plan_impl(
             app.gns3,
             app.current_project_id,
             node_name,
@@ -2187,6 +2198,7 @@ async def node(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_node_set_output(result)
 
 
 @mcp.tool(
