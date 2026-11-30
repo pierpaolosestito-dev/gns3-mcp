@@ -12,6 +12,34 @@ from workflow_run_ios_management_output_models import (
     IOSManagementIPv4Output,
     structure_ios_management_ipv4_output,
 )
+from workflow_run_ios_static_route_output_models import (
+    IOSStaticRouteOutput,
+    structure_ios_static_route_output,
+)
+from workflow_run_ios_interface_ipv4_output_models import (
+    IOSInterfaceIPv4Output,
+    structure_ios_interface_ipv4_output,
+)
+from workflow_run_ios_interface_admin_state_output_models import (
+    IOSInterfaceAdminStateOutput,
+    structure_ios_interface_admin_state_output,
+)
+from workflow_run_ios_ospf_output_models import (
+    IOSOSPFOutput,
+    structure_ios_ospf_output,
+)
+from workflow_run_routeros_output_models import (
+    RouterOSOutput,
+    structure_routeros_output,
+)
+from workflow_run_alpine_output_models import (
+    AlpineOutput,
+    structure_alpine_output,
+)
+from workflow_run_alpine_ssh_output_models import (
+    AlpineSSHOutput,
+    structure_alpine_ssh_output,
+)
 
 
 WorkflowRunCanonicalUUID = Annotated[
@@ -254,6 +282,13 @@ WorkflowRunOutput = Union[
     WorkflowRunCommonErrorOutput,
     WorkflowOutputInvalidResponse,
     IOSManagementIPv4Output,
+    IOSStaticRouteOutput,
+    IOSInterfaceIPv4Output,
+    IOSInterfaceAdminStateOutput,
+    IOSOSPFOutput,
+    RouterOSOutput,
+    AlpineOutput,
+    AlpineSSHOutput,
     str,
 ]
 
@@ -265,7 +300,25 @@ def structure_workflow_run_output(
     common = _structure_common_workflow_run_output(value)
     if not isinstance(common, str):
         return cast(WorkflowRunOutput, common)
-    return cast(
-        WorkflowRunOutput,
-        structure_ios_management_ipv4_output(value, workflow_id),
-    )
+    management = structure_ios_management_ipv4_output(value, workflow_id)
+    if not isinstance(management, str):
+        return cast(WorkflowRunOutput, management)
+    static_route = structure_ios_static_route_output(value, workflow_id)
+    if not isinstance(static_route, str):
+        return cast(WorkflowRunOutput, static_route)
+    interface_ipv4 = structure_ios_interface_ipv4_output(value, workflow_id)
+    if not isinstance(interface_ipv4, str):
+        return cast(WorkflowRunOutput, interface_ipv4)
+    admin_state = structure_ios_interface_admin_state_output(value, workflow_id)
+    if not isinstance(admin_state, str):
+        return cast(WorkflowRunOutput, admin_state)
+    ospf = structure_ios_ospf_output(value, workflow_id)
+    if not isinstance(ospf, str):
+        return cast(WorkflowRunOutput, ospf)
+    routeros = structure_routeros_output(value, workflow_id)
+    if not isinstance(routeros, str):
+        return cast(WorkflowRunOutput, routeros)
+    alpine = structure_alpine_output(value, workflow_id)
+    if not isinstance(alpine, str):
+        return cast(WorkflowRunOutput, alpine)
+    return cast(WorkflowRunOutput, structure_alpine_ssh_output(value, workflow_id))
