@@ -264,6 +264,10 @@ from tools.project_stats_output_models import (
     structure_project_stats_output,
 )
 from tools.project_lock_tools import project_lock_impl
+from tools.project_lifecycle_output_models import (
+    ProjectLifecycleOutput,
+    structure_project_lifecycle_output,
+)
 from tools.project_metadata_tools import project_metadata_impl
 from tools.project_tools import (
     close_project_impl,
@@ -1530,7 +1534,7 @@ async def project(
         str | None,
         "Fingerprint from the latest create/delete/duplicate preview; required with confirm=True",
     ] = None,
-) -> str:
+) -> ProjectLifecycleOutput | str:
     """Manage GNS3 projects
 
     CRUD-style project management tool.
@@ -1616,7 +1620,7 @@ async def project(
         result, new_project_id = await open_project_impl(app.gns3, name, project_id)
         if new_project_id:  # Only update if successful (empty string means error)
             await _select_current_project(app, new_project_id)
-        return result
+        return structure_project_lifecycle_output(action, result)
 
     elif action == "create":
         if not name:
@@ -1647,7 +1651,7 @@ async def project(
                 None if closed_project_id == app.current_project_id else app.current_project_id,
                 invalidated_project_id=closed_project_id,
             )
-        return result
+        return structure_project_lifecycle_output(action, result)
 
     elif action == "delete":
         result, deleted_id = await delete_project_plan_impl(

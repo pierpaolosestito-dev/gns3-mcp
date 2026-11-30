@@ -2671,3 +2671,10 @@ README e instructions aggiornati. Verifiche statiche: `python -m compileall -q g
 Il JSON testuale resta completo entro 4 MiB. Oltre il budget viene restituito un riepilogo `partial` con progetto, requested endpoint, nodi/porte risolti e status/evidence dei check, mentre i dettagli sono dichiarati omessi. Il wrapper MCP produce output strict per success, ErrorResponse, output-limit e `invalid_response`; la validazione controlla UUID canonici, ordine dei 1-64 candidati, correlazione status/check, e tutti i 13 nomi check concreti e field-set ammessi. Il parser limita l albero a 4 MiB, 32 livelli e 1.000.000 valori. Il tool resta read-only: non apre progetti e non crea link; inventory e preflight sono letture separate e non riservano porte.
 
 README e instructions aggiornati. Verifiche statiche: `python -m compileall -q gns3_mcp/server`, AST/source assertions per i tre converter bounded, tre GET capped con deadline, 13 nomi check e wiring wrapper; righe Python aggiunte <=120 e `git diff --check`. Nessun test, import runtime o controller/compute/guest live.
+
+
+## H2f6a - Output strutturato per project open/close (2026-11-30)
+
+Il solo wrapper MCP `project` ora aggiunge output strict/extra-forbid alle action `open` e `close`. Open valida l'identita allowlistata `ProjectInfo`; close valida il messaggio di successo, UUID e nome. Entrambe preservano il JSON legacy; gli `ErrorResponse` mantengono campi, categoria e timestamp con contesto limitato ai dati del progetto, mentre una risposta non riconosciuta produce `invalid_response` senza riportare il body. Il parser accetta al massimo 256 KiB e il testo del nome/contesto al massimo 4 KiB. Il wrapper aggiorna selezione e cleanup come prima e solo dopo il risultato positivo. `list` resta format-dependent; `create`, `delete` e `duplicate` non sono stati modificati e seguono H2f6b.
+
+Aggiornati README, instructions e backlog. Verifiche statiche: compileall, AST/source assertions per import/annotazione/wiring, exact field-set e limiti parser, righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime o controller/compute/guest live.

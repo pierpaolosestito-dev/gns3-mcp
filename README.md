@@ -141,7 +141,7 @@ Error responses and application error logs omit upstream response bodies, full r
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |
-| `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens; optional `resource_pool_id` creates in a pool for superadmins), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped) |
+| `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens; optional `resource_pool_id` creates in a pool for superadmins), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped). `open` and `close` also return strict MCP structured content while preserving their JSON result shape |
 | `project_stats` | Read-only bounded native object counts with strict MCP structured output; requires the exact project UUID and an open project |
 | `project_metadata` | Read allowlisted project metadata; update safe fields with preview, exact fingerprint, mandatory ETag and read-back. Name changes preflight project-name/file collisions and verify the `.gns3` rename; variable broadcasts block all writes. |
 | `project_lock` | Read lock state or preview and confirm a bulk lock/unlock of every node and drawing; bounded recheck and read-back detect partial outcomes. |
