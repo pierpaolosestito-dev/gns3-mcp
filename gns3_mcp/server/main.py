@@ -226,6 +226,10 @@ from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_docs_plan_tools import project_docs_plan_impl
 from tools.project_duplicate_tools import project_duplicate_impl
 from tools.project_manifest_tools import project_manifest_impl
+from tools.project_manifest_output_models import (
+    ProjectManifestOutput,
+    structure_project_manifest_output,
+)
 from tools.project_stats_output_models import (
     MAX_PROJECT_STATS_PROJECT_ID_LENGTH,
     ProjectStatsOutput,
@@ -3159,11 +3163,18 @@ async def lab_inventory(
 )
 async def project_manifest(
     ctx: Context,
-    project_id: Annotated[str, "Exact canonical project UUID; required, never inferred from current selection"],
-) -> str:
+    project_id: Annotated[
+        str,
+        Field(
+            max_length=36,
+            description="Exact canonical project UUID; required, never inferred from current selection",
+        ),
+    ],
+) -> ProjectManifestOutput:
     """Build a redacted read-only manifest of one project's observable dependencies and coverage."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await project_manifest_impl(app, project_id=project_id)
+    result = await project_manifest_impl(app, project_id=project_id)
+    return structure_project_manifest_output(result)
 
 
 @mcp.tool(
