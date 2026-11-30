@@ -492,7 +492,12 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def create_link(
-        self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
+        self,
+        project_id: str,
+        link_spec: Dict[str, Any],
+        timeout: float = 10.0,
+        *,
+        max_response_bytes: int | None = None,
     ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/links - create a new link
 
@@ -500,6 +505,7 @@ class IGns3Client(ABC):
             project_id: Project ID
             link_spec: Link specification with nodes and ports
             timeout: Operation timeout in seconds
+            max_response_bytes: Optional decoded JSON response limit
         """
         pass
 

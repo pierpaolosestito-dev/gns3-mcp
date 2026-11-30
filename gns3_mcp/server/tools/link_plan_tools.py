@@ -1,11 +1,13 @@
 """Confirmed, fingerprinted plans for project link batches."""
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import re
 import secrets
+import time
 from typing import Any
 from uuid import UUID
 
@@ -16,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 _LINK_PLAN_KEY = secrets.token_bytes(32)
 _MAX_LINK_OPERATIONS = 64
+_LINK_PLAN_INVENTORY_MAX_BYTES = 8 * 1024 * 1024
+_LINK_PLAN_PROJECT_MAX_RECORDS = 20_000
+_LINK_PLAN_NODE_MAX_RECORDS = 2_000
+_LINK_PLAN_LINK_MAX_RECORDS = 10_000
+_LINK_PLAN_SNAPSHOT_TIMEOUT_SECONDS = 60.0
+_LINK_PLAN_EXECUTION_TIMEOUT_SECONDS = 900.0
+_LINK_PLAN_REQUEST_TIMEOUT_SECONDS = 10.0
+_LINK_PLAN_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
+_LINK_PLAN_OUTPUT_MAX_BYTES = 1024 * 1024
 
 
 def _link_plan_fingerprint(value: Any) -> str:
@@ -98,6 +109,16 @@ def _confirmation_fingerprint(plan: dict[str, Any]) -> str:
     )
 
 
+def _link_plan_json(payload: dict[str, Any], *, indent: int = 2) -> str:
+    encoded = json.dumps(payload, indent=indent, allow_nan=False)
+    if len(encoded.encode("utf-8")) > _LINK_PLAN_OUTPUT_MAX_BYTES:
+        return json.dumps(
+            {"status": "invalid_response", "failure_category": "link_batch_output_over_limit"},
+            separators=(",", ":"),
+        )
+    return encoded
+
+
 def _snapshot_link_map(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {link["link_id"]: link for link in snapshot["links"]}
 
@@ -143,7 +164,7 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError("The selected project ID is not a valid UUID") from exc
 
-    projects = await gns3.get_projects()
+    projects = await gns3.get_projects(max_response_bytes=_LINK_PLAN_INVENTORY_MAX_BYTES)
     if not isinstance(projects, list) or any(
         not isinstance(project, dict)
         or not isinstance(project.get("project_id"), str)
@@ -152,6 +173,8 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
         for project in projects
     ):
         raise ValueError("GNS3 project inventory is incomplete")
+    if len(projects) > _LINK_PLAN_PROJECT_MAX_RECORDS:
+        raise ValueError("GNS3 project inventory exceeds the link-plan record limit")
     try:
         project_matches = [
             project for project in projects if str(UUID(project["project_id"])) == project_uuid
@@ -162,7 +185,10 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
         raise ValueError("The selected project is missing or ambiguous in the controller inventory")
     project = _safe_project(project_matches[0])
 
-    nodes = await gns3.get_nodes(project_uuid)
+    nodes = await gns3.get_nodes(
+        project_uuid,
+        max_response_bytes=_LINK_PLAN_INVENTORY_MAX_BYTES,
+    )
     if not isinstance(nodes, list) or any(
         not isinstance(node, dict)
         or not isinstance(node.get("node_id"), str)
@@ -172,6 +198,8 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
         for node in nodes
     ):
         raise ValueError("GNS3 node inventory is incomplete")
+    if len(nodes) > _LINK_PLAN_NODE_MAX_RECORDS:
+        raise ValueError("GNS3 node inventory exceeds the link-plan record limit")
     node_ids = [node["node_id"] for node in nodes]
     node_names = [node["name"] for node in nodes]
     if len(set(node_ids)) != len(node_ids) or len(set(node_names)) != len(node_names):
@@ -195,7 +223,10 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
             ):
                 raise ValueError("GNS3 node port inventory contains invalid coordinates")
 
-    links = await gns3.get_links(project_uuid)
+    links = await gns3.get_links(
+        project_uuid,
+        max_response_bytes=_LINK_PLAN_INVENTORY_MAX_BYTES,
+    )
     if not isinstance(links, list) or any(
         not isinstance(link, dict)
         or not isinstance(link.get("link_id"), str)
@@ -205,6 +236,8 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
         for link in links
     ):
         raise ValueError("GNS3 link inventory is incomplete")
+    if len(links) > _LINK_PLAN_LINK_MAX_RECORDS:
+        raise ValueError("GNS3 link inventory exceeds the link-plan record limit")
     link_ids = [link["link_id"] for link in links]
     if len(set(link_ids)) != len(link_ids):
         raise ValueError("GNS3 link inventory contains duplicate IDs")
@@ -230,6 +263,13 @@ async def _read_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
             raise ValueError("GNS3 link inventory repeats an endpoint within one link")
 
     return {"project": project, "nodes": nodes, "links": links}
+
+
+async def _read_bounded_link_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
+    return await asyncio.wait_for(
+        _read_link_snapshot(gns3, project_id),
+        timeout=_LINK_PLAN_SNAPSHOT_TIMEOUT_SECONDS,
+    )
 
 
 def _build_link_plan(
@@ -392,7 +432,7 @@ def _link_plan_preview(
     blockers: list[str] | None = None,
 ) -> str:
     project = plan["snapshot"]["project"]
-    return json.dumps(
+    return _link_plan_json(
         {
             "status": status,
             "dry_run": True,
@@ -509,12 +549,12 @@ async def link_batch_plan_impl(
 ) -> str:
     """Preview or apply a link batch after exact plan confirmation and reconciliation."""
     if not isinstance(connections, list) or not connections:
-        return json.dumps(
+        return _link_plan_json(
             {"status": "invalid_request", "message": "connections must contain at least one operation."},
             indent=2,
         )
     if len(connections) > _MAX_LINK_OPERATIONS:
-        return json.dumps(
+        return _link_plan_json(
             {
                 "status": "invalid_request",
                 "message": f"A link plan may contain at most {_MAX_LINK_OPERATIONS} operations.",
@@ -524,7 +564,7 @@ async def link_batch_plan_impl(
     try:
         project_id = str(UUID(project_id))
     except (ValueError, TypeError, AttributeError):
-        return json.dumps(
+        return _link_plan_json(
             {
                 "status": "invalid_request",
                 "message": "project_id must be a valid GNS3 project UUID.",
@@ -534,7 +574,7 @@ async def link_batch_plan_impl(
         )
     parsed_operations, parser_error = validate_connection_operations(connections)
     if parser_error:
-        return json.dumps(
+        return _link_plan_json(
             {
                 "status": "invalid_request",
                 "message": "One or more connection operations do not match the supported schema.",
@@ -543,7 +583,7 @@ async def link_batch_plan_impl(
         )
 
     try:
-        snapshot = await _read_link_snapshot(gns3, project_id)
+        snapshot = await _read_bounded_link_snapshot(gns3, project_id)
         plan, blockers = _build_link_plan(
             project_id,
             getattr(gns3, "base_url", None),
@@ -552,7 +592,7 @@ async def link_batch_plan_impl(
         )
     except Exception as exc:
         logger.warning("Could not build link plan (%s)", type(exc).__name__)
-        return json.dumps(
+        return _link_plan_json(
             {
                 "status": "read_failed",
                 "dry_run": True,
@@ -584,7 +624,7 @@ async def link_batch_plan_impl(
     if not isinstance(expected_plan_sha256, str) or re.fullmatch(
         r"[a-fA-F0-9]{64}", expected_plan_sha256
     ) is None:
-        return json.dumps(
+        return _link_plan_json(
             {
                 "status": "invalid_request",
                 "message": "expected_plan_sha256 must be a 64-character hexadecimal fingerprint.",
@@ -603,9 +643,19 @@ async def link_batch_plan_impl(
     outcomes: list[dict[str, Any]] = []
     baseline = plan["snapshot"]
     operations = plan["operations"]
+    execution_deadline = time.monotonic() + _LINK_PLAN_EXECUTION_TIMEOUT_SECONDS
     for position, operation in enumerate(operations):
+        if time.monotonic() >= execution_deadline:
+            outcomes.extend(
+                _remaining_not_attempted(
+                    operations,
+                    position,
+                    "The bounded batch deadline expired before this operation was dispatched.",
+                )
+            )
+            break
         try:
-            before = await _read_link_snapshot(gns3, project_id)
+            before = await _read_bounded_link_snapshot(gns3, project_id)
         except Exception as exc:
             outcomes.append(
                 {
@@ -617,6 +667,15 @@ async def link_batch_plan_impl(
             )
             outcomes.extend(
                 _remaining_not_attempted(operations, position + 1, "A preceding operation could not be safely checked.")
+            )
+            break
+        if time.monotonic() >= execution_deadline:
+            outcomes.extend(
+                _remaining_not_attempted(
+                    operations,
+                    position,
+                    "The bounded batch deadline expired before this operation was dispatched.",
+                )
             )
             break
         if not hmac.compare_digest(_snapshot_fingerprint(before), _snapshot_fingerprint(baseline)):
@@ -635,9 +694,24 @@ async def link_batch_plan_impl(
 
         api_error_type: str | None = None
         response_link_id: str | None = None
+        request_timeout = execution_deadline - time.monotonic()
+        if request_timeout <= 0:
+            outcomes.extend(
+                _remaining_not_attempted(
+                    operations,
+                    position,
+                    "The bounded batch deadline expired before this operation was dispatched.",
+                )
+            )
+            break
+        request_timeout = min(_LINK_PLAN_REQUEST_TIMEOUT_SECONDS, request_timeout)
         try:
             if operation["action"] == "disconnect":
-                await gns3.delete_link(project_id, operation["link_id"])
+                await gns3.delete_link(
+                    project_id,
+                    operation["link_id"],
+                    timeout=request_timeout,
+                )
             else:
                 link_spec = {
                     "nodes": [
@@ -653,14 +727,19 @@ async def link_batch_plan_impl(
                         },
                     ]
                 }
-                response = await gns3.create_link(project_id, link_spec)
+                response = await gns3.create_link(
+                    project_id,
+                    link_spec,
+                    timeout=request_timeout,
+                    max_response_bytes=_LINK_PLAN_CREATE_RESPONSE_MAX_BYTES,
+                )
                 if isinstance(response, dict) and isinstance(response.get("link_id"), str):
                     response_link_id = response["link_id"]
         except Exception as exc:
             api_error_type = type(exc).__name__
 
         try:
-            after = await _read_link_snapshot(gns3, project_id)
+            after = await _read_bounded_link_snapshot(gns3, project_id)
         except Exception as exc:
             outcomes.append(
                 {
@@ -726,7 +805,7 @@ async def link_batch_plan_impl(
     incomplete = any(
         outcome["status"] != "completed" for outcome in outcomes
     )
-    return json.dumps(
+    return _link_plan_json(
         {
             "status": "partial_or_uncertain" if incomplete else "success",
             "dry_run": False,

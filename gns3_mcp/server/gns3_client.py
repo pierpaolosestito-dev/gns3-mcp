@@ -1937,7 +1937,12 @@ class GNS3Client(IGns3Client):
 
     @guard_controller_mutation
     async def create_link(
-        self, project_id: str, link_spec: Dict[str, Any], timeout: float = 10.0
+        self,
+        project_id: str,
+        link_spec: Dict[str, Any],
+        timeout: float = 10.0,
+        *,
+        max_response_bytes: int | None = None,
     ) -> Dict[str, Any]:
         """POST /v3/projects/{id}/links - create a new link
 
@@ -1945,8 +1950,19 @@ class GNS3Client(IGns3Client):
             project_id: Project ID
             link_spec: Link specification with nodes and ports
             timeout: Operation timeout in seconds
+            max_response_bytes: Optional decoded JSON response limit
         """
         try:
+            if max_response_bytes is not None:
+                payload, _etag = await self._request_bounded_json_with_etag(
+                    "POST",
+                    f"{self.base_url}/v3/projects/{project_id}/links",
+                    headers=self._headers(),
+                    max_response_bytes=max_response_bytes,
+                    json_body=link_spec,
+                    timeout=timeout,
+                )
+                return payload
             response = await self.client.post(
                 f"{self.base_url}/v3/projects/{project_id}/links",
                 headers=self._headers(),
