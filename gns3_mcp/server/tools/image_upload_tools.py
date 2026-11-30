@@ -6,7 +6,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode, ImageInfo
 
 if TYPE_CHECKING:
@@ -92,13 +92,13 @@ async def upload_image_impl(
     except PermissionError as exc:
         return _upload_error(
             message="Image upload path is not allowed",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Image upload path validation"),
             error_code=ErrorCode.INVALID_PARAMETER,
         )
     except (OSError, ValueError) as exc:
         return _upload_error(
             message="Image upload preflight failed",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Image upload preflight"),
             error_code=ErrorCode.INVALID_PARAMETER,
         )
 
@@ -118,7 +118,7 @@ async def upload_image_impl(
     except Exception as exc:
         return _upload_error(
             message="Unable to check for an existing image",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="GNS3 image inventory"),
             error_code=ErrorCode.GNS3_API_ERROR,
             suggestion=(
                 "No upload was attempted. Check that GET /v3/images is supported and retry "
@@ -184,7 +184,7 @@ async def upload_image_impl(
     except Exception as exc:
         return _upload_error(
             message="GNS3 image upload failed",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="GNS3 image upload"),
             error_code=ErrorCode.GNS3_API_ERROR,
             suggestion=(
                 "The controller may have received part or all of the file before the error. "

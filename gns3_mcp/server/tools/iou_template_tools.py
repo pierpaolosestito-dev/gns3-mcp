@@ -3,7 +3,7 @@
 import re
 from typing import TYPE_CHECKING, Any
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 from tools.image_template_plan import (
     create_single_image_template,
@@ -166,4 +166,7 @@ async def create_iou_template_impl(
             gns3, payload, preview, plan_hash, confirm, expected_plan_sha256, "IOU"
         )
     except Exception as exc:
-        return _error("Failed to prepare IOU template", str(exc))
+        return _error(
+            "Failed to prepare IOU template",
+            redacted_exception_summary(exc, label="IOU template preflight"),
+        )

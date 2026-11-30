@@ -4,7 +4,7 @@ import json
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeInfo, ErrorCode
 from tools.lab_inventory_tools import _safe_compute as _safe_lab_compute
 
@@ -267,7 +267,10 @@ async def compute_inventory_impl(
                 ensure_ascii=False,
             )
         except Exception as exc:
-            return _error("Failed to list GNS3 computes", str(exc))
+            return _error(
+                "Failed to list GNS3 computes",
+                redacted_exception_summary(exc, label="GNS3 compute inventory"),
+            )
 
     if not isinstance(compute_id, str) or not compute_id.strip():
         return _error(
@@ -299,4 +302,7 @@ async def compute_inventory_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to read GNS3 compute", str(exc))
+        return _error(
+            "Failed to read GNS3 compute",
+            redacted_exception_summary(exc, label="GNS3 compute detail"),
+        )

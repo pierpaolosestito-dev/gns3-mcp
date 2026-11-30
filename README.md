@@ -135,6 +135,8 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 
 ## Tools
 
+Error responses and application error logs omit upstream response bodies, full request URLs, and raw exception messages. Updated validation paths and error contexts avoid echoing rejected values, credentials, config bodies, and local paths when they are not needed. Observable HTTP status and each operation's existing outcome are retained, including `partial` and `uncertain`; a status alone does not prove whether a route, schema, or resource caused the error. Successful tool results still return their documented data.
+
 | Tool | Actions / purpose |
 |------|-------------------|
 | `gns3_connection` | `check`, `retry`, `reconnect` |

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from interfaces import IGns3Client
 from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
@@ -420,12 +420,14 @@ async def project_archive_export_impl(
             "The destination already exists; project archives are never overwritten.",
         )
     except _ProjectExportPreflightError as exc:
-        return _failed_result("blocked", str(exc))
+        return _failed_result(
+            "blocked", "The archive export target could not be validated; no export was started."
+        )
     except (OSError, ValueError) as exc:
         return create_error_response(
             error="Project archive export configuration or target is invalid",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Project archive export preflight"),
             suggested_action="Check the configured export directory, cap, timeout and destination filename.",
         )
     except Exception as exc:
@@ -475,8 +477,10 @@ async def project_archive_export_impl(
 
     try:
         ensure_mutations_allowed("local GNS3 project archive export")
-    except MutationPolicyError as exc:
-        return _failed_result("blocked_by_policy", str(exc))
+    except MutationPolicyError:
+        return _failed_result(
+            "blocked_by_policy", "Local project archive export is blocked by mutation policy."
+        )
 
     try:
         target_rechecked = _output_target(output_path, limits)
@@ -666,7 +670,7 @@ async def project_archive_export_impl(
         return _failed_result(
             "archive_validation_failed",
             "The streamed archive did not pass C3b integrity and manifest validation; it was not published.",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Project archive validation"),
             controller_side_effect="GNS3 may have saved the current topology with project.dump().",
             **staging_cleanup,
         )

@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING
 
 from di_container import Dependencies
 from models import ErrorResponse
+from error_utils import redacted_exception_summary
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -207,7 +208,7 @@ async def validate_current_project(app: "IAppContext") -> str | None:
         return json.dumps(
             ErrorResponse(
                 error="Failed to validate project",
-                details=str(e),
+                details=redacted_exception_summary(e, label="Project validation"),
                 suggested_action="Check GNS3 server connection and project state",
             ).model_dump(),
             indent=2,

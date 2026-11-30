@@ -6,7 +6,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeNetworkInterfaceInfo, ErrorCode
 from pydantic import ValidationError
 
@@ -334,7 +334,10 @@ async def _preview_or_create(
     try:
         compute, collisions, plan_sha256, preflight = await _read_template_plan(gns3, payload)
     except Exception as exc:
-        return _error(f"Unable to prepare {operation} template", str(exc))
+        return _error(
+            f"Unable to prepare {operation} template",
+            redacted_exception_summary(exc, label="Network template preflight"),
+        )
 
     preview = {
         "status": "name_conflict" if collisions else "preview",
@@ -364,7 +367,11 @@ async def _preview_or_create(
     try:
         current_compute, current_collisions, current_hash, current_preflight = await _read_template_plan(gns3, payload)
     except Exception as exc:
-        return _error("Template prerequisites changed or could not be rechecked", f"No template was submitted: {exc}")
+        return _error(
+            "Template prerequisites changed or could not be rechecked",
+            "No template was submitted. "
+            + redacted_exception_summary(exc, label="Template prerequisite revalidation"),
+        )
     if current_hash != plan_sha256 or current_collisions:
         return json.dumps(
             {
@@ -402,7 +409,7 @@ async def _preview_or_create(
             {
                 "status": "creation_outcome_unknown",
                 "operation": operation,
-                "error": str(exc),
+                "error": redacted_exception_summary(exc, label="GNS3 network template creation"),
                 "matching_templates_observed": observed_collisions,
                 "message": "The create request may have reached GNS3; inspect the listed templates before retrying.",
             },
@@ -453,7 +460,11 @@ async def create_vpcs_template_impl(
                 raise ValueError("console_auto_start must be boolean")
             payload["console_auto_start"] = console_auto_start
     except Exception as exc:
-        return _error("Invalid VPCS template settings", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid VPCS template settings",
+            "One or more VPCS settings are invalid or outside the supported limits.",
+            ErrorCode.INVALID_PARAMETER,
+        )
 
     return await _preview_or_create(
         gns3,
@@ -564,7 +575,11 @@ async def create_ethernet_hub_template_impl(
         )
         payload["ports_mapping"] = _validated_hub_ports(ports_mapping)
     except Exception as exc:
-        return _error("Invalid Ethernet hub template settings", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid Ethernet hub template settings",
+            "One or more hub settings are invalid or outside the supported limits.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     return await _preview_or_create(
         gns3,
         operation="create_ethernet_hub_template",
@@ -608,7 +623,11 @@ async def create_ethernet_switch_template_impl(
                 raise ValueError("console_type must be none or telnet")
             payload["console_type"] = console_type
     except Exception as exc:
-        return _error("Invalid Ethernet switch template settings", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid Ethernet switch template settings",
+            "One or more switch settings are invalid or outside the supported limits.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     return await _preview_or_create(
         gns3,
         operation="create_ethernet_switch_template",
@@ -670,7 +689,11 @@ async def create_cloud_template_impl(
                 remote_console_http_path, "remote_console_http_path", required=True, maximum=2048
             )
     except Exception as exc:
-        return _error("Invalid Cloud template settings", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid Cloud template settings",
+            "One or more Cloud settings are invalid or outside the supported limits.",
+            ErrorCode.INVALID_PARAMETER,
+        )
 
     return await _preview_or_create(
         gns3,

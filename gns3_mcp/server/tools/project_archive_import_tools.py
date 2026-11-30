@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from interfaces import IGns3Client
 from models import ErrorCode, is_safe_project_name
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
@@ -874,14 +874,14 @@ async def project_archive_import_impl(
             "blocked",
             "The source archive did not pass bounded validation; no upload was started.",
             retry_guidance="Correct or replace the archive, then request a fresh preview.",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Project archive source validation"),
         )
     except _ProjectImportPreflightError as exc:
         return _result(
             "blocked",
             "The archive or target controller could not be preflighted safely; no upload was started.",
             retry_guidance="Resolve the inventory problem and request a fresh preview.",
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Project archive import preflight"),
         )
     except (OSError, ValueError) as exc:
         return create_error_response(
@@ -947,10 +947,10 @@ async def project_archive_import_impl(
 
     try:
         ensure_mutations_allowed("GNS3 project archive import")
-    except MutationPolicyError as exc:
+    except MutationPolicyError:
         return _result(
             "blocked_by_policy",
-            str(exc),
+            "Project archive import is blocked by mutation policy.",
             retry_guidance="Use an MCP process whose mutation policy permits project imports.",
         )
 

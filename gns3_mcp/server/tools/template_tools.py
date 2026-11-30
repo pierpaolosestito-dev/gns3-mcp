@@ -6,7 +6,7 @@ Provides tools for listing available GNS3 device templates.
 import json
 from typing import TYPE_CHECKING
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode, TemplateInfo
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ async def list_templates_impl(gns3: "IGns3Client") -> str:
         return create_error_response(
             error="Failed to list templates",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 template inventory"),
             suggested_action="Check that GNS3 server is running and accessible",
-            context={"exception": str(e)},
+            context={"exception": redacted_exception_summary(e, label="GNS3 template inventory")},
         )

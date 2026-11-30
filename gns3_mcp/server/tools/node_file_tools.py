@@ -7,6 +7,7 @@ import json
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from error_utils import redacted_exception_summary
 from models import NodeFileInfo
 
 if TYPE_CHECKING:
@@ -128,10 +129,9 @@ async def node_file_inventory_impl(
     except Exception as exc:
         project_text = str(project_id)[:64]
         node_text = str(node_id)[:64]
-        details = str(exc).replace("\r", " ").replace("\n", " ")[:512]
         return _error(
             "error",
-            f"Node file inventory failed ({type(exc).__name__}): {details}",
+            redacted_exception_summary(exc, label="Node file inventory"),
             project_id=project_text,
             node_id=node_text,
         )

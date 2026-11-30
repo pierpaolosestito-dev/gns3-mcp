@@ -175,7 +175,7 @@ def _already_satisfied(snapshot: dict[str, Any], fragment: str) -> str:
             "dry_run": True,
             "operation": "project_docs.append",
             "message": "The exact Markdown block is already present; no README write was sent.",
-            "target": {"server": snapshot["server"], **snapshot["project"]},
+            "target": snapshot["project"],
             "readme": {
                 "exists": snapshot["readme"]["exists"],
                 **_content_info(snapshot["readme"]["content"]),
@@ -197,10 +197,7 @@ def _preview(plan: dict[str, Any], plan_sha256: str, status: str = "preview") ->
             "status": status,
             "dry_run": True,
             "operation": plan["operation"],
-            "target": {
-                "server": plan["server"],
-                **plan["project"],
-            },
+            "target": plan["project"],
             "readme_before": {
                 "exists": plan["previous"]["exists"],
                 "hmac_sha256": plan["previous"]["hmac_sha256"],
@@ -286,7 +283,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent; project or README state could not be read completely.",
                 "error_type": type(exc).__name__,
-                "target": {"server": getattr(gns3, "base_url", None), "project_id": normalized_id},
+                "target": {"project_id": normalized_id},
             },
             indent=2,
         )
@@ -298,8 +295,8 @@ async def project_docs_plan_impl(
                 {
                     "status": "invalid_request",
                     "dry_run": True,
-                    "message": str(exc),
-                    "target": {"server": snapshot["server"], **snapshot["project"]},
+                    "message": "The new README content exceeds the configured size limit.",
+                    "target": snapshot["project"],
                 },
                 indent=2,
             )
@@ -309,7 +306,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent; a safe update plan could not be constructed.",
                 "error_type": type(exc).__name__,
-                "target": {"server": snapshot["server"], **snapshot["project"]},
+                "target": snapshot["project"],
             },
             indent=2,
         )
@@ -320,7 +317,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent; a safe update plan could not be constructed.",
                 "error_type": type(exc).__name__,
-                "target": {"server": snapshot["server"], **snapshot["project"]},
+                "target": snapshot["project"],
             },
             indent=2,
         )
@@ -347,7 +344,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent because the confirmation state could not be re-read.",
                 "error_type": type(exc).__name__,
-                "target": {"server": getattr(gns3, "base_url", None), "project_id": normalized_id},
+                "target": {"project_id": normalized_id},
             },
             indent=2,
         )
@@ -360,7 +357,7 @@ async def project_docs_plan_impl(
                     "status": "plan_changed",
                     "dry_run": True,
                     "message": "The current README changed and the combined document exceeds the size limit; review a new smaller append plan.",
-                    "target": {"server": before["server"], **before["project"]},
+                    "target": before["project"],
                     "limits": {"max_readme_bytes": _MAX_README_BYTES},
                 },
                 indent=2,
@@ -371,7 +368,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent because a safe confirmed plan could not be reconstructed.",
                 "error_type": type(exc).__name__,
-                "target": {"server": before["server"], **before["project"]},
+                "target": before["project"],
             },
             indent=2,
         )
@@ -382,7 +379,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent because a safe confirmed plan could not be reconstructed.",
                 "error_type": type(exc).__name__,
-                "target": {"server": getattr(gns3, "base_url", None), "project_id": normalized_id},
+                "target": {"project_id": normalized_id},
             },
             indent=2,
         )
@@ -410,7 +407,7 @@ async def project_docs_plan_impl(
                 "status": "uncertain",
                 "dry_run": False,
                 "message": "The README write was attempted but could not be verified; inspect it before retrying.",
-                "target": {"server": getattr(gns3, "base_url", None), "project_id": normalized_id},
+                "target": {"project_id": normalized_id},
                 "write_reported_success": write_reported_success,
                 "write_error_type": write_error_type,
                 "readback_error_type": type(exc).__name__,
@@ -448,7 +445,7 @@ async def project_docs_plan_impl(
             "status": status,
             "dry_run": False,
             "message": message,
-            "target": {"server": after["server"], **after["project"]},
+            "target": after["project"],
             "write_reported_success": write_reported_success,
             "write_error_type": write_error_type,
             "readme_before": {

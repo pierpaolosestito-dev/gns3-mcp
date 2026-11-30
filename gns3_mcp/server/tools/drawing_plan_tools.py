@@ -686,9 +686,9 @@ async def drawing_plan_impl(
                 "status": "invalid_request",
                 "dry_run": True,
                 "message": "No drawing mutation was sent; a complete plan could not be built.",
-                "validation_error": str(exc),
+                "validation_error": "The drawing request is invalid or exceeds the supported limits.",
                 "error_type": type(exc).__name__,
-                "target": {"server": getattr(gns3, "base_url", None), "project_id": project_id},
+                "target": {"project_id": project_id},
             },
             indent=2,
         )

@@ -12,7 +12,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from image_upload_tools import resolve_allowed_upload_file
 from models import ComputeDockerImageInfo, ErrorCode
 from tools.compute_inventory_common import (
@@ -281,8 +281,8 @@ def _inspect_docker_save_archive(image_file: BinaryIO) -> tuple[list[str], int]:
                 if len(manifest_data) != member.size:
                     raise ValueError("Docker archive manifest ended before its declared size")
                 break
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        raise ValueError(f"Invalid or unreadable Docker save tar/gzip archive: {exc}") from exc
+    except (tarfile.TarError, EOFError, OSError):
+        raise ValueError("Invalid or unreadable Docker save tar/gzip archive") from None
     finally:
         image_file.seek(0)
 
@@ -290,8 +290,8 @@ def _inspect_docker_save_archive(image_file: BinaryIO) -> tuple[list[str], int]:
         raise ValueError("Docker save archive does not contain a root manifest.json")
     try:
         manifest = json.loads(manifest_data)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Docker archive manifest is not valid JSON: {exc}") from exc
+    except json.JSONDecodeError:
+        raise ValueError("Docker archive manifest is not valid JSON") from None
     if not isinstance(manifest, list) or not manifest or len(manifest) > 10000:
         raise ValueError("Docker archive manifest must contain between 1 and 10000 image entries")
 
@@ -410,7 +410,10 @@ async def docker_image_pull_impl(
             key=lambda item: (item.image, item.id or ""),
         )
     except Exception as exc:
-        return _error("Unable to inspect Docker images before pull", str(exc))
+        return _error(
+            "Unable to inspect Docker images before pull",
+            redacted_exception_summary(exc, label="Docker image inventory"),
+        )
 
     if existing and not update_existing:
         return json.dumps(
@@ -463,7 +466,8 @@ async def docker_image_pull_impl(
     except Exception as exc:
         return _error(
             "Unable to recheck Docker inventory before pull",
-            f"No pull was submitted. Re-run the preview after the inventory is available: {exc}",
+            "No pull was submitted. Re-run the preview after the inventory is available. "
+            + redacted_exception_summary(exc, label="Docker image inventory"),
         )
     current_existing = sorted(
         (item for item in current_inventory if item.image == image),
@@ -723,14 +727,14 @@ async def docker_image_load_impl(
     except PermissionError as exc:
         return _error(
             "Docker archive path is not allowed",
-            str(exc),
+            redacted_exception_summary(exc, label="Docker archive path validation"),
             ErrorCode.INVALID_PARAMETER,
             "Configure GNS3_IMAGE_UPLOAD_ALLOWED_DIRS and keep the archive inside one of those directories.",
         )
     except (OSError, ValueError) as exc:
         return _error(
             "Docker archive preflight failed",
-            str(exc),
+            redacted_exception_summary(exc, label="Docker archive preflight"),
             ErrorCode.INVALID_PARAMETER,
             "Check that file_path points to a regular, non-empty file inside GNS3_IMAGE_UPLOAD_ALLOWED_DIRS and within the configured size limit.",
         )
@@ -741,7 +745,10 @@ async def docker_image_load_impl(
             raise ValueError("GNS3 Docker image inventory response must be a JSON array")
         existing_images = [ComputeDockerImageInfo.model_validate(item) for item in raw_images]
     except Exception as exc:
-        return _error("Unable to inspect Docker inventory before archive load", str(exc))
+        return _error(
+            "Unable to inspect Docker inventory before archive load",
+            redacted_exception_summary(exc, label="Docker image inventory"),
+        )
 
     def _find_tag_conflicts(images: list[ComputeDockerImageInfo]) -> list[dict[str, Any]]:
         conflicts: list[dict[str, Any]] = []
@@ -823,7 +830,11 @@ async def docker_image_load_impl(
             raise ValueError("GNS3 Docker image inventory response must be a JSON array")
         current_images = [ComputeDockerImageInfo.model_validate(item) for item in current_raw]
     except Exception as exc:
-        return _error("Unable to recheck Docker inventory before archive load", f"No archive was sent: {exc}")
+        return _error(
+            "Unable to recheck Docker inventory before archive load",
+            "No archive was sent. "
+            + redacted_exception_summary(exc, label="Docker image inventory"),
+        )
     current_plan_sha256 = _docker_load_plan_sha256(
         compute_id,
         local_path.name,
@@ -888,7 +899,9 @@ async def docker_image_load_impl(
     except Exception as exc:
         return _error(
             "Docker archive load failed or timed out",
-            f"The compute may have received and partially loaded the archive before the error: {exc}. Inspect docker_image_inventory before retrying.",
+            "The compute may have received and partially loaded the archive. "
+            + redacted_exception_summary(exc, label="GNS3 Docker archive load")
+            + ". Inspect docker_image_inventory before retrying.",
         )
 
     try:
@@ -950,7 +963,9 @@ async def docker_image_load_impl(
                 "archive_sha256": archive_sha256,
                 "load_completed": True,
                 "inventory_verified": False,
-                "verification_error": str(exc),
+                "verification_error": redacted_exception_summary(
+                    exc, label="Docker image inventory read-back"
+                ),
                 "next_action": "Check docker_image_inventory before repeating the archive load.",
             },
             indent=2,
@@ -1034,12 +1049,20 @@ async def docker_image_delete_impl(
         image_info, referenced_templates = await _read_preflight()
     except LookupError as exc:
         return json.dumps(
-            {"status": "not_found", "compute_id": compute_id, "image": image, "message": str(exc)},
+            {
+                "status": "not_found",
+                "compute_id": compute_id,
+                "image": image,
+                "message": "The exact image reference was not found in the selected compute inventory.",
+            },
             indent=2,
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Unable to inspect Docker image dependencies", str(exc))
+        return _error(
+            "Unable to inspect Docker image dependencies",
+            redacted_exception_summary(exc, label="Docker image dependency preflight"),
+        )
 
     if force and not referenced_templates:
         return _error(
@@ -1103,7 +1126,8 @@ async def docker_image_delete_impl(
     except Exception as exc:
         return _error(
             "Unable to recheck Docker dependencies before delete",
-            f"No delete was submitted. Re-run the preview after the inventory is available: {exc}",
+            "No delete was submitted. Re-run the preview after the inventory is available. "
+            + redacted_exception_summary(exc, label="Docker image inventory"),
         )
     current_sha256 = _docker_delete_plan_sha256(
         compute_id,
@@ -1136,8 +1160,12 @@ async def docker_image_delete_impl(
                     "status": "delete_outcome_unknown",
                     "compute_id": compute_id,
                     "image": image,
-                    "delete_error": str(exc),
-                    "reconcile_error": str(reconcile_exc),
+                    "delete_error": redacted_exception_summary(
+                        exc, label="GNS3 Docker image delete"
+                    ),
+                    "reconcile_error": redacted_exception_summary(
+                        reconcile_exc, label="Docker image inventory reconciliation"
+                    ),
                     "next_action": "Check docker_image_inventory before retrying; the DELETE may have completed.",
                 },
                 indent=2,
@@ -1149,7 +1177,9 @@ async def docker_image_delete_impl(
                     "status": "deleted_reconciled",
                     "compute_id": compute_id,
                     "image": image,
-                    "delete_error": str(exc),
+                    "delete_error": redacted_exception_summary(
+                        exc, label="GNS3 Docker image delete"
+                    ),
                     "inventory_verified_absent": True,
                     "message": "DELETE returned an error or timed out, but the exact image reference is absent from the compute inventory.",
                 },
@@ -1161,7 +1191,9 @@ async def docker_image_delete_impl(
                 "status": "delete_failed_or_conflicted",
                 "compute_id": compute_id,
                 "image": image,
-                "delete_error": str(exc),
+                "delete_error": redacted_exception_summary(
+                    exc, label="GNS3 Docker image delete"
+                ),
                 "inventory_verified_present": True,
                 "referenced_by_templates": referenced_templates,
                 "container_guard_note": "GNS3 may reject images used by a container, including a stopped Docker node.",
@@ -1205,7 +1237,9 @@ async def docker_image_delete_impl(
                 "compute_id": compute_id,
                 "image": image,
                 "inventory_verified_absent": False,
-                "verification_error": str(exc),
+                "verification_error": redacted_exception_summary(
+                    exc, label="Docker image inventory read-back"
+                ),
                 "referenced_templates": referenced_templates,
                 "force": force,
                 "next_action": "Check docker_image_inventory before attempting another delete.",

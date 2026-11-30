@@ -32,6 +32,7 @@ from models import (
 )
 from mutation_policy import guard_controller_mutation
 from operation_receipts import mark_controller_mutation_dispatch
+from error_utils import redacted_exception_summary
 
 logger = logging.getLogger(__name__)
 
@@ -88,28 +89,23 @@ def timeout_message(exc: httpx.TimeoutException, request: httpx.Request) -> str:
         value = limits.get(kind)
         return f"{value:g}s" if isinstance(value, int | float) else "the timeout"
 
-    call = f"{request.method} {request.url.path}"
     if isinstance(exc, httpx.ConnectTimeout):
         return (
-            f"GNS3 server did not accept a connection within {seconds('connect')} ({call}); "
-            "check that it is running and reachable"
+            f"GNS3 controller connection timed out after {seconds('connect')}"
         )
     if isinstance(exc, httpx.PoolTimeout):
         return (
-            f"No free connection to the GNS3 server within {seconds('pool')} ({call}); "
-            "earlier requests are still waiting for the server"
+            f"GNS3 controller request pool timed out after {seconds('pool')}"
         )
     return (
-        f"GNS3 server did not answer within {seconds('read')} ({call}). It is probably busy, "
-        "e.g. reading or checksumming large disk images the first time a template is used; "
-        "retry in a few minutes"
+        f"GNS3 controller response timed out after {seconds('read')}"
     )
 
 
 class _ExplainTimeouts(httpx.AsyncBaseTransport):
     """Re-raise httpx timeouts with a message (GM-98)
 
-    httpx raises ReadTimeout('') and tools report str(e), so clients got an empty error
+    httpx raises ReadTimeout(''); the client reports a bounded timeout category.
     while GNS3 was busy. Same exception type, so `except httpx.TimeoutException` still works.
     """
 
@@ -203,17 +199,18 @@ class GNS3Client(IGns3Client):
                     )
                 else:
                     logger.info(
-                        f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authenticated to GNS3 server at {self.base_url}"
+                        f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authenticated to GNS3 controller"
                     )
                 return True
             except Exception as e:
                 # Update connection status on failure
                 self.is_connected = False
                 self.connection_error = self._extract_error(e)
+                safe_error = redacted_exception_summary(e, label="GNS3 authentication")
 
                 if not retry or (max_retries is not None and attempt > max_retries):
                     logger.error(
-                        f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authentication failed: {e}"
+                        f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authentication failed: {safe_error}"
                     )
                     return False
 
@@ -223,7 +220,10 @@ class GNS3Client(IGns3Client):
                     retry_msg = f"attempt {attempt}/{max_retries}"
 
                 logger.warning(
-                    f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authentication failed ({retry_msg}): {e}"
+                    "[%s] Authentication failed (%s): %s",
+                    datetime.now().strftime("%H:%M:%S %d.%m.%Y"),
+                    retry_msg,
+                    safe_error,
                 )
                 logger.info(
                     f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Retrying in {retry_interval} seconds..."
@@ -241,16 +241,12 @@ class GNS3Client(IGns3Client):
             logger.info("No auth token - attempting authentication...")
             success = await self.authenticate(retry=True, retry_interval=3, max_retries=1)
             if not success:
-                error_msg = f"GNS3 server unavailable: {self.connection_error} ({self.base_url})"
-                raise RuntimeError(error_msg)
+                raise RuntimeError("GNS3 controller is unavailable or authentication failed")
 
     def _headers(self, *, if_match: str | None = None) -> Dict[str, str]:
         """Get authorization headers and an optional conditional-update ETag."""
         if not self.token:
-            error_msg = f"GNS3 server unavailable or authentication failed ({self.base_url})"
-            if self.connection_error:
-                error_msg = f"GNS3 server unavailable: {self.connection_error} ({self.base_url})"
-            raise RuntimeError(error_msg)
+            raise RuntimeError("GNS3 controller is unavailable or authentication failed")
         headers = {"Authorization": f"Bearer {self.token}"}
         if if_match is not None:
             headers["If-Match"] = if_match
@@ -443,26 +439,8 @@ class GNS3Client(IGns3Client):
         )
 
     def _extract_error(self, exception: Exception) -> str:
-        """Extract detailed error message from exception
-
-        Args:
-            exception: Exception from httpx
-
-        Returns:
-            Detailed error message
-        """
-        if isinstance(exception, httpx.HTTPStatusError):
-            try:
-                # Try to extract GNS3 API error message
-                error_data = exception.response.json()
-                if isinstance(error_data, dict):
-                    # GNS3 API typically returns {"message": "error details"}
-                    return error_data.get("message", str(exception))
-                return str(exception)
-            except (json.JSONDecodeError, AttributeError):
-                # Fallback to generic message
-                return f"HTTP {exception.response.status_code}: {exception.response.text[:200]}"
-        return str(exception)
+        """Return status/type metadata without exposing the URL or upstream body."""
+        return redacted_exception_summary(exception, label="GNS3 request")
 
     async def get_projects(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""

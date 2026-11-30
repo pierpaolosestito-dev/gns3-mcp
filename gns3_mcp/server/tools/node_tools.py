@@ -20,6 +20,7 @@ from error_utils import (
     create_error_response,
     node_not_found_error,
     project_not_found_error,
+    redacted_exception_summary,
     template_not_found_error,
     validation_error,
 )
@@ -499,9 +500,12 @@ async def list_nodes_impl(app: "IAppContext") -> str:
         return create_error_response(
             error="Failed to list nodes",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 node inventory"),
             suggested_action="Check that GNS3 server is running and a project is currently open",
-            context={"project_id": app.current_project_id, "exception": str(e)},
+            context={
+                "project_id": app.current_project_id,
+                "exception": redacted_exception_summary(e, label="GNS3 node inventory"),
+            },
         )
 
 
@@ -565,12 +569,12 @@ async def get_node_details_impl(app: "IAppContext", node_name: str) -> str:
         return create_error_response(
             error=f"Failed to get details for node '{node_name}'",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 node detail"),
             suggested_action="Verify the node exists and GNS3 server is accessible",
             context={
                 "node_name": node_name,
                 "project_id": app.current_project_id,
-                "exception": str(e),
+                "exception": redacted_exception_summary(e, label="GNS3 node detail"),
             },
         )
 
@@ -639,16 +643,8 @@ def _find_unapplied_properties(
 
 
 def _http_error_detail(e: Exception) -> str:
-    """Return the GNS3 API error message from an HTTP error, else str(e)"""
-    response = getattr(e, "response", None)
-    if response is not None:
-        try:
-            data = response.json()
-            if isinstance(data, dict) and data.get("message"):
-                return str(data["message"])
-        except Exception:
-            pass
-    return str(e) or type(e).__name__
+    """Return status/type metadata without echoing upstream response content."""
+    return redacted_exception_summary(e, label="GNS3 node request")
 
 
 def _prepare_node_update_payload(
@@ -1065,15 +1061,18 @@ async def set_node_impl(
                 {"message": "Node updated successfully", "changes": results}, indent=2
             )
 
-        except ValueError as e:
-            return validation_error(message=str(e), parameter="node_state")
+        except ValueError:
+            return validation_error(message="Invalid node state request", parameter="node_state")
         except Exception as e:
             return create_error_response(
                 error=f"Failed to update node '{resolved_names[0]}'",
                 error_code=ErrorCode.OPERATION_FAILED.value,
                 details=_http_error_detail(e),
                 suggested_action="Check node state and GNS3 server logs",
-                context={"node_name": resolved_names[0], "exception": str(e)},
+                context={
+                    "node_name": resolved_names[0],
+                    "exception": redacted_exception_summary(e, label="GNS3 node update"),
+                },
             )
 
     # Multiple nodes - bulk operation with BatchOperationResult
@@ -1146,8 +1145,12 @@ async def set_node_impl(
                     properties=properties,
                 )
                 result.add_success(node["name"], {"changes": node_results})
-            except ValueError as e:
-                result.add_failure(node["name"], str(e), suggestion="Check validation requirements")
+            except ValueError:
+                result.add_failure(
+                    node["name"],
+                    "Node update settings are invalid or outside the supported limits.",
+                    suggestion="Check validation requirements",
+                )
             except Exception as e:
                 result.add_failure(
                     node["name"], _http_error_detail(e), suggestion="Check GNS3 server logs"
@@ -1935,7 +1938,7 @@ async def set_node_plan_impl(
         return create_error_response(
             error="Invalid node set request",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=str(exc),
+            details="The node set request is invalid or contains unsupported fields.",
             context={"project_id": current_project_id},
         )
     except Exception as exc:
@@ -3399,7 +3402,7 @@ async def delete_node_plan_impl(
         return create_error_response(
             error="Invalid node deletion request",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=str(exc),
+            details="The node deletion request is invalid or contains unsupported fields.",
             context={"project_id": current_project_id},
         )
     except Exception as exc:
@@ -3797,11 +3800,11 @@ async def get_node_file_impl(
 
     except Exception as e:
         return create_error_response(
-            error=f"Failed to read file '{file_path}' from node '{node_name}'",
+            error=f"Failed to read a file from node '{node_name}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
-            suggested_action="Check that the file path is correct and the node is a Docker container",
-            context={"node_name": node_name, "file_path": file_path, "exception": str(e)},
+            details=redacted_exception_summary(e, label="GNS3 node file read"),
+            suggested_action="Check that the file path is valid and the node is a Docker container",
+            context={"node_name": node_name},
         )
 
 
@@ -3868,11 +3871,11 @@ async def write_node_file_impl(
 
     except Exception as e:
         return create_error_response(
-            error=f"Failed to write file '{file_path}' to node '{node_name}'",
+            error=f"Failed to write a file to node '{node_name}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 node file write"),
             suggested_action="Check that the file path is valid and the node is a Docker container",
-            context={"node_name": node_name, "file_path": file_path, "exception": str(e)},
+            context={"node_name": node_name},
         )
 
 
@@ -3916,7 +3919,7 @@ async def configure_node_network_impl(
             else:
                 return validation_error(
                     field="interfaces[].mode",
-                    message=f"Invalid mode '{iface_dict.get('mode')}', must be 'static' or 'dhcp'",
+                    message="Invalid interface mode; use 'static' or 'dhcp'",
                 )
 
         config = NetworkConfig(interfaces=parsed_interfaces)
@@ -4018,9 +4021,9 @@ async def configure_node_network_impl(
         return create_error_response(
             error=f"Failed to configure network on node '{node_name}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 node network configuration"),
             suggested_action="Check interface configuration parameters and verify node is accessible",
-            context={"node_name": node_name, "interfaces": interfaces, "exception": str(e)},
+            context={"node_name": node_name, "interface_count": len(interfaces)},
         )
 
 
@@ -4241,7 +4244,7 @@ async def reset_node_console_plan_impl(
         return create_error_response(
             error="Console reset must target the currently selected project",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=str(exc),
+            details="project_id must match the currently selected project.",
             suggested_action="Select the target project, then request a fresh console-reset preview.",
             context={"project_id": project_id or app.current_project_id},
         )
@@ -4803,7 +4806,7 @@ async def duplicate_node_plan_impl(
                 return create_error_response(
                     error="Invalid node duplicate coordinates",
                     error_code=ErrorCode.INVALID_PARAMETER.value,
-                    details=str(exc),
+                    details="Coordinates must be integers within the supported range.",
                     context={"project_id": project_id},
                 )
     if not project_id and not app.current_project_id:
@@ -4817,7 +4820,7 @@ async def duplicate_node_plan_impl(
         return create_error_response(
             error="Node duplication must target the currently selected project",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=str(exc),
+            details="project_id must match the currently selected project.",
             suggested_action="Select the target project and request a fresh duplicate preview.",
             context={"project_id": project_id or app.current_project_id},
         )

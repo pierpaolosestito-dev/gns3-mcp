@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import (
     ComputeDockerImageInfo,
     ComputeNetworkInterfaceInfo,
@@ -302,7 +302,9 @@ async def lab_preflight_for_client_impl(
                     for issue in exc.errors(include_input=False)
                 ]
             else:
-                safe_errors = [{"message": str(exc)}]
+                safe_errors = [
+                    {"message": redacted_exception_summary(exc, label="Candidate validation")}
+                ]
             errors.append({"index": index, "errors": safe_errors})
     if errors:
         return _error(
@@ -877,7 +879,7 @@ async def lab_preflight_for_client_impl(
                                     "blocked",
                                     "observed",
                                     "A required Cloud Ethernet interface or TAP bridge is absent from the selected compute inventory.",
-                                    reason=str(exc),
+                                    reason="Required Cloud interface evidence is unavailable.",
                                 )
                             )
                         except ValueError as exc:
@@ -887,7 +889,7 @@ async def lab_preflight_for_client_impl(
                                     "blocked",
                                     "observed",
                                     "A Cloud mapping conflicts with the selected compute interface metadata.",
-                                    reason=str(exc),
+                                    reason="Cloud interface mapping conflicts with the observed compute metadata.",
                                 )
                             )
                         except Exception:

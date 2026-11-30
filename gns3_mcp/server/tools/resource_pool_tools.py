@@ -141,7 +141,11 @@ async def resource_pool_inventory_impl(
     try:
         pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
     except ValueError as exc:
-        return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid resource pool ID",
+            "pool_id must be a canonical UUID.",
+            ErrorCode.INVALID_PARAMETER,
+        )
 
     try:
         loop = asyncio.get_running_loop()
@@ -956,7 +960,11 @@ async def resource_pool_manage_impl(
         try:
             pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
         except ValueError as exc:
-            return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
+            return _error(
+                "Invalid resource pool ID",
+                "pool_id must be a canonical UUID.",
+                ErrorCode.INVALID_PARAMETER,
+            )
         if project_id is not None:
             return _error("Unexpected project ID", "Rename accepts no project ID.", ErrorCode.INVALID_PARAMETER)
     elif action == "delete":
@@ -969,7 +977,11 @@ async def resource_pool_manage_impl(
         try:
             pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
         except ValueError as exc:
-            return _error("Invalid resource pool ID", str(exc), ErrorCode.INVALID_PARAMETER)
+            return _error(
+                "Invalid resource pool ID",
+                "pool_id must be a canonical UUID.",
+                ErrorCode.INVALID_PARAMETER,
+            )
         if project_id is not None:
             return _error("Unexpected project ID", "Delete accepts no project ID.", ErrorCode.INVALID_PARAMETER)
     else:
@@ -989,7 +1001,11 @@ async def resource_pool_manage_impl(
             pool_id = _canonical_uuid(resource_pool_id.strip(), "resource_pool_id")
             target_project_id = _canonical_uuid(project_id.strip(), "project_id")
         except ValueError as exc:
-            return _error("Invalid membership target ID", str(exc), ErrorCode.INVALID_PARAMETER)
+            return _error(
+                "Invalid membership target ID",
+                "The membership target must be a canonical UUID.",
+                ErrorCode.INVALID_PARAMETER,
+            )
 
     if not confirm and expected_plan_sha256 is not None:
         return _error(
@@ -1030,7 +1046,10 @@ async def resource_pool_manage_impl(
     except _PoolDeleteBlocked as exc:
         return _pool_delete_blocked(exc)
     except Exception as exc:
-        return _error("Failed to prepare resource pool plan", f"{type(exc).__name__}: {exc}")
+        return _error(
+            "Failed to prepare resource pool plan",
+            redacted_exception_summary(exc, label="Resource pool preflight"),
+        )
 
     if plan["no_change"]:
         message = (

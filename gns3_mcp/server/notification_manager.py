@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Dict, List
 
 import httpx
+from error_utils import redacted_exception_summary
 
 logger = logging.getLogger(__name__)
 
@@ -276,7 +277,7 @@ class NotificationManager:
                     self._connected = True
                     self._error = None
                     reconnect_delay = 5  # Reset on successful connect
-                    logger.info(f"Connected to notification stream: {url}")
+                    logger.info("Connected to GNS3 notification stream")
 
                     async for line in response.aiter_lines():
                         if not line.strip():
@@ -316,7 +317,7 @@ class NotificationManager:
 
             except httpx.HTTPStatusError as e:
                 self._connected = False
-                self._error = f"HTTP {e.response.status_code}: {e.response.text[:200]}"
+                self._error = redacted_exception_summary(e, label="Notification stream")
                 logger.error(f"Notification stream HTTP error: {self._error}")
                 # Don't reconnect on auth errors
                 if e.response.status_code in (401, 403):
@@ -324,8 +325,8 @@ class NotificationManager:
 
             except Exception as e:
                 self._connected = False
-                self._error = str(e)
-                logger.warning(f"Notification stream disconnected: {e}")
+                self._error = redacted_exception_summary(e, label="Notification stream")
+                logger.warning("Notification stream disconnected (%s)", type(e).__name__)
 
             # Reconnect with backoff (up to 60s)
             logger.info(f"Reconnecting to notification stream in {reconnect_delay}s...")

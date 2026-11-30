@@ -4,7 +4,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import (
     ErrorCode,
     ImageCompatibilityCatalog,
@@ -110,7 +110,7 @@ def _api_error(
     return create_error_response(
         error="GNS3 image compatibility request failed",
         error_code=ErrorCode.GNS3_API_ERROR.value,
-        details=str(exc),
+        details=redacted_exception_summary(exc, label="GNS3 image compatibility request"),
         suggested_action=(
             "Check the GNS3 controller version and confirm that the image "
             "compatibility API is supported."
@@ -118,6 +118,6 @@ def _api_error(
         context={
             "action": action,
             "checksum_count": len(checksums) if checksums else 0,
-            "exception": str(exc),
+            "exception": redacted_exception_summary(exc, label="GNS3 image compatibility request"),
         },
     )

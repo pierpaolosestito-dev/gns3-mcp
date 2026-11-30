@@ -91,7 +91,7 @@ async def periodic_console_cleanup(console: ConsoleManager):
             logger.info("Console cleanup task cancelled")
             break
         except Exception as e:
-            logger.error(f"Error in cleanup task: {e}")
+            logger.error("Error in cleanup task (%s)", type(e).__name__)
 
 
 async def refresh_current_project(gns3: GNS3Client, context: IAppContext) -> dict | None:
@@ -157,7 +157,7 @@ async def background_authentication(gns3: GNS3Client, context: AppContext):
                 try:
                     await refresh_current_project(gns3, context)
                 except Exception as e:
-                    logger.warning(f"Failed to detect opened project: {e}")
+                    logger.warning("Failed to detect opened project (%s)", type(e).__name__)
 
                 # Reset backoff on success
                 retry_index = 0
@@ -177,7 +177,7 @@ async def background_authentication(gns3: GNS3Client, context: AppContext):
             break
         except Exception as e:
             # Unexpected error - log and retry with current backoff
-            logger.error(f"Error in background authentication: {e}")
+            logger.error("Error in background authentication (%s)", type(e).__name__)
             delay = retry_delays[min(retry_index, len(retry_delays) - 1)]
             await asyncio.sleep(delay)
 

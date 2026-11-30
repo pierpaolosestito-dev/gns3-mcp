@@ -76,7 +76,7 @@ async def _fetch() -> str | None:
             response.raise_for_status()
             version = str(response.json()["info"]["version"])
     except Exception as e:
-        logger.debug(f"Update check failed: {type(e).__name__}: {e}")
+        logger.debug("Update check failed (%s)", type(e).__name__)
         return None
     _cached = (time.monotonic(), version)
     return version

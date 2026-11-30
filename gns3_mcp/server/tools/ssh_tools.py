@@ -302,7 +302,12 @@ async def proxy_ping_impl(
             if response.status_code == 200:
                 return json.dumps(response.json(), indent=2)
             try:
-                details = response.json().get("detail", "Proxy ping failed")
+                response_payload = response.json()
+                details = (
+                    "The SSH proxy rejected the ping request."
+                    if isinstance(response_payload, dict)
+                    else "The SSH proxy returned an unexpected response."
+                )
             except ValueError:
                 details = "Proxy returned an unexpected response"
             return json.dumps(

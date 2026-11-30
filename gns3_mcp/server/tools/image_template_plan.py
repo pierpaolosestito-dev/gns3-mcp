@@ -5,7 +5,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 
 if TYPE_CHECKING:
@@ -140,6 +140,6 @@ async def create_single_image_template(
         return create_error_response(
             error=f"Failed to create {template_type_label} template",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="GNS3 image-template creation"),
             suggested_action="Check GNS3's response, image state, template inventory, and required privileges.",
         )

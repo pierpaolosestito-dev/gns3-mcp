@@ -55,6 +55,7 @@ from models import (
     TrafficMarkerCreateRequest,
     TrafficMarkerUpdateRequest,
 )
+from error_utils import redacted_exception_summary
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
 from resources.resource_boundary import (
@@ -221,7 +222,7 @@ try:
     )
 except Exception as e:
     SERVER_INSTRUCTIONS = None
-    print(f"Warning: Could not read instructions.md: {e}")
+    print(f"Warning: Could not read instructions.md ({type(e).__name__})")
 
 # Setup logging
 logging.basicConfig(
@@ -1106,7 +1107,7 @@ async def gns3_connection(
                     "reason": "version_request_timed_out",
                 }
             except Exception as exc:
-                logger.debug("Could not read GNS3 controller version: %s", exc)
+                logger.debug("Could not read GNS3 controller version (%s)", type(exc).__name__)
                 controller_version = {
                     "status": "unknown",
                     "version": None,
@@ -1125,7 +1126,7 @@ async def gns3_connection(
                     current_project["name"] = found.get("name") if found else None
                     current_project["status"] = found.get("status") if found else "not found"
                 except Exception as e:
-                    logger.debug(f"Could not look up current project: {e}")
+                    logger.debug("Could not look up current project (%s)", type(e).__name__)
         status = {
             "connected": gns3.is_connected,
             "server": gns3.base_url,
@@ -1164,7 +1165,7 @@ async def gns3_connection(
                 # Keeps the selected project; picks one only if none is selected (GM-109)
                 current = await refresh_current_project(gns3, app)
             except Exception as e:
-                logger.warning(f"Failed to detect opened project: {e}")
+                logger.warning("Failed to detect opened project (%s)", type(e).__name__)
 
             result = {
                 "success": True,
@@ -1209,7 +1210,7 @@ async def gns3_connection(
                 current = await refresh_current_project(gns3, app)
                 project_name = current.get("name") if current else None
             except Exception as e:
-                logger.warning(f"Failed to detect opened project: {e}")
+                logger.warning("Failed to detect opened project (%s)", type(e).__name__)
 
         result = {
             "success": success,
@@ -4987,7 +4988,7 @@ async def project_docs(
                 {
                     "error": "Failed to get project README",
                     "project_id": project_id,
-                    "details": str(e),
+                    "details": redacted_exception_summary(e, label="Project README request"),
                 },
                 indent=2,
             )

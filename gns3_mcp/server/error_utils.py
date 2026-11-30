@@ -6,6 +6,26 @@ All functions return JSON strings ready to be returned from MCP tools.
 
 from typing import Any, Dict, List
 
+import httpx
+
+
+def redacted_exception_summary(exception: BaseException, *, label: str = "Operation") -> str:
+    """Describe an exception without copying its message, URL, or upstream body.
+
+    The HTTP status is retained as observable transport metadata only; callers
+    remain responsible for preserving their action-specific result status.
+    """
+    if isinstance(exception, httpx.HTTPStatusError):
+        status = getattr(getattr(exception, "response", None), "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            return f"{label} failed with HTTP {status}"
+        return f"{label} failed with an HTTP status error"
+    if isinstance(exception, httpx.TimeoutException):
+        return f"{label} timed out"
+    if isinstance(exception, httpx.RequestError):
+        return f"{label} transport failed ({type(exception).__name__})"
+    return f"{label} failed ({type(exception).__name__})"
+
 
 # Import after main.py has loaded VERSION
 def get_version():
@@ -106,7 +126,10 @@ def project_not_found_error(project_name: str | None = None) -> str:
 
 
 def validation_error(
-    message: str, parameter: str, value: Any, valid_values: List[Any] | None = None
+    message: str,
+    parameter: str,
+    value: Any = None,
+    valid_values: List[Any] | None = None,
 ) -> str:
     """Standard validation error
 
@@ -121,7 +144,7 @@ def validation_error(
     """
     from models import ErrorCode
 
-    details = f"Invalid value '{value}' for parameter '{parameter}'"
+    details = f"Invalid value for parameter '{parameter}'"
     if valid_values:
         details += f". Valid values: {', '.join(map(str, valid_values))}"
 
@@ -130,7 +153,7 @@ def validation_error(
         error_code=ErrorCode.INVALID_PARAMETER.value,
         details=details,
         suggested_action=f"Check the '{parameter}' parameter and try again",
-        context={"parameter": parameter, "value": value, "valid_values": valid_values},
+        context={"parameter": parameter, "valid_values": valid_values},
     )
 
 
@@ -139,8 +162,8 @@ def gns3_api_error(status_code: int, message: str, endpoint: str) -> str:
 
     Args:
         status_code: HTTP status code
-        message: Error message from API
-        endpoint: API endpoint that failed
+        message: Legacy API error message parameter, not returned
+        endpoint: Legacy endpoint parameter, not returned
 
     Returns:
         JSON error response
@@ -148,11 +171,11 @@ def gns3_api_error(status_code: int, message: str, endpoint: str) -> str:
     from models import ErrorCode
 
     return create_error_response(
-        error=f"GNS3 API error: {message}",
+        error="GNS3 API request failed",
         error_code=ErrorCode.GNS3_API_ERROR.value,
-        details=f"HTTP {status_code} from {endpoint}",
+        details=f"HTTP {status_code} from the GNS3 controller",
         suggested_action="Check GNS3 server logs for details, or verify the request parameters",
-        context={"status_code": status_code, "endpoint": endpoint, "message": message},
+        context={"status_code": status_code},
     )
 
 
@@ -313,9 +336,9 @@ def gns3_unreachable_error(host: str, port: int, details: str) -> str:
     """Standard 'GNS3 unreachable' error
 
     Args:
-        host: GNS3 host
-        port: GNS3 port
-        details: Error details
+        host: Legacy host parameter, not returned
+        port: Legacy port parameter, not returned
+        details: Legacy error details, not returned
 
     Returns:
         JSON error response
@@ -323,11 +346,10 @@ def gns3_unreachable_error(host: str, port: int, details: str) -> str:
     from models import ErrorCode
 
     return create_error_response(
-        error=f"Cannot connect to GNS3 server at {host}:{port}",
+        error="Cannot connect to the configured GNS3 controller",
         error_code=ErrorCode.GNS3_UNREACHABLE.value,
-        details=details,
+        details="The controller connection could not be established.",
         suggested_action="Check that GNS3 server is running and accessible at the configured host and port",
-        context={"host": host, "port": port},
     )
 
 
@@ -348,7 +370,7 @@ def console_connection_failed_error(node_name: str, host: str, port: int, detail
     return create_error_response(
         error=f"Failed to connect to console for node '{node_name}'",
         error_code=ErrorCode.CONSOLE_CONNECTION_FAILED.value,
-        details=details,
-        suggested_action=f"Verify node '{node_name}' is started and console port {port} is correct",
-        context={"node_name": node_name, "host": host, "port": port},
+        details="The console connection could not be established.",
+        suggested_action=f"Verify node '{node_name}' is started and its console is reachable",
+        context={"node_name": node_name},
     )

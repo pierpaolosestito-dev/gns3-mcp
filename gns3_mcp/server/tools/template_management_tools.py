@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 
 if TYPE_CHECKING:
@@ -382,7 +382,10 @@ async def create_qemu_template_impl(
             tags,
         )
     except Exception as exc:
-        return _error("Failed to prepare QEMU template", str(exc))
+        return _error(
+            "Failed to prepare QEMU template",
+            redacted_exception_summary(exc, label="QEMU template preflight"),
+        )
 
     if preview["name_version_collisions"]:
         preview["status"] = "name_conflict"
@@ -428,7 +431,10 @@ async def create_qemu_template_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to create QEMU template", str(exc))
+        return _error(
+            "Failed to create QEMU template",
+            redacted_exception_summary(exc, label="GNS3 QEMU template creation"),
+        )
 
 
 def _template_summary(template: dict[str, Any]) -> dict[str, Any]:
@@ -654,4 +660,7 @@ async def manage_template_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to manage GNS3 template", str(exc))
+        return _error(
+            "Failed to manage GNS3 template",
+            redacted_exception_summary(exc, label="GNS3 template operation"),
+        )

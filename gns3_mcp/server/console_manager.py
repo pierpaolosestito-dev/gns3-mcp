@@ -20,6 +20,7 @@ from operation_receipts import (
     mark_console_mutation_dispatch,
     mark_console_mutation_result,
 )
+from error_utils import redacted_exception_summary
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,7 @@ class ConsoleManager(IConsoleManager):
             return session_id
 
         except Exception as e:
-            logger.error(f"Failed to connect to {node_name} console: {e}")
+            logger.error("Failed to connect to console (%s)", type(e).__name__)
             raise
 
     async def _read_console(self, session: ConsoleSession, reader=None):
@@ -226,8 +227,8 @@ class ConsoleManager(IConsoleManager):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            session.last_error = f"read failed: {e}"
-            logger.error(f"Error reading console for {session.node_name}: {e}")
+            session.last_error = redacted_exception_summary(e, label="Console read")
+            logger.error("Error reading console (%s)", type(e).__name__)
 
     def _is_alive(self, session: ConsoleSession) -> bool:
         """True while the session's telnet connection can still carry data.
@@ -273,7 +274,7 @@ class ConsoleManager(IConsoleManager):
 
             reason = self._dead_reason(session)
             if session.host != host or session.port != port:
-                reason = f"console moved from {session.host}:{session.port} to {host}:{port}"
+                reason = "console endpoint changed"
 
             old_task = self._readers.pop(session.session_id, None)
             if old_task is not None:
@@ -289,11 +290,12 @@ class ConsoleManager(IConsoleManager):
             try:
                 reader, writer = await telnetlib3.open_connection(host, port, encoding="utf-8")
             except Exception as e:
-                session.last_error = f"{reason}; reopening {host}:{port} failed: {e}"
+                safe_error = redacted_exception_summary(e, label="Console reconnect")
+                session.last_error = f"{reason}; {safe_error}"
                 session.notice = (
-                    f"Console connection is closed ({reason}) and reopening it failed: {e}"
+                    f"Console connection is closed ({reason}) and reopening failed ({type(e).__name__})"
                 )
-                logger.error(f"Could not reopen console of {session.node_name}: {e}")
+                logger.error("Could not reopen console (%s)", type(e).__name__)
                 raise
 
             if self.sessions.get(session.session_id) is not session:
@@ -370,12 +372,12 @@ class ConsoleManager(IConsoleManager):
             writer.write(data)
         except Exception as e:
             mark_console_mutation_result("uncertain")
-            session.last_error = f"send failed: {e}"
+            session.last_error = redacted_exception_summary(e, label="Console write")
             session.notice = (
                 "Console write outcome is uncertain; the payload was not resent. "
                 "Inspect guest state before continuing."
             )
-            logger.error(f"Failed to send to console of {session.node_name}: {e}")
+            logger.error("Failed to send to console (%s)", type(e).__name__)
             return ConsoleSendResult("uncertain", "write_failed")
 
         drain_task = asyncio.create_task(writer.drain())
@@ -394,12 +396,12 @@ class ConsoleManager(IConsoleManager):
             raise
         except Exception as e:
             mark_console_mutation_result("uncertain")
-            session.last_error = f"send drain failed: {e}"
+            session.last_error = redacted_exception_summary(e, label="Console write drain")
             session.notice = (
                 "Console write outcome is uncertain; the payload was not resent. "
                 "Inspect guest state before continuing."
             )
-            logger.error(f"Failed to drain console write for {session.node_name}: {e}")
+            logger.error("Failed to drain console write (%s)", type(e).__name__)
             return ConsoleSendResult("uncertain", "drain_failed")
 
         mark_console_mutation_result("sent")
@@ -497,7 +499,7 @@ class ConsoleManager(IConsoleManager):
                 session.writer.close()
                 await session.writer.wait_closed()
             except Exception as e:
-                logger.warning(f"Error closing console of {session.node_name}: {e}")
+                logger.warning("Error closing console (%s)", type(e).__name__)
 
         logger.info(f"Disconnected session {session_id} for {session.node_name}")
         return True

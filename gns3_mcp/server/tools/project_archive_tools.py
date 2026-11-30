@@ -20,7 +20,7 @@ from typing import Any, BinaryIO
 from uuid import UUID
 
 import zstandard
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 
 _DEFAULT_MAX_ARCHIVE_BYTES = 20 * 1024**3
@@ -1289,7 +1289,7 @@ async def project_archive_inspect_impl(file_path: str) -> str:
         return create_error_response(
             error="GNS3 project archive inspection failed",
             error_code=exc.code.value,
-            details=str(exc),
+            details=redacted_exception_summary(exc, label="Project archive inspection"),
             suggested_action="Review the archive integrity and the configured allowlist and limits.",
         )
     except (PermissionError, FileNotFoundError, ValueError):

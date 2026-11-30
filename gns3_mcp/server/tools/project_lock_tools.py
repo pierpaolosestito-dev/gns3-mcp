@@ -317,7 +317,11 @@ async def project_lock_impl(
         normalized_id = _canonical_project_id(project_id)
     except ValueError as exc:
         return json.dumps(
-            {"status": "invalid_target", "project_id": project_id, "reason": str(exc)},
+            {
+                "status": "invalid_target",
+                "project_id": project_id,
+                "reason": "project_id must be a canonical UUID.",
+            },
             indent=2,
         )
     if action not in {"get", "lock", "unlock"}:

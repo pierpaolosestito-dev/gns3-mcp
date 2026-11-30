@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 
 if TYPE_CHECKING:
@@ -131,7 +131,10 @@ async def template_base_config_impl(
                 ensure_ascii=False,
             )
         except Exception as exc:
-            return _error("Failed to list template base configs", str(exc))
+            return _error(
+                "Failed to list template base configs",
+                redacted_exception_summary(exc, label="GNS3 template base-config inventory"),
+            )
 
     if filename is None:
         return _error(
@@ -166,7 +169,7 @@ async def template_base_config_impl(
             except ValueError as exc:
                 return _error(
                     "Base config exceeds the read limit",
-                    str(exc),
+                    "The controller response exceeded the configured base-config limit.",
                     ErrorCode.INVALID_PARAMETER,
                 )
             return json.dumps(
@@ -183,7 +186,10 @@ async def template_base_config_impl(
                 ensure_ascii=False,
             )
         except Exception as exc:
-            return _error("Failed to read template base config", str(exc))
+            return _error(
+                "Failed to read template base config",
+                redacted_exception_summary(exc, label="GNS3 template base-config read"),
+            )
 
     if content is None:
         return _error(
@@ -198,7 +204,7 @@ async def template_base_config_impl(
     except ValueError as exc:
         return _error(
             "Invalid base config content",
-            str(exc),
+            "Base config content is invalid or exceeds the configured limit.",
             ErrorCode.INVALID_PARAMETER,
         )
     if "\x00" in content:
@@ -323,4 +329,7 @@ async def template_base_config_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to update template base config", str(exc))
+        return _error(
+            "Failed to update template base config",
+            redacted_exception_summary(exc, label="GNS3 template base-config update"),
+        )

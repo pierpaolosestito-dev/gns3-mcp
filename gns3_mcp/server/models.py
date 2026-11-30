@@ -1479,6 +1479,6 @@ def validate_connection_operations(
                 )
 
         except Exception as e:
-            return ([], f"Validation error at index {idx}: {str(e)}")
+            return ([], f"Validation error at index {idx}")
 
     return (parsed_ops, None)

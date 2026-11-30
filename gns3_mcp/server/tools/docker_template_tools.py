@@ -7,7 +7,7 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeDockerImageInfo, ErrorCode
 
 if TYPE_CHECKING:
@@ -265,8 +265,12 @@ async def create_docker_template_impl(
                 if not separator or not hostname or not address or any(char.isspace() for char in hostname):
                     raise ValueError("each line must have the form hostname:IP without spaces in hostname")
                 ipaddress.ip_address(address)
-        except ValueError as exc:
-            return _error("Invalid extra hosts", f"{exc}. Use one hostname:IPv4-or-IPv6-address per line.", ErrorCode.INVALID_PARAMETER)
+        except ValueError:
+            return _error(
+                "Invalid extra hosts",
+                "Use one hostname and valid IPv4 or IPv6 address per line.",
+                ErrorCode.INVALID_PARAMETER,
+            )
     if extra_volumes is not None:
         if not isinstance(extra_volumes, list) or len(extra_volumes) > 100:
             return _error("Invalid persistent volumes", "extra_volumes must be a list of at most 100 container paths.", ErrorCode.INVALID_PARAMETER)
@@ -378,12 +382,20 @@ async def create_docker_template_impl(
         )
     except LookupError as exc:
         return json.dumps(
-            {"status": "image_not_installed_on_compute", "compute_id": normalized_compute_id, "image": image, "message": str(exc)},
+            {
+                "status": "image_not_installed_on_compute",
+                "compute_id": normalized_compute_id,
+                "image": image,
+                "message": "The exact image reference was not found in the selected compute inventory.",
+            },
             indent=2,
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to prepare Docker template", str(exc))
+        return _error(
+            "Failed to prepare Docker template",
+            redacted_exception_summary(exc, label="Docker template preflight"),
+        )
 
     preview = {
         "status": "name_conflict" if collisions else "preview",
@@ -421,7 +433,11 @@ async def create_docker_template_impl(
             gns3, normalized_compute_id, image, payload
         )
     except Exception as exc:
-        return _error("Docker template prerequisites changed or could not be rechecked", f"No template was submitted: {exc}")
+        return _error(
+            "Docker template prerequisites changed or could not be rechecked",
+            "No template was submitted; "
+            + redacted_exception_summary(exc, label="Docker template revalidation"),
+        )
     if current_hash != plan_sha256 or current_collisions:
         return json.dumps(
             {
@@ -457,6 +473,6 @@ async def create_docker_template_impl(
         details = (
             "GNS3 rejected the template request. Error details are redacted because the request included environment or injected configuration content."
             if environment or extra_configs
-            else str(exc)
+            else redacted_exception_summary(exc, label="GNS3 Docker template creation")
         )
         return _error("Failed to create Docker template", details)

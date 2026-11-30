@@ -594,7 +594,11 @@ async def qemu_image_create_impl(
             zeroed_grain=zeroed_grain,
         )
     except (TypeError, ValueError) as exc:
-        return _error("invalid_parameters", str(exc), code=ErrorCode.INVALID_PARAMETER.value)
+        return _error(
+            "invalid_parameters",
+            "One or more QEMU disk settings are invalid or outside the supported limits.",
+            code=ErrorCode.INVALID_PARAMETER.value,
+        )
 
     if not isinstance(confirm, bool):
         return _error("invalid_parameters", "confirm must be boolean", code=ErrorCode.INVALID_PARAMETER.value)
@@ -753,7 +757,11 @@ async def qemu_node_disk_create_impl(
             zeroed_grain=zeroed_grain,
         )
     except (TypeError, ValueError) as exc:
-        return _error("invalid_parameters", str(exc), code=ErrorCode.INVALID_PARAMETER.value)
+        return _error(
+            "invalid_parameters",
+            "One or more QEMU disk settings are invalid or outside the supported limits.",
+            code=ErrorCode.INVALID_PARAMETER.value,
+        )
 
     if not isinstance(node_name, str) or not node_name.strip():
         return _error("invalid_parameters", "node_name must be a non-empty exact node name")

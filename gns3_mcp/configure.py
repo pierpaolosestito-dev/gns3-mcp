@@ -621,8 +621,7 @@ def plan_claude_user(env: Env, launch: Launch) -> Step:
             _run(cli, ["mcp", "remove", SERVER_NAME, "--scope", "user"])
         result = _run(cli, _claude_args(launch))
         if result.returncode != 0:
-            output = (result.stdout + result.stderr).strip()
-            raise ConfigureError(f"claude mcp add failed: {output}")
+            raise ConfigureError(f"claude mcp add failed (exit code {result.returncode})")
 
     return Step("MCP", shown, "create" if have is None else "update", apply=apply)
 
@@ -747,7 +746,7 @@ def resolve_settings(
     try:
         port = int(values["port"])
     except ValueError as e:
-        raise ConfigureError(f"GNS3 port must be a number, got {values['port']!r}") from e
+        raise ConfigureError("GNS3 port must be a number") from e
 
     password = environ.get("GNS3_PASSWORD") or ""
     if not password and ask_secret:
@@ -832,12 +831,12 @@ def check_login(settings: Settings, timeout: float = 10.0) -> str | None:
             verify=settings.verify_ssl,
         )
     except httpx.HTTPError as e:
-        return f"cannot reach GNS3 at {settings.url}: {e or type(e).__name__}"
+        return f"cannot reach the configured GNS3 controller ({type(e).__name__})"
     if response.status_code == 200 and "access_token" in response.text:
         return None
     if response.status_code in (401, 403):
-        return f"GNS3 at {settings.url} rejected user '{settings.user}' or the password"
-    return f"GNS3 at {settings.url} answered HTTP {response.status_code} (a GNS3 3.x server?)"
+        return f"GNS3 rejected authentication (HTTP {response.status_code})"
+    return f"GNS3 answered HTTP {response.status_code}; verify that this is a GNS3 3.x server"
 
 
 def save_settings(path: Path, settings: Settings, auto_update: bool | None = None) -> None:
@@ -1171,7 +1170,8 @@ def _configure(args: argparse.Namespace, env: Env, written: list[str]) -> int:
                     step.apply()
                     written.append(step.target)
                 except (OSError, ConfigureError, subprocess.SubprocessError) as e:
-                    step.action, step.note = "failed", str(e)
+                    step.action = "failed"
+                    step.note = f"Update failed ({type(e).__name__})"
                     failed = True
             _print_step(step)
         for note in agent.notes:

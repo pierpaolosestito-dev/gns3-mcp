@@ -201,8 +201,12 @@ async def ssh_file_upload_impl(
     try:
         exact_project_id = _canonical_uuid(project_id, "project_id")
         exact_node_id = _canonical_uuid(node_id, "node_id")
-    except ValueError as exc:
-        return _error("invalid_request", "invalid_identity", str(exc))
+    except ValueError:
+        return _error(
+            "invalid_request",
+            "invalid_identity",
+            "project_id and node_id must be canonical UUIDs.",
+        )
     if (
         not isinstance(filename, str)
         or not _FILENAME_RE.fullmatch(filename)
@@ -345,11 +349,11 @@ async def ssh_file_upload_impl(
                 )
             try:
                 ensure_mutations_allowed("bounded SSH SFTP guest file upload")
-            except MutationPolicyError as exc:
+            except MutationPolicyError:
                 return _error(
                     "blocked_by_policy",
                     "mutation_policy_denied",
-                    str(exc),
+                    "Guest file upload is blocked by the active mutation policy.",
                     project_id=exact_project_id,
                     node_id=exact_node_id,
                     filename=filename,

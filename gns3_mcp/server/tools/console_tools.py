@@ -18,6 +18,7 @@ from error_utils import (
     node_not_found_error,
     node_stopped_error,
     project_not_found_error,
+    redacted_exception_summary,
     validation_error,
 )
 from models import ConsoleStatus, ErrorCode
@@ -80,7 +81,7 @@ async def _auto_connect_console(
     console_type = node["console_type"]
     if console_type not in ["telnet"]:
         return validation_error(
-            message=f"Console type '{console_type}' not supported",
+            message="Console type is not supported",
             parameter="console_type",
             value=console_type,
             valid_values=["telnet"],
@@ -113,7 +114,10 @@ async def _auto_connect_console(
         if node.get("status") == "stopped":
             return node_stopped_error(node_name=node_name, operation="console access")
         return console_connection_failed_error(
-            node_name=node_name, host=host, port=port, details=str(e)
+            node_name=node_name,
+            host=host,
+            port=port,
+            details=redacted_exception_summary(e, label="Console connection"),
         )
 
 
@@ -342,7 +346,7 @@ async def read_console_impl(
         return create_error_response(
             error="Invalid parameter combination",
             error_code=ErrorCode.INVALID_PARAMETER.value,
-            details=f"'pages' parameter (value: {pages}) can only be used with mode='num_pages' (current mode: '{mode}')",
+            details="The 'pages' parameter can only be used with mode='num_pages'.",
             suggested_action="Either change mode to 'num_pages' or remove the 'pages' parameter",
             context={"mode": mode, "pages": pages},
         )
@@ -350,7 +354,7 @@ async def read_console_impl(
     # Validate mode parameter
     if mode not in ("diff", "last_page", "num_pages", "all"):
         return validation_error(
-            message=f"Invalid mode '{mode}'",
+            message="Invalid console buffer mode",
             parameter="mode",
             value=mode,
             valid_values=["diff", "last_page", "num_pages", "all"],
@@ -440,7 +444,7 @@ def _grep_filter(
     try:
         regex = re.compile(pattern, flags)
     except re.error as e:
-        return f"Error: Invalid regex pattern: {e}"
+        return "Error: Invalid regular expression pattern"
 
     lines = text.splitlines()
     matching_indices = set()
@@ -690,11 +694,11 @@ async def send_and_wait_console_impl(
             pagination_regexes = [re.compile(pattern) for pattern in pagination_patterns]
         except re.error as e:
             return create_error_response(
-                error=f"Invalid pagination pattern: {str(e)}",
+                error="Invalid pagination pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
                 details="One of the pagination patterns is not a valid regular expression",
                 suggested_action="Check pagination_patterns parameter",
-                context={"pagination_patterns": pagination_patterns, "regex_error": str(e)},
+                context={"pagination_pattern_count": len(pagination_patterns)},
             )
 
     pattern_re = None
@@ -703,11 +707,11 @@ async def send_and_wait_console_impl(
             pattern_re = re.compile(wait_pattern)
         except re.error as e:
             return create_error_response(
-                error=f"Invalid regex pattern: {str(e)}",
+                error="Invalid regex pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
-                details=f"Pattern '{wait_pattern}' is not a valid regular expression",
+                details="wait_pattern is not a valid regular expression",
                 suggested_action="Check regex syntax and escape special characters",
-                context={"wait_pattern": wait_pattern, "regex_error": str(e)},
+                context={"parameter": "wait_pattern"},
             )
 
     # Only check terminal access and send if we have a command
@@ -997,7 +1001,7 @@ async def send_keystroke_impl(
 
     if repeat < 1 or repeat > 100:
         return validation_error(
-            message=f"Invalid repeat count: {repeat}",
+            message="Invalid repeat count",
             parameter="repeat",
             value=repeat,
             valid_values=["1-100"],
@@ -1008,7 +1012,7 @@ async def send_keystroke_impl(
         for idx, key_name in enumerate(keys):
             if key_name.lower() not in SPECIAL_KEYS:
                 return validation_error(
-                    message=f"Unknown key '{key_name}' at index {idx}",
+                    message=f"Unknown key at index {idx}",
                     parameter=f"keys[{idx}]",
                     value=key_name,
                     valid_values=sorted(SPECIAL_KEYS.keys()),
@@ -1062,7 +1066,7 @@ async def send_keystroke_impl(
     key_lower = key.lower()
     if key_lower not in SPECIAL_KEYS:
         return validation_error(
-            message=f"Unknown key '{key}'",
+            message="Unknown key",
             parameter="key",
             value=key,
             valid_values=sorted(SPECIAL_KEYS.keys()),
@@ -1076,11 +1080,11 @@ async def send_keystroke_impl(
             pattern_re = re.compile(wait_pattern)
         except re.error as e:
             return create_error_response(
-                error=f"Invalid regex pattern: {str(e)}",
+                error="Invalid regex pattern",
                 error_code=ErrorCode.INVALID_PARAMETER.value,
-                details=f"Pattern '{wait_pattern}' is not a valid regular expression",
+                details="wait_pattern is not a valid regular expression",
                 suggested_action="Check regex syntax and escape special characters",
-                context={"wait_pattern": wait_pattern, "regex_error": str(e)},
+                context={"parameter": "wait_pattern"},
             )
 
         start_time = time.time()
@@ -1285,7 +1289,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
 
         if op["type"] not in VALID_TYPES:
             return validation_error(
-                message=f"Invalid operation type: {op['type']}",
+                message="Invalid console batch operation type",
                 parameter=f"operations[{idx}].type",
                 value=op["type"],
                 valid_values=list(VALID_TYPES),
@@ -1545,7 +1549,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                         "operation_type": op_type,
                         "node_name": node_name,
                         "error": {
-                            "error": str(e),
+                            "error": redacted_exception_summary(e, label="Console operation"),
                             "error_code": ErrorCode.INTERNAL_ERROR.value,
                             "details": f"Unexpected error executing {op_type} operation",
                             "suggested_action": "Check operation parameters and node status",

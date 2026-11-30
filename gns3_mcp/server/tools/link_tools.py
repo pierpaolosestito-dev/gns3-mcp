@@ -9,7 +9,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from link_validator import LinkValidator
 from models import (
     CompletedOperation,
@@ -323,9 +323,12 @@ async def get_links_impl(gns3: "IGns3Client", project_id: str) -> str:
         return create_error_response(
             error="Failed to get links",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 link inventory"),
             suggested_action="Check that GNS3 server is running and a project is currently open",
-            context={"project_id": project_id, "exception": str(e)},
+            context={
+                "project_id": project_id,
+                "exception": redacted_exception_summary(e, label="GNS3 link inventory"),
+            },
         )
 
 
@@ -529,9 +532,12 @@ async def set_connection_impl(
             except Exception as e:
                 # Execution failed (should be rare after validation)
                 failed = FailedOperation(
-                    index=idx, action=op.action, operation=op.model_dump(), reason=str(e)
+                    index=idx,
+                    action=op.action,
+                    operation=op.model_dump(),
+                    reason=redacted_exception_summary(e, label="GNS3 link operation"),
                 )
-                logger.error(f"Operation {idx} failed during execution: {str(e)}")
+                logger.error("Link operation %s failed (%s)", idx, type(e).__name__)
                 break
 
         # Build result
@@ -542,7 +548,10 @@ async def set_connection_impl(
         return create_error_response(
             error="Failed to manage connections",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 link operation"),
             suggested_action="Check GNS3 server is accessible, verify operation format, and review GNS3 server logs",
-            context={"operations": connections, "exception": str(e)},
+            context={
+                "operation_count": len(connections),
+                "exception": redacted_exception_summary(e, label="GNS3 link operation"),
+            },
         )

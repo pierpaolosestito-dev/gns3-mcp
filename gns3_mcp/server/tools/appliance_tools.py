@@ -5,7 +5,7 @@ import re
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import (
     ErrorCode,
     ImageCompatibilityResult,
@@ -389,7 +389,10 @@ async def appliance_impl(
                 indent=2,
             )
         except Exception as exc:
-            return _error("Failed to list GNS3 appliances", str(exc))
+            return _error(
+                "Failed to list GNS3 appliances",
+                redacted_exception_summary(exc, label="GNS3 appliance inventory"),
+            )
 
     if not appliance_id:
         return _error(
@@ -403,7 +406,10 @@ async def appliance_impl(
         if not isinstance(appliance, dict):
             raise ValueError("GNS3 appliance detail response must be a JSON object")
     except Exception as exc:
-        return _error("Failed to read GNS3 appliance", str(exc))
+        return _error(
+            "Failed to read GNS3 appliance",
+            redacted_exception_summary(exc, label="GNS3 appliance detail"),
+        )
 
     if action == "get":
         return json.dumps(_without_download_urls(appliance), indent=2, ensure_ascii=False)
@@ -458,7 +464,10 @@ async def appliance_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("Failed to install GNS3 appliance template", str(exc))
+        return _error(
+            "Failed to install GNS3 appliance template",
+            redacted_exception_summary(exc, label="GNS3 appliance installation"),
+        )
 
 
 def _md5_checksums(images: list[dict[str, Any]]) -> tuple[list[str], dict[str, list[str]]]:
@@ -547,7 +556,10 @@ async def install_image_templates_impl(
     try:
         preview, candidate_checksums = await _image_install_preview(gns3)
     except Exception as exc:
-        return _error("Failed to prepare image template installation", str(exc))
+        return _error(
+            "Failed to prepare image template installation",
+            redacted_exception_summary(exc, label="GNS3 image-template preview"),
+        )
 
     if not candidate_checksums:
         return json.dumps(preview, indent=2, ensure_ascii=False)
@@ -591,4 +603,7 @@ async def install_image_templates_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error("GNS3 image template installation failed", str(exc))
+        return _error(
+            "GNS3 image template installation failed",
+            redacted_exception_summary(exc, label="GNS3 image-template installation"),
+        )

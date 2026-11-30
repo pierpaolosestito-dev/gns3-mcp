@@ -13,7 +13,7 @@ Example Usage:
             suggestions=e.suggestions
         )
     except GNS3APIError as e:
-        logger.error(f"API error {e.status_code}: {e.message}")
+        logger.error(f"API error HTTP {e.status_code}")
         return format_error(...)
 """
 
@@ -104,17 +104,17 @@ class GNS3APIError(GNS3Error):
     """GNS3 API returned HTTP error status.
 
     Raised when GNS3 server returns 4xx or 5xx HTTP status.
-    Includes HTTP status code and response body for debugging.
+    Retains only the HTTP status code; raw response bodies are not stored.
 
     Attributes:
         status_code: HTTP status code (e.g., 404, 500)
-        response_text: Raw response body from server
+        response_text: Legacy constructor parameter, ignored for data minimization
 
     Example:
         raise GNS3APIError(
             status_code=404,
             message="Project not found",
-            response_text='{"message": "Project ID abc123 does not exist"}',
+            response_text="ignored",
             suggestions=["Check project ID is correct", "List projects to find valid IDs"]
         )
     """
@@ -127,13 +127,14 @@ class GNS3APIError(GNS3Error):
         suggestions: List[str] | None = None,
     ):
         self.status_code = status_code
-        self.response_text = response_text
+        # Keep the legacy attribute without retaining an upstream response body.
+        self.response_text = ""
 
         super().__init__(
-            message=f"HTTP {status_code}: {message}",
+            message=f"HTTP {status_code}",
             error_code=f"API_ERROR_{status_code}",
-            details={"status_code": status_code, "response": response_text},
-            suggestions=suggestions or [f"Check API documentation for HTTP {status_code} errors"],
+            details={"status_code": status_code},
+            suggestions=[f"Check the GNS3 action result for HTTP {status_code}"],
         )
 
 

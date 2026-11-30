@@ -5,7 +5,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeVMwareVMInfo, ComputeVirtualBoxVMInfo, ErrorCode
 
 if TYPE_CHECKING:
@@ -176,12 +176,21 @@ async def _preview_or_create_vm_template(
         )
     except LookupError as exc:
         return json.dumps(
-            {"status": "vm_not_found_on_compute", "compute_id": compute_id, "vm_type": vm_type, "vm_reference": vm_reference, "message": str(exc)},
+            {
+                "status": "vm_not_found_on_compute",
+                "compute_id": compute_id,
+                "vm_type": vm_type,
+                "vm_reference": vm_reference,
+                "message": "The exact VM reference was not found in the selected compute inventory.",
+            },
             indent=2,
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error(f"Unable to prepare {vm_type} template", str(exc))
+        return _error(
+            f"Unable to prepare {vm_type} template",
+            redacted_exception_summary(exc, label="Compute VM template preflight"),
+        )
 
     preview = {
         "status": "name_conflict" if collisions else "preview",
@@ -213,7 +222,11 @@ async def _preview_or_create_vm_template(
             gns3, vm_type, compute_id, vm_reference, payload
         )
     except Exception as exc:
-        return _error(f"{vm_type} template prerequisites changed or could not be rechecked", f"No template was submitted: {exc}")
+        return _error(
+            "VM template prerequisites changed or could not be rechecked",
+            "No template was submitted. "
+            + redacted_exception_summary(exc, label="VM template prerequisite revalidation"),
+        )
     if current_hash != plan_sha256 or current_collisions:
         return json.dumps(
             {
@@ -244,7 +257,10 @@ async def _preview_or_create_vm_template(
             ensure_ascii=False,
         )
     except Exception as exc:
-        return _error(f"Failed to create {vm_type} template", str(exc))
+        return _error(
+            f"Failed to create {vm_type} template",
+            redacted_exception_summary(exc, label="GNS3 VM template creation"),
+        )
 
 
 async def create_virtualbox_template_impl(
@@ -313,7 +329,11 @@ async def create_virtualbox_template_impl(
     try:
         validated_adapters = _validated_custom_adapters(custom_adapters, 36)
     except ValueError as exc:
-        return _error("Invalid custom adapters", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid custom adapters",
+            "Custom adapters must match the supported format and adapter limit.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     normalized_compute_id = compute_id.strip()
     normalized_version = version.strip() if version else None
     payload: dict[str, Any] = {
@@ -420,7 +440,11 @@ async def create_vmware_template_impl(
     try:
         validated_adapters = _validated_custom_adapters(custom_adapters, 10)
     except ValueError as exc:
-        return _error("Invalid custom adapters", str(exc), ErrorCode.INVALID_PARAMETER)
+        return _error(
+            "Invalid custom adapters",
+            "Custom adapters must match the supported format and adapter limit.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     normalized_compute_id = compute_id.strip()
     normalized_version = version.strip() if version else None
     payload: dict[str, Any] = {

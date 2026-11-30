@@ -10,7 +10,11 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from error_utils import create_error_response, project_not_found_error
+from error_utils import (
+    create_error_response,
+    project_not_found_error,
+    redacted_exception_summary,
+)
 from models import ErrorCode, ProjectInfo, is_safe_project_name
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.node_tools import _http_error_detail
@@ -167,9 +171,9 @@ async def list_projects_impl(gns3: "IGns3Client", format: str = "table") -> str:
         return create_error_response(
             error="Failed to list projects",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 project inventory"),
             suggested_action="Check that GNS3 server is running and accessible",
-            context={"exception": str(e)},
+            context={"exception": redacted_exception_summary(e, label="GNS3 project inventory")},
         )
 
 
@@ -259,9 +263,13 @@ async def open_project_impl(
         error_response = create_error_response(
             error=f"Failed to open project '{project_name or project_id}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 project open"),
             suggested_action="Verify project exists in GNS3 and is not corrupted",
-            context={"project_name": project_name, "project_id": project_id, "exception": str(e)},
+            context={
+                "project_name": project_name,
+                "project_id": project_id,
+                "exception": redacted_exception_summary(e, label="GNS3 project open"),
+            },
         )
         return (error_response, "")
 
@@ -580,7 +588,7 @@ async def _create_project_in_pool_impl(
             create_error_response(
                 error="Failed to prepare project-in-pool plan",
                 error_code=ErrorCode.OPERATION_FAILED.value,
-                details=f"{type(exc).__name__}: {exc}",
+                details=redacted_exception_summary(exc, label="Project/pool revalidation"),
                 suggested_action="Verify superadmin and bounded project/pool inventories, then preview again",
                 context={"project_name": name, "resource_pool_id": resource_pool_id},
             ),
@@ -662,7 +670,7 @@ async def _create_project_in_pool_impl(
             create_error_response(
                 error="Mutation policy blocked project creation",
                 error_code=ErrorCode.OPERATION_FAILED.value,
-                details=str(exc),
+                details="Project creation is blocked by the active mutation policy.",
                 context={"project_name": name, "resource_pool_id": resource_pool_id},
             ),
             "",
@@ -672,7 +680,7 @@ async def _create_project_in_pool_impl(
             create_error_response(
                 error="Failed to revalidate project-in-pool plan",
                 error_code=ErrorCode.OPERATION_FAILED.value,
-                details=f"{type(exc).__name__}: {exc}",
+                details=redacted_exception_summary(exc, label="Project/pool revalidation"),
                 suggested_action="No write was sent; refresh the project and pool inventories before retrying",
                 context={"project_name": name, "resource_pool_id": resource_pool_id},
             ),
@@ -686,7 +694,7 @@ async def _create_project_in_pool_impl(
             create_error_response(
                 error="Mutation policy blocked project creation",
                 error_code=ErrorCode.OPERATION_FAILED.value,
-                details=str(exc),
+                details="Project creation is blocked by the active mutation policy.",
                 context={"project_name": name, "resource_pool_id": resource_pool_id},
             ),
             "",
@@ -918,7 +926,7 @@ async def create_project_impl(
                 create_error_response(
                     error="Invalid resource pool ID",
                     error_code=ErrorCode.INVALID_PARAMETER.value,
-                    details=str(exc),
+                    details="resource_pool_id must be a canonical UUID.",
                     suggested_action="Use the canonical resource_pool_id from resource_pool_inventory(action='list')",
                     context={"resource_pool_id": resource_pool_id},
                 ),
@@ -1084,12 +1092,15 @@ async def create_project_impl(
         error_response = create_error_response(
             error=f"Failed to create project '{name}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 project creation"),
             suggested_action=(
                 "Inspect project(action='list', format='json') before retrying; a timed-out "
                 "create request may have reached GNS3 even if MCP received no response"
             ),
-            context={"project_name": name, "path": path, "exception": str(e)},
+            context={
+                "project_name": name,
+                "exception": redacted_exception_summary(e, label="GNS3 project creation"),
+            },
         )
         return (error_response, "")
 
@@ -1147,9 +1158,12 @@ async def close_project_impl(
         error_response = create_error_response(
             error="Failed to close project",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 project close"),
             suggested_action="Verify project is still accessible in GNS3",
-            context={"project_id": project_id, "exception": str(e)},
+            context={
+                "project_id": project_id,
+                "exception": redacted_exception_summary(e, label="GNS3 project close"),
+            },
         )
         return (error_response, None)
 
@@ -1447,7 +1461,7 @@ async def delete_project_plan_impl(
                     else ErrorCode.OPERATION_FAILED.value
                 ),
                 details=(
-                    str(exc)
+                    "The project deletion target is invalid."
                     if invalid_target
                     else f"Required project/node state could not be read ({type(exc).__name__})."
                 ),

@@ -182,7 +182,7 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
     try:
         from gns3_mcp.server.main import build_http_app, mcp
     except ImportError as e:
-        print(f"Error: Failed to import MCP server: {e}", file=sys.stderr)
+        print(f"Error: Failed to import MCP server ({type(e).__name__})", file=sys.stderr)
         print("\nThis usually means dependencies are not installed.", file=sys.stderr)
         print("Try: pip install gns3-mcp", file=sys.stderr)
         sys.exit(1)

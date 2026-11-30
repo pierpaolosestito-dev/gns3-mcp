@@ -6,7 +6,11 @@ Provides tools for creating and managing drawing objects (shapes, text, lines).
 import json
 from typing import TYPE_CHECKING
 
-from error_utils import create_error_response, validation_error
+from error_utils import (
+    create_error_response,
+    redacted_exception_summary,
+    validation_error,
+)
 from export_tools import create_ellipse_svg, create_line_svg, create_rectangle_svg, create_text_svg
 from models import DrawingInfo, ErrorCode
 
@@ -43,9 +47,12 @@ async def list_drawings_impl(app: "IAppContext") -> str:
         return create_error_response(
             error="Failed to list drawings",
             error_code=ErrorCode.GNS3_API_ERROR.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 drawing inventory"),
             suggested_action="Check that GNS3 server is running and a project is currently open",
-            context={"project_id": app.current_project_id, "exception": str(e)},
+            context={
+                "project_id": app.current_project_id,
+                "exception": redacted_exception_summary(e, label="GNS3 drawing inventory"),
+            },
         )
 
 
@@ -191,7 +198,7 @@ async def create_drawing_impl(
             from error_utils import validation_error
 
             return validation_error(
-                message=f"Invalid drawing type '{drawing_type}'",
+                message="Invalid drawing type",
                 parameter="drawing_type",
                 value=drawing_type,
                 valid_values=["rectangle", "ellipse", "line", "text"],
@@ -208,9 +215,15 @@ async def create_drawing_impl(
         return create_error_response(
             error="Failed to create drawing",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 drawing creation"),
             suggested_action="Check drawing parameters are valid and GNS3 server is accessible",
-            context={"drawing_type": drawing_type, "x": x, "y": y, "z": z, "exception": str(e)},
+            context={
+                "drawing_type": drawing_type,
+                "x": x,
+                "y": y,
+                "z": z,
+                "exception": redacted_exception_summary(e, label="GNS3 drawing creation"),
+            },
         )
 
 
@@ -283,9 +296,13 @@ async def update_drawing_impl(
         return create_error_response(
             error=f"Failed to update drawing '{drawing_id}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 drawing update"),
             suggested_action="Verify drawing ID exists and update parameters are valid",
-            context={"drawing_id": drawing_id, "update_data": update_data, "exception": str(e)},
+            context={
+                "drawing_id": drawing_id,
+                "update_fields": sorted(update_data),
+                "exception": redacted_exception_summary(e, label="GNS3 drawing update"),
+            },
         )
 
 
@@ -306,12 +323,12 @@ async def delete_drawing_impl(gns3: "IGns3Client", current_project_id: str, draw
         return create_error_response(
             error=f"Failed to delete drawing '{drawing_id}'",
             error_code=ErrorCode.OPERATION_FAILED.value,
-            details=str(e),
+            details=redacted_exception_summary(e, label="GNS3 drawing deletion"),
             suggested_action='Verify drawing ID exists with drawing(action="list")',
             context={
                 "drawing_id": drawing_id,
                 "project_id": current_project_id,
-                "exception": str(e),
+                "exception": redacted_exception_summary(e, label="GNS3 drawing deletion"),
             },
         )
 
@@ -450,7 +467,7 @@ async def create_drawings_batch_impl(
         try:
             _build_create_payload(drawing)
         except (TypeError, ValueError) as exc:
-            return invalid_request(idx, str(exc))
+            return invalid_request(idx, "Drawing request is invalid or exceeds the supported limits.")
 
     # Validation passed - create all drawings sequentially
     outcomes: list[dict] = []

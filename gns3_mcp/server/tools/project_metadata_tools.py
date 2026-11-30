@@ -270,7 +270,7 @@ async def project_metadata_impl(
             {
                 "status": "invalid_target",
                 "project_id": project_id,
-                "reason": str(exc),
+                "reason": "project_id must be a canonical UUID.",
             },
             indent=2,
         )

@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-from error_utils import create_error_response
+from error_utils import create_error_response, redacted_exception_summary
 from link_validator import LinkValidator
 from models import ErrorCode
 from tools.lab_inventory_tools import _collect, _object_list
@@ -307,7 +307,9 @@ async def lab_link_preflight_impl(
                     for issue in exc.errors(include_input=False)
                 ]
             else:
-                safe_errors = [{"message": str(exc)}]
+                safe_errors = [
+                    {"message": redacted_exception_summary(exc, label="Link candidate validation")}
+                ]
             input_errors.append({"index": index, "errors": safe_errors})
     if input_errors:
         return _error(
