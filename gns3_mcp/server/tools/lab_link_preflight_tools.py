@@ -19,10 +19,26 @@ from pydantic import (
 from error_utils import create_error_response, redacted_exception_summary
 from link_validator import LinkValidator
 from models import ErrorCode
-from tools.lab_inventory_tools import _collect, _object_list
+from tools.lab_inventory_tools import _bounded_object_list, _collect
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
+
+
+_LAB_LINK_PREFLIGHT_RESPONSE_BYTES = 4 * 1024 * 1024
+_LAB_LINK_PREFLIGHT_INPUT_BYTES = 64 * 1024
+_LAB_LINK_PREFLIGHT_OUTPUT_BYTES = 4 * 1024 * 1024
+_LAB_LINK_PREFLIGHT_PROJECT_RECORDS = 20_000
+_LAB_LINK_PREFLIGHT_NODE_RECORDS = 2_000
+_LAB_LINK_PREFLIGHT_LINK_RECORDS = 10_000
+_LAB_LINK_PREFLIGHT_DEADLINE_SECONDS = 60.0
+_LAB_LINK_PREFLIGHT_LIMITATIONS = (
+    "No project, node, or link is created or modified.",
+    "The project list, node list, and link list are separate API reads, not an atomic snapshot.",
+    "A free-port observation can become stale immediately after this read; it is not a reservation.",
+    "A missing node port list is unknown, not proof that the requested port is absent or free.",
+    "Automatic port selection is not preflighted; supply an exact port name or adapter/port pair.",
+)
 
 
 class LabLinkEndpointCandidate(BaseModel):
@@ -84,16 +100,22 @@ def _uuid(value: Any, label: str) -> str:
         raise ValueError(f"GNS3 {label} record has no valid UUID") from exc
 
 
-def _safe_text(value: Any) -> str | None:
-    return value if isinstance(value, str) and _is_printable(value) else None
+def _safe_text(value: Any, *, max_length: int = 512) -> str | None:
+    return (
+        value
+        if isinstance(value, str) and len(value) <= max_length and _is_printable(value)
+        else None
+    )
 
 
 def _convert_projects(raw: Any) -> list[dict[str, Any]]:
     projects: list[dict[str, Any]] = []
-    for item in _object_list(raw, "project inventory"):
+    for item in _bounded_object_list(
+        raw, "project inventory", _LAB_LINK_PREFLIGHT_PROJECT_RECORDS
+    ):
         project_id = _uuid(item.get("project_id"), "project")
         name = _safe_text(item.get("name"))
-        status = _safe_text(item.get("status"))
+        status = _safe_text(item.get("status"), max_length=128)
         projects.append({"project_id": project_id, "name": name, "status": status})
     return projects
 
@@ -104,7 +126,7 @@ def _nonnegative_int(value: Any) -> bool:
 
 def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
-    for item in _object_list(raw, "node inventory"):
+    for item in _bounded_object_list(raw, "node inventory", _LAB_LINK_PREFLIGHT_NODE_RECORDS):
         node_id = _uuid(item.get("node_id"), "node")
         name = _safe_text(item.get("name"))
         if not name:
@@ -122,8 +144,8 @@ def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
                     continue
                 adapter_number = port.get("adapter_number", 0)
                 port_number = port.get("port_number")
-                port_name = _safe_text(port.get("name"))
-                link_type = _safe_text(port.get("link_type"))
+                port_name = _safe_text(port.get("name"), max_length=128)
+                link_type = _safe_text(port.get("link_type"), max_length=32)
                 if (
                     not _nonnegative_int(adapter_number)
                     or not _nonnegative_int(port_number)
@@ -136,7 +158,7 @@ def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
                     "port_number": port_number,
                     "name": port_name,
                 }
-                if link_type and len(link_type) <= 32:
+                if link_type:
                     safe_port["link_type"] = link_type
                 ports.append(safe_port)
 
@@ -158,7 +180,7 @@ def _convert_nodes(raw: Any) -> list[dict[str, Any]]:
 
 def _convert_links(raw: Any) -> list[dict[str, Any]]:
     links: list[dict[str, Any]] = []
-    for item in _object_list(raw, "link inventory"):
+    for item in _bounded_object_list(raw, "link inventory", _LAB_LINK_PREFLIGHT_LINK_RECORDS):
         raw_nodes = item.get("nodes")
         endpoints: list[dict[str, Any]] = []
         if isinstance(raw_nodes, list):
@@ -183,7 +205,7 @@ def _convert_links(raw: Any) -> list[dict[str, Any]]:
                         "port_number": port_number if _nonnegative_int(port_number) else None,
                     }
                 )
-        link_id = _safe_text(item.get("link_id"))
+        link_id = _safe_text(item.get("link_id"), max_length=128)
         links.append(
             {
                 "link_id": link_id,
@@ -214,6 +236,77 @@ def _source_summary(source: dict[str, Any]) -> dict[str, Any]:
         "message",
     )
     return {key: source[key] for key in fields if key in source}
+
+
+def _bounded_link_preflight_json(payload: dict[str, Any]) -> str | None:
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+    chunks: list[str] = []
+    byte_count = 0
+    try:
+        for chunk in encoder.iterencode(payload):
+            byte_count += len(chunk.encode("utf-8"))
+            if byte_count > _LAB_LINK_PREFLIGHT_OUTPUT_BYTES:
+                return None
+            chunks.append(chunk)
+    except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
+        return None
+    return "".join(chunks)
+
+
+def _link_preflight_output_limit_payload(response: dict[str, Any]) -> dict[str, Any]:
+    links = []
+    for candidate in response["links"]:
+        endpoints = {}
+        for side in ("a", "b"):
+            endpoint = candidate[f"endpoint_{side}"]
+            endpoints[f"endpoint_{side}"] = {
+                "requested": endpoint["requested"],
+                "node_id": endpoint["node_id"],
+                "node_name": endpoint["node_name"],
+                "resolved_adapter_number": endpoint["resolved_adapter_number"],
+                "resolved_port_number": endpoint["resolved_port_number"],
+                "resolved_port_name": endpoint["resolved_port_name"],
+                "checks": [
+                    {
+                        "check": check["check"],
+                        "status": check["status"],
+                        "evidence": check["evidence"],
+                    }
+                    for check in endpoint["checks"]
+                ],
+            }
+        links.append(
+            {
+                "index": candidate["index"],
+                "project_id": candidate["project_id"],
+                **endpoints,
+                "checks": [
+                    {
+                        "check": check["check"],
+                        "status": check["status"],
+                        "evidence": check["evidence"],
+                    }
+                    for check in candidate["checks"]
+                ],
+                "status": candidate["status"],
+                "check_details_omitted": True,
+            }
+        )
+    return {
+        "status": "partial",
+        "read_only": True,
+        "collected_at": response["collected_at"],
+        "output_truncated": True,
+        "output_byte_limit": _LAB_LINK_PREFLIGHT_OUTPUT_BYTES,
+        "project": {
+            "project_id": response["project"]["project_id"],
+            "name": None,
+            "status": response["project"].get("status"),
+        },
+        "links": links,
+        "sources": response["sources"],
+        "interpretation_limits": response["interpretation_limits"],
+    }
 
 
 def _check(
@@ -274,6 +367,26 @@ def _candidate_input(value: Any) -> LabLinkCandidate:
     return item
 
 
+def _safe_validation_errors(exc: ValidationError) -> tuple[list[dict[str, Any]], int]:
+    issues = exc.errors(include_input=False)
+    safe_errors = []
+    for issue in issues[:16]:
+        location = issue.get("loc", ())
+        safe_location = [
+            part[:128] if isinstance(part, str) else part
+            for part in location[:8]
+            if isinstance(part, (str, int))
+        ]
+        safe_errors.append(
+            {
+                "loc": safe_location,
+                "msg": issue.get("msg", "Invalid link candidate field")[:256],
+                "type": issue.get("type", "value_error")[:128],
+            }
+        )
+    return safe_errors, max(0, len(issues) - len(safe_errors))
+
+
 async def lab_link_preflight_impl(
     app: "IAppContext",
     project_id: str | UUID,
@@ -284,6 +397,12 @@ async def lab_link_preflight_impl(
         return _error(
             "Invalid proposed links",
             "links must contain between 1 and 64 link objects.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if not isinstance(project_id, (str, UUID)) or len(str(project_id)) > 64:
+        return _error(
+            "Invalid project ID",
+            "project_id must be a bounded GNS3 project UUID.",
             ErrorCode.INVALID_PARAMETER,
         )
     try:
@@ -302,15 +421,19 @@ async def lab_link_preflight_impl(
             parsed.append(_candidate_input(value))
         except (ValidationError, ValueError, TypeError) as exc:
             if isinstance(exc, ValidationError):
-                safe_errors = [
-                    {key: detail for key, detail in issue.items() if key in {"loc", "msg", "type"}}
-                    for issue in exc.errors(include_input=False)
-                ]
+                safe_errors, omitted_error_count = _safe_validation_errors(exc)
             else:
                 safe_errors = [
                     {"message": redacted_exception_summary(exc, label="Link candidate validation")}
                 ]
-            input_errors.append({"index": index, "errors": safe_errors})
+                omitted_error_count = 0
+            input_errors.append(
+                {
+                    "index": index,
+                    "errors": safe_errors,
+                    "omitted_error_count": omitted_error_count,
+                }
+            )
     if input_errors:
         return _error(
             "Invalid proposed link endpoint fields",
@@ -318,12 +441,42 @@ async def lab_link_preflight_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
+    try:
+        input_payload = {
+            "project_id": target_project_id,
+            "links": [item.model_dump(mode="json", exclude_unset=True) for item in parsed],
+        }
+        input_size = len(
+            json.dumps(
+                input_payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+        return _error(
+            "Invalid proposed links",
+            "The combined link request must be finite and JSON-compatible.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if input_size > _LAB_LINK_PREFLIGHT_INPUT_BYTES:
+        return _error(
+            "Link candidate input exceeds its limit",
+            "Combined project and link candidate JSON exceeds 64 KiB.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+
     gns3 = app.gns3
+    deadline_at = asyncio.get_running_loop().time() + _LAB_LINK_PREFLIGHT_DEADLINE_SECONDS
     project_source = await _collect(
         api="GET /v3/projects",
         scope="visible_controller_projects",
-        loader=gns3.get_projects,
+        loader=lambda: gns3.get_projects(
+            max_response_bytes=_LAB_LINK_PREFLIGHT_RESPONSE_BYTES
+        ),
         convert=_convert_projects,
+        deadline_at=deadline_at,
     )
     project_matches = (
         [
@@ -342,14 +495,22 @@ async def lab_link_preflight_impl(
             _collect(
                 api=f"GET /v3/projects/{target_project_id}/nodes",
                 scope=f"project:{target_project_id}",
-                loader=lambda: gns3.get_nodes(target_project_id),
+                loader=lambda: gns3.get_nodes(
+                    target_project_id,
+                    max_response_bytes=_LAB_LINK_PREFLIGHT_RESPONSE_BYTES,
+                ),
                 convert=_convert_nodes,
+                deadline_at=deadline_at,
             ),
             _collect(
                 api=f"GET /v3/projects/{target_project_id}/links",
                 scope=f"project:{target_project_id}",
-                loader=lambda: gns3.get_links(target_project_id),
+                loader=lambda: gns3.get_links(
+                    target_project_id,
+                    max_response_bytes=_LAB_LINK_PREFLIGHT_RESPONSE_BYTES,
+                ),
                 convert=_convert_links,
+                deadline_at=deadline_at,
             ),
         )
     else:
@@ -822,23 +983,25 @@ async def lab_link_preflight_impl(
         candidate["endpoint_a"].pop("port_key", None)
         candidate["endpoint_b"].pop("port_key", None)
 
-    return json.dumps(
-        {
-            "status": overall_status,
-            "read_only": True,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "project": project_target
-            or {"project_id": target_project_id, "name": None, "status": "unknown"},
-            "links": candidate_results,
-            "sources": sources,
-            "interpretation_limits": [
-                "No project, node, or link is created or modified.",
-                "The project list, node list, and link list are separate API reads, not an atomic snapshot.",
-                "A free-port observation can become stale immediately after this read; it is not a reservation.",
-                "A missing node port list is unknown, not proof that the requested port is absent or free.",
-                "Automatic port selection is not preflighted; supply an exact port name or adapter/port pair.",
-            ],
-        },
-        indent=2,
-        ensure_ascii=False,
+    response = {
+        "status": overall_status,
+        "read_only": True,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "project": project_target
+        or {"project_id": target_project_id, "name": None, "status": "unknown"},
+        "links": candidate_results,
+        "sources": sources,
+        "interpretation_limits": list(_LAB_LINK_PREFLIGHT_LIMITATIONS),
+    }
+    output = _bounded_link_preflight_json(response)
+    if output is not None:
+        return output
+    summary_output = _bounded_link_preflight_json(
+        _link_preflight_output_limit_payload(response)
+    )
+    if summary_output is not None:
+        return summary_output
+    return _error(
+        "Link preflight output exceeds its limit",
+        "The bounded endpoint and check summary did not fit the 4 MiB output budget.",
     )

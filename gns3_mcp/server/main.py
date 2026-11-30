@@ -186,6 +186,10 @@ from tools.lab_inventory_output_models import (
 from tools.lab_report_tools import LabReportOutput, lab_report_impl, structure_lab_report_output
 from tools.lab_report_export_tools import lab_report_export_impl
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
+from tools.lab_link_preflight_output_models import (
+    LabLinkPreflightOutput,
+    structure_lab_link_preflight_output,
+)
 from tools.lab_plan_tools import (
     LabPlanV1,
     lab_plan_apply_impl,
@@ -3613,19 +3617,22 @@ async def lab_link_preflight(
     ctx: Context,
     project_id: Annotated[
         str,
+        Field(max_length=64),
         "Exact GNS3 project UUID. This tool does not use or change the selected project.",
     ],
     links: Annotated[
         list[LabLinkCandidate],
+        Field(min_length=1, max_length=64),
         (
             "One to 64 links between exact node IDs. Endpoints need port_name or numeric "
             "adapter/port; optional expected_link_type is rechecked."
         ),
     ],
-) -> str:
+) -> LabLinkPreflightOutput:
     """Preflight explicit link endpoints, optional types, and batch port conflicts without mutations."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await lab_link_preflight_impl(app, project_id=project_id, links=links)
+    result_text = await lab_link_preflight_impl(app, project_id=project_id, links=links)
+    return structure_lab_link_preflight_output(result_text)
 
 
 @mcp.tool(
