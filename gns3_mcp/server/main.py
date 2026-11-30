@@ -19,6 +19,7 @@ if lib_dir.exists():
 sys.path.insert(0, str(server_dir))
 
 import argparse
+import asyncio
 import inspect
 import json
 import logging
@@ -1019,6 +1020,22 @@ async def node_setup(
 # ============================================================================
 
 
+def _controller_version_summary(raw: object) -> dict[str, Any]:
+    version = raw.get("version") if isinstance(raw, dict) else None
+    if (
+        isinstance(version, str)
+        and 1 <= len(version) <= 128
+        and version == version.strip()
+        and all(32 <= ord(character) <= 126 for character in version)
+    ):
+        return {"status": "observed", "version": version}
+    return {
+        "status": "unknown",
+        "version": None,
+        "reason": "version_response_unrecognized",
+    }
+
+
 @mcp.tool(
     name="gns3_connection",
     tags={"connection", "management", "diagnostics"},
@@ -1027,7 +1044,8 @@ async def gns3_connection(
     ctx: Context,
     action: Annotated[
         Literal["check", "retry", "reconnect"],
-        "Action: 'check' (status, current project, newer gns3-mcp release), 'retry' (re-auth only), "
+        "Action: 'check' (status, current project, MCP/controller versions, newer gns3-mcp release), "
+        "'retry' (re-auth only), "
         "'reconnect' (re-auth + clear all console/SSH/notification sessions); check also reports the active mutation policy",
     ],
 ) -> str:
@@ -1037,8 +1055,8 @@ async def gns3_connection(
 
     Actions:
         - check: Check connection status (connection state, error details, last attempt time,
-          current project, server version and mutation policy; `update_available` with the update command when
-          PyPI has a newer release - looked up within 300 ms, omitted otherwise)
+          current project, MCP version, controller version status, and mutation policy; `update_available`
+          with the update command when PyPI has a newer release - looked up within 300 ms, omitted otherwise)
         - retry: Force immediate re-authentication (bypasses exponential backoff)
         - reconnect: Full reconnect - re-authenticate AND clear all console/SSH/notification sessions.
           Use after GNS3 server restart, project switch, or when sessions are stale.
@@ -1068,6 +1086,31 @@ async def gns3_connection(
     if action == "check":
         # Check connection status
         console_count = len(app.console.list_sessions())
+        controller_version: dict[str, Any] = {
+            "status": "unknown",
+            "version": None,
+            "reason": "controller_not_connected",
+        }
+        if gns3.is_connected:
+            try:
+                version_response = await asyncio.wait_for(
+                    gns3.get_version(max_response_bytes=16 * 1024),
+                    timeout=3.0,
+                )
+                controller_version = _controller_version_summary(version_response)
+            except asyncio.TimeoutError:
+                controller_version = {
+                    "status": "unknown",
+                    "version": None,
+                    "reason": "version_request_timed_out",
+                }
+            except Exception as exc:
+                logger.debug("Could not read GNS3 controller version: %s", exc)
+                controller_version = {
+                    "status": "unknown",
+                    "version": None,
+                    "reason": "version_endpoint_unavailable",
+                }
         current_project = None
         if app.current_project_id:
             current_project = {"id": app.current_project_id}
@@ -1097,7 +1140,10 @@ async def gns3_connection(
                 "console": console_count,
                 "notification": app.notification_manager.is_subscribed,
             },
+            # Keep the existing field for clients that already consume it.
             "version": VERSION,
+            "mcp_version": VERSION,
+            "controller_version": controller_version,
         }
         # GM-110: waits at most 300 ms; slow network or errors = no report
         notice = await update_notice(VERSION)
@@ -5409,7 +5455,8 @@ TOOL_REGISTRY = {
         "categories": ["connection", "management", "diagnostics"],
         "capabilities": ["CRUD", "mutating"],
         "resources": [],
-        "description": "Manage GNS3 server connection (check, retry, reconnect with session cleanup)",
+        "description": "Check MCP/controller versions and connection state, retry auth, or reconnect "
+        "with session cleanup",
         "actions": ["check", "retry", "reconnect"],
     },
     "project": {

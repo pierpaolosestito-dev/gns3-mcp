@@ -68,7 +68,7 @@ uvx gns3-mcp@latest configure --instructions
 
 ### Updating
 
-`gns3_connection(action="check")` tells the agent when PyPI has a newer release (`update_available`, with the command for your install). The lookup waits at most 300 ms and stays silent on a slow or broken network; `GNS3_MCP_UPDATE_CHECK=false` turns it off.
+`gns3_connection(action="check")` tells the agent the MCP package version, the bounded GNS3 controller version read when connected, and whether PyPI has a newer release (`update_available`, with the command for your install). The existing `version` field remains the MCP package version; `mcp_version` labels it explicitly, while `controller_version` reports `observed` or `unknown`. Controller version is informational and does not prove endpoint or schema compatibility. The PyPI lookup waits at most 300 ms and stays silent on a slow or broken network; `GNS3_MCP_UPDATE_CHECK=false` turns it off.
 
 | Installed with | Update |
 |---|---|

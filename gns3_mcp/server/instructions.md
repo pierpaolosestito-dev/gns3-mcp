@@ -437,7 +437,7 @@ SSH status/history/buffer and proxy health share a streaming JSON reader with `A
 
 ## Connection
 
-The server starts without waiting for GNS3 and authenticates in the background (retry 5 s -> 300 s). `gns3_connection(action="check")` shows the state and last error, the current project and the server version; when PyPI has a newer gns3-mcp it adds `update_available` with the update command - tell the user. `retry` re-authenticates now, `reconnect` also clears console/SSH/notification sessions (use after a GNS3 restart; a single dropped console needs no reconnect).
+The server starts without waiting for GNS3 and authenticates in the background (retry 5 s -> 300 s). `gns3_connection(action="check")` shows the state and last error, the current project, and separate MCP and GNS3 controller versions. The legacy `version` field is the MCP package version; `mcp_version` names it explicitly. `controller_version` reports an allowlisted controller version as `observed` or `unknown`, with a bounded GET only while connected. It does not determine endpoint/schema compatibility. When PyPI has a newer gns3-mcp the result adds `update_available` with the update command - tell the user. `retry` re-authenticates now, `reconnect` also clears console/SSH/notification sessions (use after a GNS3 restart; a single dropped console needs no reconnect).
 
 ## Troubleshooting
 
