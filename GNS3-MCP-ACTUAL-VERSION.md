@@ -1282,6 +1282,14 @@ La guard C4d1 resta obbligatoria: `Project.update()` emette `project.updated` co
 
 Verifica statica C4d: `python -m compileall -q gns3_mcp/server`, `git diff --check`, audit AST di campi allowlist/client/tool/registry e ricerca dei call-site di create/duplicate/import/update. Nessun test automatico/import runtime o controller GNS3 live.
 
+## H2f6c1 - Output strict per project metadata update (2026-11-30)
+
+Il wrapper MCP `project_metadata` conserva l'output JSON stringa di `action="get"`; soltanto `action="update"` passa attraverso `structure_project_metadata_update_output()` e restituisce structured content strict. I modelli `extra="forbid"` distinguono target/action/input invalidi, errori con eventuale HTTP status, preview `preview|confirmation_required|plan_changed|blocked`, esito `uncertain` e i sei risultati di read-back (`success`, `rename_not_reconciled`, `request_succeeded_but_readback_differs`, `requested_values_observed_after_request_error`, `not_applied`, `partial_or_concurrent_change`). Il parser rifiuta output JSON non riconosciuti o oltre 1 MiB come `invalid_response`, senza riproporre il body.
+
+La preview mantiene allowlist e fingerprint esistenti, ETag solo come booleano, summary variables senza valori e nessun path/filename assoluto. Il preflight rename tipizza i 14 stati del controllo file/inventario; il read-back mantiene espliciti lo stato di riconciliazione del `.gns3` e la differenza tra valori richiesti osservati e risposta di update fallita. `requested_values_observed_after_request_error` non prova causalità: i valori potrebbero essere stati scritti da un altro client. Non cambia il comportamento del client, del controller, dell'ETag, della mutation policy o della cancellazione.
+
+Verifica statica H2f6c1: `python -m compileall -q gns3_mcp/server`, parsing AST/source assertions per field-set, union, cap e wiring limitato a `update`, controllo delle nuove righe Python <=120 e `git diff --check`. Nessun test automatico/import runtime, chiamata controller/compute/proxy/guest live.
+
 ## C4e - Lock/unlock controllato del progetto (2026-11-29)
 
 ### Contratto upstream v3.1.0a7

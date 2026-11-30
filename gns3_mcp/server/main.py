@@ -282,6 +282,10 @@ from tools.project_lifecycle_output_models import (
     structure_project_lifecycle_output,
 )
 from tools.project_metadata_tools import project_metadata_impl
+from tools.project_metadata_output_models import (
+    ProjectMetadataUpdateOutput,
+    structure_project_metadata_update_output,
+)
 from tools.project_tools import (
     close_project_impl,
     create_project_impl,
@@ -1747,17 +1751,18 @@ async def project_metadata(
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest update preview"
     ] = None,
-) -> str:
+) -> ProjectMetadataUpdateOutput | str:
     """Read redacted project metadata or conditionally update safe metadata fields.
 
     Updates require an exact preview fingerprint and the current project ETag. They are
     blocked if project variable values are present or their state cannot be inspected,
     because GNS3 broadcasts the full project representation on metadata changes. A name
     change also preflights project-name uniqueness and the .gns3 file rename, then verifies
-    the resulting filename state without returning server paths.
+    the resulting filename state without returning server paths. The update action returns
+    strict structured content; the get action keeps its legacy JSON string.
     """
     app: AppContext = ctx.request_context.lifespan_context
-    return await project_metadata_impl(
+    result = await project_metadata_impl(
         app.gns3,
         action,
         project_id,
@@ -1765,6 +1770,9 @@ async def project_metadata(
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
+    if action == "update":
+        return structure_project_metadata_update_output(result)
+    return result
 
 
 @mcp.tool(
