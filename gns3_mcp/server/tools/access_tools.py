@@ -38,6 +38,7 @@ from exceptions import (
     GNS3ApiKeyCreateResponseError,
 )
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_access_role_readback_phase
 from tools.access_acl_support import (
     ACCESS_ACL_ENTRY_LIMIT,
     ACCESS_ACL_PATH_LIMIT,
@@ -4605,6 +4606,7 @@ async def access_role_delete_impl(
     except Exception:
         write_error = "request_error"
 
+    mark_access_role_readback_phase()
     state = await _readback_access_role_delete(
         gns3,
         role_id=role_id,
@@ -4658,6 +4660,7 @@ async def access_role_delete_impl(
     if cleanup_ids:
         await asyncio.gather(*(delete_path_ace(ace_id) for ace_id in cleanup_ids))
 
+    mark_access_role_readback_phase()
     final_state = await _readback_access_role_delete(
         gns3,
         role_id=role_id,

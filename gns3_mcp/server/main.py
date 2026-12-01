@@ -582,6 +582,35 @@ async def _run_access_group_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_access_role_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain one target-free receipt when a confirmed role action is cancelled."""
+    if (
+        action not in {"create", "update", "delete", "grant_privilege", "revoke_privilege"}
+        or confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("access_role", fingerprint.casefold())
+    receipt.begin_access_role_action(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_node_mutation_with_receipt(
     action: str,
     confirm: bool,
@@ -2268,7 +2297,17 @@ async def access_group(
 
 @mcp.tool(
     name="access_role",
-    tags={"access", "roles", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+    tags={
+        "access",
+        "roles",
+        "bounded",
+        "plan",
+        "requires-confirmation",
+        "mutating",
+        "admin",
+        "redacted",
+        "cancellation-receipt",
+    },
 )
 async def access_role(
     ctx: Context,
@@ -2315,17 +2354,22 @@ async def access_role(
 ) -> AccessRoleOutput:
     """Read roles or preview/confirm role mutations as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_role_impl(
-        app.gns3,
-        action=action,
-        role_id=role_id,
-        privilege_id=privilege_id,
-        name=name,
-        description=description,
-        patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
-        admin_profile_enabled=app.admin_profile_enabled,
+    result = await _run_access_role_mutation_with_receipt(
+        action,
+        confirm,
+        expected_plan_sha256,
+        access_role_impl(
+            app.gns3,
+            action=action,
+            role_id=role_id,
+            privilege_id=privilege_id,
+            name=name,
+            description=description,
+            patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=app.admin_profile_enabled,
+        ),
     )
     return structure_access_role_output(result)
 
@@ -4361,6 +4405,7 @@ def operation_receipt(
             "access_api_key",
             "access_user",
             "access_group",
+            "access_role",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -7028,12 +7073,20 @@ TOOL_REGISTRY = {
     },
     "access_role": {
         "categories": ["access", "roles", "admin"],
-        "capabilities": ["read-only", "mutating", "bounded", "plan", "strict-output"],
+        "capabilities": [
+            "read-only",
+            "mutating",
+            "bounded",
+            "plan",
+            "strict-output",
+            "redacted",
+            "cancellation-receipt",
+        ],
         "resources": [],
         "description": (
             "Read roles or preview/confirm role creation, metadata update, deletion and privilege grants/revokes; "
-            "requires the admin profile "
-            "and verified superadmin identity"
+            "requires the admin profile and verified superadmin identity; "
+            "confirmed mutations support target-free cancellation receipt lookup"
         ),
         "actions": [
             "list",
@@ -7531,7 +7584,7 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including API-key, user, and group actions; "
+            "including API-key, user, group, and role actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
