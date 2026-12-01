@@ -288,12 +288,14 @@ from tools.server_statistics_output_models import (
     structure_server_statistics_output,
 )
 from tools.access_output_models import (
+    AccessAclOutput,
     AccessApiKeyOutput,
     AccessGroupOutput,
     AccessPrivilegeCatalogOutput,
     AccessRoleOutput,
     AccessUserOutput,
     AccessWhoAmIOutput,
+    structure_access_acl_output,
     structure_access_api_key_output,
     structure_access_group_output,
     structure_access_privilege_catalog_output,
@@ -301,7 +303,11 @@ from tools.access_output_models import (
     structure_access_user_output,
     structure_access_whoami_output,
 )
-from tools.access_input_models import AccessRoleUpdatePatch, AccessUserUpdatePatch
+from tools.access_input_models import (
+    AccessAclCreateRequest,
+    AccessRoleUpdatePatch,
+    AccessUserUpdatePatch,
+)
 from tools.server_settings_output_models import (
     ServerSettingsOutput,
     structure_server_settings_output,
@@ -383,6 +389,7 @@ from tools.access_tools import (
     access_user_impl,
     access_whoami_impl,
 )
+from tools.access_acl_tools import access_acl_impl
 from tools.server_settings_tools import server_settings_impl
 from tools.server_settings_update_tools import (
     ServerSettingsPatch,
@@ -2293,6 +2300,57 @@ async def access_group(
         ),
     )
     return structure_access_group_output(result)
+
+
+@mcp.tool(
+    name="access_acl",
+    tags={
+        "access",
+        "acl",
+        "endpoints",
+        "bounded",
+        "plan",
+        "requires-confirmation",
+        "mutating",
+        "admin",
+        "redacted",
+    },
+)
+async def access_acl(
+    ctx: Context,
+    action: Annotated[
+        Literal["endpoints", "list", "get", "create"],
+        "List endpoint paths/ACL entries, read one ACE, or preview/confirm an ACE create",
+    ],
+    ace_id: Annotated[
+        StrictStr | None,
+        "Exact ACE UUID for get only",
+    ] = None,
+    ace: Annotated[
+        AccessAclCreateRequest | None,
+        "For create only: exact principal, catalog endpoint path, role, allowed and propagate flags",
+    ] = None,
+    confirm: Annotated[
+        StrictBool,
+        "Execute create only after reviewing the exact preview",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
+    ] = None,
+) -> AccessAclOutput:
+    """Read ACL endpoints/entries or preview and create one ACE as verified superadmin."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_acl_impl(
+        app.gns3,
+        action=action,
+        ace_id=ace_id,
+        admin_profile_enabled=app.admin_profile_enabled,
+        ace=ace.model_dump() if ace is not None else None,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_access_acl_output(result)
 
 
 @mcp.tool(
@@ -7097,6 +7155,25 @@ TOOL_REGISTRY = {
             "grant_privilege",
             "revoke_privilege",
         ],
+    },
+    "access_acl": {
+        "categories": ["access", "acl", "endpoints"],
+        "capabilities": [
+            "read-only",
+            "mutating",
+            "bounded",
+            "plan",
+            "requires-confirmation",
+            "strict-output",
+            "redacted",
+        ],
+        "resources": [],
+        "description": (
+            "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE creation using "
+            "an exact catalog path, principal, role, allowed, and propagation; requires the admin profile "
+            "and verified superadmin identity"
+        ),
+        "actions": ["endpoints", "list", "get", "create"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],

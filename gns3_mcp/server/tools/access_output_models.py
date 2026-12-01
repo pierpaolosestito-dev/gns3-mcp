@@ -41,6 +41,12 @@ _ROLE_PRIVILEGE_LIMIT = 2048
 _GROUP_MEMBER_LIMIT = 2048
 _ACCESS_ACL_LIMIT = 10_000
 _ACCESS_ACL_PATH_LIMIT = 2_048
+_ACCESS_ACL_ENDPOINT_TYPE = Literal[
+    "root", "project", "node", "link", "user", "group", "role", "image", "template"
+]
+_ACCESS_ACL_PATH = Annotated[
+    StrictStr, StringConstraints(min_length=1, max_length=_ACCESS_ACL_PATH_LIMIT, pattern=r"^/.*$")
+]
 _ACCESS_ACL_SAMPLE_LIMIT = 32
 _GROUP_DELETE_PATH_ACE_LIMIT = 32
 _ROLE_DELETE_PATH_ACE_LIMIT = 32
@@ -138,6 +144,227 @@ class AccessRole(_AccessOutputModel):
             or len(set(privilege_names)) != len(privilege_names)
         ):
             raise ValueError("role privilege assignments contain duplicates")
+        return self
+
+
+class AccessAclEndpoint(_AccessOutputModel):
+    endpoint: _ACCESS_ACL_PATH
+    endpoint_type: _ACCESS_ACL_ENDPOINT_TYPE
+
+    @model_validator(mode="after")
+    def validate_root_endpoint(self) -> "AccessAclEndpoint":
+        if (self.endpoint == "/") != (self.endpoint_type == "root"):
+            raise ValueError("root ACL endpoint type and path are inconsistent")
+        if any(ord(char) < 32 or ord(char) == 127 for char in self.endpoint):
+            raise ValueError("ACL endpoint contains control characters")
+        self.endpoint.encode("utf-8", errors="strict")
+        return self
+
+
+class AccessAclAce(_AccessOutputModel):
+    ace_id: _UUID_TEXT
+    ace_type: Literal["user", "group"]
+    path: _ACCESS_ACL_PATH
+    propagate: StrictBool | None
+    allowed: StrictBool | None
+    user_id: _UUID_TEXT | None
+    group_id: _UUID_TEXT | None
+    role_id: _UUID_TEXT
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessAclAce":
+        if (self.ace_type == "user" and (self.user_id is None or self.group_id is not None)) or (
+            self.ace_type == "group" and (self.group_id is None or self.user_id is not None)
+        ):
+            raise ValueError("ACL principal does not match the entry type")
+        if any(ord(char) < 32 or ord(char) == 127 for char in self.path):
+            raise ValueError("ACL path contains control characters")
+        self.path.encode("utf-8", errors="strict")
+        return self
+
+
+class AccessAclLimits(_AccessOutputModel):
+    response_bytes: Literal[2_097_152]
+    detail_response_bytes: Literal[65_536]
+    record_limit: Literal[_ACCESS_ACL_LIMIT]
+    path_characters: Literal[_ACCESS_ACL_PATH_LIMIT]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessAclEndpointsComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["endpoints"]
+    count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    endpoints: list[AccessAclEndpoint] = Field(max_length=_ACCESS_ACL_LIMIT)
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_inventory(self) -> "AccessAclEndpointsComplete":
+        paths = [item.endpoint for item in self.endpoints]
+        if self.count != len(paths) or len(set(paths)) != len(paths):
+            raise ValueError("ACL endpoint inventory count or paths are inconsistent")
+        return self
+
+
+class AccessAclListComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["list"]
+    count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    aces: list[AccessAclAce] = Field(max_length=_ACCESS_ACL_LIMIT)
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_inventory(self) -> "AccessAclListComplete":
+        ids = [item.ace_id for item in self.aces]
+        if self.count != len(ids) or len(set(ids)) != len(ids):
+            raise ValueError("ACL inventory count or identities are inconsistent")
+        return self
+
+
+class AccessAclDetailComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["get"]
+    requested_ace_id: _UUID_TEXT
+    ace: AccessAclAce
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessAclDetailComplete":
+        if self.ace.ace_id != self.requested_ace_id:
+            raise ValueError("ACL detail identity does not match the requested ID")
+        return self
+
+
+class AccessAclCreateTarget(_AccessOutputModel):
+    ace_type: Literal["user", "group"]
+    path: _ACCESS_ACL_PATH
+    role_id: _UUID_TEXT
+    user_id: _UUID_TEXT | None
+    group_id: _UUID_TEXT | None
+    allowed: StrictBool
+    propagate: StrictBool
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessAclCreateTarget":
+        if (self.ace_type == "user" and (self.user_id is None or self.group_id is not None)) or (
+            self.ace_type == "group" and (self.group_id is None or self.user_id is not None)
+        ):
+            raise ValueError("ACL target principal does not match the entry type")
+        return self
+
+
+class AccessAclCreatePlan(_AccessOutputModel):
+    action: Literal["create"]
+    scope: Literal["controller_access_control_entry"]
+    owner_user_id: _UUID_TEXT
+    target: AccessAclCreateTarget
+    principal_name: Annotated[StrictStr, StringConstraints(max_length=512)] | None
+    principal_active: StrictBool | None
+    principal_is_builtin: StrictBool | None
+    group_member_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    role_name: Annotated[StrictStr, StringConstraints(max_length=256)] | None
+    role_is_builtin: StrictBool
+    role_privilege_count: Annotated[StrictInt, Field(ge=0, le=_ROLE_PRIVILEGE_LIMIT)]
+    endpoint_type: _ACCESS_ACL_ENDPOINT_TYPE
+    access_effect: Literal["grant", "deny"]
+    propagation_scope: Literal["selected_path_only", "selected_path_and_descendants"]
+    exact_duplicate_count: Literal[0]
+    reference_snapshot_sha256: _SHA256
+    required_privilege: Literal["ACE.Allocate"]
+    effective_rights_note: Literal[
+        "Effective rights are not computed; other ACEs, principal memberships, role privileges, "
+        "deny rules, precedence, and propagation can change the result."
+    ]
+    plan_sha256: _SHA256
+    preview_nonce: _PREVIEW_NONCE
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_effect(self) -> "AccessAclCreatePlan":
+        if self.access_effect != ("grant" if self.target.allowed else "deny"):
+            raise ValueError("ACL access effect does not match allowed")
+        expected_scope = (
+            "selected_path_and_descendants" if self.target.propagate else "selected_path_only"
+        )
+        if self.propagation_scope != expected_scope:
+            raise ValueError("ACL propagation scope does not match propagate")
+        if self.target.ace_type == "user":
+            if (
+                self.principal_active is None
+                or self.principal_is_builtin is not None
+                or self.group_member_count is not None
+            ):
+                raise ValueError("user ACE principal metadata is inconsistent")
+        elif (
+            self.principal_active is not None
+            or self.principal_is_builtin is None
+            or self.group_member_count is None
+        ):
+            raise ValueError("group ACE membership metadata is inconsistent")
+        return self
+
+
+class AccessAclCreatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessAclCreatePlan
+
+
+class AccessAclCreateNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["create"]
+    existing_ace: AccessAclAce
+    matching_entry_count: Annotated[StrictInt, Field(ge=1, le=_ACCESS_ACL_LIMIT)]
+    desired_state_observed: Literal[True]
+    controller_acknowledged: Literal[False]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessAclCreateComplete(_AccessOutputModel):
+    status: Literal["created"]
+    action: Literal["create"]
+    plan_sha256: _SHA256
+    ace: AccessAclAce
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessAclCreateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["create"]
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    observed_ace: AccessAclAce | None
+    desired_state_observed: StrictBool | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect the current ACL inventory and request a fresh preview before any further mutation."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessAclCreateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_ace is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed ACL read-back is inconsistent")
+        elif self.observed_ace is not None or self.desired_state_observed is not None:
+            raise ValueError("missing ACL read-back is inconsistent")
         return self
 
 
@@ -2045,6 +2272,7 @@ class AccessError(_AccessOutputModel):
         "protected_group",
         "group_delete_cleanup_limit_exceeded",
         "invalid_member",
+        "ace_not_found",
     ]
 
 
@@ -2115,6 +2343,17 @@ AccessRoleOutput = (
     | AccessError
     | AccessInvalidResponse
 )
+AccessAclOutput = (
+    AccessAclEndpointsComplete
+    | AccessAclListComplete
+    | AccessAclDetailComplete
+    | AccessAclCreatePreview
+    | AccessAclCreateNoop
+    | AccessAclCreateComplete
+    | AccessAclCreateUncertain
+    | AccessError
+    | AccessInvalidResponse
+)
 AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
 AccessApiKeyOutput = (
     AccessApiKeyListComplete
@@ -2133,6 +2372,7 @@ _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
 _ACCESS_USER_ADAPTER = TypeAdapter(AccessUserOutput)
 _ACCESS_GROUP_ADAPTER = TypeAdapter(AccessGroupOutput)
 _ACCESS_ROLE_ADAPTER = TypeAdapter(AccessRoleOutput)
+_ACCESS_ACL_ADAPTER = TypeAdapter(AccessAclOutput)
 _API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
 _API_KEY_ADAPTER = TypeAdapter(AccessApiKeyOutput)
 
@@ -2172,6 +2412,11 @@ def structure_access_group_output(value: str) -> AccessGroupOutput:
 def structure_access_role_output(value: str) -> AccessRoleOutput:
     """Strictly validate bounded role inventory/detail and assigned privileges."""
     return _structure(value, _ACCESS_ROLE_ADAPTER)
+
+
+def structure_access_acl_output(value: str) -> AccessAclOutput:
+    """Strictly validate endpoint, ACL inventory, and exact ACE detail output."""
+    return _structure(value, _ACCESS_ACL_ADAPTER)
 
 
 def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:

@@ -969,8 +969,23 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_acl_endpoints(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/acl/endpoints - list controller ACL endpoint paths (ACE.Audit)"""
+        pass
+
+    @abstractmethod
     async def get_aces(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/access/acl - list all ACL entries (ACE.Audit)"""
+        pass
+
+    @abstractmethod
+    async def get_ace(self, ace_id: str, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
+        """GET /v3/access/acl/{ace_id} - read one ACL entry (ACE.Audit)"""
+        pass
+
+    @abstractmethod
+    async def create_ace(self, ace: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v3/access/acl - create one ACL entry (ACE.Allocate)"""
         pass
 
     @abstractmethod

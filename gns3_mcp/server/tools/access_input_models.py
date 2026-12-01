@@ -2,7 +2,49 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, StrictStr
+from typing import Annotated, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StrictBool,
+    StrictStr,
+    StringConstraints,
+    model_validator,
+)
+
+
+_ACL_UUID = Annotated[
+    StrictStr,
+    StringConstraints(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ),
+]
+_ACL_PATH = Annotated[StrictStr, StringConstraints(min_length=1, max_length=2048, pattern=r"^/.*$")]
+
+
+class AccessAclCreateRequest(BaseModel):
+    """Strict create payload with exactly one principal and explicit policy flags."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    ace_type: Literal["user", "group"]
+    path: _ACL_PATH
+    role_id: _ACL_UUID
+    user_id: _ACL_UUID | None = None
+    group_id: _ACL_UUID | None = None
+    allowed: StrictBool
+    propagate: StrictBool
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessAclCreateRequest":
+        if (self.ace_type == "user" and (self.user_id is None or self.group_id is not None)) or (
+            self.ace_type == "group" and (self.group_id is None or self.user_id is not None)
+        ):
+            raise ValueError("exactly one principal matching ace_type is required")
+        return self
 
 
 class AccessUserUpdatePatch(BaseModel):
