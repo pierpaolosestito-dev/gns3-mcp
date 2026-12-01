@@ -287,6 +287,10 @@ from tools.server_statistics_output_models import (
     ServerStatisticsOutput,
     structure_server_statistics_output,
 )
+from tools.server_settings_output_models import (
+    ServerSettingsOutput,
+    structure_server_settings_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -336,6 +340,7 @@ from tools.project_tools import (
     project_stats_impl,
 )
 from tools.server_statistics_tools import server_statistics_impl
+from tools.server_settings_tools import server_settings_impl
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -523,6 +528,33 @@ async def _run_drawing_mutation_with_receipt(
         target_id=target_id,
         target_index=0 if action == "batch" else None,
     )
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_controller_settings_mutation_with_receipt(
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a redacted receipt when a confirmed global settings update is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("controller_settings", fingerprint.casefold())
+    receipt.begin("controller_settings")
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -1890,6 +1922,21 @@ async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
         admin_profile_enabled=app.admin_profile_enabled,
     )
     return structure_server_statistics_output(result)
+
+
+@mcp.tool(
+    name="server_settings",
+    tags={"controller", "settings", "read-only", "admin"},
+    annotations={"read_only": True},
+)
+async def server_settings(ctx: Context) -> ServerSettingsOutput:
+    """Read bounded, redacted controller settings as a verified superadmin."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await server_settings_impl(
+        app.gns3,
+        admin_profile_enabled=app.admin_profile_enabled,
+    )
+    return structure_server_settings_output(result)
 
 
 @mcp.tool(
@@ -3708,6 +3755,7 @@ def operation_receipt(
             "node_mutation",
             "link_mutation",
             "drawing_mutation",
+            "controller_settings",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6317,6 +6365,16 @@ TOOL_REGISTRY = {
         "description": (
             "Read allowlisted controller-wide compute, project, node, link, and Web Wireshark statistics; "
             "requires the admin profile and verified superadmin identity"
+        ),
+        "actions": ["get"],
+    },
+    "server_settings": {
+        "categories": ["controller", "settings", "admin"],
+        "capabilities": ["read-only", "bounded", "strict-output", "redacted"],
+        "resources": [],
+        "description": (
+            "Read allowlisted running controller and emulator settings with paths, credentials, repository URLs, "
+            "usernames and interface lists redacted; requires admin profile and verified superadmin identity"
         ),
         "actions": ["get"],
     },

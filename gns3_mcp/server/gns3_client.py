@@ -41,6 +41,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_controller_mutation_dispatch,
+    mark_controller_settings_mutation_response,
     mark_drawing_controller_mutation_response,
     mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
@@ -82,6 +83,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_drawing_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_controller_settings_mutation_response(
         method,
         request_path,
     )
@@ -532,6 +537,20 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(response, dict):
             raise ValueError("GNS3 server statistics response must be a JSON object")
+        return response
+
+    async def get_server_settings(
+        self, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET controller settings with a decoded-body cap."""
+        await self._ensure_authenticated()
+        response = await self._get_json(
+            f"{self.base_url}/v3/settings",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(response, dict):
+            raise ValueError("GNS3 server settings response must be a JSON object")
         return response
 
     async def get_project_markers(

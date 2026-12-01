@@ -75,6 +75,13 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_server_settings(
+        self, *, max_response_bytes: int
+    ) -> Dict[str, Any]:
+        """GET bounded controller settings from /v3/settings."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:

@@ -23,6 +23,7 @@ ReceiptScope = Literal[
     "node_mutation",
     "link_mutation",
     "drawing_mutation",
+    "controller_settings",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -38,6 +39,7 @@ _SCOPES = frozenset(
         "node_mutation",
         "link_mutation",
         "drawing_mutation",
+        "controller_settings",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -59,6 +61,7 @@ _OPERATION_NAMES = frozenset(
         "configuration",
         "verification",
         "controller_mutation",
+        "controller_settings",
         "guest_command",
         "image_upload",
     }
@@ -166,6 +169,14 @@ class _DrawingMutationReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _ControllerSettingsReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["controller_settings"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -173,6 +184,7 @@ ReceiptOperationOutput = Annotated[
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
         _DrawingMutationReceiptOperation,
+        _ControllerSettingsReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -477,6 +489,28 @@ class ActiveOperationReceipt:
                 row["target_id"] = self.current_target_id
             if self.current_target_index is not None:
                 row["target_index"] = self.current_target_index
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
+        if operation == "controller_settings":
+            safe_status = status if status in _OPERATION_STATUSES else "uncertain"
+            row: dict[str, object] = {
+                "operation": "controller_settings",
+                "status": safe_status,
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": (
+                    self.current_readback
+                    if self.current_readback in {"observed", "not_observed", "unknown"}
+                    else "unknown"
+                ),
+                "causality_established": False,
+            }
             if len(self.operations) < MAX_RECEIPT_OPERATIONS:
                 self.operations.append(row)
             else:
@@ -905,12 +939,37 @@ def mark_drawing_controller_mutation_response(method: str, request_path: str) ->
     receipt.mark_dispatch_result("sent")
 
 
+def mark_controller_settings_mutation_response(method: str, request_path: str) -> None:
+    """Record an HTTP response only for the confirmed controller-settings PUT."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "controller_settings"
+        and receipt.current_operation == "controller_settings"
+        and method.upper() == "PUT"
+        and request_path.rstrip("/") == "/v3/settings"
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_link_mutation_readback(observed: bool | None) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if (
         receipt is not None
         and receipt.scope == "link_mutation"
         and receipt.current_operation == "link_mutation"
+    ):
+        receipt.set_phase("readback")
+        receipt.mark_readback(observed)
+
+
+def mark_controller_settings_readback(observed: bool | None) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "controller_settings"
+        and receipt.current_operation == "controller_settings"
     ):
         receipt.set_phase("readback")
         receipt.mark_readback(observed)
@@ -975,7 +1034,12 @@ class CancellationReceiptStore:
                             "Inspect the exact drawing state and request a fresh drawing preview "
                             "before another mutation."
                             if scope == "drawing_mutation"
-                            else "Read a fresh lab diff or workflow preview before any new confirmation."
+                            else (
+                                "Read fresh controller settings and request a new settings preview "
+                                "before another update."
+                                if scope == "controller_settings"
+                                else "Read a fresh lab diff or workflow preview before any new confirmation."
+                            )
                         )
                     )
                 )
