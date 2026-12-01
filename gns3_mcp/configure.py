@@ -746,7 +746,6 @@ def resolve_settings(
     for name, flag, key, default in (
         ("host", args.host, "GNS3_HOST", ""),
         ("port", args.port, "GNS3_PORT", "80"),
-        ("user", args.user, "GNS3_USER", "admin"),
     ):
         value, fixed = found(flag, key, default)
         if ask and not fixed:
@@ -797,6 +796,14 @@ def resolve_settings(
     if auth_mode == "password" and env_api_key:
         raise ConfigureError("Unset GNS3_API_KEY before selecting GNS3_PASSWORD")
 
+    user_flag = args.user
+    if user_flag not in (None, ""):
+        user = str(user_flag).strip()
+    else:
+        user = str(environ.get("GNS3_USER") or saved.get("GNS3_USER") or "admin").strip()
+        if auth_mode == "password" and ask:
+            user = (ask("GNS3 user", user) or user).strip()
+
     password = ""
     api_key = ""
     if auth_mode == "api-key":
@@ -823,7 +830,7 @@ def resolve_settings(
     return Settings(
         host=values["host"],
         port=port,
-        user=values["user"],
+        user=user,
         password=password,
         https=https,
         verify_ssl=not args.no_verify_ssl and _truthy(verify),
@@ -988,8 +995,11 @@ def manual_guide(env: Env, settings_done: str | None = None, auto_update: bool =
             f"{fence}ini",
             "GNS3_HOST=192.168.1.20",
             "GNS3_PORT=80",
+            "# GNS3_USER is used only with password authentication.",
             "GNS3_USER=admin",
             "GNS3_PASSWORD=your-password",
+            "# Or clear GNS3_PASSWORD and use the key created by access_api_key:",
+            "# GNS3_API_KEY=gns3_<UUID>_<64-lowercase-hex-secret>",
             fence,
             "",
         ]

@@ -35,7 +35,7 @@ Paste this into Claude Code, Codex, Cursor or any agent that can run commands:
 
 > Install the GNS3 MCP server from https://chistokhinsv.github.io/gns3-mcp
 
-The agent follows the [install steps for agents](https://chistokhinsv.github.io/gns3-mcp/install.md), asks you for the GNS3 server details and runs `configure`. You can type the password into your own terminal instead of giving it to the agent.
+The agent follows the [install steps for agents](https://chistokhinsv.github.io/gns3-mcp/install.md), asks you for the GNS3 server details and runs `configure`. You can enter the password or API key in your own terminal instead of giving it to the agent.
 
 ### Or run one command yourself
 
@@ -45,13 +45,15 @@ uvx gns3-mcp@latest configure claude
 
 Use your agent's name: `claude` (Claude Code), `claude-desktop`, `cursor`, `vscode` (GitHub Copilot), `windsurf` (Devin Desktop), `cline`, `kiro`, `opencode`, `codex` or `gemini`. Without a name it shows a numbered list; `99` (`manual`) is for any other agent: it saves the settings and prints the setup guide. The command:
 
-- asks for the GNS3 host, port, user and password and checks the login;
-- saves them in `~/.gns3-mcp/.env`, so agent configs hold no passwords;
+- asks for the GNS3 host, port and one authentication mode/secret, then checks it with the controller;
+- saves settings in `~/.gns3-mcp/.env`, so agent configs hold no GNS3 credentials;
 - adds the `gns3` server to the agent's MCP config (other servers stay; a backup of each file is kept);
 - adds a short instructions file or block to the agent's rules, telling it to use the GNS3 tools;
 - asks last whether to update automatically (default yes): the agent then runs `uvx gns3-mcp@latest`, which picks up a new release at each start but needs internet to start. Answer no for offline labs: the config pins the version that ran `configure` (`gns3-mcp@<version>`).
 
 Restart the agent afterwards and ask it to list your GNS3 projects. Running it again updates the same entries.
+
+GNS3 authentication accepts exactly one controller password (`GNS3_PASSWORD`) or API key (`GNS3_API_KEY`). Use `--auth-mode api-key` to choose a saved key explicitly when both credential types are present; provide the secret through the environment or the hidden prompt, never a command-line option. The API key format is `gns3_<UUID>_<64 lowercase hex>` and can be created with `access_api_key(action="create")` from an authenticated MCP session.
 
 **Agent not listed, or you prefer to edit the config yourself?** This prints the ready-made config and instructions for every agent, with the file paths for your computer:
 
@@ -63,7 +65,7 @@ uvx gns3-mcp@latest configure --instructions
 |---|---|
 | `--project` | write the project's config files in the current folder instead of the user-wide config |
 | `--dry-run` | show what would change, write nothing |
-| `--yes` | no prompts: `--host`, `--port`, `--user`, and `GNS3_PASSWORD` from the environment |
+| `--yes` | no prompts: `--host`, `--port`, and one of `GNS3_PASSWORD` or `GNS3_API_KEY` from the environment; `--user` is optional (default `admin`) and used only with password auth |
 | `--no-instructions` | leave the agent's rules alone |
 | `--auto-update` / `--no-auto-update` | run `gns3-mcp@latest` (default) or pin this version; the choice is saved and kept by later runs |
 
@@ -104,13 +106,15 @@ The plugin installs the `gns3` MCP server (started locally with `uv run --locked
   ```bash
   claude plugin install gns3-lab --marketplace ChistokhinSV/gns3-mcp
   ```
-- **Claude Code** asks for GNS3 host, port, username and password when the plugin is enabled (the password goes to the system credential store).
+- **Claude Code** asks for GNS3 host, port, and either a password or API key when the plugin is enabled (the selected secret goes to the system credential store).
 - **Cowork** (desktop app): **Customize > Plugins > Add > Add marketplace** → `ChistokhinSV/gns3-mcp`, add **GNS3 Lab**. Cowork does not ask for settings, so put them in `~/.gns3-mcp/.env`:
   ```bash
   GNS3_HOST=192.168.1.20
   GNS3_PORT=80
   GNS3_USER=admin
   GNS3_PASSWORD=your-password
+  # Or leave GNS3_PASSWORD empty and use a key created by access_api_key:
+  # GNS3_API_KEY=gns3_<UUID>_<64-lowercase-hex-secret>
   ```
 - Chat on claude.ai doesn't start local servers - on Claude Desktop use the `.mcpb` below.
 
@@ -124,8 +128,8 @@ The `.mcpb` is an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) (ma
 
 1. Download `mcp-server.mcpb` from [Releases](https://github.com/ChistokhinSV/gns3-mcp/releases), or build it: `just build` (creates `mcp-server\mcp-server.mcpb`)
 2. **Install**: double-click it, drag it into Claude Desktop, or **Settings > Extensions > Advanced settings > Install Extension…**
-3. **Enter credentials** when the installer asks: GNS3 host, GNS3 port, username, password.
-   Change them later in Settings > Extensions > GNS3 Lab Controller. The password is passed to the server as an environment variable, never on the command line.
+3. **Enter credentials** when the installer asks: GNS3 host, port, and either a password or a GNS3 API key.
+   Change them later in Settings > Extensions > GNS3 Lab Controller. The selected secret is passed as an environment variable, never on the command line.
 4. **Check logs** if issues occur:
    ```
    Windows: %APPDATA%\Claude\logs\mcp-server-GNS3 Lab Controller.log
@@ -519,7 +523,7 @@ claude mcp get gns3-mcp
 
 **STDIO Mode (Recommended)**
 
-STDIO mode is more secure - no HTTP service, no authentication needed, runs only when Claude Code is active.
+STDIO mode runs only when Claude Code is active and does not expose an HTTP service or require an MCP transport key. GNS3 controller authentication is still required through one of `GNS3_PASSWORD` or `GNS3_API_KEY`.
 
 **Using uvx (Recommended):**
 
@@ -570,8 +574,11 @@ claude mcp get gns3-mcp
 |----------|----------|-------------|---------|
 | `GNS3_HOST` | Yes | GNS3 server IP/hostname | `192.168.1.20` |
 | `GNS3_PORT` | Yes | GNS3 server port | `80` or `3080` |
-| `GNS3_USER` | Yes | GNS3 username | `admin` |
-| `GNS3_PASSWORD` | Yes | GNS3 password | `your-password` |
+| `GNS3_USER` | Password mode | GNS3 username; ignored in API-key mode | `admin` |
+| `GNS3_PASSWORD` | One of these two | GNS3 controller password | `your-password` |
+| `GNS3_API_KEY` | One of these two | GNS3 controller bearer key, format `gns3_<UUID>_<64 lowercase hex>` | created with `access_api_key(action="create")` |
+
+Set exactly one GNS3 credential. `GNS3_API_KEY` has the permissions of its owner; it is not `MCP_API_KEY` (MCP HTTP/SSE access) or `SSH_PROXY_API_KEY` (SSH proxy access). The `access_api_key` tool shows the full key only in its validated create result. Store it securely; revoke a lost key with `action="revoke"` or permanently remove it with `action="delete"`.
 
 </details>
 
@@ -732,8 +739,8 @@ C:\Users\<username>\AppData\Roaming\Claude\logs\mcp-server-GNS3 Lab Controller.l
 **HTTP mode** requires a persistent service and API key authentication. Only use if you need the service always running or network access from other machines.
 
 **Prerequisites:**
-- `.env` file with GNS3 credentials
-- API key for authentication
+- `.env` file with exactly one GNS3 credential (`GNS3_PASSWORD` or `GNS3_API_KEY`)
+- `MCP_API_KEY` for the MCP HTTP/SSE listener; this is separate from GNS3 authentication
 
 **Setup:**
 
@@ -845,7 +852,7 @@ python gns3_mcp\cli.py
 claude mcp add --transport stdio gns3-mcp --scope project -- python "C:\full\path\to\gns3_mcp\cli.py"
 ```
 
-> Set the password through `GNS3_PASSWORD` in the environment or `.env`; server entrypoints do not accept it as a command-line argument.
+> Set one GNS3 credential through `GNS3_PASSWORD` or `GNS3_API_KEY` in the environment or `.env`; server entrypoints never accept either secret as a command-line argument. A GNS3 API key uses the format `gns3_<UUID>_<64 lowercase hex>`.
 
 **Quality checks and tests:**
 ```powershell
@@ -945,14 +952,12 @@ For **Claude Desktop**, use the `.mcpb` package (STDIO) instead - see Installati
 docker run -d \
   --name gns3-mcp-server \
   -p 8000:8000 \
-  -e GNS3_HOST=192.168.1.20 \
-  -e GNS3_PORT=80 \
-  -e GNS3_USER=admin \
-  -e GNS3_PASSWORD=your-password \
-  -e MCP_API_KEY=your-random-token-here \
+  --env-file .env \
   --restart unless-stopped \
   chistokhinsv/gns3-mcp:latest
 ```
+
+Put GNS3 credentials and `MCP_API_KEY` in `.env`, not in the Docker command. Set exactly one GNS3 credential. `GNS3_API_KEY` is consumed only by the MCP container; optional proxy discovery/widgets use their separate `CONTROLLER_API_KEY` setting.
 
 ### Container Management
 
@@ -978,8 +983,9 @@ docker-compose up -d
 |----------|----------|---------|-------------|
 | `GNS3_HOST` | Yes | - | GNS3 server IP/hostname |
 | `GNS3_PORT` | No | `80` | GNS3 API port |
-| `GNS3_USER` | Yes | - | GNS3 username |
-| `GNS3_PASSWORD` | Yes | - | GNS3 password |
+| `GNS3_USER` | Password mode | - | GNS3 username; ignored in API-key mode |
+| `GNS3_PASSWORD` | One of these two | - | GNS3 controller password |
+| `GNS3_API_KEY` | One of these two | - | GNS3 bearer key (`gns3_<UUID>_<64 lowercase hex>`) |
 | `MCP_API_KEY` | Yes | - | Key clients send in the `MCP_API_KEY` header; container exits without it |
 | `SSH_PROXY_API_KEY` | Yes for Docker Compose / when using SSH proxy | - | Shared secret matching `PROXY_API_KEY` on each proxy; MCP sends HTTP Basic auth as user `proxy` |
 | `SSH_PROXY_BIND_ADDRESS` | Yes for bundled Compose | `192.168.1.20` in sample | Local IPv4 interface where Nginx listens on host port 8022; wildcard addresses are rejected |
@@ -993,6 +999,9 @@ docker-compose up -d
 | `TFTP_UDP_BIND_ADDRESS` | No | `127.0.0.1` | Local IPv4 for optional UDP TFTP; change to a GNS3 lab-facing interface and restrict UDP/69 with the host firewall before enabling the profile |
 | `CONTROLLER_SCHEME` | No | `https` | Scheme used by optional proxy controller clients (discovery/widgets); HTTP requires `CONTROLLER_ALLOW_HTTP=true` |
 | `CONTROLLER_PORT` | No | `443` for HTTPS / `80` for HTTP | Controller port for the optional proxy clients |
+| `CONTROLLER_USERNAME` | Password mode | `admin` | Optional proxy-client username; not needed with `CONTROLLER_API_KEY` |
+| `CONTROLLER_PASSWORD` | Exactly one if a proxy controller client starts | password mode | Root Compose falls back to `GNS3_PASSWORD` only when this variable is unset; set it empty with API-key mode |
+| `CONTROLLER_API_KEY` | Exactly one if a proxy controller client starts | - | GNS3 bearer key for discovery/widgets only; keep it in `.env.proxy`, never the root `.env` |
 | `CONTROLLER_VERIFY_SSL` | No | `true` | Verify the controller certificate; disabling verification emits a warning |
 | `CONTROLLER_ALLOW_HTTP` | No | `false` | Explicitly allow unencrypted HTTP controller requests; use only on a trusted, isolated network |
 | `HTTP_EGRESS_ALLOWED_CIDRS` | No | empty (deny all HTTP destinations) | Comma-separated IP networks allowed for HTTP client/device proxy; loopback, link-local, multicast, unspecified and reserved addresses remain blocked |
@@ -1057,6 +1066,17 @@ Controller-wide administrative tools use a separate opt-in profile. Leave `GNS3_
 
 TFTP HTTP file operations accept safe single-component ASCII basenames only. Uploads and downloads stream through the authenticated proxy; one file is capped at 16 MiB by default, storage at 256 MiB and 512 entries. Replacing a file requires `overwrite=True`; delete names one exact file. Optional UDP TFTP runs as a separate, chrooted, read-only Compose service bound to loopback by default; set `TFTP_UDP_BIND_ADDRESS` to a GNS3-facing host IPv4 before enabling `docker compose --profile tftp-udp up -d`. TFTP has no client authentication, so restrict UDP/69 with a host firewall. Device-to-proxy UDP uploads are disabled; use the authenticated MCP upload tool.
 
+Optional proxy discovery and traffic widgets authenticate to GNS3 independently from the MCP. If either client starts, configure exactly one `CONTROLLER_PASSWORD` or `CONTROLLER_API_KEY`; `CONTROLLER_USERNAME` is used only for password login. API-key mode sends the key directly as Bearer, makes no login request, and does not retry or fall back to password after HTTP 401. The key inherits its GNS3 owner's privileges and has no separate scopes; use a non-superadmin account with only the required audit/drawing permissions where GNS3 supports them. Controller requests use verified HTTPS by default; HTTP requires `CONTROLLER_ALLOW_HTTP=true` on a trusted isolated network.
+
+For root Compose API-key mode, copy `.env.proxy.example` to `.env.proxy`, fill `CONTROLLER_API_KEY`, and leave `CONTROLLER_PASSWORD=` explicitly empty. Use `--env-file .env --env-file .env.proxy` to supply Compose interpolation values. The `gns3-mcp` service still declares only `.env` as its `env_file`; never add `.env.proxy` there or put `CONTROLLER_API_KEY` in the root `.env`. The key reaches only `proxy-discovery-helper` and, with `docker-compose.widgets.yml`, `ssh-proxy-api`; Nginx and GNS3 lab proxy nodes do not receive it. An explicit empty `CONTROLLER_PASSWORD` suppresses the fallback from `GNS3_PASSWORD`; if unset, existing password-mode fallback is preserved.
+
+Examples with the isolated file:
+
+```bash
+docker compose --env-file .env --env-file .env.proxy --profile proxy-discovery up -d
+docker compose --env-file .env --env-file .env.proxy -f docker-compose.yml -f docker-compose.widgets.yml up -d
+```
+
 The SSH proxy requires `SSH_PROXY_API_KEY` in the MCP environment and the same value as `PROXY_API_KEY` on each proxy container. The main Compose deployment runs FastAPI on loopback port 8080 and Nginx on host port 8022, bound only to `SSH_PROXY_BIND_ADDRESS`; the root Compose requires this to be a local IPv4 reachable by the MCP container. GNS3-managed proxy nodes run the same image in authenticated API-only mode on port 8022 inside their GNS3 Docker network. The proxy accepts HTTP Basic credentials (username `proxy`); MCP tools attach them automatically. `/health` is the only unauthenticated HTTP route. For lab proxy routing, configure `PROXY_STATIC_REGISTRY` as a JSON array of records containing `proxy_id`, `hostname`, `project_id`, and an HTTP(S) origin `url` with explicit port. URLs cannot contain credentials, paths, queries, or fragments. MCP sends the proxy key only when the URL hostname matches `SSH_PROXY_URL` or an explicit `SSH_PROXY_ALLOWED_HOSTS` entry. Automatic discovery is off by default; `docker compose --profile proxy-discovery up -d` starts a fixed-function worker with no network listener, while the public API receives only its bounded read-only snapshot. `/proxy/registry` distinguishes `available` (the configured inventory is usable, including `host_only`) from `inventory_complete` (the configured proxy set is complete). Set `PROXY_DISCOVERY_HELPER_REQUIRED=true` when the helper is expected; scans then fail closed while its snapshot is missing, invalid, or stale, including when static entries also exist. The public API service never mounts Docker's socket. The helper's socket mount still grants full Docker Engine authority if the helper is compromised; prefer the static registry and enable the helper only when that tradeoff is acceptable. Traffic widgets remain disabled by default; enabling them requires the separate `docker-compose.widgets.yml` override, which grants host PID visibility. Optional discovery/widget requests to the GNS3 controller use HTTPS with certificate validation by default, independently from the MCP's `GNS3_USE_HTTPS` setting. For trusted, isolated HTTP deployments set `CONTROLLER_SCHEME=http`, `CONTROLLER_PORT=80`, and `CONTROLLER_ALLOW_HTTP=true`; HTTP and disabled certificate verification emit warnings. Host networking is retained for lab reachability, so Compose cannot set the host firewall: restrict TCP/8022 to the MCP clients on the selected interface. Optional UDP TFTP binds loopback by default; after setting `TFTP_UDP_BIND_ADDRESS` to the GNS3-facing host IPv4, restrict UDP/69 to trusted lab sources. Basic authentication does not encrypt proxy ingress traffic, so keep it on a trusted network or terminate verified TLS before remote access.
 
 For guest SSH, mount externally managed secrets for the MCP service with the example [docker-compose.guest-secrets.example.yml](docker-compose.guest-secrets.example.yml). `ssh(configure)` takes a `password_secret_ref` and optional `enable_secret_ref`; it rejects raw password fields, resolves every reference before the batch starts, and keeps values out of tool results. The reference is the mounted file's basename, e.g. `r1_password`. Secret files are read-only, UTF-8, at most 4096 bytes, and must not end in a newline. External secret tooling owns their storage and rotation; do not put guest values in `.env`, MCP arguments, project docs, or console calls. Because Basic auth does not encrypt traffic, the MCP sends guest credentials only to a verified HTTPS proxy or an HTTP loopback endpoint. When a proxy ID needs registry resolution, `SSH_PROXY_URL` must also be verified HTTPS or loopback because the registry request uses Basic authentication. Automatic discovery announces HTTP URLs; for a remote lab proxy, place a TLS gateway in front and use a trusted certificate. Set `SSH_PROXY_CA_BUNDLE` and mount that CA file read-only when it is not in the MCP container's system trust store. A batch with a missing secret or insecure target/registry is rejected before any SSH operation or rebind teardown.
@@ -1083,9 +1103,9 @@ SSH proxy routing is tracked per node. Reconfiguring a node onto a different pro
 
 ### Multiple GNS3 Controllers
 
-Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, `GNS3_USER`, and `GNS3_PASSWORD` environment. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL for the active entry.
+Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, and either `GNS3_PASSWORD` or `GNS3_API_KEY` environment. `GNS3_USER` is used with password authentication and ignored in API-key mode. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL for the active entry.
 
-Do not switch controller profiles inside one running process. HTTP/SSE is a single-operator boundary: every client using that process shares its selected project, console and notification managers, and SSH-proxy state. `MCP_API_KEY` authenticates access to the process but does not give each MCP client a separate identity or state. Use a separate server process, listener port, key, and GNS3 credentials for each independent operator/context. The default listener is local (`127.0.0.1`); apply network access controls before exposing it remotely. Keep passwords in environment or a credential store, never in tool arguments.
+Do not switch controller profiles inside one running process. HTTP/SSE is a single-operator boundary: every client using that process shares its selected project, console and notification managers, and SSH-proxy state. `MCP_API_KEY` authenticates access to the process but does not give each MCP client a separate identity or state; it is distinct from the GNS3 controller credential and `SSH_PROXY_API_KEY`. Use a separate server process, listener port, key, and GNS3 credentials for each independent operator/context. The default listener is local (`127.0.0.1`); apply network access controls before exposing it remotely. Keep passwords and GNS3 API keys in environment or a credential store, never in tool arguments.
 
 ### Architecture
 

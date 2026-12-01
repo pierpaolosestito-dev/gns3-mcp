@@ -56,8 +56,10 @@ For user-level variables only (no admin required):
 Set Windows environment variables manually (PowerShell as Admin):
 ```powershell
 # Required variables
-[Environment]::SetEnvironmentVariable("GNS3_USER", "admin", "Machine")
-[Environment]::SetEnvironmentVariable("GNS3_PASSWORD", "your-password", "Machine")
+[Environment]::SetEnvironmentVariable("GNS3_USER", "admin", "Machine") # password mode only
+[Environment]::SetEnvironmentVariable("GNS3_PASSWORD", "your-password", "Machine") # choose one GNS3 credential
+# For API-key mode, clear GNS3_PASSWORD and set GNS3_API_KEY instead:
+# [Environment]::SetEnvironmentVariable("GNS3_API_KEY", "gns3_<UUID>_<64-lowercase-hex-secret>", "Machine")
 [Environment]::SetEnvironmentVariable("GNS3_HOST", "192.168.1.20", "Machine")
 [Environment]::SetEnvironmentVariable("GNS3_PORT", "80", "Machine")
 
@@ -283,8 +285,9 @@ The .env file is now only used for development mode (`.\server.cmd run`).
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| GNS3_USER | GNS3 username | admin |
-| GNS3_PASSWORD | GNS3 password | your-password |
+| GNS3_USER | GNS3 username (password mode only) | admin |
+| GNS3_PASSWORD | Set exactly one of these GNS3 credentials | your-password |
+| GNS3_API_KEY | GNS3 bearer key, alternative to GNS3_PASSWORD | `gns3_<UUID>_<64 lowercase hex>` |
 | GNS3_HOST | GNS3 server IP/hostname | 192.168.1.20 |
 | GNS3_PORT | GNS3 server port | 80 |
 
@@ -309,16 +312,22 @@ The .env file is now only used for development mode (`.\server.cmd run`).
    - Default: Runs as `GNS3MCPService` (low privilege)
    - Can be changed in GNS3-MCP-HTTP.xml
 
-3. **API Key**:
+3. **MCP HTTP API Key**:
    - Auto-generated if not set
    - Stored in environment variable
-   - Used for MCP HTTP authentication
+   - Used for MCP HTTP authentication, not GNS3 controller authentication
 
 4. **Best Practices**:
    - Use Machine-level env vars for system service
    - Use User-level env vars for personal use
    - Never commit .env to git
-   - Rotate passwords periodically
+   - Rotate GNS3 passwords/API keys and MCP/proxy keys according to your credential policy
+
+`GNS3_API_KEY` is a controller credential with its owner's GNS3 privileges. Create it with
+`access_api_key(action="create")`; the full value is returned only once. Revoke a lost key with
+`action="revoke"` or permanently remove it with `action="delete"`. It is separate from
+`MCP_API_KEY` and `SSH_PROXY_API_KEY`. The optional proxy discovery and traffic-widget clients
+still use their own password-only controller settings; do not copy `GNS3_API_KEY` to the proxy.
 
 ## Additional Resources
 

@@ -162,7 +162,7 @@ class WidgetManager:
         self.widgets: dict[str, WidgetInfo] = {}
         self.pending_creates: dict[str, WidgetInfo] = {}
         self._state_persistence_ok = True
-        self.jwt_token: str | None = None
+        self.bearer_token: str | None = None
         self._update_task: asyncio.Task | None = None
         self._running = False
         self._http_client: httpx.AsyncClient | None = None
@@ -1703,7 +1703,11 @@ class WidgetManager:
     # =========================================================================
 
     async def _authenticate(self) -> None:
-        """Authenticate with GNS3 and get JWT token"""
+        """Set the configured bearer credential or obtain a password JWT."""
+        if self.controller.api_key:
+            self.bearer_token = self.controller.api_key
+            return
+
         url = f"{self.controller.base_url}/v3/access/users/authenticate"
         try:
             assert self._http_client is not None
@@ -1715,16 +1719,16 @@ class WidgetManager:
                 },
             )
             response.raise_for_status()
-            self.jwt_token = response.json().get("access_token")
+            self.bearer_token = response.json().get("access_token")
             logger.info("Authenticated with GNS3 server")
-        except Exception as e:
-            logger.error(f"Failed to authenticate with GNS3: {e}")
-            raise
+        except Exception:
+            logger.error("GNS3 controller authentication failed")
+            raise RuntimeError("Controller authentication failed") from None
 
     def _get_headers(self) -> dict[str, str]:
-        """Get HTTP headers with JWT token"""
+        """Get HTTP headers with the configured GNS3 bearer credential."""
         return {
-            "Authorization": f"Bearer {self.jwt_token}",
+            "Authorization": f"Bearer {self.bearer_token}",
             "Content-Type": "application/json",
         }
 

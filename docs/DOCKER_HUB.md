@@ -30,6 +30,8 @@ GNS3_HOST=192.168.1.20
 GNS3_PORT=80
 GNS3_USER=admin
 GNS3_PASSWORD=your-password
+# Alternatively, set GNS3_PASSWORD empty and use a key from access_api_key:
+# GNS3_API_KEY=gns3_<UUID>_<64-lowercase-hex-secret>
 MCP_API_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 HTTP_PORT=8000
 LOG_LEVEL=INFO
@@ -46,17 +48,15 @@ curl http://localhost:8022/health
 docker-compose logs -f
 ```
 
+For `docker run`, put the selected GNS3 credential in `.env` and pass `--env-file .env`; do not include the secret in command arguments. Set exactly one GNS3 credential. `MCP_API_KEY` is a separate key for MCP HTTP/SSE clients; `SSH_PROXY_API_KEY` authenticates to the companion proxy.
+
 ### Using Docker Run
 
 ```bash
 docker run -d \
   --name gns3-mcp-server \
   -p 8000:8000 \
-  -e GNS3_HOST=192.168.1.20 \
-  -e GNS3_PORT=80 \
-  -e GNS3_USER=admin \
-  -e GNS3_PASSWORD=your-password \
-  -e MCP_API_KEY=your-random-token-here \
+  --env-file .env \
   -e HTTP_HOST=0.0.0.0 \
   -e HTTP_PORT=8000 \
   -e LOG_LEVEL=INFO \
@@ -64,20 +64,25 @@ docker run -d \
   chistokhinsv/gns3-mcp:latest
 ```
 
+Put GNS3 credentials and `MCP_API_KEY` in `.env`; do not put the GNS3 API key in the `docker run` command. Choose exactly one of `GNS3_PASSWORD` and `GNS3_API_KEY` in that file.
+
 ## Environment Variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `GNS3_HOST` | Yes | - | GNS3 server IP address or hostname |
 | `GNS3_PORT` | No | `80` | GNS3 API port (use 443 for HTTPS) |
-| `GNS3_USER` | Yes | - | GNS3 username |
-| `GNS3_PASSWORD` | Yes | - | GNS3 password |
+| `GNS3_USER` | Password mode | - | GNS3 username; ignored in API-key mode |
+| `GNS3_PASSWORD` | One of these two | - | GNS3 controller password |
+| `GNS3_API_KEY` | One of these two | - | GNS3 bearer key (`gns3_<UUID>_<64 lowercase hex>`) |
 | `GNS3_USE_HTTPS` | No | `false` | Use HTTPS for GNS3 API |
 | `GNS3_VERIFY_SSL` | No | `true` | Verify SSL certificates |
 | `HTTP_HOST` | No | `0.0.0.0` | MCP server listen address |
 | `HTTP_PORT` | No | `8000` | MCP server port |
 | `LOG_LEVEL` | No | `INFO` | Logging level (DEBUG/INFO/WARNING/ERROR) |
 | `MCP_API_KEY` | **Yes** | - | API key clients send in the `MCP_API_KEY` header; the container exits without it |
+
+`GNS3_API_KEY` is consumed only by the MCP container and is never forwarded to the proxy. Optional controller clients inside the SSH proxy (dynamic discovery and traffic widgets) use exactly one of their separate `CONTROLLER_PASSWORD` or `CONTROLLER_API_KEY` settings. In the bundled root Compose deployment, keep `CONTROLLER_API_KEY` in `.env.proxy`, load it with `--env-file .env --env-file .env.proxy` for interpolation, and do not add that file to the MCP service's `env_file`. The key reaches the isolated discovery helper and, only with the widgets override, the proxy API; it is not sent to Nginx or GNS3 lab proxy nodes. The discovery profile and widgets are disabled unless configured.
 
 ## Architecture
 

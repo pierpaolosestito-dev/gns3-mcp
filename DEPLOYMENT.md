@@ -5,7 +5,7 @@ The image supports two deployment roles. The main proxy uses separate FastAPI an
 ## Main proxy with the repository Compose file
 
 1. Copy `.env.example` to `.env` in the repository root.
-2. Set `GNS3_HOST`, `GNS3_USER`, `GNS3_PASSWORD`, `MCP_API_KEY`, `SSH_PROXY_API_KEY`, and `SSH_PROXY_BIND_ADDRESS`. The bind address must be a local IPv4 reachable from the MCP container. Use a random proxy key of at least 32 characters; Compose passes the same value to the API as `PROXY_API_KEY`.
+2. Set `GNS3_HOST`, exactly one of `GNS3_PASSWORD` or `GNS3_API_KEY`, `MCP_API_KEY`, `SSH_PROXY_API_KEY`, and `SSH_PROXY_BIND_ADDRESS`. Set `GNS3_USER` only for password authentication. The GNS3 API key is a controller credential; `MCP_API_KEY` protects MCP HTTP/SSE and `SSH_PROXY_API_KEY` protects the proxy. The bind address must be a local IPv4 reachable from the MCP container. Use a random proxy key of at least 32 characters; Compose passes the same value to the API as `PROXY_API_KEY`.
 3. Start the stack:
 
 ```bash
@@ -27,6 +27,10 @@ Guest credentials for MCP SSH are read from externally managed secret files. Add
 `ssh(configure)` accepts `password_secret_ref` and optional `enable_secret_ref`, never raw `password`/`secret` values. Before sending credentials, it requires verified HTTPS for non-loopback proxy hosts; HTTP is allowed only when the configured proxy URL uses `localhost` or a loopback IP. When resolving a proxy ID, `SSH_PROXY_URL` is also used for the registry request and must itself be verified HTTPS or loopback because that request uses Basic authentication. Configure a TLS gateway with a trusted certificate for GNS3-managed proxies, whose automatic discovery URLs use HTTP. The MCP client verifies HTTPS certificates by default; mount a private CA bundle and set `SSH_PROXY_CA_BUNDLE` when needed. Redirects and ambient HTTP proxies remain disabled. Missing provider files or insecure transport stop the whole SSH batch before it performs any SSH operation.
 
 The optional proxy discovery helper and traffic widgets use verified HTTPS for requests to the GNS3 controller by default (`CONTROLLER_SCHEME=https`, `CONTROLLER_VERIFY_SSL=true`). This is separate from the MCP controller connection. Use `CONTROLLER_SCHEME=http`, `CONTROLLER_PORT=80`, and `CONTROLLER_ALLOW_HTTP=true` only when HTTP is necessary on a trusted, isolated network; the proxy logs a warning because controller credentials and tokens are unencrypted in transit.
+
+The MCP container accepts `GNS3_API_KEY` as a Bearer credential; that key is never forwarded to the proxy. The optional discovery worker and traffic widgets have separate controller clients. When either client starts, set exactly one of `CONTROLLER_PASSWORD` or `CONTROLLER_API_KEY`; the username is used only in password mode. The controller API key is sent directly as Bearer, without a login request or a password fallback after HTTP 401. It inherits the privileges of its GNS3 owner and has no separate per-key scopes, so use a non-superadmin account limited to the required audit/drawing privileges where GNS3 supports them.
+
+For root Compose API-key mode, copy `.env.proxy.example` to `.env.proxy`, set `CONTROLLER_API_KEY`, and leave `CONTROLLER_PASSWORD=` explicitly empty. Use `--env-file .env --env-file .env.proxy` to supply Compose interpolation values. The `gns3-mcp` service still declares only `.env` as its `env_file`; `.env.proxy` must never be added there, and `CONTROLLER_API_KEY` must stay out of the root `.env`. Compose passes the key only to the `proxy-discovery-helper` service and, with the widgets override, `ssh-proxy-api`; Nginx and GNS3 lab proxy nodes do not receive it. An explicit empty `CONTROLLER_PASSWORD` suppresses the compatibility fallback from `GNS3_PASSWORD`; if it is unset, the existing password fallback remains.
 
 Check service status and logs:
 
@@ -66,6 +70,12 @@ Automatic Docker proxy discovery is off by default. To enable the isolated helpe
 docker compose --profile proxy-discovery up -d
 ```
 
+When using `CONTROLLER_API_KEY`, include the interpolation file:
+
+```bash
+docker compose --env-file .env --env-file .env.proxy --profile proxy-discovery up -d
+```
+
 The helper has no network listener, but its Docker socket still grants broad Docker Engine authority if compromised. Prefer the static `PROXY_STATIC_REGISTRY` when possible.
 
 If dynamic proxies are expected, set `PROXY_DISCOVERY_HELPER_REQUIRED=true` in the Compose environment. The registry then reports `inventory_complete=false` while the helper snapshot is absent, invalid, or stale, so MCP session recovery and project cleanup fail closed. Without that setting, an empty optional registry is treated as a complete `host_only` inventory.
@@ -77,6 +87,8 @@ Use a dedicated GNS3 account with only the required audit/drawing privileges on 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.widgets.yml up -d
 ```
+
+For controller API-key mode, add `--env-file .env --env-file .env.proxy` before the `-f` options. The override is the only root Compose path that passes `CONTROLLER_API_KEY` to `ssh-proxy-api`.
 
 ## GNS3-managed proxy nodes
 

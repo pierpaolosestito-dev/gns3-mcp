@@ -49,12 +49,12 @@ claude.ai / Cowork: **Customize > Plugins > Add > Add marketplace**, enter
 
 ## Settings
 
-Claude Code prompts for host, port, username and password (the password goes to the
-system credential store). After a shell install, set them in a terminal session with
+Claude Code prompts for host, port and one GNS3 credential: password or API key (the
+selected secret goes to the system credential store). After a shell install, set them in a terminal session with
 `/plugin configure gns3-lab@gns3-mcp`, or leave them empty. Empty fields fall back, in
 order, to:
 
-1. environment variables `GNS3_HOST`, `GNS3_PORT`, `GNS3_USER`, `GNS3_PASSWORD`
+1. environment variables `GNS3_HOST`, `GNS3_PORT`, `GNS3_USER`, and exactly one of `GNS3_PASSWORD` or `GNS3_API_KEY`
 2. a `.env` file in the working directory
 3. `~/.gns3-mcp/.env` (or the file named by `GNS3_MCP_ENV_FILE`)
 
@@ -66,7 +66,15 @@ GNS3_HOST=192.168.1.20
 GNS3_PORT=80
 GNS3_USER=admin
 GNS3_PASSWORD=your-password
+# Or clear GNS3_PASSWORD and use the GNS3 key created with access_api_key:
+# GNS3_API_KEY=gns3_<UUID>_<64-lowercase-hex-secret>
 ```
+
+`GNS3_API_KEY` authenticates to the GNS3 controller with the owner's privileges. It is not
+`MCP_API_KEY` (MCP HTTP/SSE clients) or `SSH_PROXY_API_KEY` (SSH proxy). The full GNS3 key
+appears once after validated `access_api_key(action="create")`; store it securely and revoke
+it with `action="revoke"` if it is lost. Set only one controller credential. `GNS3_USER` is
+used only with password authentication; API-key mode does not prompt for or use a username.
 
 ## What it runs and contacts
 

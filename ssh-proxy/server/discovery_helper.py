@@ -81,6 +81,9 @@ class ControllerClient:
         self._auth_lock = asyncio.Lock()
 
     async def authenticate(self) -> None:
+        if self.settings.api_key:
+            self.token = self.settings.api_key
+            return
         response = await self.client.post(
             f"{self.settings.base_url}/v3/access/users/authenticate",
             json={
@@ -111,7 +114,7 @@ class ControllerClient:
             f"{self.settings.base_url}{path}",
             headers={"Authorization": f"Bearer {token}"},
         )
-        if response.status_code == 401:
+        if response.status_code == 401 and not self.settings.api_key:
             async with self._auth_lock:
                 if self.token == token:
                     self.token = None

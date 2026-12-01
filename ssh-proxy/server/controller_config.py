@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger("gns3_proxy_controller")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CONTROLLER_API_KEY_PATTERN = re.compile(
+    r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,7 @@ class ControllerSettings:
     verify_tls: bool
     username: str = field(repr=False)
     password: str = field(repr=False)
+    api_key: str = field(default="", repr=False)
 
     @property
     def base_url(self) -> str:
@@ -101,11 +105,22 @@ def load_controller_settings() -> ControllerSettings:
     if not 1 <= port <= 65535:
         raise RuntimeError("Controller port configuration is invalid")
 
+    username = os.getenv("CONTROLLER_USERNAME", "admin")
+    password = os.getenv("CONTROLLER_PASSWORD", "")
+    api_key = os.getenv("CONTROLLER_API_KEY", "")
+    if bool(password) == bool(api_key):
+        raise RuntimeError(
+            "Configure exactly one of CONTROLLER_PASSWORD or CONTROLLER_API_KEY"
+        )
+    if api_key and _CONTROLLER_API_KEY_PATTERN.fullmatch(api_key) is None:
+        raise RuntimeError("Controller API key has an invalid format")
+
     return ControllerSettings(
         host=host,
         port=port,
         scheme=scheme,
         verify_tls=verify_tls,
-        username=os.getenv("CONTROLLER_USERNAME", "admin"),
-        password=os.getenv("CONTROLLER_PASSWORD", ""),
+        username=username,
+        password=password,
+        api_key=api_key,
     )

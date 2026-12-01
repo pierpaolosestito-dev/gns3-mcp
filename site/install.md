@@ -39,7 +39,8 @@ Ask the user for:
 
 - GNS3 server host or IP (for example `192.168.1.20`)
 - API port: `80` on the GNS3 VM, `3080` for a gns3server installed directly
-- Username (often `admin`)
+- Username (often `admin`; used with password authentication)
+- Exactly one GNS3 credential: password or API key
 - Whether the server uses HTTPS (rare)
 
 If `~/.gns3-mcp/.env` already exists, its saved settings are the defaults; the user may only need
@@ -47,16 +48,17 @@ to confirm them.
 
 ## 4. Run configure
 
-**Preferred:** ask the user to run this in their own terminal. It asks for the password without
-showing it:
+**Preferred:** ask the user to run this in their own terminal. It asks for the selected secret
+without showing it:
 
 ```bash
 uvx gns3-mcp@latest configure <agent>
 ```
 
-**If the user wants you to run it** and gives you the password: pass the password only through
-the `GNS3_PASSWORD` environment variable, never as a command-line argument, never repeat it in
-your messages and never write it to a file yourself.
+**If the user wants you to run it** and provides a credential: pass it only through the matching
+`GNS3_PASSWORD` or `GNS3_API_KEY` environment variable, never as a command-line argument, never
+repeat it in your messages and never write it to a file yourself. Select API-key mode with
+`--auth-mode api-key`.
 
 bash / zsh:
 
@@ -70,6 +72,12 @@ PowerShell:
 $env:GNS3_PASSWORD = '<password>'; uvx gns3-mcp@latest configure <agent> --host <host> --port <port> --user <user> --yes; Remove-Item Env:GNS3_PASSWORD
 ```
 
+For a GNS3 API key, set `GNS3_API_KEY` instead and add `--auth-mode api-key`. Its format is
+`gns3_<UUID>_<64 lowercase hex>`. Create one with `access_api_key(action="create")` from an
+authenticated MCP session; the complete key appears only in the validated create result. This
+credential authenticates to GNS3 and has its owner's privileges. It is separate from
+`MCP_API_KEY` (MCP HTTP/SSE) and `SSH_PROXY_API_KEY` (SSH proxy).
+
 Add `--https` for HTTPS, `--no-verify-ssl` for a self-signed certificate, `--project` to write
 the project's config files in the current folder instead of the user-wide config, and
 `--dry-run` to see what would change.
@@ -82,7 +90,7 @@ always has internet, and pass `--no-auto-update` (pin this version) if it does n
 ## 5. Check the result
 
 The output shows `login check: OK`, the saved settings file and each file written. If the
-login check fails, tell the user the reason it prints (it never contains the password) and
+authentication check fails, tell the user the reason it prints (it never contains the selected secret) and
 fix the host, port or user. Nothing is written when the check fails.
 
 ## 6. Finish
@@ -92,7 +100,7 @@ Tell the user to restart the agent (the `next:` line of the output says how), th
 
 ## What configure changes
 
-- `~/.gns3-mcp/.env`: the GNS3 settings, read by the server. Agent configs hold no secrets.
+- `~/.gns3-mcp/.env`: the GNS3 settings, read by the server. Agent configs hold no GNS3 credentials.
 - The agent's MCP config: one server entry `gns3` that runs `uvx gns3-mcp@latest` (auto-update)
   or `uvx gns3-mcp@<version>` (pinned). Other
   servers and settings stay; a backup `*.gns3-mcp-backup` is kept of each file before the first

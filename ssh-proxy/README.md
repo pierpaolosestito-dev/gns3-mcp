@@ -89,9 +89,9 @@ docker build -t chistokhinsv/gns3-ssh-proxy:latest .
 ```bash
 # Create .env file with GNS3 credentials
 cp .env.example .env
-# Edit .env and set CONTROLLER_PASSWORD plus PROXY_API_KEY. Optional controller
-# clients default to verified HTTPS; see the HTTP opt-in settings below if GNS3
-# is reachable only over a trusted local HTTP network.
+# Set PROXY_API_KEY. If enabling discovery or widgets, choose exactly one of
+# CONTROLLER_PASSWORD or CONTROLLER_API_KEY. Optional controller clients default
+# to verified HTTPS; see the HTTP opt-in settings below for trusted local HTTP.
 
 # Set SSH_PROXY_BIND_ADDRESS to a local host IPv4 reachable by MCP, then start
 # the main API and Nginx ingress (discovery is disabled by default).
@@ -120,6 +120,25 @@ HTTP on a trusted, isolated network, set `CONTROLLER_SCHEME=http`,
 warning because credentials and tokens travel without transport encryption.
 Setting `CONTROLLER_VERIFY_SSL=false` allows an untrusted controller certificate
 and also emits a warning; prefer installing a trusted controller certificate.
+
+When discovery or widgets are enabled, authenticate their GNS3 controller client
+with exactly one of `CONTROLLER_PASSWORD` or `CONTROLLER_API_KEY`. The API key
+format is `gns3_<lowercase UUID>_<64 lowercase hex characters>`; username is not
+needed in key mode. The client sends it directly as Bearer, does not call the
+password login endpoint, and does not retry or fall back to password after HTTP
+401. Password mode keeps the existing JWT login and discovery 401 refresh path.
+The API key inherits all privileges of its GNS3 owner and has no separate scopes.
+Use a non-superadmin service account with only the audit/drawing privileges the
+enabled client needs, where the controller permission model allows that. The
+proxy's project allowlist limits widget operations but does not reduce the
+controller account's privileges.
+
+For the standalone `ssh-proxy` Compose deployment, set the selected controller
+credential in this directory's `.env`; that file is used by proxy services only.
+For the bundled root Compose deployment, use the separate root
+`.env.proxy.example` / `.env.proxy` and pass both files with `--env-file` for
+Compose interpolation. Never add `.env.proxy` as an MCP service `env_file` or put
+`CONTROLLER_API_KEY` in the root MCP `.env`.
 
 For GNS3-managed proxy nodes, set the same `PROXY_API_KEY` in the node's
 server-side container environment before starting it. Existing nodes must be
@@ -433,7 +452,9 @@ See `.env.example` for configuration options. In main Compose mode FastAPI liste
 - `TRIM_BUFFER_SIZE`: UTF-8 byte target after buffer overflow (default: 5 MiB; range 256 KiB-64 MiB and no greater than `MAX_BUFFER_SIZE`)
 - `MAX_SESSION_JOB_OUTPUT_BYTES`: Aggregate retained job-output cap per session (default: 16 MiB; range 256 KiB-64 MiB)
 - `MAX_HISTORY_JOBS`: Maximum history records per session (default: 1000; range 1-1000; running jobs are preserved)
-- `CONTROLLER_HOST` / `CONTROLLER_PORT` / `CONTROLLER_USERNAME` / `CONTROLLER_PASSWORD`: GNS3 controller address and credentials for optional discovery/widgets; defaults are `localhost:443` for HTTPS and `localhost:80` for HTTP, with username `admin` and password supplied out of band
+- `CONTROLLER_HOST` / `CONTROLLER_PORT`: GNS3 controller address for optional discovery/widgets; defaults are `localhost:443` for HTTPS and `localhost:80` for HTTP
+- `CONTROLLER_USERNAME` / `CONTROLLER_PASSWORD`: password-mode login; username defaults to `admin`; `CONTROLLER_USERNAME` is ignored in API-key mode
+- `CONTROLLER_API_KEY`: alternative to `CONTROLLER_PASSWORD`, in `gns3_<lowercase UUID>_<64 lowercase hex>` format; used only by the discovery helper and widget manager
 - `CONTROLLER_SCHEME`: `https` by default; `http` is rejected unless `CONTROLLER_ALLOW_HTTP=true`
 - `CONTROLLER_VERIFY_SSL`: Verify controller TLS certificates (default: `true`)
 - `CONTROLLER_ALLOW_HTTP`: Explicit insecure HTTP opt-in (default: `false`); only use on a trusted isolated network

@@ -110,7 +110,7 @@
   <h3 id="ask-your-agent">Let your agent do it</h3>
   <p>Paste this into Claude Code, Codex, Cursor or any other agent that can run commands:</p>
   <div class="ask">Install the GNS3 MCP server from https://chistokhinsv.github.io/gns3-mcp</div>
-  <p>It follows the <a href="#for-agents">steps for agents</a> below, asks you for the GNS3 server details, and runs the setup. You can type the password into your own terminal instead of giving it to the agent.</p>
+  <p>It follows the <a href="#for-agents">steps for agents</a> below, asks you for the GNS3 server details, and runs the setup. You can enter the password or API key in your own terminal instead of giving it to the agent.</p>
 
   <h3 id="yourself">Or install it yourself</h3>
   <ol class="steps">
@@ -122,7 +122,7 @@
       <div class="cmd"><pre><code>curl -LsSf https://astral.sh/uv/install.sh | sh</code></pre></div>
     </li>
     <li>
-      <strong>Connect your agent.</strong> Run this with your agent's name from the table below. It asks for the GNS3 host, port, user and password, checks the login, asks whether to update automatically, and sets the agent up:
+      <strong>Connect your agent.</strong> Run this with your agent's name from the table below. It asks for the GNS3 host, port and one authentication mode/secret, checks authentication, asks whether to update automatically, and sets the agent up:
       <div class="cmd"><pre><code>uvx gns3-mcp@latest configure claude</code></pre></div>
       <table>
         <tr><th>Name</th><th>Agent</th></tr>
@@ -147,7 +147,8 @@
 
   <h3>What it changes</h3>
   <ul>
-    <li><code>~/.gns3-mcp/.env</code> keeps the GNS3 settings. Agent configs hold no passwords.</li>
+    <li><code>~/.gns3-mcp/.env</code> keeps the GNS3 settings. Agent configs hold no GNS3 credentials.</li>
+    <li><code>GNS3_API_KEY</code> authenticates to the controller; it is separate from <code>MCP_API_KEY</code> for the MCP HTTP service and <code>SSH_PROXY_API_KEY</code> for the SSH proxy.</li>
     <li>The agent's MCP config gets one entry, <code>gns3</code>. Your other servers stay, and a backup of the file is kept.</li>
     <li>Updates: with auto-update (the default) the agent runs <code>gns3-mcp@latest</code> and gets each new release when it starts; this needs internet at every start. Answer no for offline labs: the config pins the current version, and <code>uvx gns3-mcp@latest configure &lt;name&gt; --yes</code> updates it later.</li>
     <li>The agent's rules file gets a short marked block that tells it to use the GNS3 tools. Skip it with <code>--no-instructions</code>.</li>
@@ -166,8 +167,8 @@
   <ol>
     <li>Pick your name from the table above, or ask the user. If you are not listed, run <code>uvx gns3-mcp@latest configure --instructions</code> and follow the guide it prints.</li>
     <li>Check <code>uvx --version</code>. If uv is missing, ask the user before installing it.</li>
-    <li>Ask the user for the GNS3 host, the port (80 on the GNS3 VM, 3080 for gns3server) and the username.</li>
-    <li>Ask the user to run <code>uvx gns3-mcp@latest configure &lt;name&gt;</code> in their own terminal, which keeps the password out of the chat. If they ask you to run it, pass the password only in the <code>GNS3_PASSWORD</code> environment variable, add <code>--host --port --user --yes</code>, and never repeat the password.</li>
+    <li>Ask the user for the GNS3 host, the port (80 on the GNS3 VM, 3080 for gns3server), and whether they will use password or API-key authentication. Ask for a username only in password mode.</li>
+    <li>Ask the user to run <code>uvx gns3-mcp@latest configure &lt;name&gt;</code> in their own terminal, which keeps the selected secret out of the chat. If they ask you to run it, pass the secret only in the matching <code>GNS3_PASSWORD</code> or <code>GNS3_API_KEY</code> environment variable, select key mode with <code>--auth-mode api-key</code>, add <code>--host --port --yes</code> (and <code>--user</code> only for password mode), and never repeat the secret.</li>
     <li>Check that the output says <code>login check: OK</code>, then tell the user to restart the agent.</li>
   </ol>
 

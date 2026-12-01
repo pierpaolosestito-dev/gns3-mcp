@@ -4,3 +4,4 @@ services:
     pid: host
     environment:
       - WIDGET_MANAGER_ENABLED=true
+      - CONTROLLER_API_KEY=${CONTROLLER_API_KEY:-}

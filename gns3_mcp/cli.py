@@ -133,9 +133,11 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
   GNS3_HOST          GNS3 server hostname/IP (default: localhost)
   GNS3_PORT          GNS3 server API port (default: 80)
   GNS3_USER          GNS3 username (default: admin)
-  GNS3_PASSWORD      GNS3 password (alternative to GNS3_API_KEY)
-  GNS3_API_KEY       GNS3 bearer API key (alternative to GNS3_PASSWORD)
-  MCP_API_KEY        API key for HTTP/SSE transport (required for http/sse)
+  GNS3_PASSWORD      GNS3 controller password (alternative to GNS3_API_KEY)
+  GNS3_API_KEY       GNS3 controller bearer key (alternative to GNS3_PASSWORD;
+                     distinct from MCP_API_KEY and SSH_PROXY_API_KEY)
+  MCP_API_KEY        MCP HTTP/SSE transport key (required for http/sse; not GNS3 auth)
+  SSH_PROXY_API_KEY  SSH proxy API key (not GNS3 controller auth)
   GNS3_MCP_ENV_FILE  User-level .env path (default: ~/.gns3-mcp/.env)
         """,
     )
