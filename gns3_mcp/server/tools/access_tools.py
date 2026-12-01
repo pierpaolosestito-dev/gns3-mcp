@@ -15,13 +15,21 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from pydantic import SecretStr
+
 from admin_profile import (
     AdminIdentityRequiredError,
     AdminProfileDisabledError,
     require_verified_superadmin,
 )
-from exceptions import GNS3AccessUserCreateResponseError, GNS3ApiKeyCreateResponseError
+from exceptions import (
+    GNS3AccessUserCreateResponseError,
+    GNS3AccessUserDeleteResponseError,
+    GNS3AccessUserUpdateResponseError,
+    GNS3ApiKeyCreateResponseError,
+)
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from tools.access_input_models import AccessUserUpdatePatch
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -52,12 +60,17 @@ _API_KEY_MUTATION_DEADLINE_SECONDS = 120.0
 _USER_MUTATION_DEADLINE_SECONDS = 120.0
 _USER_CREATE_PREVIEW_TTL_SECONDS = 300
 _MAX_USER_CREATE_PREVIEWS = 128
+_USER_UPDATE_PREVIEW_TTL_SECONDS = 300
+_MAX_USER_UPDATE_PREVIEWS = 128
+_USER_DELETE_PREVIEW_TTL_SECONDS = 300
+_MAX_USER_DELETE_PREVIEWS = 128
 _DEADLINE_SECONDS = 30.0
 _OUTPUT_BYTES = 1024 * 1024
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _USER_CREATE_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _USER_CREATE_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+$")
 _USER_CREATE_BINDING_KEY = secrets.token_bytes(32)
+_USER_UPDATE_BINDING_KEY = secrets.token_bytes(32)
 _API_KEY_CREATE_PREVIEWS: OrderedDict[
     str, tuple[float, str, str]
 ] = OrderedDict()
@@ -66,6 +79,14 @@ _USER_CREATE_PREVIEWS: OrderedDict[
     str, tuple[float, str, str, str | None, str | None, str]
 ] = OrderedDict()
 _USER_CREATE_PREVIEW_LOCK = Lock()
+_USER_UPDATE_PREVIEWS: OrderedDict[
+    str, tuple[float, str, str, dict[str, Any], str, str]
+] = OrderedDict()
+_USER_UPDATE_PREVIEW_LOCK = Lock()
+_USER_DELETE_PREVIEWS: OrderedDict[
+    str, tuple[float, str, dict[str, Any], str]
+] = OrderedDict()
+_USER_DELETE_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -341,6 +362,240 @@ def _user_create_conflict(
     return False
 
 
+def _safe_user_update_patch(
+    patch: AccessUserUpdatePatch,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(patch, AccessUserUpdatePatch):
+        return None, "invalid_patch"
+    supplied = set(patch.model_fields_set)
+    allowed = {"username", "email", "full_name", "is_active", "password"}
+    if not supplied <= allowed:
+        return None, "invalid_patch"
+    if not supplied:
+        return None, "empty_patch"
+
+    public: dict[str, Any] = {}
+    password: str | None = None
+    password_bytes: bytes | None = None
+    for field in supplied:
+        value = getattr(patch, field)
+        if field == "password":
+            if not isinstance(value, SecretStr):
+                return None, "invalid_password"
+            password = value.get_secret_value()
+            if not 8 <= len(password) <= 100:
+                return None, "invalid_password"
+            try:
+                password_bytes = password.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                return None, "invalid_password"
+            continue
+        if field == "is_active":
+            if type(value) is not bool:
+                return None, "invalid_patch"
+            public[field] = value
+            continue
+        if value is None:
+            public[field] = None
+            continue
+        if not isinstance(value, str) or _CONTROL_CHARACTERS.search(value):
+            return None, "invalid_patch"
+        if field == "username" and _USER_CREATE_USERNAME_PATTERN.fullmatch(value) is None:
+            return None, "invalid_username"
+        if field == "email" and (
+            not value
+            or len(value) > 320
+            or value != value.strip()
+            or _USER_CREATE_EMAIL_PATTERN.fullmatch(value) is None
+            or _API_KEY_SECRET_PATTERN.search(value)
+        ):
+            return None, "invalid_email"
+        if field == "full_name" and (
+            len(value) > 512 or _API_KEY_SECRET_PATTERN.search(value)
+        ):
+            return None, "invalid_profile"
+        public[field] = value
+
+    profile_values = [value for value in public.values() if isinstance(value, str)]
+    if password is not None and any(
+        password.casefold() in value.casefold() for value in profile_values
+    ):
+        return None, "invalid_profile"
+    return {
+        "public": public,
+        "password": password,
+        "password_bytes": password_bytes,
+    }, None
+
+
+def _user_email_equal(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is right
+    return isinstance(left, str) and isinstance(right, str) and left.casefold() == right.casefold()
+
+
+def _prepare_user_update_public(
+    users: list[dict[str, Any]],
+    target: dict[str, Any],
+    submitted: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    if target["is_superadmin"] and submitted.get("is_active") is False:
+        return None, "protected_target"
+    changes: dict[str, Any] = {}
+    for field, value in submitted.items():
+        current = target.get(field)
+        unchanged = (
+            _user_email_equal(current, value)
+            if field == "email"
+            else current == value
+        )
+        if unchanged:
+            continue
+        if field in {"username", "email"} and isinstance(value, str):
+            for user in users:
+                if user["user_id"] == target["user_id"]:
+                    continue
+                existing = user.get(field)
+                collision = (
+                    _user_email_equal(existing, value)
+                    if field == "email"
+                    else existing == value
+                )
+                if collision:
+                    return None, "user_conflict"
+        changes[field] = value
+    return changes, None
+
+
+def _user_update_password_binding(password_bytes: bytes | None) -> str:
+    if password_bytes is None:
+        return "password_not_requested"
+    return hmac.new(
+        _USER_UPDATE_BINDING_KEY,
+        password_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _user_update_plan(
+    target: dict[str, Any],
+    owner_id: str,
+    changes: dict[str, Any],
+    password_binding: str,
+    nonce: str,
+) -> dict[str, Any]:
+    desired = {
+        "username": target["username"],
+        "email": target["email"],
+        "full_name": target["full_name"],
+        "is_active": target["is_active"],
+    }
+    desired.update(changes)
+    changed = {
+        field: desired[field] != target[field]
+        for field in ("username", "email", "full_name", "is_active")
+    }
+    password_requested = password_binding != "password_not_requested"
+    plan: dict[str, Any] = {
+        "action": "update",
+        "scope": "controller_user",
+        "owner_user_id": owner_id,
+        "target": {
+            key: target[key]
+            for key in (
+                "user_id",
+                "username",
+                "is_active",
+                "email",
+                "full_name",
+                "is_superadmin",
+            )
+        },
+        "desired_username": desired["username"],
+        "desired_email": desired["email"],
+        "desired_full_name": desired["full_name"],
+        "desired_is_active": desired["is_active"],
+        "username_changed": changed["username"],
+        "email_changed": changed["email"],
+        "full_name_changed": changed["full_name"],
+        "is_active_changed": changed["is_active"],
+        "password_change_requested": password_requested,
+        "username_login_effect": (
+            "unchanged"
+            if not changed["username"]
+            else "cleared_username_may_disable_password_login"
+            if desired["username"] is None
+            else "changed"
+        ),
+        "password_confirmation": (
+            "Re-enter the exact same password when confirming if requested; "
+            "it is never stored in the plan."
+        ),
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _USER_UPDATE_PREVIEW_TTL_SECONDS,
+        "conditional_update": "unsupported; GNS3 has no ETag or If-Match for this route",
+        "effects": [
+            "Update one GNS3 user profile; a password change cannot be verified by read-back."
+        ],
+    }
+    hash_payload = {"plan": plan, "password_binding": password_binding}
+    canonical = json.dumps(
+        hash_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    plan["plan_sha256"] = hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+    return plan
+
+
+def _purge_user_update_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, *_rest) in _USER_UPDATE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _USER_UPDATE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_user_update_preview(
+    plan: dict[str, Any], changes: dict[str, Any], password_binding: str
+) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _USER_UPDATE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_user_update_previews(now)
+        _USER_UPDATE_PREVIEWS[fingerprint] = (
+            now + _USER_UPDATE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            plan["target"]["user_id"],
+            dict(changes),
+            password_binding,
+            plan["preview_nonce"],
+        )
+        _USER_UPDATE_PREVIEWS.move_to_end(fingerprint)
+        while len(_USER_UPDATE_PREVIEWS) > _MAX_USER_UPDATE_PREVIEWS:
+            _USER_UPDATE_PREVIEWS.popitem(last=False)
+
+
+def _user_update_preview(fingerprint: str, *, consume: bool = False) -> dict[str, Any] | None:
+    with _USER_UPDATE_PREVIEW_LOCK:
+        _purge_user_update_previews(time.monotonic())
+        record = (
+            _USER_UPDATE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _USER_UPDATE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "target_user_id": record[2],
+            "changes": dict(record[3]),
+            "password_binding": record[4],
+            "preview_nonce": record[5],
+        }
+
+
 def _user_matches_create(
     user: dict[str, Any], *, username: str, email: str | None, full_name: str | None
 ) -> bool:
@@ -359,6 +614,88 @@ def _user_matches_create(
     )
 
 
+def _user_delete_plan(
+    target: dict[str, Any], owner_id: str, nonce: str
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "delete",
+        "scope": "controller_user",
+        "owner_user_id": owner_id,
+        "target": {
+            key: target[key]
+            for key in (
+                "user_id",
+                "username",
+                "is_active",
+                "email",
+                "full_name",
+                "is_superadmin",
+            )
+        },
+        "required_privilege": "User.Allocate",
+        "membership_cascade": (
+            "GNS3 removes direct project membership rows through the user foreign-key cascade."
+        ),
+        "ace_cascade": "GNS3 removes direct ACE rows through the user foreign-key cascade.",
+        "ace_path_cleanup": "GNS3 then explicitly cleans the /users/{user_id} ACE path.",
+        "conditional_delete": "unsupported; GNS3 has no ETag or If-Match for this route",
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _USER_DELETE_PREVIEW_TTL_SECONDS,
+        "effects": ["Permanently delete this user; this action cannot be undone."],
+    }
+    canonical = json.dumps(
+        plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_user_delete_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, *_rest) in _USER_DELETE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _USER_DELETE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_user_delete_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _USER_DELETE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_user_delete_previews(now)
+        _USER_DELETE_PREVIEWS[fingerprint] = (
+            now + _USER_DELETE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            dict(plan["target"]),
+            plan["preview_nonce"],
+        )
+        _USER_DELETE_PREVIEWS.move_to_end(fingerprint)
+        while len(_USER_DELETE_PREVIEWS) > _MAX_USER_DELETE_PREVIEWS:
+            _USER_DELETE_PREVIEWS.popitem(last=False)
+
+
+def _user_delete_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _USER_DELETE_PREVIEW_LOCK:
+        _purge_user_delete_previews(time.monotonic())
+        record = (
+            _USER_DELETE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _USER_DELETE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "target": dict(record[2]),
+            "preview_nonce": record[3],
+        }
 async def access_user_impl(
     gns3: "IGns3Client",
     *,
@@ -369,12 +706,13 @@ async def access_user_impl(
     email: Any = None,
     full_name: Any = None,
     password: Any = None,
+    patch: AccessUserUpdatePatch | None = None,
     confirm: Any = False,
     expected_plan_sha256: Any = None,
 ) -> str:
-    """Read user records or preview/confirm creation of one regular user."""
+    """Read users or preview/confirm one user create, update, or delete."""
     if action == "create":
-        if user_id is not None:
+        if user_id is not None or patch is not None:
             return _failure("invalid_arguments")
         return await access_user_create_impl(
             gns3,
@@ -386,6 +724,47 @@ async def access_user_impl(
             expected_plan_sha256=expected_plan_sha256,
             admin_profile_enabled=admin_profile_enabled,
         )
+    if action == "update":
+        if (
+            username is not None
+            or email is not None
+            or full_name is not None
+            or password is not None
+            or patch is None
+        ):
+            return _failure("invalid_arguments")
+        try:
+            target_id = _canonical_uuid(user_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+        return await access_user_update_impl(
+            gns3,
+            target_user_id=target_id,
+            patch=patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action == "delete":
+        if (
+            username is not None
+            or email is not None
+            or full_name is not None
+            or password is not None
+            or patch is not None
+        ):
+            return _failure("invalid_arguments")
+        try:
+            target_id = _canonical_uuid(user_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+        return await access_user_delete_impl(
+            gns3,
+            target_user_id=target_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
     if action not in {"list", "get"}:
         return _failure("invalid_action")
     if (
@@ -393,6 +772,7 @@ async def access_user_impl(
         or email is not None
         or full_name is not None
         or password is not None
+        or patch is not None
         or confirm is not False
         or expected_plan_sha256 is not None
     ):
@@ -503,6 +883,243 @@ async def access_user_impl(
         )
     except (TypeError, ValueError, OverflowError):
         return _failure("invalid_upstream_response")
+
+
+async def _readback_user_delete(
+    gns3: "IGns3Client", *, user_id: str, deadline: float
+) -> tuple[str, dict[str, Any] | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user(user_id, max_response_bytes=_USER_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+        observed = _normalize_access_user(raw)
+        if observed["user_id"] != user_id:
+            return "unknown", None
+        return "observed", observed
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return "unknown", None
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return "not_observed", None
+        return "unknown", None
+
+
+def _access_user_delete_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_user: dict[str, Any] | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "readback_unavailable",
+        "desired_state_not_observed",
+        "request_rejected",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_user is not None:
+        safe_user = observed_user
+        desired_observed: bool | None = False
+    elif readback_status == "not_observed":
+        safe_user = None
+        desired_observed = True
+    else:
+        safe_user = None
+        desired_observed = None
+        readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "delete",
+            "target_user_id": plan["target"]["user_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_user": safe_user,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not retry. Inspect the exact user inventory and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def access_user_delete_impl(
+    gns3: "IGns3Client",
+    *,
+    target_user_id: str,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and confirm one exact user deletion without automatic retry."""
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _USER_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3, enabled=admin_profile_enabled, deadline=deadline
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    users, inventory_error = await _read_access_user_inventory(gns3, deadline)
+    if inventory_error is not None or users is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    target = next((user for user in users if user["user_id"] == target_user_id), None)
+    if target is None:
+        return _failure("user_not_found")
+    if target["is_superadmin"]:
+        return _failure("protected_target")
+
+    if not confirm:
+        plan = _user_delete_plan(target, owner_id, secrets.token_hex(16))
+        _store_user_delete_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _user_delete_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["target"] != target
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+    ):
+        return _failure("plan_changed")
+    plan = _user_delete_plan(target, owner_id, preview["preview_nonce"])
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 user delete")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    consumed = _user_delete_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target"] != target
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        await asyncio.wait_for(
+            gns3.delete_user(target_user_id),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        status, observed = await _readback_user_delete(
+            gns3, user_id=target_user_id, deadline=deadline
+        )
+        return _access_user_delete_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=status,
+            observed_user=observed,
+        )
+    except GNS3AccessUserDeleteResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 404:
+                status, observed = await _readback_user_delete(
+                    gns3, user_id=target_user_id, deadline=deadline
+                )
+                return _access_user_delete_uncertain(
+                    plan,
+                    "request_rejected",
+                    acknowledged=False,
+                    readback_status=status,
+                    observed_user=observed,
+                )
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "unexpected_status",
+            "request_error",
+            "unexpected_response_body",
+            "invalid_response_length",
+            "unexpected_response_encoding",
+        }:
+            category = "request_error"
+        status, observed = await _readback_user_delete(
+            gns3, user_id=target_user_id, deadline=deadline
+        )
+        return _access_user_delete_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 204,
+            readback_status=status,
+            observed_user=observed,
+        )
+    except Exception:
+        status, observed = await _readback_user_delete(
+            gns3, user_id=target_user_id, deadline=deadline
+        )
+        return _access_user_delete_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=status,
+            observed_user=observed,
+        )
+
+    status, observed = await _readback_user_delete(
+        gns3, user_id=target_user_id, deadline=deadline
+    )
+    if status != "not_observed":
+        return _access_user_delete_uncertain(
+            plan,
+            "readback_unavailable" if status == "unknown" else "desired_state_not_observed",
+            acknowledged=True,
+            readback_status=status,
+            observed_user=observed,
+        )
+    return _serialize(
+        {
+            "status": "deleted",
+            "action": "delete",
+            "target_user_id": target_user_id,
+            "plan_sha256": plan["plan_sha256"],
+            "controller_acknowledged": True,
+            "readback_status": "not_observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
 
 
 def _access_user_create_uncertain(
@@ -829,6 +1446,313 @@ async def access_user_create_impl(
             "readback_status": "observed",
             "desired_state_observed": True,
             "password_verification": "unavailable_secret_not_returned_by_controller",
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _user_update_changed_fields(plan: dict[str, Any]) -> list[str]:
+    fields = [
+        field
+        for field in ("username", "email", "full_name", "is_active")
+        if plan[f"{field}_changed"]
+    ]
+    if plan["password_change_requested"]:
+        fields.append("password")
+    return fields
+
+
+def _user_update_matches_readback(
+    user: dict[str, Any], plan: dict[str, Any]
+) -> bool:
+    checks = {
+        "username": ("username_changed", "desired_username"),
+        "email": ("email_changed", "desired_email"),
+        "full_name": ("full_name_changed", "desired_full_name"),
+        "is_active": ("is_active_changed", "desired_is_active"),
+    }
+    for field, (changed_key, desired_key) in checks.items():
+        if not plan[changed_key]:
+            continue
+        observed = user.get(field)
+        desired = plan[desired_key]
+        if field == "email":
+            if not _user_email_equal(observed, desired):
+                return False
+        elif observed != desired:
+            return False
+    return True
+
+
+async def _readback_user_update(
+    gns3: "IGns3Client", *, user_id: str, deadline: float
+) -> tuple[str, dict[str, Any] | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user(user_id, max_response_bytes=_USER_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+        observed = _normalize_access_user(raw)
+        if observed["user_id"] != user_id:
+            return "unknown", None
+        return "observed", observed
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return "unknown", None
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return "not_observed", None
+        return "unknown", None
+
+
+def _access_user_update_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_user: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_user is not None:
+        safe_user = observed_user
+    else:
+        safe_user = None
+        desired_observed = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "update",
+            "plan_sha256": plan["plan_sha256"],
+            "changed_fields": _user_update_changed_fields(plan),
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_user": safe_user,
+            "password_verification": (
+                "unavailable_secret_not_returned_by_controller"
+                if plan["password_change_requested"]
+                else "not_requested"
+            ),
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not retry. Inspect the exact user record and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def access_user_update_impl(
+    gns3: "IGns3Client",
+    *,
+    target_user_id: str,
+    patch: AccessUserUpdatePatch,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and confirm one exact partial user update without storing its password."""
+    safe_patch, input_error = _safe_user_update_patch(patch)
+    if input_error is not None or safe_patch is None:
+        return _failure(input_error or "invalid_patch")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _USER_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3, enabled=admin_profile_enabled, deadline=deadline
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    users, inventory_error = await _read_access_user_inventory(gns3, deadline)
+    if inventory_error is not None or users is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    target = next((user for user in users if user["user_id"] == target_user_id), None)
+    if target is None:
+        return _failure("user_not_found")
+
+    password = safe_patch["password"]
+    if password is not None and any(
+        password.casefold() in str(target.get(field) or "").casefold()
+        for field in ("username", "email", "full_name")
+    ):
+        return _failure("invalid_profile")
+    changes, changes_error = _prepare_user_update_public(
+        users, target, safe_patch["public"]
+    )
+    if changes_error is not None or changes is None:
+        return _failure(changes_error or "invalid_patch")
+    if not changes and password is None:
+        return _failure("empty_patch")
+
+    password_binding = _user_update_password_binding(safe_patch["password_bytes"])
+    if not confirm:
+        plan = _user_update_plan(
+            target, owner_id, changes, password_binding, secrets.token_hex(16)
+        )
+        _store_user_update_preview(plan, changes, password_binding)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _user_update_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["target_user_id"] != target_user_id
+        or preview["changes"] != changes
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["password_binding"], password_binding)
+    ):
+        return _failure("plan_changed")
+    plan = _user_update_plan(
+        target, owner_id, changes, password_binding, preview["preview_nonce"]
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 user update")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    consumed = _user_update_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target_user_id"] != target_user_id
+        or consumed["changes"] != changes
+        or not hmac.compare_digest(consumed["password_binding"], password_binding)
+    ):
+        return _failure("plan_changed")
+    updates = dict(consumed["changes"])
+    if password is not None:
+        updates["password"] = password
+
+    async def uncertain(category: str, acknowledged: bool) -> str:
+        status, observed = await _readback_user_update(
+            gns3, user_id=target_user_id, deadline=deadline
+        )
+        desired = (
+            _user_update_matches_readback(observed, plan)
+            if status == "observed" and observed is not None
+            else None
+        )
+        if category == "readback_unavailable":
+            category = (
+                "readback_unavailable"
+                if status == "unknown"
+                else "desired_state_not_observed"
+            )
+        return _access_user_update_uncertain(
+            plan,
+            category,
+            acknowledged=acknowledged,
+            readback_status=status,
+            observed_user=observed,
+            desired_observed=desired,
+        )
+
+    try:
+        raw_updated = await asyncio.wait_for(
+            gns3.update_user(target_user_id, updates),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        return await uncertain("timeout", False)
+    except GNS3AccessUserUpdateResponseError as exc:
+        if exc.failure_category == "request_rejected" and exc.status_code is not None:
+            if exc.status_code == 404:
+                return _failure("user_not_found")
+            if 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "response_parse_error",
+            "request_error",
+            "unexpected_status",
+            "response_schema_mismatch",
+        }:
+            category = "request_error"
+        return await uncertain(category, exc.status_code == 200)
+    except Exception:
+        return await uncertain("request_error", False)
+
+    try:
+        acknowledged_user = _normalize_access_user(raw_updated)
+        if acknowledged_user["user_id"] != target_user_id:
+            raise ValueError("updated user ID did not match the requested ID")
+    except (TypeError, ValueError, OverflowError):
+        return await uncertain("response_schema_mismatch", True)
+    status, observed = await _readback_user_update(
+        gns3, user_id=target_user_id, deadline=deadline
+    )
+    if status != "observed" or observed is None:
+        return _access_user_update_uncertain(
+            plan,
+            "readback_unavailable" if status == "unknown" else "desired_state_not_observed",
+            acknowledged=True,
+            readback_status=status,
+            observed_user=observed,
+            desired_observed=None,
+        )
+    if not _user_update_matches_readback(observed, plan):
+        return _access_user_update_uncertain(
+            plan,
+            "desired_state_not_observed",
+            acknowledged=True,
+            readback_status="observed",
+            observed_user=observed,
+            desired_observed=False,
+        )
+    return _serialize(
+        {
+            "status": "updated",
+            "action": "update",
+            "plan_sha256": plan["plan_sha256"],
+            "changed_fields": _user_update_changed_fields(plan),
+            "user": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "password_verification": (
+                "unavailable_secret_not_returned_by_controller"
+                if plan["password_change_requested"]
+                else "not_requested"
+            ),
             "causality_established": False,
             "automatic_retry": False,
         }

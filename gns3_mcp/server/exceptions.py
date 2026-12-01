@@ -174,6 +174,24 @@ class GNS3AccessUserCreateResponseError(ValueError):
         super().__init__("GNS3 access-user creation response was invalid")
 
 
+class GNS3AccessUserUpdateResponseError(ValueError):
+    """An access-user update request failed without retaining request/response secrets."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-user update response was invalid")
+
+
+class GNS3AccessUserDeleteResponseError(ValueError):
+    """An access-user delete request failed without retaining upstream response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-user delete response was invalid")
+
+
 class GNS3ApiKeyMutationError(ValueError):
     """An API-key lifecycle request failed without retaining upstream message text."""
 

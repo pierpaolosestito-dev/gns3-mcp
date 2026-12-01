@@ -18,6 +18,8 @@ from uuid import UUID
 import httpx
 from exceptions import (
     GNS3AccessUserCreateResponseError,
+    GNS3AccessUserDeleteResponseError,
+    GNS3AccessUserUpdateResponseError,
     GNS3ApiKeyCreateResponseError,
     GNS3ApiKeyMutationError,
     GNS3LinkCreateResponseError,
@@ -45,6 +47,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_api_key_controller_mutation_response,
+    mark_access_user_controller_mutation_response,
     mark_controller_mutation_dispatch,
     mark_controller_settings_mutation_response,
     mark_controller_reload_mutation_response,
@@ -76,6 +79,9 @@ _API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
 _API_KEY_MUTATION_RESPONSE_BYTES = 16 * 1024
 _ACCESS_USER_CREATE_RESPONSE_BYTES = 32 * 1024
 _ACCESS_USER_CREATE_REQUEST_BYTES = 16 * 1024
+_ACCESS_USER_UPDATE_RESPONSE_BYTES = 32 * 1024
+_ACCESS_USER_UPDATE_REQUEST_BYTES = 16 * 1024
+_ACCESS_USER_DELETE_RESPONSE_BYTES = 4 * 1024
 _GNS3_API_KEY_PATTERN = re.compile(
     r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
 )
@@ -121,6 +127,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_api_key_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_access_user_controller_mutation_response(
         method,
         request_path,
     )
@@ -1453,6 +1463,135 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise GNS3AccessUserCreateResponseError("response_schema_mismatch", 201)
         return data
+
+    @guard_controller_mutation
+    async def update_user(self, user_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """PUT one bounded user patch; never retry or log its password."""
+        if not isinstance(user_id, str):
+            raise ValueError("GNS3 user ID must be a UUID")
+        try:
+            canonical_id = str(UUID(user_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 user ID must be a UUID") from None
+        if user_id.casefold() != canonical_id:
+            raise ValueError("GNS3 user ID must be a canonical UUID")
+        allowed_fields = {"username", "email", "full_name", "is_active", "password"}
+        if not isinstance(updates, dict) or not updates or set(updates) - allowed_fields:
+            raise ValueError("GNS3 user update patch is invalid")
+        body = dict(updates)
+        if "password" in body and (
+            not isinstance(body["password"], str)
+            or not 8 <= len(body["password"]) <= 100
+        ):
+            raise ValueError("GNS3 user update patch is invalid")
+        if "is_active" in body and type(body["is_active"]) is not bool:
+            raise ValueError("GNS3 user update patch is invalid")
+        for field in ("username", "email", "full_name"):
+            if field in body and body[field] is not None and not isinstance(body[field], str):
+                raise ValueError("GNS3 user update patch is invalid")
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "PUT",
+                f"{self.base_url}/v3/access/users/{quote(canonical_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_USER_UPDATE_RESPONSE_BYTES,
+                json_body=body,
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3AccessUserUpdateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_USER_UPDATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessUserUpdateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessUserUpdateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessUserUpdateResponseError("response_too_large", 200) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessUserUpdateResponseError("response_parse_error", 200) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessUserUpdateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessUserUpdateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessUserUpdateResponseError("response_schema_mismatch", 200)
+        return data
+
+    @guard_controller_mutation
+    async def delete_user(self, user_id: str) -> None:
+        """DELETE one exact user and require a body-free, bounded HTTP 204."""
+        if not isinstance(user_id, str):
+            raise ValueError("GNS3 user ID must be a UUID")
+        try:
+            canonical_id = str(UUID(user_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 user ID must be a UUID") from None
+        if user_id.casefold() != canonical_id:
+            raise ValueError("GNS3 user ID must be a canonical UUID")
+        await self._ensure_authenticated()
+        request_headers = self._headers()
+        request_headers["Accept-Encoding"] = "identity"
+        try:
+            async with self.client.stream(
+                "DELETE",
+                f"{self.base_url}/v3/access/users/{quote(canonical_id, safe='')}",
+                headers=request_headers,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            ) as response:
+                if response.status_code != 204:
+                    status = response.status_code
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError:
+                        category = (
+                            "request_rejected"
+                            if 400 <= status < 500
+                            else "unexpected_status"
+                        )
+                        raise GNS3AccessUserDeleteResponseError(category, status) from None
+                    raise GNS3AccessUserDeleteResponseError("unexpected_status", status)
+                content_encoding = (
+                    response.headers.get("Content-Encoding", "identity").strip().casefold()
+                )
+                if content_encoding not in {"", "identity"}:
+                    raise GNS3AccessUserDeleteResponseError(
+                        "unexpected_response_encoding", 204
+                    )
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_length = int(content_length)
+                    except ValueError:
+                        declared_length = -1
+                    if declared_length < 0:
+                        raise GNS3AccessUserDeleteResponseError(
+                            "invalid_response_length", 204
+                        )
+                    if declared_length > _ACCESS_USER_DELETE_RESPONSE_BYTES:
+                        raise GNS3AccessUserDeleteResponseError(
+                            "response_too_large", 204
+                        )
+                    if declared_length != 0:
+                        raise GNS3AccessUserDeleteResponseError(
+                            "unexpected_response_body", 204
+                        )
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if chunk:
+                        raise GNS3AccessUserDeleteResponseError(
+                            "unexpected_response_body", 204
+                        )
+        except GNS3AccessUserDeleteResponseError:
+            raise
+        except httpx.TimeoutException:
+            raise GNS3AccessUserDeleteResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessUserDeleteResponseError("request_error") from None
 
     async def get_privileges(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/access/privileges - return controller privilege definitions."""

@@ -28,6 +28,7 @@ ReceiptScope = Literal[
     "controller_reload",
     "controller_shutdown",
     "access_api_key",
+    "access_user",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -48,6 +49,7 @@ _SCOPES = frozenset(
         "controller_reload",
         "controller_shutdown",
         "access_api_key",
+        "access_user",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -56,6 +58,7 @@ _NODE_MUTATION_ACTIONS = frozenset(
 _LINK_MUTATION_ACTIONS = frozenset({"connect", "disconnect", "update", "reset"})
 _DRAWING_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
 _API_KEY_MUTATION_ACTIONS = frozenset({"create", "revoke", "restore", "delete"})
+_ACCESS_USER_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -77,6 +80,7 @@ _OPERATION_NAMES = frozenset(
         "guest_command",
         "image_upload",
         "access_api_key",
+        "access_user",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -224,6 +228,15 @@ class _ApiKeyReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _AccessUserReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["access_user"]
+    action: Literal["create", "update", "delete"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -236,6 +249,7 @@ ReceiptOperationOutput = Annotated[
         _ControllerReloadReceiptOperation,
         _ControllerShutdownReceiptOperation,
         _ApiKeyReceiptOperation,
+        _AccessUserReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -373,6 +387,17 @@ class ActiveOperationReceipt:
         if self.scope != "access_api_key" or action not in _API_KEY_MUTATION_ACTIONS:
             return
         self.current_operation = "access_api_key"
+        self.current_action = action
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def begin_access_user_action(self, action: str) -> None:
+        """Begin one redacted user mutation without retaining a user target."""
+        if self.scope != "access_user" or action not in _ACCESS_USER_MUTATION_ACTIONS:
+            return
+        self.current_operation = "access_user"
         self.current_action = action
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
@@ -694,6 +719,8 @@ class ActiveOperationReceipt:
             return self._drawing_cancellation_snapshot()
         if self.scope == "access_api_key":
             return self._api_key_cancellation_snapshot()
+        if self.scope == "access_user":
+            return self._access_user_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -749,6 +776,37 @@ class ActiveOperationReceipt:
                     "phase": phase,
                     "readback_status": "unknown",
                     "desired_state_observed": None,
+                    "causality_established": False,
+                }
+            ],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
+        }
+
+    def _access_user_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if self.current_operation != "access_user" or action not in _ACCESS_USER_MUTATION_ACTIONS:
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        status: ReceiptStatus = "uncertain" if self.current_dispatched else "not_attempted"
+        phase = (
+            self.current_phase
+            if self.current_phase in {"preflight", "dispatch", "readback"}
+            else "dispatch"
+        )
+        return {
+            "status": status,
+            "operations": [
+                {
+                    "operation": "access_user",
+                    "action": action,
+                    "status": status,
+                    "phase": phase,
+                    "readback_status": "unknown",
                     "causality_established": False,
                 }
             ],
@@ -1103,6 +1161,31 @@ def mark_api_key_controller_mutation_response(method: str, request_path: str) ->
         receipt.mark_dispatch_result("sent")
 
 
+def mark_access_user_controller_mutation_response(method: str, request_path: str) -> None:
+    """Record responses only for exact confirmed access-user mutation routes."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "access_user"
+        or receipt.current_operation != "access_user"
+        or receipt.current_action not in _ACCESS_USER_MUTATION_ACTIONS
+    ):
+        return
+    method = method.upper()
+    if receipt.current_action == "create":
+        if method == "POST" and request_path == "/v3/access/users":
+            receipt.mark_dispatch_result("sent")
+        return
+    target_match = re.fullmatch(
+        r"/v3/access/users/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        request_path,
+    )
+    expected_method = "PUT" if receipt.current_action == "update" else "DELETE"
+    if method == expected_method and target_match is not None:
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_drawing_controller_mutation_response(method: str, request_path: str) -> None:
     """Record a response only for a confirmed drawing mutation route."""
     receipt = _ACTIVE_RECEIPT.get()
@@ -1289,6 +1372,10 @@ def _resume_instruction(scope: str) -> str:
         "access_api_key": (
             "Inspect the owned API-key inventory and request a fresh preview; "
             "never retry an uncertain key action blindly."
+        ),
+        "access_user": (
+            "Inspect the bounded user inventory and request a fresh preview; "
+            "never retry an uncertain user mutation blindly."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",

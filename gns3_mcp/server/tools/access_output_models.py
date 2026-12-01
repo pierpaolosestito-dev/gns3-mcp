@@ -35,6 +35,11 @@ _TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)
 _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
 _USER_USERNAME = Annotated[StrictStr, StringConstraints(min_length=3, max_length=128)]
+_USER_UPDATE_USERNAME = Annotated[
+    StrictStr,
+    StringConstraints(min_length=3, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+]
+_USER_PROFILE_USERNAME = Annotated[StrictStr, StringConstraints(max_length=128)]
 _USER_EMAIL = Annotated[StrictStr, StringConstraints(max_length=320)]
 _USER_FULL_NAME = Annotated[StrictStr, StringConstraints(max_length=512)]
 _SHA256 = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -239,6 +244,242 @@ class AccessUserCreateUncertain(_AccessOutputModel):
                 raise ValueError("observed user read-back is inconsistent")
         elif self.observed_user is not None or self.desired_state_observed is not None:
             raise ValueError("missing user read-back is inconsistent")
+        return self
+
+
+class AccessUserUpdateTarget(_AccessOutputModel):
+    user_id: _UUID_TEXT
+    username: _USER_PROFILE_USERNAME | None
+    is_active: StrictBool
+    email: _USER_EMAIL | None
+    full_name: _USER_FULL_NAME | None
+    is_superadmin: StrictBool
+
+
+class AccessUserUpdatePlan(_AccessOutputModel):
+    action: Literal["update"]
+    scope: Literal["controller_user"]
+    owner_user_id: _UUID_TEXT
+    target: AccessUserUpdateTarget
+    desired_username: _USER_PROFILE_USERNAME | None
+    desired_email: _USER_EMAIL | None
+    desired_full_name: _USER_FULL_NAME | None
+    desired_is_active: StrictBool
+    username_changed: StrictBool
+    email_changed: StrictBool
+    full_name_changed: StrictBool
+    is_active_changed: StrictBool
+    password_change_requested: StrictBool
+    username_login_effect: Literal[
+        "unchanged",
+        "changed",
+        "cleared_username_may_disable_password_login",
+    ]
+    password_confirmation: Literal[
+        "Re-enter the exact same password when confirming if requested; it is never stored in the plan."
+    ]
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    conditional_update: Literal[
+        "unsupported; GNS3 has no ETag or If-Match for this route"
+    ]
+    effects: list[
+        Literal["Update one GNS3 user profile; a password change cannot be verified by read-back."]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_update_plan(self) -> "AccessUserUpdatePlan":
+        expected_flags = (
+            self.target.username != self.desired_username,
+            self.target.email != self.desired_email,
+            self.target.full_name != self.desired_full_name,
+            self.target.is_active != self.desired_is_active,
+        )
+        actual_flags = (
+            self.username_changed,
+            self.email_changed,
+            self.full_name_changed,
+            self.is_active_changed,
+        )
+        if (
+            expected_flags != actual_flags
+            or not any(actual_flags) and not self.password_change_requested
+            or self.target.is_superadmin
+            and self.is_active_changed
+            and self.desired_is_active is False
+        ):
+            raise ValueError("user update plan is inconsistent")
+        expected_login_effect = (
+            "unchanged"
+            if not self.username_changed
+            else "cleared_username_may_disable_password_login"
+            if self.desired_username is None
+            else "changed"
+        )
+        if self.username_login_effect != expected_login_effect:
+            raise ValueError("user update login effect is inconsistent")
+        return self
+
+
+class AccessUserUpdatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessUserUpdatePlan
+
+
+class AccessUserUpdateComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["update"]
+    plan_sha256: _SHA256
+    changed_fields: list[
+        Literal["username", "email", "full_name", "is_active", "password"]
+    ] = Field(min_length=1, max_length=5)
+    user: AccessUser
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    password_verification: Literal[
+        "not_requested", "unavailable_secret_not_returned_by_controller"
+    ]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessUserUpdateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["update"]
+    plan_sha256: _SHA256
+    changed_fields: list[
+        Literal["username", "email", "full_name", "is_active", "password"]
+    ] = Field(min_length=1, max_length=5)
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_user: AccessUser | None
+    password_verification: Literal[
+        "not_requested", "unavailable_secret_not_returned_by_controller"
+    ]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect the exact user record and request a fresh preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessUserUpdateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_user is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed user read-back is inconsistent")
+        elif self.observed_user is not None or self.desired_state_observed is not None:
+            raise ValueError("missing user read-back is inconsistent")
+        return self
+
+
+class AccessUserDeleteTarget(_AccessOutputModel):
+    user_id: _UUID_TEXT
+    username: Annotated[StrictStr, StringConstraints(max_length=128)] | None
+    is_active: StrictBool
+    email: _USER_EMAIL | None
+    full_name: _USER_FULL_NAME | None
+    is_superadmin: Literal[False]
+
+
+class AccessUserDeletePlan(_AccessOutputModel):
+    action: Literal["delete"]
+    scope: Literal["controller_user"]
+    owner_user_id: _UUID_TEXT
+    target: AccessUserDeleteTarget
+    required_privilege: Literal["User.Allocate"]
+    membership_cascade: Literal[
+        "GNS3 removes direct project membership rows through the user foreign-key cascade."
+    ]
+    ace_cascade: Literal[
+        "GNS3 removes direct ACE rows through the user foreign-key cascade."
+    ]
+    ace_path_cleanup: Literal[
+        "GNS3 then explicitly cleans the /users/{user_id} ACE path."
+    ]
+    conditional_delete: Literal[
+        "unsupported; GNS3 has no ETag or If-Match for this route"
+    ]
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[
+        Literal["Permanently delete this user; this action cannot be undone."]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+
+class AccessUserDeletePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessUserDeletePlan
+
+
+class AccessUserDeleteComplete(_AccessOutputModel):
+    status: Literal["deleted"]
+    action: Literal["delete"]
+    target_user_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["not_observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessUserDeleteUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["delete"]
+    target_user_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "readback_unavailable",
+        "desired_state_not_observed",
+        "request_rejected",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_user: AccessUser | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect the exact user inventory and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessUserDeleteUncertain":
+        if self.readback_status == "observed":
+            if (
+                self.observed_user is None
+                or self.observed_user.user_id != self.target_user_id
+                or self.desired_state_observed is not False
+            ):
+                raise ValueError("observed user delete read-back is inconsistent")
+        elif self.readback_status == "not_observed":
+            if self.observed_user is not None or self.desired_state_observed is not True:
+                raise ValueError("absent user delete read-back is inconsistent")
+        elif self.observed_user is not None or self.desired_state_observed is not None:
+            raise ValueError("unknown user delete read-back is inconsistent")
         return self
 
 
@@ -473,6 +714,9 @@ class AccessError(_AccessOutputModel):
         "invalid_profile",
         "user_conflict",
         "request_rejected",
+        "invalid_patch",
+        "empty_patch",
+        "protected_target",
     ]
 
 
@@ -491,6 +735,12 @@ AccessUserOutput = (
     | AccessUserCreatePreview
     | AccessUserCreateComplete
     | AccessUserCreateUncertain
+    | AccessUserUpdatePreview
+    | AccessUserUpdateComplete
+    | AccessUserUpdateUncertain
+    | AccessUserDeletePreview
+    | AccessUserDeleteComplete
+    | AccessUserDeleteUncertain
     | AccessError
     | AccessInvalidResponse
 )

@@ -297,6 +297,7 @@ from tools.access_output_models import (
     structure_access_user_output,
     structure_access_whoami_output,
 )
+from tools.access_input_models import AccessUserUpdatePatch
 from tools.server_settings_output_models import (
     ServerSettingsOutput,
     structure_server_settings_output,
@@ -505,6 +506,35 @@ async def _run_api_key_mutation_with_receipt(
         return await operation
     receipt = ActiveOperationReceipt("access_api_key", fingerprint.casefold())
     receipt.begin_api_key_action(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_access_user_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain only a target-free receipt when a confirmed user action is cancelled."""
+    if (
+        action not in {"create", "update", "delete"}
+        or confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("access_user", fingerprint.casefold())
+    receipt.begin_access_user_action(action)
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -2097,10 +2127,10 @@ async def access_whoami(ctx: Context) -> AccessWhoAmIOutput:
 async def access_user(
     ctx: Context,
     action: Annotated[
-        Literal["list", "get", "create"],
-        "Read users or preview/confirm creation of one regular user",
+        Literal["list", "get", "create", "update", "delete"],
+        "Read users or preview/confirm user creation, update, or deletion",
     ],
-    user_id: Annotated[StrictStr | None, "Exact canonical user UUID for action=get"] = None,
+    user_id: Annotated[StrictStr | None, "Exact canonical user UUID for action=get, update, or delete"] = None,
     username: Annotated[StrictStr | None, "For create only: 3-128 ASCII letters, digits, underscore or hyphen"] = None,
     email: Annotated[StrictStr | None, "For create only: optional email address, up to 320 characters"] = None,
     full_name: Annotated[StrictStr | None, "For create only: optional display name, up to 512 characters"] = None,
@@ -2108,25 +2138,35 @@ async def access_user(
         StrictStr | None,
         "For create only: 8-100 characters; re-enter the exact same value when confirming",
     ] = None,
-    confirm: Annotated[StrictBool, "Execute create only after reviewing its exact preview"] = False,
+    patch: Annotated[
+        AccessUserUpdatePatch | None,
+        "For update only: strict partial values; null clears nullable fields; re-enter a requested password to confirm",
+    ] = None,
+    confirm: Annotated[StrictBool, "Execute create/update/delete only after reviewing its exact preview"] = False,
     expected_plan_sha256: Annotated[
         StrictStr | None,
-        "Exact plan_sha256 from the create preview; expires after five minutes and is single-use",
+        "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
     ] = None,
 ) -> AccessUserOutput:
-    """Read users or preview/confirm creation; passwords are never returned or logged."""
+    """Read users or preview/confirm creation/update/deletion; passwords are never returned or logged."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_user_impl(
-        app.gns3,
-        action=action,
-        user_id=user_id,
-        admin_profile_enabled=app.admin_profile_enabled,
-        username=username,
-        email=email,
-        full_name=full_name,
-        password=password,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result = await _run_access_user_mutation_with_receipt(
+        action,
+        confirm,
+        expected_plan_sha256,
+        access_user_impl(
+            app.gns3,
+            action=action,
+            user_id=user_id,
+            admin_profile_enabled=app.admin_profile_enabled,
+            username=username,
+            email=email,
+            full_name=full_name,
+            password=password,
+            patch=patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_access_user_output(result)
 
@@ -4160,6 +4200,7 @@ def operation_receipt(
             "controller_reload",
             "controller_shutdown",
             "access_api_key",
+            "access_user",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6792,10 +6833,11 @@ TOOL_REGISTRY = {
         ],
         "resources": [],
         "description": (
-            "Read allowlisted user inventory/detail or preview and confirm one user create; "
-            "requires the admin profile and verified superadmin identity; never returns passwords"
+            "Read allowlisted user inventory/detail or preview and confirm one user create/update/delete; "
+            "requires the admin profile and verified superadmin identity; never returns passwords; "
+            "supports redacted cancellation receipts"
         ),
-        "actions": ["list", "get", "create"],
+        "actions": ["list", "get", "create", "update", "delete"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],
@@ -7283,7 +7325,7 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including API-key actions; "
+            "including API-key and user actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
