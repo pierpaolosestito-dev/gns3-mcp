@@ -288,8 +288,10 @@ from tools.server_statistics_output_models import (
     structure_server_statistics_output,
 )
 from tools.access_output_models import (
+    AccessApiKeyListOutput,
     AccessPrivilegeCatalogOutput,
     AccessWhoAmIOutput,
+    structure_access_api_key_list_output,
     structure_access_privilege_catalog_output,
     structure_access_whoami_output,
 )
@@ -366,7 +368,11 @@ from tools.project_tools import (
     project_stats_impl,
 )
 from tools.server_statistics_tools import server_statistics_impl
-from tools.access_tools import access_privilege_catalog_impl, access_whoami_impl
+from tools.access_tools import (
+    access_api_key_list_impl,
+    access_privilege_catalog_impl,
+    access_whoami_impl,
+)
 from tools.server_settings_tools import server_settings_impl
 from tools.server_settings_update_tools import (
     ServerSettingsPatch,
@@ -2062,6 +2068,24 @@ async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput
     app: AppContext = ctx.request_context.lifespan_context
     result = await access_privilege_catalog_impl(app.gns3)
     return structure_access_privilege_catalog_output(result)
+
+
+@mcp.tool(
+    name="access_api_key",
+    tags={"access", "api-key", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def access_api_key(
+    ctx: Context,
+    action: Annotated[
+        Literal["list"],
+        "List metadata for API keys owned by the authenticated user",
+    ] = "list",
+) -> AccessApiKeyListOutput:
+    """List only metadata for the authenticated user's GNS3 API keys; never returns a secret."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_api_key_list_impl(app.gns3)
+    return structure_access_api_key_list_output(result)
 
 
 @mcp.tool(
@@ -6662,6 +6686,16 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read controller privilege definitions; they do not indicate the authenticated user's grants"
+        ),
+        "actions": ["list"],
+    },
+    "access_api_key": {
+        "categories": ["access", "api-key", "identity"],
+        "capabilities": ["read-only", "bounded", "strict-output", "owner-scoped", "redacted"],
+        "resources": [],
+        "description": (
+            "List allowlisted metadata for the authenticated user's GNS3 API keys; "
+            "the bearer secret is never returned"
         ),
         "actions": ["list"],
     },

@@ -15,6 +15,7 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -28,6 +29,10 @@ _UUID_TEXT = Annotated[
 _SHORT_TEXT = Annotated[StrictStr, StringConstraints(min_length=1, max_length=128)]
 _DESCRIPTION = Annotated[StrictStr, StringConstraints(max_length=2048)]
 _PRIVILEGE_LIMIT = 2048
+_API_KEY_NAME = Annotated[StrictStr, StringConstraints(min_length=1, max_length=128)]
+_API_KEY_PREFIX = Annotated[StrictStr, StringConstraints(pattern=r"^gns3_[0-9a-f]{3}$")]
+_TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
+_API_KEY_LIMIT = 2048
 
 
 class _AccessOutputModel(BaseModel):
@@ -47,6 +52,33 @@ class AccessPrivilege(_AccessOutputModel):
     privilege_id: _UUID_TEXT
     name: _SHORT_TEXT
     description: _DESCRIPTION | None
+
+
+class AccessApiKeyMetadata(_AccessOutputModel):
+    api_key_id: _UUID_TEXT
+    name: _API_KEY_NAME
+    key_prefix: _API_KEY_PREFIX
+    created_at: _TIMESTAMP | None
+    last_used_at: _TIMESTAMP | None
+    revoked: StrictBool
+
+    @field_validator("created_at", "last_used_at")
+    @classmethod
+    def validate_timestamps(cls, value: str | None) -> str | None:
+        if value is not None:
+            from datetime import datetime
+
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+
+class AccessApiKeyLimits(_AccessOutputModel):
+    response_bytes: Literal[1_048_576]
+    record_limit: Literal[_API_KEY_LIMIT]
+    name_characters: Literal[128]
+    prefix_characters: Literal[8]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
 
 
 class AccessPrivilegeLimits(_AccessOutputModel):
@@ -76,6 +108,22 @@ class AccessPrivilegeCatalogComplete(_AccessOutputModel):
         return self
 
 
+class AccessApiKeyListComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    scope: Literal["authenticated_user_owned_api_key_metadata"]
+    count: Annotated[StrictInt, Field(ge=0, le=_API_KEY_LIMIT)]
+    api_keys: list[AccessApiKeyMetadata] = Field(max_length=_API_KEY_LIMIT)
+    limits: AccessApiKeyLimits
+
+    @model_validator(mode="after")
+    def count_matches_records(self) -> "AccessApiKeyListComplete":
+        if self.count != len(self.api_keys):
+            raise ValueError("API key inventory count does not match records")
+        if len({item.api_key_id for item in self.api_keys}) != len(self.api_keys):
+            raise ValueError("API key inventory contains duplicate IDs")
+        return self
+
+
 class AccessError(_AccessOutputModel):
     status: Literal["error"]
     failure_category: Literal[
@@ -96,9 +144,11 @@ AccessWhoAmIOutput = AccessWhoAmIComplete | AccessError | AccessInvalidResponse
 AccessPrivilegeCatalogOutput = (
     AccessPrivilegeCatalogComplete | AccessError | AccessInvalidResponse
 )
+AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
 
 _WHOAMI_ADAPTER = TypeAdapter(AccessWhoAmIOutput)
 _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
+_API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
 
 
 def _structure(value: str, adapter: TypeAdapter):
@@ -121,3 +171,8 @@ def structure_access_whoami_output(value: str) -> AccessWhoAmIOutput:
 def structure_access_privilege_catalog_output(value: str) -> AccessPrivilegeCatalogOutput:
     """Validate emitted JSON and replace invalid results with a fixed response."""
     return _structure(value, _PRIVILEGE_CATALOG_ADAPTER)
+
+
+def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:
+    """Validate emitted metadata and reject any output that includes unknown fields."""
+    return _structure(value, _API_KEY_LIST_ADAPTER)

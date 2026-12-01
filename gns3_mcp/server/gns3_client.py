@@ -1333,6 +1333,18 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 privilege response must be a JSON array")
         return data
 
+    async def get_api_keys(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/api-keys - list metadata for the authenticated user's keys."""
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/api-keys",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, list):
+            raise ValueError("GNS3 API key inventory response must be a JSON array")
+        return data
+
     @guard_controller_mutation
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project

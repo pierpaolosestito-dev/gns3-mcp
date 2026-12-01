@@ -255,6 +255,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_api_keys(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/api-keys - list current-user API key metadata."""
+        pass
+
+    @abstractmethod
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project
 
