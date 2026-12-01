@@ -44,6 +44,7 @@ from operation_receipts import (
     mark_controller_mutation_dispatch,
     mark_controller_settings_mutation_response,
     mark_drawing_controller_mutation_response,
+    mark_iou_license_mutation_response,
     mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
 )
@@ -110,6 +111,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_controller_settings_mutation_response(
+        method,
+        request_path,
+    )
+    mark_iou_license_mutation_response(
         method,
         request_path,
     )

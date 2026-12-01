@@ -299,6 +299,10 @@ from tools.iou_license_status_output_models import (
     IOULicenseStatusOutput,
     structure_iou_license_status_output,
 )
+from tools.iou_license_update_output_models import (
+    IOULicenseUpdateOutput,
+    structure_iou_license_update_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -354,6 +358,7 @@ from tools.server_settings_update_tools import (
     server_settings_update_impl,
 )
 from tools.iou_license_status_tools import iou_license_status_impl
+from tools.iou_license_update_tools import iou_license_update_impl
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -568,6 +573,33 @@ async def _run_controller_settings_mutation_with_receipt(
         return await operation
     receipt = ActiveOperationReceipt("controller_settings", fingerprint.casefold())
     receipt.begin("controller_settings")
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_iou_license_mutation_with_receipt(
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a redacted receipt when a confirmed IOU license update is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("iou_license", fingerprint.casefold())
+    receipt.begin("iou_license")
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -1965,6 +1997,43 @@ async def iou_license_status(ctx: Context) -> IOULicenseStatusOutput:
         admin_profile_enabled=app.admin_profile_enabled,
     )
     return structure_iou_license_status_output(result)
+
+
+@mcp.tool(
+    name="iou_license_update",
+    tags={"controller", "iou-license", "admin", "plan", "mutating", "requires-confirmation"},
+)
+async def iou_license_update(
+    ctx: Context,
+    secret_ref: Annotated[
+        StrictStr,
+        Field(description="Safe basename of a non-empty UTF-8 IOU license file in the mounted secret directory"),
+    ],
+    license_check: Annotated[
+        StrictBool,
+        Field(description="Target controller-side IOU license_check flag; separate from server-wide IOU settings"),
+    ],
+    confirm: Annotated[StrictBool, "Apply only after reviewing the exact IOU license preview"] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact process-local HMAC plan_sha256 returned by the latest preview",
+    ] = None,
+) -> IOULicenseUpdateOutput:
+    """Preview and confirm one redacted mounted-secret license update; disk persistence is unverified."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await _run_iou_license_mutation_with_receipt(
+        confirm,
+        expected_plan_sha256,
+        iou_license_update_impl(
+            app.gns3,
+            secret_ref=secret_ref,
+            license_check=license_check,
+            admin_profile_enabled=app.admin_profile_enabled,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
+    )
+    return structure_iou_license_update_output(result)
 
 
 @mcp.tool(
@@ -3816,6 +3885,7 @@ def operation_receipt(
             "link_mutation",
             "drawing_mutation",
             "controller_settings",
+            "iou_license",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6447,6 +6517,25 @@ TOOL_REGISTRY = {
             "never returns license content and requires the admin profile plus verified superadmin"
         ),
         "actions": ["get"],
+    },
+    "iou_license_update": {
+        "categories": ["controller", "iou-license", "admin"],
+        "capabilities": [
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "bounded",
+            "strict-output",
+            "redacted",
+            "reconciliation",
+        ],
+        "resources": [],
+        "description": (
+            "Preview and confirm a controller IOU license replacement from a non-empty mounted secret reference; "
+            "does not expose reference, content, length or non-keyed digest, never claims disk persistence, "
+            "and supports cancellation lookup with operation_receipt(scope=iou_license)"
+        ),
+        "actions": ["preview", "confirm"],
     },
     "server_settings_update": {
         "categories": ["controller", "settings", "admin"],
