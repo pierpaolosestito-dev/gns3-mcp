@@ -18,7 +18,11 @@ from admin_profile import (
     AdminProfileDisabledError,
     require_verified_superadmin,
 )
-from exceptions import GNS3AccessAceCreateResponseError, GNS3AccessAceUpdateResponseError
+from exceptions import (
+    GNS3AccessAceCreateResponseError,
+    GNS3AccessAceDeleteResponseError,
+    GNS3AccessAceUpdateResponseError,
+)
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.access_tools import (
     _read_access_group_members,
@@ -49,6 +53,9 @@ _ACL_CREATE_DEADLINE_SECONDS = 120.0
 _ACL_UPDATE_PREVIEW_TTL_SECONDS = 300
 _ACL_UPDATE_PREVIEW_LIMIT = 128
 _ACL_UPDATE_DEADLINE_SECONDS = 120.0
+_ACL_DELETE_PREVIEW_TTL_SECONDS = 300
+_ACL_DELETE_PREVIEW_LIMIT = 128
+_ACL_DELETE_DEADLINE_SECONDS = 120.0
 _ACL_CREATE_REQUEST_FIELDS = frozenset(
     {"ace_type", "path", "role_id", "user_id", "group_id", "allowed", "propagate"}
 )
@@ -57,6 +64,8 @@ _ACL_CREATE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDi
 _ACL_CREATE_PREVIEW_LOCK = Lock()
 _ACL_UPDATE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _ACL_UPDATE_PREVIEW_LOCK = Lock()
+_ACL_DELETE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_ACL_DELETE_PREVIEW_LOCK = Lock()
 _ACL_LIMITS = {
     "response_bytes": ACCESS_ACL_RESPONSE_BYTES,
     "detail_response_bytes": _ACL_DETAIL_RESPONSE_BYTES,
@@ -584,6 +593,99 @@ async def _read_acl_update_state(
     }, None
 
 
+async def _read_acl_delete_state(
+    gns3: "IGns3Client",
+    ace_id: str,
+    *,
+    admin_profile_enabled: bool,
+    deadline: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    owner_id, error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="ACL management",
+    )
+    if error is not None or owner_id is None:
+        return None, error or "invalid_upstream_response"
+    ace, error = await _read_acl_detail(gns3, ace_id, deadline)
+    if error is not None or ace is None:
+        return None, error or "invalid_upstream_response"
+    aces, error = await read_access_acl_inventory(gns3, deadline)
+    if error is not None or aces is None:
+        return None, error or "invalid_upstream_response"
+    inventory_ace = next((item for item in aces if item["ace_id"] == ace_id), None)
+    if inventory_ace is None:
+        return None, "ace_not_found"
+    if inventory_ace != ace:
+        return None, "plan_changed"
+
+    endpoints, error = await _read_acl_endpoints(gns3, deadline)
+    if error is not None or endpoints is None:
+        return None, error or "invalid_upstream_response"
+    endpoint = next((item for item in endpoints if item["endpoint"] == ace["path"]), None)
+    endpoint_type = endpoint["endpoint_type"] if endpoint is not None else "stale"
+
+    roles, error = await _read_access_role_inventory(gns3, deadline)
+    if error is not None or roles is None:
+        return None, error or "invalid_upstream_response"
+    role = next((item for item in roles if item["role_id"] == ace["role_id"]), None)
+    if role is None:
+        return None, "role_not_found"
+
+    group_state: dict[str, Any] | None = None
+    member_count: int | None = None
+    if ace["ace_type"] == "user":
+        users, error = await _read_access_user_inventory(gns3, deadline)
+        if error is not None or users is None:
+            return None, error or "invalid_upstream_response"
+        principal = next((item for item in users if item["user_id"] == ace["user_id"]), None)
+        if principal is None:
+            return None, "user_not_found"
+        principal_name = principal["username"]
+        principal_active = principal["is_active"]
+        principal_is_builtin = None
+        membership_snapshot: dict[str, Any] | None = None
+    else:
+        group, member_ids, error = await _read_access_group_members(
+            gns3, ace["group_id"], deadline
+        )
+        if error is not None or group is None or member_ids is None:
+            return None, error or "invalid_upstream_response"
+        group_state = group
+        member_count = len(member_ids)
+        membership_sha256 = _canonical_json_sha256(member_ids)
+        principal_name = group["name"]
+        principal_active = None
+        principal_is_builtin = group["is_builtin"]
+        membership_snapshot = {
+            "is_builtin": group["is_builtin"],
+            "member_count": member_count,
+            "members_sha256": membership_sha256,
+        }
+    snapshot = {
+        "owner_user_id": owner_id,
+        "ace": ace,
+        "principal": principal if ace["ace_type"] == "user" else group_state,
+        "membership": membership_snapshot,
+        "role": role,
+        "endpoint_type": endpoint_type,
+        "acl_sha256": _canonical_json_sha256(aces),
+    }
+    return {
+        "owner_user_id": owner_id,
+        "ace": ace,
+        "principal_name": principal_name,
+        "principal_active": principal_active,
+        "principal_is_builtin": principal_is_builtin,
+        "group_member_count": member_count,
+        "role": role,
+        "endpoint_type": endpoint_type,
+        "aces": aces,
+        "reference_snapshot_sha256": _canonical_json_sha256(snapshot),
+    }, None
+
+
 def _access_acl_create_plan(
     target: dict[str, Any], state: dict[str, Any], nonce: str
 ) -> dict[str, Any]:
@@ -706,6 +808,46 @@ def _access_acl_update_plan(
     return plan
 
 
+def _access_acl_delete_plan(state: dict[str, Any], nonce: str) -> dict[str, Any]:
+    ace = state["ace"]
+    role = state["role"]
+    effect = "unspecified" if ace["allowed"] is None else "grant" if ace["allowed"] else "deny"
+    if ace["propagate"] is None:
+        propagation_scope = "unspecified"
+    else:
+        propagation_scope = (
+            "selected_path_and_descendants" if ace["propagate"] else "selected_path_only"
+        )
+    plan: dict[str, Any] = {
+        "action": "delete",
+        "scope": "controller_access_control_entry",
+        "owner_user_id": state["owner_user_id"],
+        "target_ace_id": ace["ace_id"],
+        "ace": ace,
+        "principal_name": state["principal_name"],
+        "principal_active": state["principal_active"],
+        "principal_is_builtin": state["principal_is_builtin"],
+        "group_member_count": state["group_member_count"],
+        "role_name": role["name"],
+        "role_is_builtin": role["is_builtin"],
+        "role_privilege_count": len(role["privileges"]),
+        "endpoint_type": state["endpoint_type"],
+        "access_effect": effect,
+        "propagation_scope": propagation_scope,
+        "reference_snapshot_sha256": state["reference_snapshot_sha256"],
+        "required_privilege": "ACE.Allocate",
+        "mutation_deadline_seconds": int(_ACL_DELETE_DEADLINE_SECONDS),
+        "effective_rights_note": (
+            "Removing this ACE does not compute effective rights; other ACEs, group membership, "
+            "role privileges, deny rules, precedence, and propagation can change the result."
+        ),
+        "preview_nonce": nonce,
+        "limits": _ACL_LIMITS,
+    }
+    plan["plan_sha256"] = _canonical_json_sha256(plan)
+    return plan
+
+
 def _store_acl_create_preview(plan: dict[str, Any]) -> None:
     fingerprint = plan["plan_sha256"]
     cached = {
@@ -779,6 +921,43 @@ def _get_acl_update_preview(
         return dict(cached[1])
 
 
+def _store_acl_delete_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    cached = {
+        "owner_user_id": plan["owner_user_id"],
+        "target_ace_id": plan["target_ace_id"],
+        "ace": plan["ace"],
+        "reference_snapshot_sha256": plan["reference_snapshot_sha256"],
+        "preview_nonce": plan["preview_nonce"],
+    }
+    expires_at = time.monotonic() + _ACL_DELETE_PREVIEW_TTL_SECONDS
+    with _ACL_DELETE_PREVIEW_LOCK:
+        now = time.monotonic()
+        for key, (expiry, _value) in list(_ACL_DELETE_PREVIEWS.items()):
+            if expiry <= now:
+                _ACL_DELETE_PREVIEWS.pop(key, None)
+        _ACL_DELETE_PREVIEWS[fingerprint] = (expires_at, cached)
+        _ACL_DELETE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ACL_DELETE_PREVIEWS) > _ACL_DELETE_PREVIEW_LIMIT:
+            _ACL_DELETE_PREVIEWS.popitem(last=False)
+
+
+def _get_acl_delete_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _ACL_DELETE_PREVIEW_LOCK:
+        for key, (expiry, _value) in list(_ACL_DELETE_PREVIEWS.items()):
+            if expiry <= now:
+                _ACL_DELETE_PREVIEWS.pop(key, None)
+        cached = _ACL_DELETE_PREVIEWS.get(fingerprint)
+        if cached is None:
+            return None
+        if consume:
+            _ACL_DELETE_PREVIEWS.pop(fingerprint, None)
+        return dict(cached[1])
+
+
 def _matching_acl_create_aces(
     aces: list[dict[str, Any]], target: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -815,6 +994,20 @@ def _acl_update_noop(ace: dict[str, Any]) -> str:
     )
 
 
+def _acl_delete_noop(ace_id: str) -> str:
+    return _serialize(
+        {
+            "status": "already_absent",
+            "action": "delete",
+            "target_ace_id": ace_id,
+            "desired_state_observed": True,
+            "controller_acknowledged": False,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
 async def _readback_acl_create(
     gns3: "IGns3Client", target: dict[str, Any], deadline: float
 ) -> tuple[str, dict[str, Any] | None, bool | None]:
@@ -839,6 +1032,17 @@ async def _readback_acl_update(
     if error is not None or observed is None:
         return "unknown", None, None
     return "observed", observed, _acl_target_fields(observed) == desired
+
+
+async def _readback_acl_delete(
+    gns3: "IGns3Client", ace_id: str, deadline: float
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    observed, error = await _read_acl_detail(gns3, ace_id, deadline)
+    if error == "ace_not_found":
+        return "absent", None, True
+    if error is not None or observed is None:
+        return "unknown", None, None
+    return "present", observed, False
 
 
 def _acl_create_uncertain(
@@ -929,6 +1133,68 @@ def _acl_update_uncertain(
         {
             "status": "uncertain",
             "action": "update",
+            "target_ace_id": plan["target_ace_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "observed_ace": observed,
+            "desired_state_observed": desired_observed,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not retry. Inspect this ACE and the current ACL inventory before requesting "
+                "a fresh preview."
+            ),
+        }
+    )
+
+
+def _acl_delete_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "unexpected_response_encoding",
+        "invalid_response_length",
+        "unexpected_response_body",
+        "request_error",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status not in {"absent", "present", "unknown"}:
+        readback_status = "unknown"
+    if readback_status == "unknown":
+        observed = None
+        desired_observed = None
+        category = "readback_unavailable"
+    elif readback_status == "absent":
+        observed = None
+        desired_observed = True
+    else:
+        desired_observed = False
+        if category not in {
+            "response_schema_mismatch",
+            "unexpected_response_body",
+            "unexpected_response_encoding",
+            "invalid_response_length",
+        }:
+            category = "desired_state_not_observed"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "delete",
             "target_ace_id": plan["target_ace_id"],
             "plan_sha256": plan["plan_sha256"],
             "failure_category": category,
@@ -1313,6 +1579,170 @@ async def access_acl_update_impl(
     )
 
 
+async def access_acl_delete_impl(
+    gns3: "IGns3Client",
+    *,
+    ace_id: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    try:
+        target_id = canonical_acl_uuid(ace_id)
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        return _failure("invalid_target")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _ACL_SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+    fingerprint = expected_plan_sha256.casefold() if confirm else None
+    preview = _get_acl_delete_preview(fingerprint or "") if confirm else None
+    if confirm and preview is None:
+        return _failure("preview_missing_or_expired")
+    if preview is not None and preview["target_ace_id"] != target_id:
+        return _failure("plan_changed")
+
+    deadline = asyncio.get_running_loop().time() + _ACL_DELETE_DEADLINE_SECONDS
+    state, error = await _read_acl_delete_state(
+        gns3,
+        target_id,
+        admin_profile_enabled=admin_profile_enabled,
+        deadline=deadline,
+    )
+    if error is not None or state is None:
+        return _failure(error or "invalid_upstream_response")
+    if not confirm:
+        plan = _access_acl_delete_plan(state, secrets.token_hex(16))
+        _store_acl_delete_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    assert preview is not None
+    plan = _access_acl_delete_plan(state, preview["preview_nonce"])
+    if (
+        preview["owner_user_id"] != state["owner_user_id"]
+        or preview["ace"] != state["ace"]
+        or preview["reference_snapshot_sha256"] != state["reference_snapshot_sha256"]
+        or not hmac.compare_digest(plan["plan_sha256"], fingerprint or "")
+    ):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 ACL entry deletion")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+
+    final_state, final_error = await _read_acl_delete_state(
+        gns3,
+        target_id,
+        admin_profile_enabled=admin_profile_enabled,
+        deadline=deadline,
+    )
+    if final_error is not None or final_state is None:
+        return _failure(final_error or "invalid_upstream_response")
+    final_plan = _access_acl_delete_plan(final_state, preview["preview_nonce"])
+    if not hmac.compare_digest(final_plan["plan_sha256"], fingerprint or ""):
+        return _failure("plan_changed")
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return _failure("deadline_exceeded")
+    consumed = _get_acl_delete_preview(fingerprint or "", consume=True)
+    if consumed is None or consumed != preview:
+        return _failure("preview_missing_or_expired")
+
+    try:
+        await asyncio.wait_for(
+            gns3.delete_ace(target_id),
+            timeout=min(20.0, remaining),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        read_status, observed, desired_observed = await _readback_acl_delete(
+            gns3, target_id, deadline
+        )
+        return _acl_delete_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+    except GNS3AccessAceDeleteResponseError as exc:
+        if exc.failure_category == "request_rejected" and exc.status_code is not None:
+            if exc.status_code == 404:
+                read_status, observed, desired_observed = await _readback_acl_delete(
+                    gns3, target_id, deadline
+                )
+                if read_status == "absent":
+                    return _acl_delete_noop(target_id)
+                return _acl_delete_uncertain(
+                    plan,
+                    exc.failure_category,
+                    acknowledged=False,
+                    readback_status=read_status,
+                    observed=observed,
+                    desired_observed=desired_observed,
+                )
+            if 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        read_status, observed, desired_observed = await _readback_acl_delete(
+            gns3, target_id, deadline
+        )
+        return _acl_delete_uncertain(
+            plan,
+            exc.failure_category,
+            acknowledged=exc.status_code == 204,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+    except Exception:
+        read_status, observed, desired_observed = await _readback_acl_delete(
+            gns3, target_id, deadline
+        )
+        return _acl_delete_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+
+    read_status, observed, desired_observed = await _readback_acl_delete(
+        gns3, target_id, deadline
+    )
+    if read_status == "absent":
+        return _serialize(
+            {
+                "status": "deleted",
+                "action": "delete",
+                "target_ace_id": target_id,
+                "plan_sha256": plan["plan_sha256"],
+                "controller_acknowledged": True,
+                "readback_status": "absent",
+                "desired_state_observed": True,
+                "causality_established": False,
+                "automatic_retry": False,
+            }
+        )
+    return _acl_delete_uncertain(
+        plan,
+        "readback_unavailable" if read_status == "unknown" else "desired_state_not_observed",
+        acknowledged=True,
+        readback_status=read_status,
+        observed=observed,
+        desired_observed=desired_observed,
+    )
+
+
 async def access_acl_impl(
     gns3: "IGns3Client",
     *,
@@ -1342,6 +1772,16 @@ async def access_acl_impl(
             gns3,
             ace_id=ace_id,
             patch=patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action == "delete":
+        if ace is not None or patch is not None:
+            return _failure("invalid_arguments")
+        return await access_acl_delete_impl(
+            gns3,
+            ace_id=ace_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
             admin_profile_enabled=admin_profile_enabled,

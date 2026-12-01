@@ -561,6 +561,138 @@ class AccessAclUpdateUncertain(_AccessOutputModel):
         return self
 
 
+class AccessAclDeletePlan(_AccessOutputModel):
+    action: Literal["delete"]
+    scope: Literal["controller_access_control_entry"]
+    owner_user_id: _UUID_TEXT
+    target_ace_id: _UUID_TEXT
+    ace: AccessAclAce
+    principal_name: Annotated[StrictStr, StringConstraints(max_length=512)] | None
+    principal_active: StrictBool | None
+    principal_is_builtin: StrictBool | None
+    group_member_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    role_name: Annotated[StrictStr, StringConstraints(max_length=256)] | None
+    role_is_builtin: StrictBool
+    role_privilege_count: Annotated[StrictInt, Field(ge=0, le=_ROLE_PRIVILEGE_LIMIT)]
+    endpoint_type: _ACCESS_ACL_ENDPOINT_TYPE | Literal["stale"]
+    access_effect: Literal["grant", "deny", "unspecified"]
+    propagation_scope: Literal[
+        "selected_path_only", "selected_path_and_descendants", "unspecified"
+    ]
+    reference_snapshot_sha256: _SHA256
+    required_privilege: Literal["ACE.Allocate"]
+    mutation_deadline_seconds: Literal[120]
+    effective_rights_note: Literal[
+        "Removing this ACE does not compute effective rights; other ACEs, group membership, "
+        "role privileges, deny rules, precedence, and propagation can change the result."
+    ]
+    plan_sha256: _SHA256
+    preview_nonce: _PREVIEW_NONCE
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_delete_plan(self) -> "AccessAclDeletePlan":
+        if self.ace.ace_id != self.target_ace_id:
+            raise ValueError("ACL delete identity does not match the target")
+        if self.ace.ace_type == "user":
+            if (
+                self.principal_active is None
+                or self.principal_is_builtin is not None
+                or self.group_member_count is not None
+            ):
+                raise ValueError("user ACE delete principal metadata is inconsistent")
+        elif (
+            self.principal_active is not None
+            or self.principal_is_builtin is None
+            or self.group_member_count is None
+        ):
+            raise ValueError("group ACE delete membership metadata is inconsistent")
+        expected_effect = (
+            "unspecified" if self.ace.allowed is None else "grant" if self.ace.allowed else "deny"
+        )
+        expected_scope = (
+            "unspecified"
+            if self.ace.propagate is None
+            else "selected_path_and_descendants"
+            if self.ace.propagate
+            else "selected_path_only"
+        )
+        if self.access_effect != expected_effect or self.propagation_scope != expected_scope:
+            raise ValueError("ACL delete effect metadata does not match the ACE")
+        return self
+
+
+class AccessAclDeletePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessAclDeletePlan
+
+
+class AccessAclDeleteNoop(_AccessOutputModel):
+    status: Literal["already_absent"]
+    action: Literal["delete"]
+    target_ace_id: _UUID_TEXT
+    desired_state_observed: Literal[True]
+    controller_acknowledged: Literal[False]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessAclDeleteComplete(_AccessOutputModel):
+    status: Literal["deleted"]
+    action: Literal["delete"]
+    target_ace_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["absent"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessAclDeleteUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["delete"]
+    target_ace_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "unexpected_response_encoding",
+        "invalid_response_length",
+        "unexpected_response_body",
+        "request_error",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["absent", "present", "unknown"]
+    observed_ace: AccessAclAce | None
+    desired_state_observed: StrictBool | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect this ACE and the current ACL inventory before requesting a fresh preview."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessAclDeleteUncertain":
+        if self.readback_status == "absent":
+            if self.observed_ace is not None or self.desired_state_observed is not True:
+                raise ValueError("absent ACL delete state is inconsistent")
+        elif self.readback_status == "present":
+            if (
+                self.observed_ace is None
+                or self.observed_ace.ace_id != self.target_ace_id
+                or self.desired_state_observed is not False
+            ):
+                raise ValueError("present ACL delete state is inconsistent")
+        elif self.observed_ace is not None or self.desired_state_observed is not None:
+            raise ValueError("unknown ACL delete state must not include read-back")
+        return self
+
+
 class AccessApiKeyMetadata(_AccessOutputModel):
     api_key_id: _UUID_TEXT
     name: _API_KEY_NAME
@@ -2549,6 +2681,10 @@ AccessAclOutput = (
     | AccessAclUpdateNoop
     | AccessAclUpdateComplete
     | AccessAclUpdateUncertain
+    | AccessAclDeletePreview
+    | AccessAclDeleteNoop
+    | AccessAclDeleteComplete
+    | AccessAclDeleteUncertain
     | AccessError
     | AccessInvalidResponse
 )

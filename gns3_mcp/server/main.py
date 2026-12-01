@@ -2320,12 +2320,12 @@ async def access_group(
 async def access_acl(
     ctx: Context,
     action: Annotated[
-        Literal["endpoints", "list", "get", "create", "update"],
-        "Read ACL endpoints/entries or preview and confirm one ACE create/update",
+        Literal["endpoints", "list", "get", "create", "update", "delete"],
+        "Read ACL endpoints/entries or preview and confirm one ACE create/update/delete",
     ],
     ace_id: Annotated[
         StrictStr | None,
-        "Exact ACE UUID for get only",
+        "Exact ACE UUID for get/update/delete",
     ] = None,
     ace: Annotated[
         AccessAclCreateRequest | None,
@@ -2337,14 +2337,14 @@ async def access_acl(
     ] = None,
     confirm: Annotated[
         StrictBool,
-        "Execute create only after reviewing the exact preview",
+        "Execute create/update/delete only after reviewing the exact preview",
     ] = False,
     expected_plan_sha256: Annotated[
         StrictStr | None,
         "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
     ] = None,
 ) -> AccessAclOutput:
-    """Read ACL endpoints/entries or preview and confirm one ACE create/update as verified superadmin."""
+    """Read ACL endpoints/entries or preview and confirm one ACE create/update/delete as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
     result = await access_acl_impl(
         app.gns3,
@@ -7175,11 +7175,11 @@ TOOL_REGISTRY = {
         ],
         "resources": [],
         "description": (
-            "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE create/update using "
+            "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE create/update/delete using "
             "an exact catalog path, principal, role, allowed, and propagation; requires the admin profile "
             "and verified superadmin identity"
         ),
-        "actions": ["endpoints", "list", "get", "create", "update"],
+        "actions": ["endpoints", "list", "get", "create", "update", "delete"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],
