@@ -286,6 +286,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def delete_user_group(self, group_id: str) -> None:
+        """DELETE /v3/access/groups/{group_id} - delete one access group."""
+        pass
+
+    @abstractmethod
     async def get_user_group_members(
         self, group_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
@@ -925,6 +930,11 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_aces(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/access/acl - list all ACL entries (ACE.Audit)"""
+        pass
+
+    @abstractmethod
+    async def delete_ace(self, ace_id: str) -> None:
+        """DELETE /v3/access/acl/{ace_id} - delete one ACL entry (ACE.Allocate)"""
         pass
 
     @abstractmethod

@@ -17,8 +17,10 @@ from uuid import UUID
 
 import httpx
 from exceptions import (
+    GNS3AccessAceDeleteResponseError,
     GNS3AccessUserCreateResponseError,
     GNS3AccessGroupCreateResponseError,
+    GNS3AccessGroupDeleteResponseError,
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessGroupUpdateResponseError,
     GNS3AccessUserDeleteResponseError,
@@ -50,6 +52,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_api_key_controller_mutation_response,
+    mark_access_group_controller_mutation_response,
     mark_access_user_controller_mutation_response,
     mark_controller_mutation_dispatch,
     mark_controller_settings_mutation_response,
@@ -89,8 +92,10 @@ _ACCESS_GROUP_CREATE_RESPONSE_BYTES = 16 * 1024
 _ACCESS_GROUP_CREATE_REQUEST_BYTES = 4 * 1024
 _ACCESS_GROUP_UPDATE_RESPONSE_BYTES = 16 * 1024
 _ACCESS_GROUP_UPDATE_REQUEST_BYTES = 4 * 1024
+_ACCESS_GROUP_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_MEMBERS_RESPONSE_BYTES = 1024 * 1024
 _ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES = 4 * 1024
+_ACCESS_ACE_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _GNS3_API_KEY_PATTERN = re.compile(
     r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
@@ -141,6 +146,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_access_user_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_access_group_controller_mutation_response(
         method,
         request_path,
     )
@@ -1611,6 +1620,20 @@ class GNS3Client(IGns3Client):
             raise GNS3AccessGroupUpdateResponseError("response_schema_mismatch", 200)
         return data
 
+    @guard_controller_mutation
+    async def delete_user_group(self, group_id: str) -> None:
+        """Delete one group with exact body-free HTTP 204; never retry."""
+        canonical_id = self._canonical_access_group_id(group_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "DELETE",
+            f"{self.base_url}/v3/access/groups/{quote(canonical_id, safe='')}",
+            max_response_bytes=_ACCESS_GROUP_DELETE_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessGroupDeleteResponseError(*failure)
+
     async def get_user_group_members(
         self, group_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
@@ -1681,6 +1704,18 @@ class GNS3Client(IGns3Client):
             raise ValueError("GNS3 group ID must be a UUID") from None
         if group_id.casefold() != canonical_id:
             raise ValueError("GNS3 group ID must be a canonical UUID")
+        return canonical_id
+
+    @staticmethod
+    def _canonical_access_ace_id(ace_id: str) -> str:
+        if not isinstance(ace_id, str):
+            raise ValueError("GNS3 access-control entry ID must be a UUID")
+        try:
+            canonical_id = str(UUID(ace_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 access-control entry ID must be a UUID") from None
+        if ace_id.casefold() != canonical_id:
+            raise ValueError("GNS3 access-control entry ID must be a canonical UUID")
         return canonical_id
 
     @staticmethod
@@ -3728,6 +3763,20 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
+
+    @guard_controller_mutation
+    async def delete_ace(self, ace_id: str) -> None:
+        """Delete one ACE by canonical UUID; require exact body-free HTTP 204, never retry."""
+        canonical_ace_id = self._canonical_access_ace_id(ace_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "DELETE",
+            f"{self.base_url}/v3/access/acl/{quote(canonical_ace_id, safe='')}",
+            max_response_bytes=_ACCESS_ACE_DELETE_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessAceDeleteResponseError(*failure)
 
     @guard_controller_mutation
     async def create_resource_pool(self, name: str) -> Dict[str, Any]:

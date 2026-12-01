@@ -192,6 +192,15 @@ class GNS3AccessGroupUpdateResponseError(ValueError):
         super().__init__("GNS3 access-group update response was invalid")
 
 
+class GNS3AccessGroupDeleteResponseError(ValueError):
+    """An access-group delete failed without retaining upstream response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-group delete response was invalid")
+
+
 class GNS3AccessGroupMembershipResponseError(ValueError):
     """An access-group membership write failed without retaining request data."""
 
@@ -199,6 +208,15 @@ class GNS3AccessGroupMembershipResponseError(ValueError):
         self.failure_category = failure_category
         self.status_code = status_code
         super().__init__("GNS3 access-group membership response was invalid")
+
+
+class GNS3AccessAceDeleteResponseError(ValueError):
+    """An access-control entry delete failed without retaining upstream response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-control entry delete response was invalid")
 
 
 class GNS3AccessUserUpdateResponseError(ValueError):

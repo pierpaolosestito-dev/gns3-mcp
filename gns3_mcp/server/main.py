@@ -550,6 +550,35 @@ async def _run_access_user_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_access_group_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain one redacted receipt when a confirmed group action is cancelled."""
+    if (
+        action not in {"create", "rename", "delete", "add_member", "remove_member"}
+        or confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("access_group", fingerprint.casefold())
+    receipt.begin_access_group_action(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_node_mutation_with_receipt(
     action: str,
     confirm: bool,
@@ -2186,15 +2215,16 @@ async def access_group(
             "get",
             "create",
             "rename",
+            "delete",
             "members",
             "add_member",
             "remove_member",
         ],
-        "Read groups/members or preview/confirm group create, rename, or membership change",
+        "Read groups/members or preview/confirm group create, rename, delete, or membership change",
     ],
     group_id: Annotated[
         StrictStr | None,
-        "Exact canonical group UUID for get, rename, members, add_member, or remove_member",
+        "Exact canonical group UUID for get, rename, delete, members, add_member, or remove_member",
     ] = None,
     name: Annotated[
         StrictStr | None,
@@ -2215,15 +2245,20 @@ async def access_group(
 ) -> AccessGroupOutput:
     """Read groups/members or preview and confirm a group mutation as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_group_impl(
-        app.gns3,
-        action=action,
-        group_id=group_id,
-        admin_profile_enabled=app.admin_profile_enabled,
-        name=name,
-        user_id=user_id,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result = await _run_access_group_mutation_with_receipt(
+        action,
+        confirm,
+        expected_plan_sha256,
+        access_group_impl(
+            app.gns3,
+            action=action,
+            group_id=group_id,
+            admin_profile_enabled=app.admin_profile_enabled,
+            name=name,
+            user_id=user_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_access_group_output(result)
 
@@ -4258,6 +4293,7 @@ def operation_receipt(
             "controller_shutdown",
             "access_api_key",
             "access_user",
+            "access_group",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6905,17 +6941,19 @@ TOOL_REGISTRY = {
             "requires-confirmation",
             "strict-output",
             "redacted",
+            "cancellation-receipt",
         ],
         "resources": [],
         "description": (
-            "Read groups/members or preview/confirm group create/rename/membership; mutation requires "
-            "the admin profile and verified superadmin identity"
+            "Read groups/members or preview/confirm group create/rename/delete/membership; mutation requires "
+            "the admin profile and verified superadmin identity; query operation_receipt after cancellation"
         ),
         "actions": [
             "list",
             "get",
             "create",
             "rename",
+            "delete",
             "members",
             "add_member",
             "remove_member",
@@ -7407,7 +7445,7 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including API-key and user actions; "
+            "including API-key, user, and group actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],

@@ -29,6 +29,7 @@ ReceiptScope = Literal[
     "controller_shutdown",
     "access_api_key",
     "access_user",
+    "access_group",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -50,6 +51,7 @@ _SCOPES = frozenset(
         "controller_shutdown",
         "access_api_key",
         "access_user",
+        "access_group",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -59,6 +61,9 @@ _LINK_MUTATION_ACTIONS = frozenset({"connect", "disconnect", "update", "reset"})
 _DRAWING_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
 _API_KEY_MUTATION_ACTIONS = frozenset({"create", "revoke", "restore", "delete"})
 _ACCESS_USER_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
+_ACCESS_GROUP_MUTATION_ACTIONS = frozenset(
+    {"create", "rename", "delete", "add_member", "remove_member"}
+)
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -81,6 +86,7 @@ _OPERATION_NAMES = frozenset(
         "image_upload",
         "access_api_key",
         "access_user",
+        "access_group",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -237,6 +243,15 @@ class _AccessUserReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _AccessGroupReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["access_group"]
+    action: Literal["create", "rename", "delete", "add_member", "remove_member"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -250,6 +265,7 @@ ReceiptOperationOutput = Annotated[
         _ControllerShutdownReceiptOperation,
         _ApiKeyReceiptOperation,
         _AccessUserReceiptOperation,
+        _AccessGroupReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -398,6 +414,17 @@ class ActiveOperationReceipt:
         if self.scope != "access_user" or action not in _ACCESS_USER_MUTATION_ACTIONS:
             return
         self.current_operation = "access_user"
+        self.current_action = action
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def begin_access_group_action(self, action: str) -> None:
+        """Begin one target-free group mutation receipt."""
+        if self.scope != "access_group" or action not in _ACCESS_GROUP_MUTATION_ACTIONS:
+            return
+        self.current_operation = "access_group"
         self.current_action = action
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
@@ -669,6 +696,28 @@ class ActiveOperationReceipt:
             else:
                 self.operation_count_truncated = True
             return
+        if operation == "access_group" and self.current_action is not None:
+            row: dict[str, object] = {
+                "operation": "access_group",
+                "action": (
+                    self.current_action
+                    if self.current_action in _ACCESS_GROUP_MUTATION_ACTIONS
+                    else "delete"
+                ),
+                "status": status if status in _OPERATION_STATUSES else "uncertain",
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": "unknown",
+                "causality_established": False,
+            }
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
         safe_operation = operation if operation in _OPERATION_NAMES else "workflow_run"
         safe_status = status if status in _OPERATION_STATUSES else "uncertain"
         if len(self.operations) < MAX_RECEIPT_OPERATIONS:
@@ -721,6 +770,8 @@ class ActiveOperationReceipt:
             return self._api_key_cancellation_snapshot()
         if self.scope == "access_user":
             return self._access_user_cancellation_snapshot()
+        if self.scope == "access_group":
+            return self._access_group_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -811,6 +862,40 @@ class ActiveOperationReceipt:
                 }
             ],
             "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
+        }
+
+    def _access_group_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if (
+            self.current_operation != "access_group"
+            or action not in _ACCESS_GROUP_MUTATION_ACTIONS
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        status: ReceiptStatus = "uncertain" if self.current_dispatched else "not_attempted"
+        phase = (
+            self.current_phase
+            if self.current_phase in {"preflight", "dispatch", "readback"}
+            else "dispatch"
+        )
+        return {
+            "status": status,
+            "operations": [
+                {
+                    "operation": "access_group",
+                    "action": action,
+                    "status": status,
+                    "phase": phase,
+                    "readback_status": "unknown",
+                    "causality_established": False,
+                }
+            ],
+            "later_steps_status": "unknown" if self.current_dispatched else "not_attempted",
             "operation_count_truncated": False,
         }
 
@@ -1186,6 +1271,56 @@ def mark_access_user_controller_mutation_response(method: str, request_path: str
         receipt.mark_dispatch_result("sent")
 
 
+def mark_access_group_controller_mutation_response(
+    method: str, request_path: str
+) -> None:
+    """Record responses only for exact confirmed group and membership routes."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "access_group"
+        or receipt.current_operation != "access_group"
+        or receipt.current_action not in _ACCESS_GROUP_MUTATION_ACTIONS
+    ):
+        return
+    method = method.upper()
+    group_path = r"/v3/access/groups/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    if receipt.current_action == "create":
+        if method == "POST" and request_path == "/v3/access/groups":
+            receipt.mark_dispatch_result("sent")
+        return
+    if receipt.current_action == "rename":
+        if method == "PUT" and re.fullmatch(group_path, request_path) is not None:
+            receipt.mark_dispatch_result("sent")
+        return
+    if receipt.current_action == "delete":
+        if method == "DELETE" and (
+            re.fullmatch(group_path, request_path) is not None
+            or re.fullmatch(
+                r"/v3/access/acl/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                r"[0-9a-f]{4}-[0-9a-f]{12}",
+                request_path,
+            )
+            is not None
+        ):
+            receipt.mark_dispatch_result("sent")
+        return
+    if receipt.current_action == "add_member":
+        expected_method = "PUT"
+    elif receipt.current_action == "remove_member":
+        expected_method = "DELETE"
+    else:
+        return
+    member_path = (
+        group_path
+        + r"/members/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+        + r"[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+    if method == expected_method and re.fullmatch(member_path, request_path) is not None:
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_drawing_controller_mutation_response(method: str, request_path: str) -> None:
     """Record a response only for a confirmed drawing mutation route."""
     receipt = _ACTIVE_RECEIPT.get()
@@ -1376,6 +1511,10 @@ def _resume_instruction(scope: str) -> str:
         "access_user": (
             "Inspect the bounded user inventory and request a fresh preview; "
             "never retry an uncertain user mutation blindly."
+        ),
+        "access_group": (
+            "Inspect the group, membership, and ACL state and request a fresh preview; "
+            "never retry an uncertain group mutation blindly."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",

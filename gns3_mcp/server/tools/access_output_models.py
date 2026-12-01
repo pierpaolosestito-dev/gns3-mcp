@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Annotated, Literal
 
@@ -36,6 +37,10 @@ _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
 _GROUP_LIMIT = 2048
 _GROUP_MEMBER_LIMIT = 2048
+_ACCESS_ACL_LIMIT = 10_000
+_ACCESS_ACL_PATH_LIMIT = 2_048
+_ACCESS_ACL_SAMPLE_LIMIT = 32
+_GROUP_DELETE_PATH_ACE_LIMIT = 32
 _USER_USERNAME = Annotated[StrictStr, StringConstraints(min_length=3, max_length=128)]
 _USER_UPDATE_USERNAME = Annotated[
     StrictStr,
@@ -265,6 +270,7 @@ class AccessGroupCreateUncertain(_AccessOutputModel):
     name: _GROUP_CREATE_NAME
     plan_sha256: _SHA256
     failure_category: Literal[
+        "request_rejected",
         "timeout",
         "response_too_large",
         "response_parse_error",
@@ -276,7 +282,7 @@ class AccessGroupCreateUncertain(_AccessOutputModel):
         "desired_state_not_observed",
     ]
     controller_acknowledged: StrictBool
-    readback_status: Literal["observed", "not_observed", "unknown"]
+    readback_status: Literal["observed", "not_observed", "partial", "unknown"]
     desired_state_observed: StrictBool | None
     observed_group: AccessGroup | None
     causality_established: Literal[False]
@@ -542,6 +548,247 @@ class AccessGroupMembershipUncertain(_AccessOutputModel):
                 raise ValueError("observed membership read-back is inconsistent")
         elif self.observed_member is not None or self.desired_state_observed is not None:
             raise ValueError("missing membership read-back is inconsistent")
+        return self
+
+
+class AccessGroupDeleteAce(_AccessOutputModel):
+    ace_id: _UUID_TEXT
+    ace_type: Literal["user", "group"]
+    path: Annotated[StrictStr, StringConstraints(min_length=1, max_length=_ACCESS_ACL_PATH_LIMIT)]
+    propagate: StrictBool | None
+    allowed: StrictBool | None
+    user_id: _UUID_TEXT | None
+    group_id: _UUID_TEXT | None
+    role_id: _UUID_TEXT
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessGroupDeleteAce":
+        if not self.path.startswith("/"):
+            raise ValueError("ACE path must be absolute")
+        if self.ace_type == "user" and (self.user_id is None or self.group_id is not None):
+            raise ValueError("user ACE principal is inconsistent")
+        if self.ace_type == "group" and (self.group_id is None or self.user_id is not None):
+            raise ValueError("group ACE principal is inconsistent")
+        return self
+
+
+class AccessGroupDeleteLimits(_AccessOutputModel):
+    acl_response_bytes: Literal[2_097_152]
+    acl_entry_limit: Literal[_ACCESS_ACL_LIMIT]
+    acl_path_characters: Literal[_ACCESS_ACL_PATH_LIMIT]
+    member_limit: Literal[_GROUP_MEMBER_LIMIT]
+    path_ace_cleanup_limit: Literal[_GROUP_DELETE_PATH_ACE_LIMIT]
+    delete_concurrency: Literal[8]
+    deadline_seconds: Literal[300]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessGroupDeletePlan(_AccessOutputModel):
+    action: Literal["delete"]
+    scope: Literal["controller_group"]
+    owner_user_id: _UUID_TEXT
+    target: AccessGroup
+    member_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)]
+    members: list[AccessGroupMember] = Field(max_length=_GROUP_MEMBER_LIMIT)
+    group_ace_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    group_ace_samples: list[AccessGroupDeleteAce] = Field(max_length=_ACCESS_ACL_SAMPLE_LIMIT)
+    group_ace_samples_truncated: StrictBool
+    group_ace_snapshot_sha256: _SHA256
+    path_ace_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_DELETE_PATH_ACE_LIMIT)]
+    path_aces: list[AccessGroupDeleteAce] = Field(max_length=_GROUP_DELETE_PATH_ACE_LIMIT)
+    path_ace_snapshot_sha256: _SHA256
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    limits: AccessGroupDeleteLimits
+    effects: list[
+        Literal[
+            "Delete one non-built-in GNS3 group; memberships and group-bound ACEs cascade.",
+            "Attempt best-effort cleanup of preflighted /groups/{uuid} path ACEs by exact ACE ID.",
+            "Group deletion and path-scope cleanup are separate writes without rollback.",
+            "Membership and ACE changes may affect access; effective rights are not computed.",
+        ]
+    ] = Field(min_length=4, max_length=4)
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_group_delete_plan(self) -> "AccessGroupDeletePlan":
+        if self.target.is_builtin:
+            raise ValueError("built-in groups cannot be deleted")
+        if self.member_count != len(self.members):
+            raise ValueError("group deletion member count is inconsistent")
+        member_ids = [member.user_id for member in self.members]
+        if len(set(member_ids)) != len(member_ids):
+            raise ValueError("group deletion members contain duplicate IDs")
+        if self.group_ace_count < len(self.group_ace_samples):
+            raise ValueError("group ACE sample exceeds its inventory count")
+        if self.group_ace_samples_truncated is not (self.group_ace_count > len(self.group_ace_samples)):
+            raise ValueError("group ACE sample truncation flag is inconsistent")
+        group_ace_ids = [ace.ace_id for ace in self.group_ace_samples]
+        if len(set(group_ace_ids)) != len(group_ace_ids) or any(
+            ace.group_id != self.target.user_group_id for ace in self.group_ace_samples
+        ):
+            raise ValueError("group ACE samples do not match the target group")
+        if self.path_ace_count != len(self.path_aces):
+            raise ValueError("path ACE count is inconsistent")
+        path_ace_ids = [ace.ace_id for ace in self.path_aces]
+        prefix = f"/groups/{self.target.user_group_id}"
+        if len(set(path_ace_ids)) != len(path_ace_ids) or any(
+            ace.path != prefix and not ace.path.startswith(f"{prefix}/")
+            for ace in self.path_aces
+        ):
+            raise ValueError("path ACE records do not match the target group")
+        canonical_path_aces = json.dumps(
+            [ace.model_dump(mode="json") for ace in self.path_aces],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        path_digest = hashlib.sha256(canonical_path_aces.encode("utf-8")).hexdigest()
+        if path_digest != self.path_ace_snapshot_sha256:
+            raise ValueError("path ACE snapshot digest is inconsistent")
+        plan = self.model_dump(mode="json", exclude={"plan_sha256"})
+        canonical_plan = json.dumps(
+            plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        expected_digest = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
+        if expected_digest != self.plan_sha256:
+            raise ValueError("group deletion plan digest is inconsistent")
+        return self
+
+
+class AccessGroupDeletePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessGroupDeletePlan
+
+
+class AccessGroupDeleteComplete(_AccessOutputModel):
+    status: Literal["deleted"]
+    action: Literal["delete"]
+    target: AccessGroup
+    plan_sha256: _SHA256
+    member_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)]
+    membership_remaining_count: Literal[0]
+    group_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    group_ace_remaining_count: Literal[0]
+    path_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_DELETE_PATH_ACE_LIMIT)]
+    path_ace_absent_after_count: Annotated[
+        StrictInt, Field(ge=0, le=_GROUP_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_ace_remaining_count: Literal[0]
+    unplanned_path_ace_remaining_count: Literal[0]
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_deleted_counts(self) -> "AccessGroupDeleteComplete":
+        if self.path_ace_absent_after_count != self.path_ace_count_before:
+            raise ValueError("deleted group path ACE reconciliation is inconsistent")
+        return self
+
+
+class AccessGroupDeletePartial(_AccessOutputModel):
+    status: Literal["partial"]
+    action: Literal["delete"]
+    target: AccessGroup
+    plan_sha256: _SHA256
+    partial_reasons: list[
+        Literal[
+            "path_ace_changed",
+            "path_ace_delete_failed",
+            "unplanned_path_ace_observed",
+            "membership_remains",
+            "group_ace_remains",
+            "deadline_exceeded",
+            "readback_incomplete",
+        ]
+    ] = Field(min_length=1, max_length=7)
+    controller_acknowledged: Literal[True]
+    group_deleted: Literal[True]
+    readback_status: Literal["observed", "partial"]
+    member_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)]
+    membership_remaining_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    group_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    group_ace_remaining_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)] | None
+    path_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_DELETE_PATH_ACE_LIMIT)]
+    path_ace_remaining_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)] | None
+    unplanned_path_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat group deletion. Inspect the group membership and ACL inventory, "
+        "then request a fresh preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_partial_readback(self) -> "AccessGroupDeletePartial":
+        counts = (
+            self.membership_remaining_count,
+            self.group_ace_remaining_count,
+            self.path_ace_remaining_count,
+            self.unplanned_path_ace_remaining_count,
+        )
+        if self.readback_status == "observed" and any(value is None for value in counts):
+            raise ValueError("complete group deletion read-back is missing counts")
+        if self.readback_status == "partial" and all(value is not None for value in counts):
+            raise ValueError("partial group deletion read-back has complete counts")
+        return self
+
+
+class AccessGroupDeleteUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["delete"]
+    target: AccessGroup
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "request_rejected",
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "partial", "unknown"]
+    group_deleted: StrictBool | None
+    member_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)]
+    membership_remaining_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    group_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    group_ace_remaining_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)] | None
+    path_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_GROUP_DELETE_PATH_ACE_LIMIT)]
+    path_ace_remaining_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)] | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat group deletion. Inspect the exact group and ACL inventory, "
+        "then request a fresh preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_group_delete_readback(self) -> "AccessGroupDeleteUncertain":
+        if self.readback_status == "unknown" and self.group_deleted is not None:
+            raise ValueError("unknown group deletion read-back must not claim group state")
+        counts = (
+            self.membership_remaining_count,
+            self.group_ace_remaining_count,
+            self.path_ace_remaining_count,
+        )
+        if self.readback_status == "observed":
+            if self.group_deleted is None or any(value is None for value in counts):
+                raise ValueError("complete group deletion read-back is missing state")
+        elif self.readback_status == "unknown":
+            if any(value is not None for value in counts):
+                raise ValueError("unknown group deletion read-back must not report counts")
+        elif self.group_deleted is not None and all(value is not None for value in counts):
+            raise ValueError("partial group deletion read-back has complete state")
         return self
 
 
@@ -1097,6 +1344,7 @@ class AccessError(_AccessOutputModel):
         "invalid_group_name",
         "group_conflict",
         "protected_group",
+        "group_delete_cleanup_limit_exceeded",
         "invalid_member",
     ]
 
@@ -1140,6 +1388,10 @@ AccessGroupOutput = (
     | AccessGroupMembershipComplete
     | AccessGroupMembershipNoop
     | AccessGroupMembershipUncertain
+    | AccessGroupDeletePreview
+    | AccessGroupDeleteComplete
+    | AccessGroupDeletePartial
+    | AccessGroupDeleteUncertain
     | AccessError
     | AccessInvalidResponse
 )

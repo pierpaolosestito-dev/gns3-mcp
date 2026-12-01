@@ -12,6 +12,7 @@ from uuid import UUID
 from error_utils import create_error_response
 from models import ErrorCode, ResourcePoolInfo, ResourcePoolMemberInfo
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from tools.access_acl_support import ACCESS_ACL_ENTRY_LIMIT, ACCESS_ACL_PATH_LIMIT
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -30,8 +31,8 @@ MEMBERSHIP_READ_TIMEOUT_SECONDS = 20
 MEMBERSHIP_SCAN_TIMEOUT_SECONDS = 90
 MEMBERSHIP_READ_CONCURRENCY = 8
 MAX_PROJECTS = 10000
-MAX_ACL_ENTRIES = 10000
-MAX_ACL_PATH_LENGTH = 2048
+MAX_ACL_ENTRIES = ACCESS_ACL_ENTRY_LIMIT
+MAX_ACL_PATH_LENGTH = ACCESS_ACL_PATH_LIMIT
 MAX_ACL_PATH_SAMPLES = 32
 MAX_POOL_DELETE_PREVIEW_MEMBERS = 200
 MAX_POOL_DELETE_PROJECT_NAME_LENGTH = 512

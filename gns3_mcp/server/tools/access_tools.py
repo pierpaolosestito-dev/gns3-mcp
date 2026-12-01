@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -23,6 +24,8 @@ from admin_profile import (
     require_verified_superadmin,
 )
 from exceptions import (
+    GNS3AccessAceDeleteResponseError,
+    GNS3AccessGroupDeleteResponseError,
     GNS3AccessGroupCreateResponseError,
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessUserCreateResponseError,
@@ -31,6 +34,13 @@ from exceptions import (
     GNS3ApiKeyCreateResponseError,
 )
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from tools.access_acl_support import (
+    ACCESS_ACL_ENTRY_LIMIT,
+    ACCESS_ACL_PATH_LIMIT,
+    ACCESS_ACL_RESPONSE_BYTES,
+    access_group_acl_snapshot,
+    read_access_acl_inventory,
+)
 from tools.access_input_models import AccessUserUpdatePatch
 
 if TYPE_CHECKING:
@@ -75,6 +85,11 @@ _MAX_GROUP_RENAME_PREVIEWS = 128
 _GROUP_MEMBERSHIP_PREVIEW_TTL_SECONDS = 300
 _MAX_GROUP_MEMBERSHIP_PREVIEWS = 128
 _GROUP_MUTATION_DEADLINE_SECONDS = 120.0
+_GROUP_DELETE_PREVIEW_TTL_SECONDS = 300
+_MAX_GROUP_DELETE_PREVIEWS = 128
+_GROUP_DELETE_DEADLINE_SECONDS = 300.0
+_GROUP_DELETE_PATH_ACE_LIMIT = 32
+_GROUP_DELETE_CLEANUP_CONCURRENCY = 8
 _DEADLINE_SECONDS = 30.0
 _OUTPUT_BYTES = 1024 * 1024
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
@@ -112,6 +127,8 @@ _GROUP_MEMBERSHIP_PREVIEWS: OrderedDict[
     str, tuple[float, str, dict[str, Any], str, bool, bool, str]
 ] = OrderedDict()
 _GROUP_MEMBERSHIP_PREVIEW_LOCK = Lock()
+_GROUP_DELETE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_GROUP_DELETE_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -539,6 +556,108 @@ def _group_membership_preview(
         }
 
 
+def _access_acl_snapshot_sha256(records: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(records, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+
+
+def _group_delete_plan(
+    target: dict[str, Any],
+    member_ids: list[str],
+    group_aces: list[dict[str, Any]],
+    path_aces: list[dict[str, Any]],
+    owner_id: str,
+    nonce: str,
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "delete",
+        "scope": "controller_group",
+        "owner_user_id": owner_id,
+        "target": dict(target),
+        "member_count": len(member_ids),
+        "members": [{"user_id": member_id} for member_id in member_ids],
+        "group_ace_count": len(group_aces),
+        "group_ace_samples": [dict(ace) for ace in group_aces[:32]],
+        "group_ace_samples_truncated": len(group_aces) > 32,
+        "group_ace_snapshot_sha256": _access_acl_snapshot_sha256(group_aces),
+        "path_ace_count": len(path_aces),
+        "path_aces": [dict(ace) for ace in path_aces],
+        "path_ace_snapshot_sha256": _access_acl_snapshot_sha256(path_aces),
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _GROUP_DELETE_PREVIEW_TTL_SECONDS,
+        "limits": {
+            "acl_response_bytes": ACCESS_ACL_RESPONSE_BYTES,
+            "acl_entry_limit": ACCESS_ACL_ENTRY_LIMIT,
+            "acl_path_characters": ACCESS_ACL_PATH_LIMIT,
+            "member_limit": _GROUP_MEMBER_LIMIT,
+            "path_ace_cleanup_limit": _GROUP_DELETE_PATH_ACE_LIMIT,
+            "delete_concurrency": _GROUP_DELETE_CLEANUP_CONCURRENCY,
+            "deadline_seconds": int(_GROUP_DELETE_DEADLINE_SECONDS),
+            "output_bytes": _OUTPUT_BYTES,
+        },
+        "effects": [
+            "Delete one non-built-in GNS3 group; memberships and group-bound ACEs cascade.",
+            "Attempt best-effort cleanup of preflighted /groups/{uuid} path ACEs by exact ACE ID.",
+            "Group deletion and path-scope cleanup are separate writes without rollback.",
+            "Membership and ACE changes may affect access; effective rights are not computed.",
+        ],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_group_delete_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _record) in _GROUP_DELETE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _GROUP_DELETE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_group_delete_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    record = {
+        "owner_user_id": plan["owner_user_id"],
+        "target": dict(plan["target"]),
+        "members": [member["user_id"] for member in plan["members"]],
+        "group_ace_count": plan["group_ace_count"],
+        "group_ace_snapshot_sha256": plan["group_ace_snapshot_sha256"],
+        "path_aces": [dict(ace) for ace in plan["path_aces"]],
+        "path_ace_snapshot_sha256": plan["path_ace_snapshot_sha256"],
+        "preview_nonce": plan["preview_nonce"],
+    }
+    with _GROUP_DELETE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_group_delete_previews(now)
+        _GROUP_DELETE_PREVIEWS[fingerprint] = (
+            now + _GROUP_DELETE_PREVIEW_TTL_SECONDS,
+            record,
+        )
+        _GROUP_DELETE_PREVIEWS.move_to_end(fingerprint)
+        while len(_GROUP_DELETE_PREVIEWS) > _MAX_GROUP_DELETE_PREVIEWS:
+            _GROUP_DELETE_PREVIEWS.popitem(last=False)
+
+
+def _group_delete_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _GROUP_DELETE_PREVIEW_LOCK:
+        _purge_group_delete_previews(time.monotonic())
+        entry = (
+            _GROUP_DELETE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _GROUP_DELETE_PREVIEWS.get(fingerprint)
+        )
+        if entry is None:
+            return None
+        return {"plan_sha256": fingerprint, **copy.deepcopy(entry[1])}
+
+
 async def _read_verified_user_admin(
     gns3: "IGns3Client",
     *,
@@ -671,6 +790,17 @@ async def _read_access_group_members(
     group, group_error = await _read_access_group_detail(gns3, group_id, deadline)
     if group_error is not None or group is None:
         return None, None, group_error or "invalid_upstream_response"
+    member_ids, member_error = await _read_access_group_member_ids(
+        gns3, group_id, deadline
+    )
+    if member_error is not None or member_ids is None:
+        return None, None, member_error or "invalid_upstream_response"
+    return group, member_ids, None
+
+
+async def _read_access_group_member_ids(
+    gns3: "IGns3Client", group_id: str, deadline: float
+) -> tuple[list[str] | None, str | None]:
     try:
         raw = await asyncio.wait_for(
             gns3.get_user_group_members(
@@ -681,23 +811,23 @@ async def _read_access_group_members(
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
-        return None, None, "deadline_exceeded"
+        return None, "deadline_exceeded"
     except Exception as exc:
         if getattr(getattr(exc, "response", None), "status_code", None) == 404:
-            return None, None, "group_not_found"
-        return None, None, _read_error_category(exc)
+            return None, "group_not_found"
+        return None, _read_error_category(exc)
     if not isinstance(raw, list) or len(raw) > _GROUP_MEMBER_LIMIT:
-        return None, None, "invalid_upstream_response"
+        return None, "invalid_upstream_response"
     try:
         member_ids = [_canonical_uuid(item.get("user_id")) for item in raw if isinstance(item, dict)]
         if len(member_ids) != len(raw) or len(set(member_ids)) != len(member_ids):
-            return None, None, "invalid_upstream_response"
+            return None, "invalid_upstream_response"
         member_ids.sort()
     except (TypeError, ValueError, OverflowError):
-        return None, None, "invalid_upstream_response"
+        return None, "invalid_upstream_response"
     if asyncio.get_running_loop().time() > deadline:
-        return None, None, "deadline_exceeded"
-    return group, member_ids, None
+        return None, "deadline_exceeded"
+    return member_ids, None
 
 
 def _user_create_conflict(
@@ -1271,6 +1401,7 @@ def _access_user_delete_uncertain(
     observed_user: dict[str, Any] | None,
 ) -> str:
     allowed_categories = {
+        "request_rejected",
         "timeout",
         "response_too_large",
         "unexpected_status",
@@ -3238,6 +3369,510 @@ async def access_group_members_impl(
     )
 
 
+async def _read_access_group_delete_snapshot(
+    gns3: "IGns3Client", group_id: str, deadline: float
+) -> tuple[
+    dict[str, Any] | None,
+    list[str] | None,
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    str | None,
+]:
+    group, member_ids, member_error = await _read_access_group_members(
+        gns3, group_id, deadline
+    )
+    if member_error is not None or group is None or member_ids is None:
+        return None, None, None, None, member_error or "invalid_upstream_response"
+    aces, acl_error = await read_access_acl_inventory(gns3, deadline)
+    if acl_error is not None or aces is None:
+        return None, None, None, None, acl_error or "invalid_upstream_response"
+    group_aces, path_aces = access_group_acl_snapshot(aces, group_id)
+    if len(path_aces) > _GROUP_DELETE_PATH_ACE_LIMIT:
+        return None, None, None, None, "group_delete_cleanup_limit_exceeded"
+    return group, member_ids, group_aces, path_aces, None
+
+
+async def _readback_access_group_delete(
+    gns3: "IGns3Client",
+    *,
+    group_id: str,
+    planned_path_aces: list[dict[str, Any]],
+    deadline: float,
+) -> dict[str, Any]:
+    group, group_error = await _read_access_group_detail(gns3, group_id, deadline)
+    if group_error == "group_not_found":
+        group_deleted: bool | None = True
+    elif group_error is None and group is not None:
+        group_deleted = False
+    else:
+        group_deleted = None
+
+    member_ids, member_error = await _read_access_group_member_ids(
+        gns3, group_id, deadline
+    )
+    if group_deleted is True and member_error == "group_not_found":
+        member_ids = []
+        member_error = None
+
+    aces, acl_error = await read_access_acl_inventory(gns3, deadline)
+    group_aces: list[dict[str, Any]] | None = None
+    path_aces: list[dict[str, Any]] | None = None
+    planned_absent_count: int | None = None
+    unplanned_path_count: int | None = None
+    changed_path_ids: set[str] = set()
+    if aces is not None and acl_error is None:
+        group_aces, path_aces = access_group_acl_snapshot(aces, group_id)
+        planned_by_id = {ace["ace_id"]: ace for ace in planned_path_aces}
+        observed_by_id = {ace["ace_id"]: ace for ace in path_aces}
+        planned_absent_count = sum(
+            ace_id not in observed_by_id for ace_id in planned_by_id
+        )
+        changed_path_ids = {
+            ace_id
+            for ace_id, ace in observed_by_id.items()
+            if ace_id in planned_by_id and ace != planned_by_id[ace_id]
+        }
+        unplanned_path_count = sum(
+            ace_id not in planned_by_id for ace_id in observed_by_id
+        )
+
+    group_known = group_deleted is not None
+    members_known = member_error is None and member_ids is not None
+    acl_known = acl_error is None and group_aces is not None and path_aces is not None
+    if group_known and members_known and acl_known:
+        readback_status = "observed"
+    elif group_known or members_known or acl_known:
+        readback_status = "partial"
+    else:
+        readback_status = "unknown"
+    return {
+        "readback_status": readback_status,
+        "group_deleted": group_deleted,
+        "member_count": len(member_ids) if members_known else None,
+        "group_ace_count": len(group_aces) if acl_known else None,
+        "path_ace_count": len(path_aces) if acl_known else None,
+        "planned_path_ace_absent_count": planned_absent_count if acl_known else None,
+        "unplanned_path_ace_count": unplanned_path_count if acl_known else None,
+        "changed_path_ids": changed_path_ids if acl_known else None,
+        "group_aces": group_aces,
+        "path_aces": path_aces,
+    }
+
+
+def _access_group_delete_uncertain(
+    plan: dict[str, Any], category: str, *, acknowledged: bool, state: dict[str, Any]
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    readback_status = state["readback_status"]
+    group_deleted = state["group_deleted"]
+    if readback_status == "unknown":
+        group_deleted = None
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "group_deleted": group_deleted,
+            "member_count_before": plan["member_count"],
+            "membership_remaining_count": state["member_count"],
+            "group_ace_count_before": plan["group_ace_count"],
+            "group_ace_remaining_count": state["group_ace_count"],
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_remaining_count": state["path_ace_count"],
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat group deletion. Inspect the exact group and ACL inventory, "
+                "then request a fresh preview before any further change."
+            ),
+        }
+    )
+
+
+def _access_group_delete_partial(
+    plan: dict[str, Any], state: dict[str, Any], reasons: list[str]
+) -> str:
+    allowed_reasons = {
+        "path_ace_changed",
+        "path_ace_delete_failed",
+        "unplanned_path_ace_observed",
+        "membership_remains",
+        "group_ace_remains",
+        "deadline_exceeded",
+        "readback_incomplete",
+    }
+    safe_reasons = sorted({reason for reason in reasons if reason in allowed_reasons})
+    if not safe_reasons:
+        safe_reasons = ["readback_incomplete"]
+    return _serialize(
+        {
+            "status": "partial",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "partial_reasons": safe_reasons,
+            "controller_acknowledged": True,
+            "group_deleted": True,
+            "readback_status": state["readback_status"],
+            "member_count_before": plan["member_count"],
+            "membership_remaining_count": state["member_count"],
+            "group_ace_count_before": plan["group_ace_count"],
+            "group_ace_remaining_count": state["group_ace_count"],
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_remaining_count": state["path_ace_count"],
+            "unplanned_path_ace_remaining_count": state["unplanned_path_ace_count"],
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat group deletion. Inspect the group membership and ACL inventory, "
+                "then request a fresh preview before any further change."
+            ),
+        }
+    )
+
+
+async def access_group_delete_impl(
+    gns3: "IGns3Client",
+    *,
+    target_group_id: str,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and delete one non-built-in group, then reconcile scoped ACE cleanup."""
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _GROUP_DELETE_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group deletion",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+
+    target, member_ids, group_aces, path_aces, snapshot_error = (
+        await _read_access_group_delete_snapshot(gns3, target_group_id, deadline)
+    )
+    if snapshot_error is not None or target is None or member_ids is None or group_aces is None or path_aces is None:
+        return _failure(snapshot_error or "invalid_upstream_response")
+    if target["is_builtin"]:
+        return _failure("protected_group")
+
+    if not confirm:
+        plan = _group_delete_plan(
+            target,
+            member_ids,
+            group_aces,
+            path_aces,
+            owner_id,
+            secrets.token_hex(16),
+        )
+        _store_group_delete_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _group_delete_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    plan = _group_delete_plan(
+        target,
+        member_ids,
+        group_aces,
+        path_aces,
+        owner_id,
+        preview["preview_nonce"],
+    )
+    if (
+        not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or preview["target"] != target
+        or preview["members"] != member_ids
+        or preview["group_ace_count"] != len(group_aces)
+        or preview["group_ace_snapshot_sha256"] != plan["group_ace_snapshot_sha256"]
+        or preview["path_aces"] != path_aces
+        or preview["path_ace_snapshot_sha256"] != plan["path_ace_snapshot_sha256"]
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+        or not hmac.compare_digest(plan["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 group deletion")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    final_owner_id, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group deletion",
+    )
+    if final_identity_error is not None or final_owner_id is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner_id, owner_id):
+        return _failure("plan_changed")
+    final_target, final_members, final_group_aces, final_path_aces, final_error = (
+        await _read_access_group_delete_snapshot(gns3, target_group_id, deadline)
+    )
+    if (
+        final_error is not None
+        or final_target is None
+        or final_members is None
+        or final_group_aces is None
+        or final_path_aces is None
+    ):
+        return _failure(final_error or "invalid_upstream_response")
+    if final_target["is_builtin"]:
+        return _failure("protected_group")
+    final_plan = _group_delete_plan(
+        final_target,
+        final_members,
+        final_group_aces,
+        final_path_aces,
+        owner_id,
+        preview["preview_nonce"],
+    )
+    if not hmac.compare_digest(final_plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+
+    consumed = _group_delete_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target"] != target
+        or consumed["members"] != member_ids
+        or consumed["group_ace_count"] != len(group_aces)
+        or consumed["group_ace_snapshot_sha256"] != plan["group_ace_snapshot_sha256"]
+        or consumed["path_aces"] != path_aces
+        or consumed["path_ace_snapshot_sha256"] != plan["path_ace_snapshot_sha256"]
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    acknowledged = False
+    write_error = "request_error"
+    try:
+        await asyncio.wait_for(
+            gns3.delete_user_group(target_group_id),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+        acknowledged = True
+        write_error = ""
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        write_error = "timeout"
+    except GNS3AccessGroupDeleteResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 403:
+                return _failure("protected_group")
+            if exc.status_code != 404 and exc.status_code is not None:
+                return _failure("request_rejected")
+        acknowledged = exc.status_code == 204
+        write_error = exc.failure_category
+    except Exception:
+        write_error = "request_error"
+
+    state = await _readback_access_group_delete(
+        gns3,
+        group_id=target_group_id,
+        planned_path_aces=path_aces,
+        deadline=deadline,
+    )
+    if state["group_deleted"] is not True:
+        category = (
+            "readback_unavailable"
+            if state["group_deleted"] is None
+            else "desired_state_not_observed"
+        )
+        if write_error:
+            category = write_error
+        return _access_group_delete_uncertain(
+            plan, category, acknowledged=acknowledged, state=state
+        )
+    if state["path_aces"] is None:
+        if acknowledged:
+            return _access_group_delete_partial(
+                plan, state, ["readback_incomplete"]
+            )
+        return _access_group_delete_uncertain(
+            plan,
+            write_error or "readback_unavailable",
+            acknowledged=False,
+            state=state,
+        )
+
+    planned_by_id = {ace["ace_id"]: ace for ace in path_aces}
+    observed_by_id = {ace["ace_id"]: ace for ace in state["path_aces"]}
+    cleanup_ids = [
+        ace_id
+        for ace_id, planned_ace in planned_by_id.items()
+        if ace_id in observed_by_id and observed_by_id[ace_id] == planned_ace
+    ]
+    semaphore = asyncio.Semaphore(_GROUP_DELETE_CLEANUP_CONCURRENCY)
+
+    async def delete_path_ace(ace_id: str) -> tuple[str, str | None]:
+        try:
+            async with semaphore:
+                await asyncio.wait_for(
+                    gns3.delete_ace(ace_id),
+                    timeout=min(20.0, _within_deadline(deadline)),
+                )
+            return ace_id, None
+        except asyncio.CancelledError:
+            raise
+        except GNS3AccessAceDeleteResponseError as exc:
+            return ace_id, exc.failure_category
+        except asyncio.TimeoutError:
+            return ace_id, "timeout"
+        except Exception:
+            return ace_id, "request_error"
+
+    if cleanup_ids:
+        await asyncio.gather(
+            *(delete_path_ace(ace_id) for ace_id in cleanup_ids)
+        )
+
+    final_acl, final_acl_error = await read_access_acl_inventory(gns3, deadline)
+    if final_acl is None or final_acl_error is not None:
+        final_state = dict(state)
+        final_state["readback_status"] = "partial"
+        final_state["group_ace_count"] = None
+        final_state["path_ace_count"] = None
+        final_state["planned_path_ace_absent_count"] = None
+        final_state["unplanned_path_ace_count"] = None
+        final_state["changed_path_ids"] = None
+        final_state["group_aces"] = None
+        final_state["path_aces"] = None
+        if acknowledged:
+            return _access_group_delete_partial(
+                plan, final_state, ["readback_incomplete"]
+            )
+        return _access_group_delete_uncertain(
+            plan,
+            write_error or "readback_unavailable",
+            acknowledged=False,
+            state=final_state,
+        )
+
+    final_group_aces, final_path_aces = access_group_acl_snapshot(
+        final_acl, target_group_id
+    )
+    final_by_id = {ace["ace_id"]: ace for ace in final_path_aces}
+    changed_ids = {
+        ace_id
+        for ace_id, ace in final_by_id.items()
+        if ace_id in planned_by_id and ace != planned_by_id[ace_id]
+    }
+    unplanned_count = sum(ace_id not in planned_by_id for ace_id in final_by_id)
+    final_state = dict(state)
+    final_state.update(
+        {
+            "readback_status": (
+                "observed" if final_state["member_count"] is not None else "partial"
+            ),
+            "group_ace_count": len(final_group_aces),
+            "path_ace_count": len(final_path_aces),
+            "planned_path_ace_absent_count": sum(
+                ace_id not in final_by_id for ace_id in planned_by_id
+            ),
+            "unplanned_path_ace_count": unplanned_count,
+            "changed_path_ids": changed_ids,
+            "group_aces": final_group_aces,
+            "path_aces": final_path_aces,
+        }
+    )
+    reasons: list[str] = []
+    if final_state["member_count"] is None:
+        reasons.append("readback_incomplete")
+    elif final_state["member_count"]:
+        reasons.append("membership_remains")
+    if final_state["group_ace_count"]:
+        reasons.append("group_ace_remains")
+    if final_state["changed_path_ids"]:
+        reasons.append("path_ace_changed")
+    same_path_remaining = any(
+        ace_id in planned_by_id
+        and final_by_id[ace_id] == planned_by_id[ace_id]
+        for ace_id in final_by_id
+    )
+    if same_path_remaining:
+        reasons.append("path_ace_delete_failed")
+    if final_state["unplanned_path_ace_count"]:
+        reasons.append("unplanned_path_ace_observed")
+    if final_state["readback_status"] != "observed":
+        reasons.append("readback_incomplete")
+    if asyncio.get_running_loop().time() >= deadline:
+        reasons.append("deadline_exceeded")
+
+    if reasons:
+        if acknowledged:
+            return _access_group_delete_partial(plan, final_state, reasons)
+        return _access_group_delete_uncertain(
+            plan,
+            write_error or "desired_state_not_observed",
+            acknowledged=False,
+            state=final_state,
+        )
+    if not acknowledged:
+        return _access_group_delete_uncertain(
+            plan,
+            write_error or "desired_state_not_observed",
+            acknowledged=False,
+            state=final_state,
+        )
+    return _serialize(
+        {
+            "status": "deleted",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "member_count_before": plan["member_count"],
+            "membership_remaining_count": 0,
+            "group_ace_count_before": plan["group_ace_count"],
+            "group_ace_remaining_count": 0,
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_absent_after_count": plan["path_ace_count"],
+            "path_ace_remaining_count": 0,
+            "unplanned_path_ace_remaining_count": 0,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
 async def access_group_impl(
     gns3: "IGns3Client",
     *,
@@ -3287,6 +3922,20 @@ async def access_group_impl(
             action=action,
             group_id=target_id,
             user_id=user_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action == "delete":
+        if name is not None or user_id is not None:
+            return _failure("invalid_arguments")
+        try:
+            target_id = _canonical_uuid(group_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+        return await access_group_delete_impl(
+            gns3,
+            target_group_id=target_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
             admin_profile_enabled=admin_profile_enabled,
