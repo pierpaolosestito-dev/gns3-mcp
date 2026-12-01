@@ -63,6 +63,7 @@ Write-Host ""
 $requiredVars = @(
     "GNS3_USER",
     "GNS3_PASSWORD",
+    "GNS3_API_KEY",
     "GNS3_HOST",
     "GNS3_PORT",
     "HTTP_HOST",
@@ -77,6 +78,26 @@ $requiredVars = @(
 $compatibilityMap = @{
     "USER" = "GNS3_USER"
     "PASSWORD" = "GNS3_PASSWORD"
+}
+
+# Keep the two GNS3 authentication modes exclusive when changing a Windows service
+# from one credential to the other. Stale machine/user variables otherwise survive
+# a skipped .env value and make the MCP startup reject both credentials.
+$configuredPassword = $envVars["GNS3_PASSWORD"]
+if (-not $envVars.ContainsKey("GNS3_PASSWORD") -and $envVars.ContainsKey("PASSWORD")) {
+    $configuredPassword = $envVars["PASSWORD"]
+}
+$configuredApiKey = $envVars["GNS3_API_KEY"]
+if ($configuredPassword -and $configuredApiKey) {
+    Write-Error "Set only one of GNS3_PASSWORD (or PASSWORD) and GNS3_API_KEY in .env"
+    exit 1
+}
+if ($configuredApiKey) {
+    [Environment]::SetEnvironmentVariable("GNS3_PASSWORD", $null, $target)
+    [Environment]::SetEnvironmentVariable("PASSWORD", $null, $target)
+}
+elseif ($configuredPassword) {
+    [Environment]::SetEnvironmentVariable("GNS3_API_KEY", $null, $target)
 }
 
 # Set environment variables

@@ -43,7 +43,14 @@
     "gns3_password": {
       "type": "string",
       "title": "GNS3 password",
-      "description": "Stored in the system credential store. Leave empty to use GNS3_PASSWORD from the environment or ~/.gns3-mcp/.env.",
+      "description": "Stored in the system credential store. Set either this or the GNS3 API key, never both. Leave empty to use environment or .env settings.",
+      "sensitive": true,
+      "default": ""
+    },
+    "gns3_api_key": {
+      "type": "string",
+      "title": "GNS3 API key",
+      "description": "GNS3 bearer key (gns3_<UUID>_<secret>), stored in the system credential store. Set either this or the password, never both.",
       "sensitive": true,
       "default": ""
     }

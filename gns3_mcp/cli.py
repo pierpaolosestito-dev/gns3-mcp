@@ -19,6 +19,7 @@ CONFIG_ENV_VARS = (
     "GNS3_PORT",
     "GNS3_USER",
     "GNS3_PASSWORD",
+    "GNS3_API_KEY",
     "GNS3_USE_HTTPS",
     "GNS3_VERIFY_SSL",
     "MCP_API_KEY",
@@ -36,7 +37,13 @@ def user_env_file() -> Path:
 # CLAUDE_PLUGIN_OPTION_GNS3_HOST): the only env names Anthropic's plugin directory accepts in a
 # plugin's .mcp.json (GM-107). Older plugin versions pass GNS3_* directly; both work.
 PLUGIN_OPTION_PREFIX = "CLAUDE_PLUGIN_OPTION_"
-PLUGIN_OPTION_VARS = ("GNS3_HOST", "GNS3_PORT", "GNS3_USER", "GNS3_PASSWORD")
+PLUGIN_OPTION_VARS = (
+    "GNS3_HOST",
+    "GNS3_PORT",
+    "GNS3_USER",
+    "GNS3_PASSWORD",
+    "GNS3_API_KEY",
+)
 
 
 def load_config_env(env_file: Path | None = None) -> None:
@@ -48,9 +55,18 @@ def load_config_env(env_file: Path | None = None) -> None:
     """
     # A plugin option the user filled in wins over the inherited environment; an empty one
     # is dropped, so GNS3_* from the shell or the .env files still apply
+    plugin_auth_values = {
+        key: os.environ.get(PLUGIN_OPTION_PREFIX + key, "")
+        for key in ("GNS3_PASSWORD", "GNS3_API_KEY")
+    }
+    plugin_auth_count = sum(bool(value) for value in plugin_auth_values.values())
     for key in PLUGIN_OPTION_VARS:
         value = os.environ.pop(PLUGIN_OPTION_PREFIX + key, "")
         if value:
+            if key in {"GNS3_PASSWORD", "GNS3_API_KEY"} and plugin_auth_count == 1:
+                alternate = "GNS3_API_KEY" if key == "GNS3_PASSWORD" else "GNS3_PASSWORD"
+                os.environ.pop(alternate, None)
+                os.environ.pop("PASSWORD", None)
             os.environ[key] = value
 
     for key in CONFIG_ENV_VARS:
@@ -67,6 +83,16 @@ def load_config_env(env_file: Path | None = None) -> None:
 
     if user_env_file().exists():
         load_dotenv(user_env_file())
+
+    # A nonempty plugin credential is the selected mode and outranks credentials
+    # inherited from either .env file, including the legacy PASSWORD alias.
+    if plugin_auth_count == 1:
+        if plugin_auth_values["GNS3_API_KEY"]:
+            os.environ.pop("GNS3_PASSWORD", None)
+            os.environ.pop("PASSWORD", None)
+        else:
+            os.environ.pop("GNS3_API_KEY", None)
+            os.environ.pop("PASSWORD", None)
 
 
 def main():
@@ -107,7 +133,8 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
   GNS3_HOST          GNS3 server hostname/IP (default: localhost)
   GNS3_PORT          GNS3 server API port (default: 80)
   GNS3_USER          GNS3 username (default: admin)
-  GNS3_PASSWORD      GNS3 password (required)
+  GNS3_PASSWORD      GNS3 password (alternative to GNS3_API_KEY)
+  GNS3_API_KEY       GNS3 bearer API key (alternative to GNS3_PASSWORD)
   MCP_API_KEY        API key for HTTP/SSE transport (required for http/sse)
   GNS3_MCP_ENV_FILE  User-level .env path (default: ~/.gns3-mcp/.env)
         """,
@@ -170,10 +197,15 @@ Environment variables (process env > --env-file or ./.env > ~/.gns3-mcp/.env):
     if args.username is None:
         args.username = os.getenv("GNS3_USER", "admin")
     # Validate required parameters
-    if not (os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")):
+    password = os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")
+    api_key = os.getenv("GNS3_API_KEY")
+    if password and api_key:
+        print("Error: configure either GNS3_API_KEY or GNS3_PASSWORD, not both", file=sys.stderr)
+        sys.exit(1)
+    if not password and not api_key:
         print(
-            "Error: GNS3 password required - set GNS3_PASSWORD in the environment, "
-            f"./.env or {user_env_file()}",
+            "Error: GNS3 authentication required - set GNS3_API_KEY or GNS3_PASSWORD in "
+            f"the environment, ./.env or {user_env_file()}",
             file=sys.stderr,
         )
         sys.exit(1)

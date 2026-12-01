@@ -27,10 +27,14 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import UUID
 
 from gns3_mcp import __version__
 
 SERVER_NAME = "gns3"
+_GNS3_API_KEY_PATTERN = re.compile(
+    r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
+)
 PACKAGE = "gns3-mcp"
 SITE_URL = "https://chistokhinsv.github.io/gns3-mcp"
 BACKUP_SUFFIX = ".gns3-mcp-backup"
@@ -692,9 +696,16 @@ class Settings:
     host: str
     port: int
     user: str
-    password: str = field(repr=False)
+    password: str = field(default="", repr=False)
     https: bool = False
     verify_ssl: bool = True
+    api_key: str = field(default="", repr=False)
+
+    def __post_init__(self) -> None:
+        if bool(self.password) == bool(self.api_key):
+            raise ConfigureError("Configure exactly one of GNS3_PASSWORD or GNS3_API_KEY")
+        if self.api_key and _GNS3_API_KEY_PATTERN.fullmatch(self.api_key) is None:
+            raise ConfigureError("GNS3 API key has an invalid format")
 
     @property
     def url(self) -> str:
@@ -706,6 +717,7 @@ class Settings:
             "GNS3_PORT": str(self.port),
             "GNS3_USER": self.user,
             "GNS3_PASSWORD": self.password,
+            "GNS3_API_KEY": self.api_key,
             "GNS3_USE_HTTPS": "true" if self.https else "false",
             "GNS3_VERIFY_SSL": "true" if self.verify_ssl else "false",
         }
@@ -721,8 +733,8 @@ def resolve_settings(
     """Flags > GNS3_* environment > saved ~/.gns3-mcp/.env > built-in defaults.
 
     With `ask` (interactive), each value not given as a flag is asked, the found value being
-    the default. The password is never a flag: it comes from GNS3_PASSWORD, a hidden prompt,
-    or the saved file.
+    the default. A GNS3 password or API key is never a flag: the selected secret comes from its
+    environment variable, a hidden prompt, or the saved file.
     """
 
     def found(flag: object, key: str, default: str) -> tuple[str, bool]:
@@ -748,13 +760,63 @@ def resolve_settings(
     except ValueError as e:
         raise ConfigureError("GNS3 port must be a number") from e
 
-    password = environ.get("GNS3_PASSWORD") or ""
-    if not password and ask_secret:
-        keep = " (Enter keeps the saved one)" if saved.get("GNS3_PASSWORD") else ""
-        password = ask_secret(f"GNS3 password{keep}: ")
-    password = password or saved.get("GNS3_PASSWORD") or ""
-    if not password:
-        raise ConfigureError("GNS3 password is not set: set GNS3_PASSWORD or run interactively")
+    env_password = environ.get("PASSWORD") or environ.get("GNS3_PASSWORD") or ""
+    env_api_key = environ.get("GNS3_API_KEY") or ""
+    saved_password = saved.get("PASSWORD") or saved.get("GNS3_PASSWORD") or ""
+    saved_api_key = saved.get("GNS3_API_KEY") or ""
+    if env_password and env_api_key:
+        raise ConfigureError("Set only one of GNS3_PASSWORD or GNS3_API_KEY in the environment")
+
+    requested_auth_mode = getattr(args, "auth_mode", None)
+    if requested_auth_mode not in {None, "password", "api-key"}:
+        raise ConfigureError("Authentication mode must be password or api-key")
+    if requested_auth_mode is None and not env_password and not env_api_key:
+        if saved_password and saved_api_key:
+            if ask is None:
+                raise ConfigureError(
+                    "Both saved credentials are set; choose --auth-mode password or api-key"
+                )
+            requested_auth_mode = (
+                ask("GNS3 authentication mode (password/api-key)", "password") or "password"
+            )
+        elif saved_api_key:
+            requested_auth_mode = "api-key"
+        elif saved_password:
+            requested_auth_mode = "password"
+        elif ask is not None:
+            requested_auth_mode = (
+                ask("GNS3 authentication mode (password/api-key)", "password") or "password"
+            )
+        else:
+            requested_auth_mode = "password"
+    auth_mode = requested_auth_mode or ("api-key" if env_api_key else "password")
+    if auth_mode not in {"password", "api-key"}:
+        raise ConfigureError("Authentication mode must be password or api-key")
+    if auth_mode == "api-key" and env_password:
+        raise ConfigureError("Unset GNS3_PASSWORD before selecting GNS3_API_KEY")
+    if auth_mode == "password" and env_api_key:
+        raise ConfigureError("Unset GNS3_API_KEY before selecting GNS3_PASSWORD")
+
+    password = ""
+    api_key = ""
+    if auth_mode == "api-key":
+        api_key = env_api_key or saved_api_key
+        if not api_key and ask_secret:
+            keep = " (Enter keeps the saved one)" if saved_api_key else ""
+            api_key = ask_secret(f"GNS3 API key{keep}: ")
+        api_key = api_key or saved_api_key
+        if not api_key:
+            raise ConfigureError("GNS3 API key is not set: set GNS3_API_KEY or run interactively")
+        if _GNS3_API_KEY_PATTERN.fullmatch(api_key) is None:
+            raise ConfigureError("GNS3 API key has an invalid format")
+    else:
+        password = env_password or saved_password
+        if not password and ask_secret:
+            keep = " (Enter keeps the saved one)" if saved_password else ""
+            password = ask_secret(f"GNS3 password{keep}: ")
+        password = password or saved_password
+        if not password:
+            raise ConfigureError("GNS3 password is not set: set GNS3_PASSWORD or run interactively")
 
     https = args.https or _truthy(environ.get("GNS3_USE_HTTPS") or saved.get("GNS3_USE_HTTPS"))
     verify = environ.get("GNS3_VERIFY_SSL") or saved.get("GNS3_VERIFY_SSL") or "true"
@@ -765,6 +827,7 @@ def resolve_settings(
         password=password,
         https=https,
         verify_ssl=not args.no_verify_ssl and _truthy(verify),
+        api_key=api_key,
     )
 
 
@@ -819,8 +882,54 @@ def update_note(auto_update: bool, agents: list[str], project: bool) -> str:
 
 
 def check_login(settings: Settings, timeout: float = 10.0) -> str | None:
-    """None when GNS3 accepts the login, else what went wrong (never the password)"""
+    """None when GNS3 accepts the selected credential; never return a secret or body."""
     import httpx
+
+    if bool(settings.password) == bool(settings.api_key):
+        return "Configure exactly one GNS3 password or API key"
+    if settings.api_key:
+        if _GNS3_API_KEY_PATTERN.fullmatch(settings.api_key) is None:
+            return "GNS3 API key has an invalid format"
+        body = bytearray()
+        try:
+            with httpx.stream(
+                "GET",
+                f"{settings.url}/v3/access/users/me",
+                headers={
+                    "Authorization": f"Bearer {settings.api_key}",
+                    "Accept-Encoding": "identity",
+                },
+                timeout=timeout,
+                verify=settings.verify_ssl,
+                follow_redirects=False,
+            ) as response:
+                if response.status_code in (401, 403):
+                    return f"GNS3 rejected API-key authentication (HTTP {response.status_code})"
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip()
+                if response.status_code != 200 or content_type.casefold() != "application/json":
+                    return "GNS3 API-key verification returned an unexpected response"
+                content_encoding = response.headers.get("Content-Encoding", "identity").strip()
+                if content_encoding.casefold() not in {"", "identity"}:
+                    return "GNS3 API-key verification returned an unexpected response"
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None and int(content_length) > 64 * 1024:
+                    return "GNS3 API-key verification response exceeded the size limit"
+                for chunk in response.iter_bytes(chunk_size=16 * 1024):
+                    if len(body) + len(chunk) > 64 * 1024:
+                        return "GNS3 API-key verification response exceeded the size limit"
+                    body.extend(chunk)
+            data = json.loads(body.decode("utf-8", errors="strict"))
+            if not isinstance(data, dict) or data.get("is_active") is not True:
+                return "GNS3 API-key verification returned an invalid identity"
+            user_id = data.get("user_id")
+            if not isinstance(user_id, str) or str(UUID(user_id)) != user_id:
+                return "GNS3 API-key verification returned an invalid identity"
+            return None
+        except httpx.HTTPError as e:
+            return f"cannot reach or authenticate to the configured GNS3 controller ({type(e).__name__})"
+        except (ValueError, UnicodeError, json.JSONDecodeError):
+            return "GNS3 API-key verification returned an invalid response"
 
     url = f"{settings.url}/v3/access/users/authenticate"
     try:
@@ -841,11 +950,13 @@ def check_login(settings: Settings, timeout: float = 10.0) -> str | None:
 
 def save_settings(path: Path, settings: Settings, auto_update: bool | None = None) -> None:
     """Update the GNS3 keys of the user .env; other keys (MCP_API_KEY, ...) stay"""
-    from dotenv import set_key
+    from dotenv import dotenv_values, set_key
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         path.touch(mode=0o600)
+    if settings.api_key and dotenv_values(path).get("PASSWORD"):
+        set_key(str(path), "PASSWORD", "")
     values = settings.env_values()
     if auto_update is not None:
         values[AUTO_UPDATE_KEY] = "true" if auto_update else "false"
@@ -968,11 +1079,12 @@ Agents: {", ".join(AGENTS)}
 
 Examples:
   uvx gns3-mcp configure                        # pick the agent from a list
-  uvx gns3-mcp configure claude                 # asks for host, port, user, password
+  uvx gns3-mcp configure claude                 # asks for host, port, user, auth mode and secret
   uvx gns3-mcp configure cursor codex --project # project files in the current folder
   uvx gns3-mcp configure manual                 # settings + manual guide for other agents
   uvx gns3-mcp configure --instructions         # only the manual guide, no questions
   GNS3_PASSWORD=... uvx gns3-mcp configure claude --host 192.168.1.20 --yes
+  GNS3_API_KEY=... uvx gns3-mcp configure claude --host 192.168.1.20 --auth-mode api-key --yes
   uvx gns3-mcp@latest configure claude --yes    # update a pinned install, keep the settings
 
 Settings go to ~/.gns3-mcp/.env (GNS3_MCP_ENV_FILE to change); agent configs hold no secrets.
@@ -989,6 +1101,11 @@ Guide: {SITE_URL}
     parser.add_argument("--host", help="GNS3 server host or IP")
     parser.add_argument("--port", type=int, help="GNS3 API port (default 80)")
     parser.add_argument("--user", help="GNS3 username (default admin)")
+    parser.add_argument(
+        "--auth-mode",
+        choices=("password", "api-key"),
+        help="GNS3 credential mode (default: inferred from environment or saved settings)",
+    )
     parser.add_argument("--https", action="store_true", help="connect to GNS3 over HTTPS")
     parser.add_argument(
         "--no-verify-ssl", action="store_true", help="accept a self-signed GNS3 certificate"

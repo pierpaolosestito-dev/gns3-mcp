@@ -4,7 +4,7 @@
   "display_name": "GNS3 Lab Controller",
   "version": "0.61.0",
   "description": "GNS3 lab automation with AI agent",
-  "long_description": "GNS3 v3 lab automation MCP server with 15 CRUD-style tools. Create/modify nodes (RAM, CPUs, QEMU disks, CD-ROM, options), wire links, configure devices via console/SSH, topology management, real-time notifications. Dependencies are installed by Claude Desktop with uv on first start.",
+  "long_description": "GNS3 v3 lab automation MCP server with 15 CRUD-style tools. Create/modify nodes (RAM, CPUs, QEMU disks, CD-ROM, options), wire links, configure devices via console/SSH, topology management, real-time notifications. Authenticate to GNS3 with either a password or a GNS3 API key. Dependencies are installed by Claude Desktop with uv on first start.",
   "homepage": "https://github.com/ChistokhinSV/gns3-mcp",
   "repository": {
     "type": "git",
@@ -31,7 +31,8 @@
         "GNS3_HOST": "${user_config.gns3_host}",
         "GNS3_PORT": "${user_config.gns3_port}",
         "GNS3_USER": "${user_config.username}",
-        "GNS3_PASSWORD": "${user_config.password}"
+        "GNS3_PASSWORD": "${user_config.password}",
+        "GNS3_API_KEY": "${user_config.api_key}"
       }
     }
   },
@@ -55,14 +56,23 @@
       "title": "Username",
       "description": "GNS3 username",
       "default": "admin",
-      "required": true
+      "required": false
     },
     "password": {
       "type": "string",
       "title": "Password",
-      "description": "GNS3 password",
+      "description": "GNS3 password. Set either this or the API key, never both.",
       "sensitive": true,
-      "required": true
+      "required": false,
+      "default": ""
+    },
+    "api_key": {
+      "type": "string",
+      "title": "GNS3 API Key",
+      "description": "GNS3 bearer API key (gns3_<UUID>_<secret>). Set either this or the password, never both.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
     }
   },
   "tools": [

@@ -206,10 +206,15 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     # USER stays as a fallback for older .env files and the Windows service config.
     username = os.getenv("GNS3_USER") or os.getenv("USER") or args.username
 
-    # Read secrets from the process environment; passwords must not be passed in argv.
+    # Read secrets from the process environment; never accept either credential in argv.
     password = os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")
-    if not password:
-        raise ValueError("GNS3 password required: set PASSWORD or GNS3_PASSWORD in the environment")
+    api_key = os.getenv("GNS3_API_KEY") or None
+    if password and api_key:
+        raise ValueError("Configure either GNS3_API_KEY or GNS3_PASSWORD, not both")
+    if not password and api_key is None:
+        raise ValueError(
+            "GNS3 authentication required: set GNS3_API_KEY or GNS3_PASSWORD in the environment"
+        )
 
     # Read HTTPS settings from environment if not provided as arguments
     use_https = args.use_https or os.getenv("GNS3_USE_HTTPS", "").lower() == "true"
@@ -225,6 +230,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         password=password,
         use_https=use_https,
         verify_ssl=verify_ssl,
+        api_key=api_key,
     )
 
     # Initialize console manager first (no dependencies)

@@ -118,7 +118,7 @@ if exist "%SCRIPT_DIR%\.env" (
     for /f "usebackq tokens=1,2 delims==" %%a in ("%SCRIPT_DIR%\.env") do (
         REM Skip comments and empty lines
         echo %%a | findstr /r "^#" >nul || (
-            if not "%%a"=="" if not "%%b"=="" set "%%a=%%b"
+            if not "%%a"=="" set "%%a=%%b"
         )
     )
     echo.
@@ -395,13 +395,12 @@ if exist "%SCRIPT_DIR%\.env" (
 )
 
 REM Run from local source using venv Python
-echo Running: .venv\Scripts\python -m gns3_mcp.server.main --transport http --http-port 8100
+echo Running: .venv\Scripts\python -m gns3_mcp.cli --transport http --http-port 8100
 echo.
 echo Server will pick up code changes on restart (Ctrl+C to stop)
 echo.
-REM No --password: main.py reads PASSWORD/GNS3_PASSWORD from the environment set above,
-REM so the password does not show up in process listings
-".venv\Scripts\python.exe" -m gns3_mcp.server.main --host %GNS3_HOST% --port %GNS3_PORT% --username %USER% --transport http --http-port 8100
+REM No credentials in argv: the CLI loads GNS3 settings and secrets from .env.
+".venv\Scripts\python.exe" -m gns3_mcp.cli --transport http --http-port 8100 --env-file "%SCRIPT_DIR%\.env"
 exit /b %errorlevel%
 
 :dev_install
@@ -444,16 +443,7 @@ if %errorlevel% neq 0 (
 echo [OK] Dependencies synced
 echo.
 
-REM Load environment variables from .env before creating config
-if exist "%SCRIPT_DIR%\.env" (
-    echo Loading environment variables from .env...
-    for /f "usebackq tokens=1,2 delims==" %%a in ("%SCRIPT_DIR%\.env") do (
-        REM Skip comments and empty lines
-        echo %%a | findstr /r "^#" >nul || (
-            if not "%%a"=="" if not "%%b"=="" set "%%a=%%b"
-        )
-    )
-)
+REM The service loads its environment file at startup; secrets stay out of service XML.
 
 REM Create dev mode XML config
 echo Creating dev mode service configuration...
@@ -508,13 +498,12 @@ echo   ^<id^>GNS3-MCP-HTTP^</id^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<name^>GNS3 MCP HTTP Server (Dev)^</name^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<description^>GNS3 MCP Server via HTTP transport - DEV MODE (local source)^</description^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<executable^>%SCRIPT_DIR%\.venv\Scripts\python.exe^</executable^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-echo   ^<arguments^>-m gns3_mcp.server.main --transport http --http-port 8100^</arguments^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
+echo   ^<arguments^>-m gns3_mcp.cli --transport http --http-port 8100^</arguments^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<workingdirectory^>%SCRIPT_DIR%^</workingdirectory^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-if not "%USER%"=="" echo   ^<env name="USER" value="%USER%"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-if not "%PASSWORD%"=="" echo   ^<env name="PASSWORD" value="%PASSWORD%"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-if not "%GNS3_HOST%"=="" echo   ^<env name="GNS3_HOST" value="%GNS3_HOST%"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-if not "%GNS3_PORT%"=="" echo   ^<env name="GNS3_PORT" value="%GNS3_PORT%"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
-if not "%MCP_API_KEY%"=="" echo   ^<env name="MCP_API_KEY" value="%MCP_API_KEY%"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
+echo   ^<env name="GNS3_MCP_ENV_FILE" value="%SCRIPT_DIR%\.env"/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
+echo   ^<env name="PASSWORD" value=""/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
+echo   ^<env name="GNS3_PASSWORD" value=""/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
+echo   ^<env name="GNS3_API_KEY" value=""/^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<logmode^>rotate^</logmode^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<log^>%SCRIPT_DIR%\mcp-http-server.log^</log^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
 echo   ^<priority^>Normal^</priority^> >> "%SCRIPT_DIR%\GNS3-MCP-HTTP.xml"
