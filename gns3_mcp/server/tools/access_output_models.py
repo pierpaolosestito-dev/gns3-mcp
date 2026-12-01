@@ -202,6 +202,109 @@ class AccessApiKeyCreateUncertain(_AccessOutputModel):
     ]
 
 
+class AccessApiKeyLifecyclePlan(_AccessOutputModel):
+    action: Literal["revoke", "restore", "delete"]
+    scope: Literal["authenticated_user_owned_api_key"]
+    owner_user_id: _UUID_TEXT
+    api_key_id: _UUID_TEXT
+    name: _API_KEY_NAME
+    key_prefix: _API_KEY_PREFIX
+    created_at: _TIMESTAMP | None
+    current_revoked: StrictBool
+    desired_state: Literal["revoked", "active", "deleted"]
+    planned_change: StrictBool
+    deletion_permanent: StrictBool
+    conditional_update: Literal[
+        "unsupported; GNS3 has no ETag or If-Match for this route"
+    ]
+    effects: list[
+        Literal[
+            "Immediately disable this key; it can later be restored.",
+            "Re-enable this previously revoked key.",
+            "Permanently remove this key; this cannot be undone.",
+        ]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+    @field_validator("created_at")
+    @classmethod
+    def validate_created_at(cls, value: str | None) -> str | None:
+        if value is not None:
+            from datetime import datetime
+
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+    @model_validator(mode="after")
+    def plan_matches_action(self) -> "AccessApiKeyLifecyclePlan":
+        expected = {
+            "revoke": ("revoked", self.current_revoked is not True, False),
+            "restore": ("active", self.current_revoked is not False, False),
+            "delete": ("deleted", True, True),
+        }[self.action]
+        effect = {
+            "revoke": "Immediately disable this key; it can later be restored.",
+            "restore": "Re-enable this previously revoked key.",
+            "delete": "Permanently remove this key; this cannot be undone.",
+        }[self.action]
+        if (
+            self.desired_state != expected[0]
+            or self.planned_change != expected[1]
+            or self.deletion_permanent != expected[2]
+            or self.effects != [effect]
+        ):
+            raise ValueError("API key lifecycle plan is inconsistent")
+        return self
+
+
+class AccessApiKeyLifecyclePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessApiKeyLifecyclePlan
+
+
+class AccessApiKeyLifecycleComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["revoke", "restore", "delete"]
+    api_key_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    outcome: Literal["changed", "already_in_desired_state"]
+    desired_state: Literal["revoked", "active", "deleted"]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+
+class AccessApiKeyLifecycleUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["revoke", "restore", "delete"]
+    api_key_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "unexpected_status",
+        "request_error",
+        "response_schema_mismatch",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect current API key metadata and create a fresh preview "
+        "before any further mutation."
+    ]
+
+
 class AccessError(_AccessOutputModel):
     status: Literal["error"]
     failure_category: Literal[
@@ -219,6 +322,8 @@ class AccessError(_AccessOutputModel):
         "mutation_blocked",
         "policy_unavailable",
         "preview_missing_or_expired",
+        "invalid_target",
+        "owned_key_not_found",
     ]
 
 
@@ -237,6 +342,9 @@ AccessApiKeyOutput = (
     | AccessApiKeyCreatePreview
     | AccessApiKeyCreated
     | AccessApiKeyCreateUncertain
+    | AccessApiKeyLifecyclePreview
+    | AccessApiKeyLifecycleComplete
+    | AccessApiKeyLifecycleUncertain
     | AccessError
     | AccessInvalidResponse
 )

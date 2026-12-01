@@ -41,6 +41,7 @@ _API_KEY_CREATE_IDENTITY_TIMEOUT_SECONDS = 10.0
 _API_KEY_CREATE_TIMEOUT_SECONDS = 20.0
 _API_KEY_CREATE_PREVIEW_TTL_SECONDS = 300
 _MAX_API_KEY_CREATE_PREVIEWS = 128
+_API_KEY_MUTATION_DEADLINE_SECONDS = 120.0
 _DEADLINE_SECONDS = 30.0
 _OUTPUT_BYTES = 1024 * 1024
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
@@ -201,23 +202,9 @@ async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
     )
 
 
-async def access_api_key_list_impl(gns3: "IGns3Client") -> str:
-    """Return bounded, allowlisted metadata for API keys owned by the active user."""
-    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
-    try:
-        raw = await asyncio.wait_for(
-            gns3.get_api_keys(max_response_bytes=_API_KEY_RESPONSE_BYTES),
-            timeout=min(20.0, _within_deadline(deadline)),
-        )
-    except asyncio.CancelledError:
-        raise
-    except asyncio.TimeoutError:
-        return _failure("deadline_exceeded")
-    except Exception as exc:
-        return _failure(_read_error_category(exc))
-
+def _normalize_api_key_inventory(raw: Any) -> list[dict[str, Any]] | None:
     if not isinstance(raw, list) or len(raw) > _API_KEY_LIMIT:
-        return _failure("invalid_upstream_response")
+        return None
     try:
         keys: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -252,10 +239,39 @@ async def access_api_key_list_impl(gns3: "IGns3Client") -> str:
                 }
             )
         keys.sort(key=lambda item: item["api_key_id"])
-        if asyncio.get_running_loop().time() > deadline:
-            return _failure("deadline_exceeded")
     except (TypeError, ValueError, OverflowError):
-        return _failure("invalid_upstream_response")
+        return None
+    return keys
+
+
+async def _read_api_key_inventory(
+    gns3: "IGns3Client", deadline: float
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_api_keys(max_response_bytes=_API_KEY_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, "deadline_exceeded"
+    except Exception as exc:
+        return None, _read_error_category(exc)
+    keys = _normalize_api_key_inventory(raw)
+    if keys is None:
+        return None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, "deadline_exceeded"
+    return keys, None
+
+
+async def access_api_key_list_impl(gns3: "IGns3Client") -> str:
+    """Return bounded, allowlisted metadata for API keys owned by the active user."""
+    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
+    keys, error = await _read_api_key_inventory(gns3, deadline)
+    if error is not None or keys is None:
+        return _failure(error or "invalid_upstream_response")
 
     return _serialize(
         {
@@ -534,23 +550,258 @@ def _api_key_create_uncertain(plan_sha256: str, category: str) -> str:
     )
 
 
+def _api_key_lifecycle_plan(
+    action: str, owner_id: str, key: dict[str, Any]
+) -> dict[str, Any]:
+    desired_state = {
+        "revoke": "revoked",
+        "restore": "active",
+        "delete": "deleted",
+    }[action]
+    planned_change = action == "delete" or key["revoked"] != (action == "revoke")
+    effects = {
+        "revoke": "Immediately disable this key; it can later be restored.",
+        "restore": "Re-enable this previously revoked key.",
+        "delete": "Permanently remove this key; this cannot be undone.",
+    }[action]
+    plan: dict[str, Any] = {
+        "action": action,
+        "scope": "authenticated_user_owned_api_key",
+        "owner_user_id": owner_id,
+        "api_key_id": key["api_key_id"],
+        "name": key["name"],
+        "key_prefix": key["key_prefix"],
+        "created_at": key["created_at"],
+        "current_revoked": key["revoked"],
+        "desired_state": desired_state,
+        "planned_change": planned_change,
+        "deletion_permanent": action == "delete",
+        "conditional_update": "unsupported; GNS3 has no ETag or If-Match for this route",
+        "effects": [effects],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+    return plan
+
+
+async def _read_api_key_mutation_state(
+    gns3: "IGns3Client", deadline: float
+) -> tuple[str | None, list[dict[str, Any]] | None, str | None]:
+    owner_id, owner_error = await _read_active_api_key_owner(gns3, deadline)
+    if owner_error is not None or owner_id is None:
+        return None, None, owner_error or "invalid_upstream_response"
+    keys, inventory_error = await _read_api_key_inventory(gns3, deadline)
+    if inventory_error is not None or keys is None:
+        return None, None, inventory_error or "invalid_upstream_response"
+    return owner_id, keys, None
+
+
+def _api_key_lifecycle_uncertain(
+    plan: dict[str, Any],
+    *,
+    category: str,
+    controller_acknowledged: bool,
+    readback_status: str,
+    desired_state_observed: bool | None,
+) -> str:
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": plan["action"],
+            "api_key_id": plan["api_key_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": controller_acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_state_observed,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not retry. Inspect current API key metadata and create a fresh preview "
+                "before any further mutation."
+            ),
+        }
+    )
+
+
+async def access_api_key_mutation_impl(
+    gns3: "IGns3Client",
+    *,
+    action: str,
+    api_key_id: Any,
+    confirm: bool = False,
+    expected_plan_sha256: str | None = None,
+) -> str:
+    """Preview and confirm one lifecycle action on an exact current-user key."""
+    if action not in {"revoke", "restore", "delete"}:
+        return _failure("invalid_action")
+    if not isinstance(api_key_id, str):
+        return _failure("invalid_target")
+    try:
+        target_id = _canonical_uuid(api_key_id)
+    except (TypeError, ValueError, OverflowError):
+        return _failure("invalid_target")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _API_KEY_MUTATION_DEADLINE_SECONDS
+    owner_id, keys, state_error = await _read_api_key_mutation_state(gns3, deadline)
+    if state_error is not None or owner_id is None or keys is None:
+        return _failure(state_error or "invalid_upstream_response")
+    selected = next((row for row in keys if row["api_key_id"] == target_id), None)
+    if selected is None:
+        return _failure("owned_key_not_found")
+    plan = _api_key_lifecycle_plan(action, owner_id, selected)
+    if not confirm:
+        return _serialize({"status": "preview", "plan": plan})
+
+    assert expected_plan_sha256 is not None
+    if not hmac.compare_digest(expected_plan_sha256.casefold(), plan["plan_sha256"]):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed(f"GNS3 API key {action}")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    latest_owner_id, latest_keys, state_error = await _read_api_key_mutation_state(gns3, deadline)
+    if state_error is not None or latest_owner_id is None or latest_keys is None:
+        return _failure(state_error or "invalid_upstream_response")
+    latest = next((row for row in latest_keys if row["api_key_id"] == target_id), None)
+    if latest is None:
+        return _failure("plan_changed")
+    latest_plan = _api_key_lifecycle_plan(action, latest_owner_id, latest)
+    if not hmac.compare_digest(latest_plan["plan_sha256"], plan["plan_sha256"]):
+        return _failure("plan_changed")
+    if not plan["planned_change"]:
+        return _serialize(
+            {
+                "status": "complete",
+                "action": action,
+                "api_key_id": target_id,
+                "plan_sha256": plan["plan_sha256"],
+                "outcome": "already_in_desired_state",
+                "desired_state": plan["desired_state"],
+                "controller_acknowledged": False,
+                "readback_status": "observed",
+                "desired_state_observed": True,
+                "causality_established": False,
+                "automatic_retry": False,
+            }
+        )
+
+    try:
+        request_timeout = min(20.0, _within_deadline(deadline))
+    except asyncio.TimeoutError:
+        return _failure("deadline_exceeded")
+    acknowledged = False
+    failure_category = "request_error"
+    mutation = {
+        "revoke": gns3.revoke_api_key,
+        "restore": gns3.restore_api_key,
+        "delete": gns3.delete_api_key,
+    }[action]
+    try:
+        await asyncio.wait_for(mutation(target_id), timeout=request_timeout)
+        acknowledged = True
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        failure_category = "timeout"
+    except GNS3ApiKeyMutationError as exc:
+        failure_category = exc.failure_category
+    except Exception:
+        failure_category = "request_error"
+
+    readback_status = "unknown"
+    desired_state_observed: bool | None = None
+    read_owner_id, read_keys, read_error = await _read_api_key_mutation_state(gns3, deadline)
+    if read_error is None and read_owner_id == owner_id and read_keys is not None:
+        observed = next((row for row in read_keys if row["api_key_id"] == target_id), None)
+        if action == "delete":
+            readback_status = "observed"
+            desired_state_observed = observed is None
+        elif observed is None:
+            readback_status = "not_observed"
+        else:
+            readback_status = "observed"
+            desired_state_observed = observed["revoked"] is (action == "revoke")
+    if acknowledged and desired_state_observed is True:
+        return _serialize(
+            {
+                "status": "complete",
+                "action": action,
+                "api_key_id": target_id,
+                "plan_sha256": plan["plan_sha256"],
+                "outcome": "changed",
+                "desired_state": plan["desired_state"],
+                "controller_acknowledged": True,
+                "readback_status": readback_status,
+                "desired_state_observed": True,
+                "causality_established": False,
+                "automatic_retry": False,
+            }
+        )
+    if acknowledged:
+        failure_category = (
+            "readback_unavailable"
+            if readback_status == "unknown"
+            else "desired_state_not_observed"
+        )
+    return _api_key_lifecycle_uncertain(
+        plan,
+        category=failure_category,
+        controller_acknowledged=acknowledged,
+        readback_status=readback_status,
+        desired_state_observed=desired_state_observed,
+    )
+
+
 async def access_api_key_impl(
     gns3: "IGns3Client",
     *,
     action: str,
     name: Any = None,
+    api_key_id: Any = None,
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
 ) -> str:
     """Dispatch the list and confirmed-create actions for current-user API keys."""
     if action == "list":
-        if name is not None or confirm is not False or expected_plan_sha256 is not None:
+        if (
+            name is not None
+            or api_key_id is not None
+            or confirm is not False
+            or expected_plan_sha256 is not None
+        ):
             return _failure("invalid_arguments")
         return await access_api_key_list_impl(gns3)
     if action == "create":
+        if api_key_id is not None:
+            return _failure("invalid_arguments")
         return await access_api_key_create_impl(
             gns3,
             name=name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action in {"revoke", "restore", "delete"}:
+        if name is not None:
+            return _failure("invalid_arguments")
+        return await access_api_key_mutation_impl(
+            gns3,
+            action=action,
+            api_key_id=api_key_id,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )

@@ -2077,12 +2077,16 @@ async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput
 async def access_api_key(
     ctx: Context,
     action: Annotated[
-        Literal["list", "create"],
-        "List owned key metadata, or preview and confirm creation of a current-user API key",
+        Literal["list", "create", "revoke", "restore", "delete"],
+        "List owned keys, create one, or preview/confirm revoke, restore, or permanent delete",
     ] = "list",
     name: Annotated[
         StrictStr | None,
         "For create only: a safe display name up to 128 characters; token-like names are rejected",
+    ] = None,
+    api_key_id: Annotated[
+        StrictStr | None,
+        "For revoke/restore/delete only: the exact UUID from the current user's API key inventory",
     ] = None,
     confirm: Annotated[StrictBool, "Create only after reviewing the exact preview"] = False,
     expected_plan_sha256: Annotated[
@@ -2096,6 +2100,7 @@ async def access_api_key(
         app.gns3,
         action=action,
         name=name,
+        api_key_id=api_key_id,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6717,10 +6722,10 @@ TOOL_REGISTRY = {
         ],
         "resources": [],
         "description": (
-            "List owned key metadata or preview/confirm creation of a current-user key; "
-            "the bearer is returned once only after a validated confirmed success"
+            "List current-user key metadata; preview/confirm create, revoke, restore, or permanent delete; "
+            "the bearer is returned once only after validated create success"
         ),
-        "actions": ["list", "create"],
+        "actions": ["list", "create", "revoke", "restore", "delete"],
     },
     "server_settings": {
         "categories": ["controller", "settings", "admin"],

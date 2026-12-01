@@ -17,8 +17,9 @@ from uuid import UUID
 
 import httpx
 from exceptions import (
-    GNS3LinkCreateResponseError,
     GNS3ApiKeyCreateResponseError,
+    GNS3ApiKeyMutationError,
+    GNS3LinkCreateResponseError,
     GNS3NodeCreateResponseError,
     GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
@@ -70,6 +71,7 @@ _IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
 _API_KEY_CREATE_RESPONSE_BYTES = 16 * 1024
 _API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
+_API_KEY_MUTATION_RESPONSE_BYTES = 16 * 1024
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -1380,6 +1382,99 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise GNS3ApiKeyCreateResponseError("response_schema_mismatch", 201)
         return data
+
+    @staticmethod
+    def _canonical_api_key_id(api_key_id: str) -> str:
+        if not isinstance(api_key_id, str):
+            raise ValueError("API key ID must be a UUID")
+        try:
+            canonical_id = str(UUID(api_key_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("API key ID must be a UUID") from None
+        if api_key_id.casefold() != canonical_id:
+            raise ValueError("API key ID must be a canonical UUID")
+        return canonical_id
+
+    async def _post_api_key_lifecycle(self, api_key_id: str, action: str) -> None:
+        canonical_id = self._canonical_api_key_id(api_key_id)
+        encoded_id = quote(canonical_id, safe="")
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/access/api-keys/{encoded_id}/{action}",
+                headers=self._headers(),
+                max_response_bytes=_API_KEY_MUTATION_RESPONSE_BYTES,
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3ApiKeyMutationError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3ApiKeyMutationError:
+            raise
+        except GNS3ResponseTooLargeError:
+            raise GNS3ApiKeyMutationError("response_too_large", 200) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3ApiKeyMutationError("response_parse_error", 200) from None
+        except httpx.TimeoutException:
+            raise GNS3ApiKeyMutationError("timeout") from None
+        except Exception:
+            raise GNS3ApiKeyMutationError("request_error") from None
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, str) or len(message) > 512:
+            raise GNS3ApiKeyMutationError("response_schema_mismatch", 200)
+
+    @guard_controller_mutation
+    async def revoke_api_key(self, api_key_id: str) -> None:
+        """POST /v3/access/api-keys/{id}/revoke; discard the upstream key-name message."""
+        await self._ensure_authenticated()
+        await self._post_api_key_lifecycle(api_key_id, "revoke")
+
+    @guard_controller_mutation
+    async def restore_api_key(self, api_key_id: str) -> None:
+        """POST /v3/access/api-keys/{id}/restore; discard the upstream key-name message."""
+        await self._ensure_authenticated()
+        await self._post_api_key_lifecycle(api_key_id, "restore")
+
+    @guard_controller_mutation
+    async def delete_api_key(self, api_key_id: str) -> None:
+        """DELETE /v3/access/api-keys/{id}; require exact 204 with no body and never retry."""
+        canonical_id = self._canonical_api_key_id(api_key_id)
+        encoded_id = quote(canonical_id, safe="")
+        headers = self._headers()
+        headers["Accept-Encoding"] = "identity"
+        timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+        try:
+            async with self.client.stream(
+                "DELETE",
+                f"{self.base_url}/v3/access/api-keys/{encoded_id}",
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                response.raise_for_status()
+                if response.status_code != 204:
+                    raise GNS3ApiKeyMutationError("unexpected_status", response.status_code)
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_length = int(content_length)
+                    except ValueError:
+                        raise GNS3ApiKeyMutationError("invalid_response_length", 204) from None
+                    if declared_length != 0:
+                        raise GNS3ApiKeyMutationError("unexpected_response_body", 204)
+                encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+                if encoding not in {"", "identity"}:
+                    raise GNS3ApiKeyMutationError("unexpected_response_encoding", 204)
+                async for chunk in response.aiter_bytes(chunk_size=1):
+                    if chunk:
+                        raise GNS3ApiKeyMutationError("unexpected_response_body", 204)
+        except GNS3ApiKeyMutationError:
+            raise
+        except httpx.TimeoutException:
+            raise GNS3ApiKeyMutationError("timeout") from None
+        except Exception:
+            raise GNS3ApiKeyMutationError("request_error") from None
 
     @guard_controller_mutation
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:

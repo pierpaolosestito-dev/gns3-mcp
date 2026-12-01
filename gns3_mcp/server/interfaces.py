@@ -265,6 +265,21 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def revoke_api_key(self, api_key_id: str) -> None:
+        """POST /v3/access/api-keys/{api_key_id}/revoke for the current user's key."""
+        pass
+
+    @abstractmethod
+    async def restore_api_key(self, api_key_id: str) -> None:
+        """POST /v3/access/api-keys/{api_key_id}/restore for the current user's key."""
+        pass
+
+    @abstractmethod
+    async def delete_api_key(self, api_key_id: str) -> None:
+        """DELETE /v3/access/api-keys/{api_key_id} for the current user's key."""
+        pass
+
+    @abstractmethod
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project
 
