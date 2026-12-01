@@ -25,6 +25,7 @@ from exceptions import (
     GNS3ProjectOpenResponseError,
 )
 from interfaces import IGns3Client
+from iou_license_secrets import MAX_IOU_LICENSE_SECRET_BYTES
 from models import (
     ProjectMetadata,
     ProjectMetadataChanges,
@@ -62,6 +63,7 @@ _LINK_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 _SERVER_SETTINGS_UPDATE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
+_IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -382,6 +384,7 @@ class GNS3Client(IGns3Client):
         expected_status: int | None = None,
         expected_status_error_factory: Callable[[int], Exception] | None = None,
         expected_content_type: str | None = None,
+        max_request_bytes: int | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> tuple[Any, str | None]:
         """Stream a small JSON response and preserve its ETag without buffering it unbounded."""
@@ -395,7 +398,29 @@ class GNS3Client(IGns3Client):
         request_headers["Accept-Encoding"] = "identity"
         request_kwargs: Dict[str, Any] = {"headers": request_headers}
         if json_body is not None:
-            request_kwargs["json"] = json_body
+            if max_request_bytes is None:
+                request_kwargs["json"] = json_body
+            else:
+                if (
+                    type(max_request_bytes) is not int
+                    or not 1 <= max_request_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES
+                ):
+                    raise ValueError("JSON request limit is outside the supported range")
+                try:
+                    encoded_json = json.dumps(
+                        json_body,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8", errors="strict")
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    raise ValueError("GNS3 JSON request body could not be encoded") from None
+                if len(encoded_json) > max_request_bytes:
+                    raise ValueError("GNS3 JSON request body exceeds the configured byte limit")
+                request_headers["Content-Type"] = "application/json"
+                request_kwargs["content"] = encoded_json
+        elif max_request_bytes is not None:
+            raise ValueError("JSON request limit requires a JSON body")
         if timeout is not None:
             request_kwargs["timeout"] = timeout
         async with self.client.stream(method, url, **request_kwargs) as response:
@@ -643,6 +668,57 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(payload, dict):
             raise ValueError("GNS3 IOU license response must be a JSON object")
+        return payload
+
+    @guard_controller_mutation
+    async def update_iou_license(
+        self,
+        iourc_content: str,
+        license_check: bool,
+        *,
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """PUT bounded non-empty IOU license text without exposing the request body."""
+        if type(iourc_content) is not str or not iourc_content:
+            raise ValueError("IOU license content must be non-empty text")
+        if type(license_check) is not bool:
+            raise ValueError("IOU license check flag must be a boolean")
+        if any(
+            (ord(char) < 32 and char not in "\r\n\t") or ord(char) == 127
+            for char in iourc_content
+        ):
+            raise ValueError("IOU license content contains an unsupported control character")
+        try:
+            content_size = len(iourc_content.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            raise ValueError("IOU license content is not valid UTF-8 text") from None
+        if content_size > MAX_IOU_LICENSE_SECRET_BYTES:
+            raise ValueError("IOU license content exceeds the configured byte limit")
+        if type(timeout) not in {int, float} or not 0 < timeout <= 25:
+            raise ValueError("IOU license request timeout is outside the supported range")
+
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/iou_license",
+            headers=self._headers(),
+            max_response_bytes=_IOU_LICENSE_RESPONSE_BYTES,
+            json_body={
+                "iourc_content": iourc_content,
+                "license_check": license_check,
+            },
+            expected_status=200,
+            expected_content_type="application/json",
+            max_request_bytes=_IOU_LICENSE_REQUEST_BODY_BYTES,
+            timeout=float(timeout),
+        )
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"iourc_content", "license_check"}
+            or type(payload.get("iourc_content")) is not str
+            or type(payload.get("license_check")) is not bool
+        ):
+            raise ValueError("GNS3 IOU license update response is invalid")
         return payload
 
     async def get_project_markers(

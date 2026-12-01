@@ -96,6 +96,17 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def update_iou_license(
+        self,
+        iourc_content: str,
+        license_check: bool,
+        *,
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """PUT bounded non-empty IOU license state to /v3/iou_license."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:

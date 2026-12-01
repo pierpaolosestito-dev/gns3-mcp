@@ -3154,6 +3154,14 @@ Estratta in `gns3_mcp/server/secret_files.py` la lettura common di file secret d
 
 Verifiche statiche: `python -m compileall -q gns3_mcp/server`, parsing AST/source assertions su path/reference/limiti/semantica guest/redazione, righe Python <=120 e `git diff --check`. Nessun test, import runtime, secret file utente o controller live.
 
+## G1f2 - Client bounded per aggiornare IOU license (2026-12-01)
+
+`IGns3Client.update_iou_license` e `GNS3Client.update_iou_license` aggiungono il PUT interno `/v3/iou_license`, protetto dal decorator `@guard_controller_mutation`. Il client accetta solo `iourc_content` stringa UTF-8 strict non vuota fino a 64 KiB e `license_check` bool esatto; rifiuta NUL, controlli C0 eccetto CR/LF/tab, e DEL. Il contenuto vuoto resta escluso perché non cancella in modo persistente il file upstream.
+
+Il JSON viene serializzato in memoria con separatori compatti, UTF-8 (`ensure_ascii=False`) e valori non finiti esclusi; prima dell'invio il body è limitato a 256 KiB. Il limite copre anche l'escaping worst-case di testo UTF-8 fino a 64 KiB. La risposta deve essere HTTP 200, `application/json`, identity encoding, object con esattamente `iourc_content: str` e `license_check: bool`, e <=1 MiB; timeout della request <=25 s. La serializzazione bounded è opt-in nel helper JSON comune, quindi il comportamento dei call-site preesistenti non cambia. Nessun body request/response viene loggato dal client; la risposta raw, che contiene la licenza, resta solo per il consumer interno G1f3/G1f4 e non è ancora esposta da un tool.
+
+Verifiche statiche: compileall, AST/source assertions su interfaccia/implementazione/guard/route/status/content-type/body e response bounds/schema, nuove righe Python <=120 e `git diff --check`. Nessun test, import runtime o controller live.
+
 ## G1a - Profilo amministrativo opt-in (2026-12-01)
 
 `GNS3_MCP_ADMIN_PROFILE_ENABLED` e letto e validato durante l'avvio: `false` e il default; gli unici valori ammessi sono `true` e `false`, altrimenti il server si ferma prima di inizializzare il contesto. `AppContext` mantiene il valore selezionato per tutta la vita del processo. Il log startup riporta solo enabled/disabled e `gns3_connection(action="check")` espone `admin_profile_enabled` insieme alla policy mutazioni esistente.
