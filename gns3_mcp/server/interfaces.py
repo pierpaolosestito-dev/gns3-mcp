@@ -250,6 +250,29 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_users(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/users - list controller users; upstream requires User.Audit."""
+        pass
+
+    @abstractmethod
+    async def get_user(
+        self, user_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/users/{user_id} - read one controller user."""
+        pass
+
+    @abstractmethod
+    async def create_user(
+        self,
+        username: str,
+        password: str,
+        email: str | None = None,
+        full_name: str | None = None,
+    ) -> Dict[str, Any]:
+        """POST /v3/access/users - create a regular user; never return the password."""
+        pass
+
+    @abstractmethod
     async def get_privileges(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/access/privileges - list controller privilege definitions."""
         pass

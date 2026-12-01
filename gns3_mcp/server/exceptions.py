@@ -165,6 +165,15 @@ class GNS3ApiKeyCreateResponseError(ValueError):
         super().__init__("GNS3 API-key creation response was invalid")
 
 
+class GNS3AccessUserCreateResponseError(ValueError):
+    """An access-user create request failed without retaining request/response secrets."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-user creation response was invalid")
+
+
 class GNS3ApiKeyMutationError(ValueError):
     """An API-key lifecycle request failed without retaining upstream message text."""
 

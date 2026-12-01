@@ -1,4 +1,4 @@
-"""Strict structured outputs for read-only GNS3 access tools."""
+"""Strict structured outputs for GNS3 access views and mutations."""
 
 from __future__ import annotations
 
@@ -33,6 +33,10 @@ _API_KEY_NAME = Annotated[StrictStr, StringConstraints(min_length=1, max_length=
 _API_KEY_PREFIX = Annotated[StrictStr, StringConstraints(pattern=r"^gns3_[0-9a-f]{3}$")]
 _TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
 _API_KEY_LIMIT = 2048
+_USER_LIMIT = 2048
+_USER_USERNAME = Annotated[StrictStr, StringConstraints(min_length=3, max_length=128)]
+_USER_EMAIL = Annotated[StrictStr, StringConstraints(max_length=320)]
+_USER_FULL_NAME = Annotated[StrictStr, StringConstraints(max_length=512)]
 _SHA256 = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _PREVIEW_NONCE = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 _API_KEY_BEARER = Annotated[
@@ -59,6 +63,25 @@ class AccessIdentity(_AccessOutputModel):
     username: _SHORT_TEXT
     is_active: StrictBool
     is_superadmin: StrictBool
+
+
+class AccessUser(_AccessOutputModel):
+    user_id: _UUID_TEXT
+    username: Annotated[StrictStr, StringConstraints(max_length=128)] | None
+    is_active: StrictBool
+    email: Annotated[StrictStr, StringConstraints(max_length=320)] | None
+    full_name: Annotated[StrictStr, StringConstraints(max_length=512)] | None
+    last_login: _TIMESTAMP | None
+    is_superadmin: StrictBool
+
+    @field_validator("last_login")
+    @classmethod
+    def validate_last_login(cls, value: str | None) -> str | None:
+        if value is not None:
+            from datetime import datetime
+
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
 
 
 class AccessPrivilege(_AccessOutputModel):
@@ -100,6 +123,123 @@ class AccessPrivilegeLimits(_AccessOutputModel):
     text_characters: Literal[2048]
     deadline_seconds: Literal[30]
     output_bytes: Literal[1_048_576]
+
+
+class AccessUserLimits(_AccessOutputModel):
+    response_bytes: Literal[1_048_576]
+    record_limit: Literal[_USER_LIMIT]
+    username_characters: Literal[128]
+    email_characters: Literal[320]
+    full_name_characters: Literal[512]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessUserListComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["list"]
+    count: Annotated[StrictInt, Field(ge=0, le=_USER_LIMIT)]
+    users: list[AccessUser] = Field(max_length=_USER_LIMIT)
+    limits: AccessUserLimits
+
+    @model_validator(mode="after")
+    def validate_inventory(self) -> "AccessUserListComplete":
+        user_ids = [item.user_id for item in self.users]
+        if self.count != len(self.users) or len(set(user_ids)) != len(user_ids):
+            raise ValueError("user inventory count or identities are inconsistent")
+        return self
+
+
+class AccessUserDetailComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["get"]
+    requested_user_id: _UUID_TEXT
+    user: AccessUser
+    limits: AccessUserLimits
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessUserDetailComplete":
+        if self.user.user_id != self.requested_user_id:
+            raise ValueError("user detail identity does not match the requested ID")
+        return self
+
+
+class AccessUserCreatePlan(_AccessOutputModel):
+    action: Literal["create"]
+    scope: Literal["controller_user"]
+    owner_user_id: _UUID_TEXT
+    username: _USER_USERNAME
+    email: _USER_EMAIL | None
+    full_name: _USER_FULL_NAME | None
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    password_confirmation: Literal[
+        "Re-enter the exact same password when confirming; it is never stored in the plan."
+    ]
+    effects: list[Literal["Create one active, non-superadmin GNS3 user."]] = Field(
+        min_length=1, max_length=1
+    )
+    plan_sha256: _SHA256
+
+
+class AccessUserCreatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessUserCreatePlan
+
+
+class AccessUserCreateComplete(_AccessOutputModel):
+    status: Literal["created"]
+    action: Literal["create"]
+    plan_sha256: _SHA256
+    user: AccessUser
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    password_verification: Literal["unavailable_secret_not_returned_by_controller"]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_created_user(self) -> "AccessUserCreateComplete":
+        if self.user.is_active is not True or self.user.is_superadmin is not False:
+            raise ValueError("created user has an unexpected lifecycle or privilege")
+        return self
+
+
+class AccessUserCreateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["create"]
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_user: AccessUser | None
+    password_verification: Literal["unavailable_secret_not_returned_by_controller"]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat create. Inspect the user inventory and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessUserCreateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_user is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed user read-back is inconsistent")
+        elif self.observed_user is not None or self.desired_state_observed is not None:
+            raise ValueError("missing user read-back is inconsistent")
+        return self
 
 
 class AccessWhoAmIComplete(_AccessOutputModel):
@@ -324,6 +464,15 @@ class AccessError(_AccessOutputModel):
         "preview_missing_or_expired",
         "invalid_target",
         "owned_key_not_found",
+        "admin_profile_disabled",
+        "superadmin_identity_required",
+        "user_not_found",
+        "invalid_username",
+        "invalid_password",
+        "invalid_email",
+        "invalid_profile",
+        "user_conflict",
+        "request_rejected",
     ]
 
 
@@ -335,6 +484,15 @@ class AccessInvalidResponse(_AccessOutputModel):
 AccessWhoAmIOutput = AccessWhoAmIComplete | AccessError | AccessInvalidResponse
 AccessPrivilegeCatalogOutput = (
     AccessPrivilegeCatalogComplete | AccessError | AccessInvalidResponse
+)
+AccessUserOutput = (
+    AccessUserListComplete
+    | AccessUserDetailComplete
+    | AccessUserCreatePreview
+    | AccessUserCreateComplete
+    | AccessUserCreateUncertain
+    | AccessError
+    | AccessInvalidResponse
 )
 AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
 AccessApiKeyOutput = (
@@ -351,6 +509,7 @@ AccessApiKeyOutput = (
 
 _WHOAMI_ADAPTER = TypeAdapter(AccessWhoAmIOutput)
 _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
+_ACCESS_USER_ADAPTER = TypeAdapter(AccessUserOutput)
 _API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
 _API_KEY_ADAPTER = TypeAdapter(AccessApiKeyOutput)
 
@@ -375,6 +534,11 @@ def structure_access_whoami_output(value: str) -> AccessWhoAmIOutput:
 def structure_access_privilege_catalog_output(value: str) -> AccessPrivilegeCatalogOutput:
     """Validate emitted JSON and replace invalid results with a fixed response."""
     return _structure(value, _PRIVILEGE_CATALOG_ADAPTER)
+
+
+def structure_access_user_output(value: str) -> AccessUserOutput:
+    """Strictly validate the bounded user inventory or detail projection."""
+    return _structure(value, _ACCESS_USER_ADAPTER)
 
 
 def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:

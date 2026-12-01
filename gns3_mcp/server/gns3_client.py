@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 from exceptions import (
+    GNS3AccessUserCreateResponseError,
     GNS3ApiKeyCreateResponseError,
     GNS3ApiKeyMutationError,
     GNS3LinkCreateResponseError,
@@ -73,6 +74,8 @@ _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
 _API_KEY_CREATE_RESPONSE_BYTES = 16 * 1024
 _API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
 _API_KEY_MUTATION_RESPONSE_BYTES = 16 * 1024
+_ACCESS_USER_CREATE_RESPONSE_BYTES = 32 * 1024
+_ACCESS_USER_CREATE_REQUEST_BYTES = 16 * 1024
 _GNS3_API_KEY_PATTERN = re.compile(
     r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
 )
@@ -1367,6 +1370,88 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(data, dict):
             raise ValueError("GNS3 current-user response must be a JSON object")
+        return data
+
+    async def get_users(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/users - return the bounded controller user inventory."""
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/users",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, list):
+            raise ValueError("GNS3 user inventory response must be a JSON array")
+        return data
+
+    async def get_user(
+        self, user_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/users/{user_id} - return one bounded user record."""
+        if not isinstance(user_id, str):
+            raise ValueError("GNS3 user ID must be a UUID")
+        try:
+            canonical_id = str(UUID(user_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 user ID must be a UUID") from None
+        if user_id.casefold() != canonical_id:
+            raise ValueError("GNS3 user ID must be a canonical UUID")
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/users/{quote(canonical_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 user detail response must be a JSON object")
+        return data
+
+    @guard_controller_mutation
+    async def create_user(
+        self,
+        username: str,
+        password: str,
+        email: str | None = None,
+        full_name: str | None = None,
+    ) -> Dict[str, Any]:
+        """POST one bounded user-create request; never retry or log its password."""
+        await self._ensure_authenticated()
+        body: dict[str, Any] = {"username": username, "password": password}
+        if email is not None:
+            body["email"] = email
+        if full_name is not None:
+            body["full_name"] = full_name
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/access/users",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_USER_CREATE_RESPONSE_BYTES,
+                json_body=body,
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3AccessUserCreateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_USER_CREATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessUserCreateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessUserCreateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessUserCreateResponseError("response_too_large", 201) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessUserCreateResponseError("response_parse_error", 201) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessUserCreateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessUserCreateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessUserCreateResponseError("response_schema_mismatch", 201)
         return data
 
     async def get_privileges(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:

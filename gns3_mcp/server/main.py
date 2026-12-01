@@ -290,9 +290,11 @@ from tools.server_statistics_output_models import (
 from tools.access_output_models import (
     AccessApiKeyOutput,
     AccessPrivilegeCatalogOutput,
+    AccessUserOutput,
     AccessWhoAmIOutput,
     structure_access_api_key_output,
     structure_access_privilege_catalog_output,
+    structure_access_user_output,
     structure_access_whoami_output,
 )
 from tools.server_settings_output_models import (
@@ -371,6 +373,7 @@ from tools.server_statistics_tools import server_statistics_impl
 from tools.access_tools import (
     access_api_key_impl,
     access_privilege_catalog_impl,
+    access_user_impl,
     access_whoami_impl,
 )
 from tools.server_settings_tools import server_settings_impl
@@ -2085,6 +2088,47 @@ async def access_whoami(ctx: Context) -> AccessWhoAmIOutput:
     app: AppContext = ctx.request_context.lifespan_context
     result = await access_whoami_impl(app.gns3)
     return structure_access_whoami_output(result)
+
+
+@mcp.tool(
+    name="access_user",
+    tags={"access", "users", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+)
+async def access_user(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get", "create"],
+        "Read users or preview/confirm creation of one regular user",
+    ],
+    user_id: Annotated[StrictStr | None, "Exact canonical user UUID for action=get"] = None,
+    username: Annotated[StrictStr | None, "For create only: 3-128 ASCII letters, digits, underscore or hyphen"] = None,
+    email: Annotated[StrictStr | None, "For create only: optional email address, up to 320 characters"] = None,
+    full_name: Annotated[StrictStr | None, "For create only: optional display name, up to 512 characters"] = None,
+    password: Annotated[
+        StrictStr | None,
+        "For create only: 8-100 characters; re-enter the exact same value when confirming",
+    ] = None,
+    confirm: Annotated[StrictBool, "Execute create only after reviewing its exact preview"] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 from the create preview; expires after five minutes and is single-use",
+    ] = None,
+) -> AccessUserOutput:
+    """Read users or preview/confirm creation; passwords are never returned or logged."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_user_impl(
+        app.gns3,
+        action=action,
+        user_id=user_id,
+        admin_profile_enabled=app.admin_profile_enabled,
+        username=username,
+        email=email,
+        full_name=full_name,
+        password=password,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_access_user_output(result)
 
 
 @mcp.tool(
@@ -6734,6 +6778,24 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": "Read only the authenticated GNS3 user ID, username, active flag and superadmin flag",
         "actions": ["get"],
+    },
+    "access_user": {
+        "categories": ["access", "users", "admin"],
+        "capabilities": [
+            "read-only",
+            "bounded",
+            "strict-output",
+            "redacted",
+            "mutating",
+            "plan",
+            "requires-confirmation",
+        ],
+        "resources": [],
+        "description": (
+            "Read allowlisted user inventory/detail or preview and confirm one user create; "
+            "requires the admin profile and verified superadmin identity; never returns passwords"
+        ),
+        "actions": ["list", "get", "create"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],
