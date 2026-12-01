@@ -16,9 +16,10 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from tools.controller_project_inventory import MAX_CONTROLLER_PROJECTS
 
 
-MAX_RELOAD_PROJECTS = 512
+MAX_RELOAD_PROJECTS = MAX_CONTROLLER_PROJECTS
 _MESSAGE = Annotated[StrictStr, StringConstraints(min_length=1, max_length=512)]
 _PROJECT_UUID = Annotated[
     StrictStr,

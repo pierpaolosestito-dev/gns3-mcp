@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import re
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
-from uuid import UUID
 
 from admin_profile import (
     AdminIdentityRequiredError,
@@ -22,29 +19,25 @@ from tools.controller_reload_output_models import (
     CONTROLLER_RELOAD_EFFECTS,
     MAX_RELOAD_PROJECTS,
 )
+from tools.controller_project_inventory import (
+    PROJECT_INVENTORY_RESPONSE_BYTES as _RESPONSE_BYTES,
+    ProjectInventoryError as _ProjectInventoryError,
+    ProjectInventoryLimitError as _ProjectInventoryLimitError,
+    canonical_plan_hash as _canonical_hash,
+    normalize_loaded_project_rows as _project_rows,
+    safe_controller_label as _controller_label,
+)
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
 
 
-_RESPONSE_BYTES = 4 * 1024 * 1024
 _IDENTITY_TIMEOUT_SECONDS = 10.0
 _READ_TIMEOUT_SECONDS = 20.0
 _RELOAD_TIMEOUT_SECONDS = 300.0
 _DEADLINE_SECONDS = 360.0
 _OUTPUT_BYTES = 512 * 1024
-_PROJECT_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
-
-
-class _ProjectInventoryError(ValueError):
-    """The loaded-project response does not meet the safe preview contract."""
-
-
-class _ProjectInventoryLimitError(_ProjectInventoryError):
-    """The controller reports more loaded projects than the bounded plan allows."""
 
 
 def _fallback(status: str, message: str) -> str:
@@ -104,28 +97,6 @@ def _failure(status: str, message: str) -> str:
     )
 
 
-def _controller_label(gns3: "IGns3Client") -> str:
-    raw_url = getattr(gns3, "base_url", None)
-    if not isinstance(raw_url, str):
-        return "configured_controller"
-    try:
-        parsed = urlsplit(raw_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            return "configured_controller"
-        hostname = parsed.hostname
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        port = f":{parsed.port}" if parsed.port is not None else ""
-        return f"{parsed.scheme}://{hostname}{port}"
-    except (TypeError, ValueError):
-        return "configured_controller"
-
-
-def _canonical_hash(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
 def _remaining(deadline: float) -> float:
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
@@ -136,56 +107,6 @@ def _remaining(deadline: float) -> float:
 async def _within_budget(loader: Any, deadline: float, timeout_seconds: float) -> Any:
     timeout = min(timeout_seconds, _remaining(deadline))
     return await asyncio.wait_for(loader(), timeout=timeout)
-
-
-def _project_rows(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        raise _ProjectInventoryError("The project inventory is not a list")
-    if len(raw) > MAX_RELOAD_PROJECTS:
-        raise _ProjectInventoryLimitError("The loaded-project inventory exceeds its cap")
-    rows: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for item in raw:
-        if not isinstance(item, dict):
-            raise _ProjectInventoryError("A project inventory entry is not an object")
-        project_id = item.get("project_id")
-        if (
-            type(project_id) is not str
-            or _PROJECT_UUID_RE.fullmatch(project_id) is None
-            or str(UUID(project_id)) != project_id
-            or project_id in seen_ids
-        ):
-            raise _ProjectInventoryError("A project inventory ID is missing, invalid, or duplicated")
-        name = item.get("name")
-        if type(name) is not str or not name or len(name) > 128:
-            raise _ProjectInventoryError("A project inventory name is missing or invalid")
-        if any(ord(char) < 32 or ord(char) == 127 for char in name):
-            raise _ProjectInventoryError("A project inventory name contains a control character")
-        try:
-            name_bytes = name.encode("utf-8", errors="strict")
-        except UnicodeError as exc:
-            raise _ProjectInventoryError("A project inventory name is not valid UTF-8") from exc
-        if len(name_bytes) > 512:
-            raise _ProjectInventoryError("A project inventory name exceeds its byte cap")
-        status = item.get("status")
-        auto_open = item.get("auto_open")
-        auto_start = item.get("auto_start")
-        if type(status) is not str or status not in {"opened", "closed"}:
-            raise _ProjectInventoryError("A project inventory status is missing or unsupported")
-        if type(auto_open) is not bool or type(auto_start) is not bool:
-            raise _ProjectInventoryError("Project auto_open/auto_start flags are missing or invalid")
-        rows.append(
-            {
-                "project_id": project_id,
-                "name": name,
-                "status": status,
-                "auto_open": auto_open,
-                "auto_start": auto_start,
-            }
-        )
-        seen_ids.add(project_id)
-    rows.sort(key=lambda row: row["project_id"])
-    return rows
 
 
 async def _read_project_rows(gns3: "IGns3Client", deadline: float) -> list[dict[str, Any]]:

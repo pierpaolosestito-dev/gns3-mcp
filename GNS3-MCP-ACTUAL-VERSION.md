@@ -3199,9 +3199,41 @@ La conferma richiede il fingerprint esatto e `GNS3_MCP_MUTATION_POLICY=allow`, r
 
 ## G1g3 - Receipt cancellazione e documentazione reload (2026-12-01)
 
-La cancellazione confermata usa `operation_receipt(scope="controller_reload", fingerprint=<expected_plan_sha256>)`. La receipt process-local registra soltanto operation, status, phase, read-back tri-state e causalità false; hook di dispatch e response sono limitati al `POST /v3/reload` esatto. La cancellazione non aggiunge una GET: durante la GET post-reload gia prevista, il read-back resta `unknown` se il task viene interrotto. Nessuna route UI, config reload, controller shutdown o retry è incluso.
+La cancellazione confermata usa `operation_receipt(scope="controller_reload", fingerprint=<expected_plan_sha256>)`. La receipt process-local registra soltanto operation, status, phase, read-back tri-state e causalità false; hook di dispatch e response sono limitati al `POST /v3/reload` esatto. La cancellazione non aggiunge una GET: durante la GET post-reload gia prevista, il read-back resta `unknown` se il task viene interrotto. G1g non include route UI o config reload; lo shutdown è separato in G1h. Nessun retry è incluso.
 
 README, instructions, tool schema/registry e questa analisi descrivono i prerequisiti, gli effetti globali, il filesystem scope non osservabile, il limite dell HTTP 204 e la receipt. Verifiche statiche: compileall, AST parsing/source assertions per interfaccia/client/tool/receipt/scope/route/wiring, catalogo (83 tool decorati + `export_topology_diagram` manuale = 84 descriptor), righe Python aggiunte <=120 e `git diff --check`. Nessun test, import runtime, controller/compute/proxy/guest live.
+
+## G1h-audit - Shutdown globale controller (2026-12-01)
+
+Nel contratto upstream GNS3 v3.1.0a7, `GET /v3/version` restituisce `version` e `local`; la route non ha una dependency di autenticazione. Il MCP deve comunque richiedere il profilo amministrativo opt-in e una verifica superadmin per ogni preview/conferma, e accettare il preflight solo quando `local is True`. La route `POST /v3/shutdown` richiede un utente attivo, non dichiara `has_privilege`, risponde 403 se `Server.local is False` e dichiara 204 altrimenti.
+
+La route legge `Controller.instance().projects.values()`, pianifica `Project.close()` in parallelo e attende i task senza timeout; anche se uno o piu close falliscono, registra gli errori e prosegue a `os.kill(os.getpid(), SIGTERM)`. `GET /v3/projects` con identita superadmin restituisce la stessa collezione in memoria, quindi la preview puo mostrare un inventario completo bounded dei progetti attualmente caricati. Non e un inventario di file `.gns3` non caricati. Ogni riga viene proiettata su ID, nome, stato e flag auto, senza path o campi extra upstream.
+
+`Project.close()` non fa nulla per progetti gia chiusi o in caricamento; per un progetto aperto tenta di fermare i nodi non sempre attivi e con immagine presente, chiudere il progetto sui compute, pulire immagini di progetto non usate, fermare Web Wireshark e rimuovere l agente Copilot. Alcune pulizie ignorano/loggano errori e il route shutdown continua anche dopo un errore di un task: ne 204 ne l inventario preflight provano il completamento di ogni close. SIGTERM viene inviato dal route prima del suo ritorno; un timeout o una risposta mancante dopo dispatch e `uncertain`, non prova mancato effetto. La conferma deve ricostruire identita, `local` e inventory, richiedere mutation policy `allow` e inviare un solo POST. Dopo il POST non va avviato read-back: il server deve terminare, il servizio potrebbe non rispondere o potrebbe essere riavviato da un supervisore; una nuova GET non stabilirebbe causalita. Nessun retry, rollback o claim su uscita del processo/completezza delle chiusure.
+
+Decisione: G1h e implementabile con client bodyless bounded, tool preview/conferma legato a fingerprint canonico della snapshot, output strict e receipt process-local di cancellazione senza read-back. Se la risposta HTTP 204 esatta e ricevuta, l output dira soltanto controller-acknowledged; stato di terminazione processo e chiusure individuali restano non verificati. Il cap dell inventory e 512 progetti/4 MiB, con fallimento fail-closed oltre il cap. Nessuna chiamata live.
+
+Fonti upstream: [version e shutdown controller v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/controller.py#L49-L125), [inventory progetti v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/projects.py#L2319-L2395), [Project.close e cleanup v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/project.py#L1525-L1556), [Project.stop_all v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/controller/project.py#L2219-L2232). Task, acceptance e limiti in [backlog.md](backlog.md).
+
+## G1h1 - Client bounded controller shutdown (2026-12-01)
+
+`IGns3Client.shutdown_controller(timeout=...)` e `GNS3Client.shutdown_controller` aggiungono soltanto il `POST /v3/shutdown` senza body, con `@guard_controller_mutation`, timeout massimo 300 secondi e connect timeout <=10 secondi. Il client richiede status 204 e rifiuta qualsiasi byte di response body; non ha retry/replay. L endpoint viene usato solo dal planner confermato, non e un tool separato.
+
+## G1h2 - Receipt per cancellazione shutdown (2026-12-01)
+
+`operation_receipt` accetta lo scope redatto `controller_shutdown`, con modello Pydantic strict, fase/status, read-back tri-state e causalita sempre false. Il wrapper registra receipt solo in conferma con SHA-256 esatto; hook di dispatch generico opera nel contesto confermato, mentre l hook response accetta solo `POST /v3/shutdown`. Una cancellazione non genera GET e lascia l esito unknown se il POST puo essere stato spedito. La ripresa raccomanda di ristabilire/verificare il controller e non ripetere alla cieca.
+
+## G1h3 - Preview e conferma controller shutdown (2026-12-01)
+
+Il tool richiede admin profile opt-in e superadmin verificato sia in preview sia al recheck. Legge `/v3/version` con cap 16 KiB e ammette solo `local` booleano esatto `true`; poi legge `/v3/projects` con cap 4 MiB, 20 secondi e massimo 512 progetti. Il helper condiviso con `controller_reload` normalizza UUID canonici, proietta soltanto ID/nome/stato/flag auto, rifiuta record duplicati o malformed e ordina la snapshot. Il piano safe lega versione, etichetta controller senza userinfo/path, flag local, record e lista effetti a SHA-256 canonico; output massimo 512 KiB.
+
+La conferma richiede hash esatto e mutation policy `allow`, ricostruisce identity/`local`/inventory immediatamente prima di un singolo POST e non fa retry, rollback o post-read-back. La deadline totale e 360 secondi, il timeout POST massimo 300 secondi. Senza dispatch osservato l esito e `request_not_sent`; dopo possibile dispatch, solo il bodyless HTTP 204 esatto produce `controller_acknowledged`, ogni altro esito e `uncertain`. Entrambi gli esiti post-dispatch mantengono `project_close_completion=not_verified` e `process_termination=not_verified`; causalita e retry automatico sono sempre false. GNS3 non espone ETag/If-Match, dunque resta la race fra ultimo preflight e POST.
+
+## G1h4 - Output, registry e documentazione shutdown (2026-12-01)
+
+`ControllerShutdownPlan` e `ControllerShutdownOutput` sono modelli Pydantic strict con coerenza tra conteggi, proiezione e outcome; `main.py` registra il tool e il descriptor, e `operation_receipt` documenta lo scope. README, instructions, questo registro e `backlog.md` descrivono prerequisiti, effetti, limiti HTTP 204, timeout, cancellazione e assenza di retry/read-back.
+
+Verifiche statiche: `python -m compileall -q gns3_mcp/server`, AST/wiring con 84 tool decorati + `export_topology_diagram` manuale = 85 descriptor, tutti univoci e senza missing/orphan; linee Python aggiunte <=120 e `git diff --check`. Nessun test, import runtime, controller/compute/proxy/guest live.
 
 ## G1a - Profilo amministrativo opt-in (2026-12-01)
 

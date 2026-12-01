@@ -112,6 +112,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def shutdown_controller(self, *, timeout: float) -> None:
+        """POST /v3/shutdown and require the upstream 204 No Content response."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:

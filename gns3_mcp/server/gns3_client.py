@@ -44,6 +44,7 @@ from operation_receipts import (
     mark_controller_mutation_dispatch,
     mark_controller_settings_mutation_response,
     mark_controller_reload_mutation_response,
+    mark_controller_shutdown_mutation_response,
     mark_drawing_controller_mutation_response,
     mark_iou_license_mutation_response,
     mark_link_controller_mutation_response,
@@ -120,6 +121,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_controller_reload_mutation_response(
+        method,
+        request_path,
+    )
+    mark_controller_shutdown_mutation_response(
         method,
         request_path,
     )
@@ -748,6 +753,24 @@ class GNS3Client(IGns3Client):
                 raise ValueError("GNS3 controller reload returned an unexpected status")
             async for _chunk in response.aiter_raw():
                 raise ValueError("GNS3 controller reload returned an unexpected response body")
+
+    @guard_controller_mutation
+    async def shutdown_controller(self, *, timeout: float) -> None:
+        """POST /v3/shutdown once and require a body-free HTTP 204 response."""
+        if type(timeout) not in {int, float} or not 0 < timeout <= 300:
+            raise ValueError("GNS3 controller shutdown timeout is outside the supported range")
+        await self._ensure_authenticated()
+        async with self.client.stream(
+            "POST",
+            f"{self.base_url}/v3/shutdown",
+            headers=self._headers(),
+            timeout=httpx.Timeout(float(timeout), connect=min(10.0, float(timeout))),
+        ) as response:
+            response.raise_for_status()
+            if response.status_code != 204:
+                raise ValueError("GNS3 controller shutdown returned an unexpected status")
+            async for _chunk in response.aiter_raw():
+                raise ValueError("GNS3 controller shutdown returned an unexpected response body")
 
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int

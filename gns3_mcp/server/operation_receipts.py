@@ -26,6 +26,7 @@ ReceiptScope = Literal[
     "controller_settings",
     "iou_license",
     "controller_reload",
+    "controller_shutdown",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -44,6 +45,7 @@ _SCOPES = frozenset(
         "controller_settings",
         "iou_license",
         "controller_reload",
+        "controller_shutdown",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -68,6 +70,7 @@ _OPERATION_NAMES = frozenset(
         "controller_settings",
         "iou_license",
         "controller_reload",
+        "controller_shutdown",
         "guest_command",
         "image_upload",
     }
@@ -199,6 +202,14 @@ class _ControllerReloadReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _ControllerShutdownReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["controller_shutdown"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -209,6 +220,7 @@ ReceiptOperationOutput = Annotated[
         _ControllerSettingsReceiptOperation,
         _IOULicenseReceiptOperation,
         _ControllerReloadReceiptOperation,
+        _ControllerShutdownReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -566,6 +578,28 @@ class ActiveOperationReceipt:
             safe_status = status if status in _OPERATION_STATUSES else "uncertain"
             row: dict[str, object] = {
                 "operation": "controller_reload",
+                "status": safe_status,
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": (
+                    self.current_readback
+                    if self.current_readback in {"observed", "not_observed", "unknown"}
+                    else "unknown"
+                ),
+                "causality_established": False,
+            }
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
+        if operation == "controller_shutdown":
+            safe_status = status if status in _OPERATION_STATUSES else "uncertain"
+            row: dict[str, object] = {
+                "operation": "controller_shutdown",
                 "status": safe_status,
                 "phase": (
                     self.current_phase
@@ -1049,6 +1083,20 @@ def mark_controller_reload_mutation_response(method: str, request_path: str) -> 
         receipt.mark_dispatch_result("sent")
 
 
+def mark_controller_shutdown_mutation_response(method: str, request_path: str) -> None:
+    """Record an HTTP response only for the confirmed global shutdown POST."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "controller_shutdown"
+        and receipt.current_operation == "controller_shutdown"
+        and method.upper() == "POST"
+        and request_path.rstrip("/") == "/v3/shutdown"
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_link_mutation_readback(observed: bool | None) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if (
@@ -1161,10 +1209,18 @@ class CancellationReceiptStore:
                                     "before another update."
                                     if scope == "controller_settings"
                                     else (
-                                        "Read a fresh project inventory and review a new controller_reload preview "
-                                        "before any new reload."
-                                        if scope == "controller_reload"
-                                        else "Read a fresh lab diff or workflow preview before any new confirmation."
+                                        "Re-establish and verify the controller, then review a fresh shutdown preview "
+                                        "if shutdown is still intended; do not retry blindly."
+                                        if scope == "controller_shutdown"
+                                        else (
+                                            "Read a fresh project inventory and review a new controller_reload preview "
+                                            "before any new reload."
+                                            if scope == "controller_reload"
+                                            else (
+                                                "Read a fresh lab diff or workflow preview "
+                                                "before any new confirmation."
+                                            )
+                                        )
                                     )
                                 )
                             )
