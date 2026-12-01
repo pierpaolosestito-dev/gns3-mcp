@@ -2278,14 +2278,15 @@ async def access_role(
             "get",
             "create",
             "update",
+            "delete",
             "grant_privilege",
             "revoke_privilege",
         ],
-        "Read roles or preview/confirm role, metadata, or privilege-assignment changes",
+        "Read roles or preview/confirm role create/update/delete or privilege assignment changes",
     ],
     role_id: Annotated[
         StrictStr | None,
-        "Exact canonical role UUID for get, update, grant_privilege, or revoke_privilege",
+        "Exact canonical role UUID for get, update, delete, grant_privilege, or revoke_privilege",
     ] = None,
     privilege_id: Annotated[
         StrictStr | None,
@@ -7030,7 +7031,7 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only", "mutating", "bounded", "plan", "strict-output"],
         "resources": [],
         "description": (
-            "Read roles or preview/confirm role creation, metadata update and privilege grants/revokes; "
+            "Read roles or preview/confirm role creation, metadata update, deletion and privilege grants/revokes; "
             "requires the admin profile "
             "and verified superadmin identity"
         ),
@@ -7039,6 +7040,7 @@ TOOL_REGISTRY = {
             "get",
             "create",
             "update",
+            "delete",
             "grant_privilege",
             "revoke_privilege",
         ],

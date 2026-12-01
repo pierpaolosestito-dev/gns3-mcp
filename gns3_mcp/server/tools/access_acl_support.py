@@ -124,3 +124,20 @@ def access_group_acl_snapshot(
     group_aces = [ace for ace in aces if ace["group_id"] == canonical_id]
     path_aces = [ace for ace in aces if is_access_group_path_scope(ace, canonical_id)]
     return group_aces, path_aces
+
+
+def is_access_role_path_scope(ace: dict[str, Any], role_id: str) -> bool:
+    """Match a role path and slash-delimited descendants, never a UUID prefix collision."""
+    prefix = f"/roles/{canonical_acl_uuid(role_id)}"
+    path = ace.get("path")
+    return isinstance(path, str) and (path == prefix or path.startswith(f"{prefix}/"))
+
+
+def access_role_acl_snapshot(
+    aces: list[dict[str, Any]], role_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select role-bound ACEs and slash-bounded ACEs scoped to the role endpoint."""
+    canonical_id = canonical_acl_uuid(role_id)
+    role_aces = [ace for ace in aces if ace["role_id"] == canonical_id]
+    path_aces = [ace for ace in aces if is_access_role_path_scope(ace, canonical_id)]
+    return role_aces, path_aces

@@ -29,6 +29,7 @@ from exceptions import (
     GNS3AccessGroupCreateResponseError,
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessRoleCreateResponseError,
+    GNS3AccessRoleDeleteResponseError,
     GNS3AccessRolePrivilegeMutationError,
     GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserCreateResponseError,
@@ -42,6 +43,7 @@ from tools.access_acl_support import (
     ACCESS_ACL_PATH_LIMIT,
     ACCESS_ACL_RESPONSE_BYTES,
     access_group_acl_snapshot,
+    access_role_acl_snapshot,
     read_access_acl_inventory,
 )
 from tools.access_input_models import AccessUserUpdatePatch
@@ -98,6 +100,12 @@ _ROLE_UPDATE_PREVIEW_TTL_SECONDS = 300
 _MAX_ROLE_UPDATE_PREVIEWS = 128
 _ROLE_PRIVILEGE_PREVIEW_TTL_SECONDS = 300
 _MAX_ROLE_PRIVILEGE_PREVIEWS = 128
+_ROLE_DELETE_PREVIEW_TTL_SECONDS = 300
+_MAX_ROLE_DELETE_PREVIEWS = 128
+_ROLE_DELETE_DEADLINE_SECONDS = 300.0
+_ROLE_DELETE_PATH_ACE_LIMIT = 32
+_ROLE_DELETE_ACE_SAMPLE_LIMIT = 32
+_ROLE_DELETE_CLEANUP_CONCURRENCY = 8
 _GROUP_DELETE_PREVIEW_TTL_SECONDS = 300
 _MAX_GROUP_DELETE_PREVIEWS = 128
 _GROUP_DELETE_DEADLINE_SECONDS = 300.0
@@ -155,6 +163,8 @@ _ROLE_PRIVILEGE_PREVIEWS: OrderedDict[
     str, tuple[float, str, dict[str, Any], dict[str, Any], bool, str, str]
 ] = OrderedDict()
 _ROLE_PRIVILEGE_PREVIEW_LOCK = Lock()
+_ROLE_DELETE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_ROLE_DELETE_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -871,6 +881,101 @@ def _group_membership_preview(
 def _access_acl_snapshot_sha256(records: list[dict[str, Any]]) -> str:
     canonical = json.dumps(records, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+
+
+def _role_delete_plan(
+    target: dict[str, Any],
+    role_aces: list[dict[str, Any]],
+    path_aces: list[dict[str, Any]],
+    owner_id: str,
+    nonce: str,
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "delete",
+        "scope": "controller_role",
+        "owner_user_id": owner_id,
+        "target": copy.deepcopy(target),
+        "role_ace_count": len(role_aces),
+        "role_ace_samples": [
+            dict(ace) for ace in role_aces[:_ROLE_DELETE_ACE_SAMPLE_LIMIT]
+        ],
+        "role_ace_samples_truncated": len(role_aces) > _ROLE_DELETE_ACE_SAMPLE_LIMIT,
+        "role_ace_snapshot_sha256": _access_acl_snapshot_sha256(role_aces),
+        "path_ace_count": len(path_aces),
+        "path_aces": [dict(ace) for ace in path_aces],
+        "path_ace_snapshot_sha256": _access_acl_snapshot_sha256(path_aces),
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _ROLE_DELETE_PREVIEW_TTL_SECONDS,
+        "limits": {
+            "acl_response_bytes": ACCESS_ACL_RESPONSE_BYTES,
+            "acl_entry_limit": ACCESS_ACL_ENTRY_LIMIT,
+            "acl_path_characters": ACCESS_ACL_PATH_LIMIT,
+            "role_ace_sample_limit": _ROLE_DELETE_ACE_SAMPLE_LIMIT,
+            "path_ace_cleanup_limit": _ROLE_DELETE_PATH_ACE_LIMIT,
+            "delete_concurrency": _ROLE_DELETE_CLEANUP_CONCURRENCY,
+            "deadline_seconds": int(_ROLE_DELETE_DEADLINE_SECONDS),
+            "output_bytes": _OUTPUT_BYTES,
+        },
+        "effects": [
+            "Delete one non-built-in GNS3 role; assigned privileges and role-bound ACEs cascade.",
+            "Clean up only preflighted /roles/{uuid} path ACEs by exact ACE ID when unchanged.",
+            "Role deletion and path-scope cleanup are separate writes without rollback.",
+            "Role and ACE changes may affect access; effective rights are not computed.",
+        ],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_role_delete_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _record) in _ROLE_DELETE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _ROLE_DELETE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_role_delete_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    record = {
+        "owner_user_id": plan["owner_user_id"],
+        "target": copy.deepcopy(plan["target"]),
+        "role_ace_count": plan["role_ace_count"],
+        "role_ace_snapshot_sha256": plan["role_ace_snapshot_sha256"],
+        "path_aces": copy.deepcopy(plan["path_aces"]),
+        "path_ace_snapshot_sha256": plan["path_ace_snapshot_sha256"],
+        "preview_nonce": plan["preview_nonce"],
+    }
+    with _ROLE_DELETE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_role_delete_previews(now)
+        _ROLE_DELETE_PREVIEWS[fingerprint] = (
+            now + _ROLE_DELETE_PREVIEW_TTL_SECONDS,
+            record,
+        )
+        _ROLE_DELETE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ROLE_DELETE_PREVIEWS) > _MAX_ROLE_DELETE_PREVIEWS:
+            _ROLE_DELETE_PREVIEWS.popitem(last=False)
+
+
+def _role_delete_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _ROLE_DELETE_PREVIEW_LOCK:
+        _purge_role_delete_previews(time.monotonic())
+        entry = (
+            _ROLE_DELETE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _ROLE_DELETE_PREVIEWS.get(fingerprint)
+        )
+        if entry is None:
+            return None
+        return {"plan_sha256": fingerprint, **copy.deepcopy(entry[1])}
 
 
 def _group_delete_plan(
@@ -2741,6 +2846,21 @@ async def access_role_impl(
     expected_plan_sha256: Any = None,
 ) -> str:
     """Dispatch bounded role reads and confirmed role mutations."""
+    if action == "delete":
+        if (
+            privilege_id is not None
+            or name is not None
+            or description is not None
+            or patch is not None
+        ):
+            return _failure("invalid_arguments")
+        return await access_role_delete_impl(
+            gns3,
+            target_role_id=role_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
     if action in {"grant_privilege", "revoke_privilege"}:
         if name is not None or description is not None or patch is not None:
             return _failure("invalid_arguments")
@@ -4151,6 +4271,474 @@ async def _readback_access_group_create(
         "observed",
         observed,
         observed["is_builtin"] is False,
+    )
+
+
+async def _read_access_role_delete_snapshot(
+    gns3: "IGns3Client", role_id: str, deadline: float
+) -> tuple[
+    dict[str, Any] | None,
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    str | None,
+]:
+    role, role_error = await _read_access_role_detail(gns3, role_id, deadline)
+    if role is None:
+        return None, None, None, role_error or "invalid_upstream_response"
+    if role["is_builtin"]:
+        return role, None, None, "protected_role"
+    aces, acl_error = await read_access_acl_inventory(gns3, deadline)
+    if acl_error is not None or aces is None:
+        return role, None, None, acl_error or "invalid_upstream_response"
+    role_aces, path_aces = access_role_acl_snapshot(aces, role_id)
+    if len(path_aces) > _ROLE_DELETE_PATH_ACE_LIMIT:
+        return role, role_aces, path_aces, "role_delete_cleanup_limit_exceeded"
+    return role, role_aces, path_aces, None
+
+
+async def _readback_access_role_delete(
+    gns3: "IGns3Client",
+    *,
+    role_id: str,
+    planned_path_aces: list[dict[str, Any]],
+    deadline: float,
+) -> dict[str, Any]:
+    role, role_error = await _read_access_role_detail(gns3, role_id, deadline)
+    if role_error == "role_not_found":
+        role_deleted: bool | None = True
+    elif role is not None:
+        role_deleted = False
+    else:
+        role_deleted = None
+
+    aces, acl_error = await read_access_acl_inventory(gns3, deadline)
+    role_aces: list[dict[str, Any]] | None = None
+    path_aces: list[dict[str, Any]] | None = None
+    planned_absent_count: int | None = None
+    unplanned_path_count: int | None = None
+    changed_path_ids: set[str] | None = None
+    if aces is not None and acl_error is None:
+        role_aces, path_aces = access_role_acl_snapshot(aces, role_id)
+        planned_by_id = {ace["ace_id"]: ace for ace in planned_path_aces}
+        observed_by_id = {ace["ace_id"]: ace for ace in path_aces}
+        planned_absent_count = sum(
+            ace_id not in observed_by_id for ace_id in planned_by_id
+        )
+        changed_path_ids = {
+            ace_id
+            for ace_id, ace in observed_by_id.items()
+            if ace_id in planned_by_id and ace != planned_by_id[ace_id]
+        }
+        unplanned_path_count = sum(
+            ace_id not in planned_by_id for ace_id in observed_by_id
+        )
+
+    role_known = role_deleted is not None
+    acl_known = acl_error is None and role_aces is not None and path_aces is not None
+    if role_known and acl_known:
+        readback_status = "observed"
+    elif role_known or acl_known:
+        readback_status = "partial"
+    else:
+        readback_status = "unknown"
+    return {
+        "readback_status": readback_status,
+        "role_deleted": role_deleted,
+        "role_ace_count": len(role_aces) if acl_known else None,
+        "path_ace_count": len(path_aces) if acl_known else None,
+        "planned_path_ace_absent_count": planned_absent_count if acl_known else None,
+        "unplanned_path_ace_count": unplanned_path_count if acl_known else None,
+        "changed_path_ids": changed_path_ids if acl_known else None,
+        "role_aces": role_aces,
+        "path_aces": path_aces,
+    }
+
+
+def _access_role_delete_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    state: dict[str, Any],
+) -> str:
+    allowed_categories = {
+        "request_rejected",
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    role_deleted = state["role_deleted"]
+    if state["readback_status"] == "unknown":
+        role_deleted = None
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": state["readback_status"],
+            "role_deleted": role_deleted,
+            "role_ace_count_before": plan["role_ace_count"],
+            "role_ace_remaining_count": state["role_ace_count"],
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_remaining_count": state["path_ace_count"],
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat role deletion. Inspect the exact role and ACL inventory, "
+                "then request a fresh preview before any further change."
+            ),
+        }
+    )
+
+
+def _access_role_delete_partial(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    reasons: list[str],
+    *,
+    acknowledged: bool,
+) -> str:
+    allowed_reasons = {
+        "role_ace_remains",
+        "path_ace_changed",
+        "path_ace_delete_failed",
+        "unplanned_path_ace_observed",
+        "deadline_exceeded",
+        "readback_incomplete",
+    }
+    safe_reasons = list(dict.fromkeys(reason for reason in reasons if reason in allowed_reasons))
+    if not safe_reasons:
+        safe_reasons = ["readback_incomplete"]
+    return _serialize(
+        {
+            "status": "partial",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "partial_reasons": safe_reasons,
+            "controller_acknowledged": acknowledged,
+            "role_deleted": True,
+            "readback_status": state["readback_status"],
+            "role_ace_count_before": plan["role_ace_count"],
+            "role_ace_remaining_count": state["role_ace_count"],
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_absent_after_count": state[
+                "planned_path_ace_absent_count"
+            ],
+            "path_ace_remaining_count": state["path_ace_count"],
+            "unplanned_path_ace_remaining_count": state[
+                "unplanned_path_ace_count"
+            ],
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat role deletion. Inspect the exact role and ACL inventory, "
+                "then request a fresh preview before any further change."
+            ),
+        }
+    )
+
+
+async def access_role_delete_impl(
+    gns3: "IGns3Client",
+    *,
+    target_role_id: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and delete one non-built-in role, then reconcile exact path ACE cleanup."""
+    try:
+        role_id = _canonical_uuid(target_role_id)
+    except (TypeError, ValueError, OverflowError):
+        return _failure("invalid_target")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _ROLE_DELETE_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role deletion",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+
+    target, role_aces, path_aces, snapshot_error = (
+        await _read_access_role_delete_snapshot(gns3, role_id, deadline)
+    )
+    if snapshot_error is not None:
+        return _failure(snapshot_error)
+    if target is None or role_aces is None or path_aces is None:
+        return _failure("invalid_upstream_response")
+
+    if not confirm:
+        plan = _role_delete_plan(
+            target,
+            role_aces,
+            path_aces,
+            owner_id,
+            secrets.token_hex(16),
+        )
+        preview_output = _serialize({"status": "preview", "plan": plan})
+        if preview_output == _failure("output_limit_exceeded"):
+            return preview_output
+        _store_role_delete_preview(plan)
+        return preview_output
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _role_delete_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    plan = _role_delete_plan(
+        target,
+        role_aces,
+        path_aces,
+        owner_id,
+        preview["preview_nonce"],
+    )
+    if (
+        not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or preview["target"] != target
+        or preview["role_ace_count"] != len(role_aces)
+        or preview["role_ace_snapshot_sha256"] != plan["role_ace_snapshot_sha256"]
+        or preview["path_aces"] != path_aces
+        or preview["path_ace_snapshot_sha256"] != plan["path_ace_snapshot_sha256"]
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+        or not hmac.compare_digest(plan["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 role deletion")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    final_owner, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role deletion confirmation",
+    )
+    if final_identity_error is not None or final_owner is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner, owner_id):
+        return _failure("plan_changed")
+    final_target, final_role_aces, final_path_aces, final_error = (
+        await _read_access_role_delete_snapshot(gns3, role_id, deadline)
+    )
+    if (
+        final_error is not None
+        or final_target is None
+        or final_role_aces is None
+        or final_path_aces is None
+    ):
+        return _failure(final_error or "invalid_upstream_response")
+    final_plan = _role_delete_plan(
+        final_target,
+        final_role_aces,
+        final_path_aces,
+        owner_id,
+        preview["preview_nonce"],
+    )
+    if not hmac.compare_digest(final_plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+
+    consumed = _role_delete_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target"] != target
+        or consumed["role_ace_count"] != len(role_aces)
+        or consumed["role_ace_snapshot_sha256"] != plan["role_ace_snapshot_sha256"]
+        or consumed["path_aces"] != path_aces
+        or consumed["path_ace_snapshot_sha256"] != plan["path_ace_snapshot_sha256"]
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    acknowledged = False
+    write_error = "request_error"
+    try:
+        await asyncio.wait_for(
+            gns3.delete_role(role_id),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+        acknowledged = True
+        write_error = ""
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        write_error = "timeout"
+    except GNS3AccessRoleDeleteResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 403:
+                return _failure("protected_role")
+            if exc.status_code != 404 and exc.status_code is not None:
+                return _failure("request_rejected")
+        acknowledged = exc.status_code == 204
+        write_error = exc.failure_category
+    except Exception:
+        write_error = "request_error"
+
+    state = await _readback_access_role_delete(
+        gns3,
+        role_id=role_id,
+        planned_path_aces=path_aces,
+        deadline=deadline,
+    )
+    if state["role_deleted"] is not True:
+        category = (
+            "readback_unavailable"
+            if state["role_deleted"] is None
+            else "desired_state_not_observed"
+        )
+        if write_error:
+            category = write_error
+        return _access_role_delete_uncertain(
+            plan, category, acknowledged=acknowledged, state=state
+        )
+    if state["path_aces"] is None:
+        if acknowledged:
+            return _access_role_delete_partial(
+                plan, state, ["readback_incomplete"], acknowledged=True
+            )
+        return _access_role_delete_uncertain(
+            plan,
+            write_error or "readback_unavailable",
+            acknowledged=False,
+            state=state,
+        )
+
+    planned_by_id = {ace["ace_id"]: ace for ace in path_aces}
+    observed_by_id = {ace["ace_id"]: ace for ace in state["path_aces"]}
+    cleanup_ids = [
+        ace_id
+        for ace_id, planned_ace in planned_by_id.items()
+        if observed_by_id.get(ace_id) == planned_ace
+    ]
+    semaphore = asyncio.Semaphore(_ROLE_DELETE_CLEANUP_CONCURRENCY)
+
+    async def delete_path_ace(ace_id: str) -> None:
+        try:
+            async with semaphore:
+                await asyncio.wait_for(
+                    gns3.delete_ace(ace_id),
+                    timeout=min(20.0, _within_deadline(deadline)),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    if cleanup_ids:
+        await asyncio.gather(*(delete_path_ace(ace_id) for ace_id in cleanup_ids))
+
+    final_state = await _readback_access_role_delete(
+        gns3,
+        role_id=role_id,
+        planned_path_aces=path_aces,
+        deadline=deadline,
+    )
+    if final_state["role_deleted"] is not True:
+        category = (
+            "readback_unavailable"
+            if final_state["role_deleted"] is None
+            else "desired_state_not_observed"
+        )
+        return _access_role_delete_uncertain(
+            plan,
+            write_error or category,
+            acknowledged=acknowledged,
+            state=final_state,
+        )
+    if final_state["path_aces"] is None:
+        if acknowledged:
+            return _access_role_delete_partial(
+                plan, final_state, ["readback_incomplete"], acknowledged=True
+            )
+        return _access_role_delete_uncertain(
+            plan,
+            write_error or "readback_unavailable",
+            acknowledged=False,
+            state=final_state,
+        )
+
+    final_by_id = {ace["ace_id"]: ace for ace in final_state["path_aces"]}
+    changed_ids = {
+        ace_id
+        for ace_id, ace in final_by_id.items()
+        if ace_id in planned_by_id and ace != planned_by_id[ace_id]
+    }
+    same_path_remaining = any(
+        ace_id in planned_by_id and final_by_id[ace_id] == planned_by_id[ace_id]
+        for ace_id in final_by_id
+    )
+    reasons: list[str] = []
+    if final_state["role_ace_count"]:
+        reasons.append("role_ace_remains")
+    if changed_ids:
+        reasons.append("path_ace_changed")
+    if same_path_remaining:
+        reasons.append("path_ace_delete_failed")
+    if final_state["unplanned_path_ace_count"]:
+        reasons.append("unplanned_path_ace_observed")
+    if final_state["readback_status"] != "observed":
+        reasons.append("readback_incomplete")
+    if asyncio.get_running_loop().time() >= deadline:
+        reasons.append("deadline_exceeded")
+    if reasons:
+        return _access_role_delete_partial(
+            plan, final_state, reasons, acknowledged=acknowledged
+        )
+    if not acknowledged:
+        return _access_role_delete_uncertain(
+            plan,
+            write_error or "desired_state_not_observed",
+            acknowledged=False,
+            state=final_state,
+        )
+    return _serialize(
+        {
+            "status": "deleted",
+            "action": "delete",
+            "target": plan["target"],
+            "plan_sha256": plan["plan_sha256"],
+            "role_ace_count_before": plan["role_ace_count"],
+            "role_ace_remaining_count": 0,
+            "path_ace_count_before": plan["path_ace_count"],
+            "path_ace_absent_after_count": plan["path_ace_count"],
+            "path_ace_remaining_count": 0,
+            "unplanned_path_ace_remaining_count": 0,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "causality_established": False,
+            "automatic_retry": False,
+        }
     )
 
 

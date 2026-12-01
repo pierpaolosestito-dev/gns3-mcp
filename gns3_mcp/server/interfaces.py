@@ -288,6 +288,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def delete_role(self, role_id: str) -> None:
+        """DELETE /v3/access/roles/{role_id} - delete one non-built-in role."""
+        pass
+
+    @abstractmethod
     async def add_role_privilege(self, role_id: str, privilege_id: str) -> None:
         """PUT /v3/access/roles/{role_id}/privileges/{privilege_id}; require HTTP 204."""
         pass

@@ -43,6 +43,8 @@ _ACCESS_ACL_LIMIT = 10_000
 _ACCESS_ACL_PATH_LIMIT = 2_048
 _ACCESS_ACL_SAMPLE_LIMIT = 32
 _GROUP_DELETE_PATH_ACE_LIMIT = 32
+_ROLE_DELETE_PATH_ACE_LIMIT = 32
+_ROLE_DELETE_ACE_SAMPLE_LIMIT = 32
 _USER_USERNAME = Annotated[StrictStr, StringConstraints(min_length=3, max_length=128)]
 _USER_UPDATE_USERNAME = Annotated[
     StrictStr,
@@ -661,6 +663,258 @@ class AccessRolePrivilegeUncertain(_AccessOutputModel):
                 raise ValueError("observed assignment flag does not match the role")
         elif self.observed_role is not None or self.observed_assignment is not None:
             raise ValueError("missing role privilege read-back is inconsistent")
+        return self
+
+
+class AccessRoleDeleteAce(_AccessOutputModel):
+    ace_id: _UUID_TEXT
+    ace_type: Literal["user", "group"]
+    path: Annotated[StrictStr, StringConstraints(min_length=1, max_length=_ACCESS_ACL_PATH_LIMIT)]
+    propagate: StrictBool | None
+    allowed: StrictBool | None
+    user_id: _UUID_TEXT | None
+    group_id: _UUID_TEXT | None
+    role_id: _UUID_TEXT
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessRoleDeleteAce":
+        if not self.path.startswith("/"):
+            raise ValueError("ACE path must be absolute")
+        if self.ace_type == "user" and (self.user_id is None or self.group_id is not None):
+            raise ValueError("user ACE principal is inconsistent")
+        if self.ace_type == "group" and (self.group_id is None or self.user_id is not None):
+            raise ValueError("group ACE principal is inconsistent")
+        return self
+
+
+class AccessRoleDeleteLimits(_AccessOutputModel):
+    acl_response_bytes: Literal[2_097_152]
+    acl_entry_limit: Literal[_ACCESS_ACL_LIMIT]
+    acl_path_characters: Literal[_ACCESS_ACL_PATH_LIMIT]
+    role_ace_sample_limit: Literal[_ROLE_DELETE_ACE_SAMPLE_LIMIT]
+    path_ace_cleanup_limit: Literal[_ROLE_DELETE_PATH_ACE_LIMIT]
+    delete_concurrency: Literal[8]
+    deadline_seconds: Literal[300]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessRoleDeletePlan(_AccessOutputModel):
+    action: Literal["delete"]
+    scope: Literal["controller_role"]
+    owner_user_id: _UUID_TEXT
+    target: AccessRole
+    role_ace_count: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    role_ace_samples: list[AccessRoleDeleteAce] = Field(
+        max_length=_ROLE_DELETE_ACE_SAMPLE_LIMIT
+    )
+    role_ace_samples_truncated: StrictBool
+    role_ace_snapshot_sha256: _SHA256
+    path_ace_count: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_aces: list[AccessRoleDeleteAce] = Field(
+        max_length=_ROLE_DELETE_PATH_ACE_LIMIT
+    )
+    path_ace_snapshot_sha256: _SHA256
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    limits: AccessRoleDeleteLimits
+    effects: list[
+        Literal[
+            "Delete one non-built-in GNS3 role; assigned privileges and role-bound ACEs cascade.",
+            "Clean up only preflighted /roles/{uuid} path ACEs by exact ACE ID when unchanged.",
+            "Role deletion and path-scope cleanup are separate writes without rollback.",
+            "Role and ACE changes may affect access; effective rights are not computed.",
+        ]
+    ] = Field(min_length=4, max_length=4)
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_role_delete_plan(self) -> "AccessRoleDeletePlan":
+        if self.target.is_builtin:
+            raise ValueError("built-in roles cannot be deleted")
+        if self.role_ace_count < len(self.role_ace_samples):
+            raise ValueError("role ACE sample exceeds its inventory count")
+        if self.role_ace_samples_truncated is not (
+            self.role_ace_count > len(self.role_ace_samples)
+        ):
+            raise ValueError("role ACE sample truncation flag is inconsistent")
+        role_ace_ids = [ace.ace_id for ace in self.role_ace_samples]
+        if len(set(role_ace_ids)) != len(role_ace_ids) or any(
+            ace.role_id != self.target.role_id for ace in self.role_ace_samples
+        ):
+            raise ValueError("role ACE samples do not match the target role")
+        if self.path_ace_count != len(self.path_aces):
+            raise ValueError("role path ACE count is inconsistent")
+        path_ace_ids = [ace.ace_id for ace in self.path_aces]
+        prefix = f"/roles/{self.target.role_id}"
+        if len(set(path_ace_ids)) != len(path_ace_ids) or any(
+            ace.path != prefix and not ace.path.startswith(f"{prefix}/")
+            for ace in self.path_aces
+        ):
+            raise ValueError("path ACE records do not match the target role")
+        canonical_path_aces = json.dumps(
+            [ace.model_dump(mode="json") for ace in self.path_aces],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        path_digest = hashlib.sha256(canonical_path_aces.encode("utf-8")).hexdigest()
+        if path_digest != self.path_ace_snapshot_sha256:
+            raise ValueError("role path ACE snapshot digest is inconsistent")
+        plan = self.model_dump(mode="json", exclude={"plan_sha256"})
+        canonical_plan = json.dumps(
+            plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        expected_digest = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
+        if expected_digest != self.plan_sha256:
+            raise ValueError("role deletion plan digest is inconsistent")
+        return self
+
+
+class AccessRoleDeletePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessRoleDeletePlan
+
+
+class AccessRoleDeleteComplete(_AccessOutputModel):
+    status: Literal["deleted"]
+    action: Literal["delete"]
+    target: AccessRole
+    plan_sha256: _SHA256
+    role_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    role_ace_remaining_count: Literal[0]
+    path_ace_count_before: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_ace_absent_after_count: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_ace_remaining_count: Literal[0]
+    unplanned_path_ace_remaining_count: Literal[0]
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_deleted_counts(self) -> "AccessRoleDeleteComplete":
+        if self.path_ace_absent_after_count != self.path_ace_count_before:
+            raise ValueError("deleted role path ACE reconciliation is inconsistent")
+        if self.target.is_builtin:
+            raise ValueError("built-in role cannot be reported deleted")
+        return self
+
+
+class AccessRoleDeletePartial(_AccessOutputModel):
+    status: Literal["partial"]
+    action: Literal["delete"]
+    target: AccessRole
+    plan_sha256: _SHA256
+    partial_reasons: list[
+        Literal[
+            "role_ace_remains",
+            "path_ace_changed",
+            "path_ace_delete_failed",
+            "unplanned_path_ace_observed",
+            "deadline_exceeded",
+            "readback_incomplete",
+        ]
+    ] = Field(min_length=1, max_length=6)
+    controller_acknowledged: StrictBool
+    role_deleted: Literal[True]
+    readback_status: Literal["observed", "partial"]
+    role_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    role_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    path_ace_count_before: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_ace_absent_after_count: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ] | None
+    path_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    unplanned_path_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat role deletion. Inspect the exact role and ACL inventory, "
+        "then request a fresh preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_partial_readback(self) -> "AccessRoleDeletePartial":
+        counts = (
+            self.role_ace_remaining_count,
+            self.path_ace_absent_after_count,
+            self.path_ace_remaining_count,
+            self.unplanned_path_ace_remaining_count,
+        )
+        if self.readback_status == "observed" and any(value is None for value in counts):
+            raise ValueError("complete role deletion read-back is missing counts")
+        if self.readback_status == "partial" and all(value is not None for value in counts):
+            raise ValueError("partial role deletion read-back has complete counts")
+        if self.target.is_builtin:
+            raise ValueError("built-in role cannot be reported deleted")
+        return self
+
+
+class AccessRoleDeleteUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["delete"]
+    target: AccessRole
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "request_rejected",
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "response_schema_mismatch",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "partial", "unknown"]
+    role_deleted: StrictBool | None
+    role_ace_count_before: Annotated[StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)]
+    role_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    path_ace_count_before: Annotated[
+        StrictInt, Field(ge=0, le=_ROLE_DELETE_PATH_ACE_LIMIT)
+    ]
+    path_ace_remaining_count: Annotated[
+        StrictInt, Field(ge=0, le=_ACCESS_ACL_LIMIT)
+    ] | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat role deletion. Inspect the exact role and ACL inventory, "
+        "then request a fresh preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_role_delete_readback(self) -> "AccessRoleDeleteUncertain":
+        counts = (self.role_ace_remaining_count, self.path_ace_remaining_count)
+        if self.readback_status == "unknown":
+            if self.role_deleted is not None or any(value is not None for value in counts):
+                raise ValueError("unknown role deletion read-back must not claim state")
+        elif self.readback_status == "observed":
+            if self.role_deleted is None or any(value is None for value in counts):
+                raise ValueError("observed role deletion read-back is incomplete")
+        elif self.role_deleted is None and all(value is None for value in counts):
+            raise ValueError("partial role deletion read-back contains no observation")
+        if self.target.is_builtin:
+            raise ValueError("built-in role cannot be reported deleted")
         return self
 
 
@@ -1782,6 +2036,7 @@ class AccessError(_AccessOutputModel):
         "privilege_not_found",
         "role_conflict",
         "protected_role",
+        "role_delete_cleanup_limit_exceeded",
         "invalid_role_name",
         "invalid_role_description",
         "invalid_role_patch",
@@ -1853,6 +2108,10 @@ AccessRoleOutput = (
     | AccessRolePrivilegeComplete
     | AccessRolePrivilegeNoop
     | AccessRolePrivilegeUncertain
+    | AccessRoleDeletePreview
+    | AccessRoleDeleteComplete
+    | AccessRoleDeletePartial
+    | AccessRoleDeleteUncertain
     | AccessError
     | AccessInvalidResponse
 )

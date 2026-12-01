@@ -24,6 +24,7 @@ from exceptions import (
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessGroupUpdateResponseError,
     GNS3AccessRoleCreateResponseError,
+    GNS3AccessRoleDeleteResponseError,
     GNS3AccessRolePrivilegeMutationError,
     GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserDeleteResponseError,
@@ -100,6 +101,7 @@ _ACCESS_ROLE_CREATE_REQUEST_BYTES = 8 * 1024
 _ACCESS_ROLE_UPDATE_RESPONSE_BYTES = 64 * 1024
 _ACCESS_ROLE_UPDATE_REQUEST_BYTES = 8 * 1024
 _ACCESS_ROLE_PRIVILEGE_MUTATION_RESPONSE_BYTES = 4 * 1024
+_ACCESS_ROLE_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_MEMBERS_RESPONSE_BYTES = 1024 * 1024
 _ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES = 4 * 1024
@@ -1639,6 +1641,20 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise GNS3AccessRoleUpdateResponseError("response_schema_mismatch", 200)
         return data
+
+    @guard_controller_mutation
+    async def delete_role(self, role_id: str) -> None:
+        """Delete one non-built-in role using exact body-free HTTP 204; never retry."""
+        canonical_id = self._canonical_access_role_id(role_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "DELETE",
+            f"{self.base_url}/v3/access/roles/{quote(canonical_id, safe='')}",
+            max_response_bytes=_ACCESS_ROLE_DELETE_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessRoleDeleteResponseError(*failure)
 
     @staticmethod
     def _validate_access_role_text(

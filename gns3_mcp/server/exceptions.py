@@ -228,6 +228,15 @@ class GNS3AccessRoleUpdateResponseError(ValueError):
         super().__init__("GNS3 access-role update response was invalid")
 
 
+class GNS3AccessRoleDeleteResponseError(ValueError):
+    """An access-role delete failed without retaining upstream response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-role delete response was invalid")
+
+
 class GNS3AccessRolePrivilegeMutationError(ValueError):
     """A role privilege assignment mutation failed without retaining request data."""
 
