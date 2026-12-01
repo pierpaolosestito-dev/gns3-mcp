@@ -174,6 +174,33 @@ class GNS3AccessUserCreateResponseError(ValueError):
         super().__init__("GNS3 access-user creation response was invalid")
 
 
+class GNS3AccessGroupCreateResponseError(ValueError):
+    """An access-group create failed without retaining request/response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-group creation response was invalid")
+
+
+class GNS3AccessGroupUpdateResponseError(ValueError):
+    """An access-group update failed without retaining request/response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-group update response was invalid")
+
+
+class GNS3AccessGroupMembershipResponseError(ValueError):
+    """An access-group membership write failed without retaining request data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-group membership response was invalid")
+
+
 class GNS3AccessUserUpdateResponseError(ValueError):
     """An access-user update request failed without retaining request/response secrets."""
 

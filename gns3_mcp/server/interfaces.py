@@ -262,6 +262,47 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_user_groups(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/access/groups - list controller groups; requires Group.Audit."""
+        pass
+
+    @abstractmethod
+    async def get_user_group(
+        self, group_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/groups/{group_id} - read one controller group."""
+        pass
+
+    @abstractmethod
+    async def create_user_group(self, name: str) -> Dict[str, Any]:
+        """POST /v3/access/groups - create one non-built-in controller group."""
+        pass
+
+    @abstractmethod
+    async def update_user_group(self, group_id: str, name: str) -> Dict[str, Any]:
+        """PUT /v3/access/groups/{group_id} - rename one non-built-in group."""
+        pass
+
+    @abstractmethod
+    async def get_user_group_members(
+        self, group_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/access/groups/{group_id}/members - read group members."""
+        pass
+
+    @abstractmethod
+    async def add_user_group_member(self, group_id: str, user_id: str) -> None:
+        """PUT /v3/access/groups/{group_id}/members/{user_id} - add one member."""
+        pass
+
+    @abstractmethod
+    async def remove_user_group_member(self, group_id: str, user_id: str) -> None:
+        """DELETE /v3/access/groups/{group_id}/members/{user_id} - remove one member."""
+        pass
+
+    @abstractmethod
     async def create_user(
         self,
         username: str,

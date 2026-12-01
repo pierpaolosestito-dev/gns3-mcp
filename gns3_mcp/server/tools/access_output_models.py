@@ -34,6 +34,8 @@ _API_KEY_PREFIX = Annotated[StrictStr, StringConstraints(pattern=r"^gns3_[0-9a-f
 _TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
 _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
+_GROUP_LIMIT = 2048
+_GROUP_MEMBER_LIMIT = 2048
 _USER_USERNAME = Annotated[StrictStr, StringConstraints(min_length=3, max_length=128)]
 _USER_UPDATE_USERNAME = Annotated[
     StrictStr,
@@ -42,6 +44,14 @@ _USER_UPDATE_USERNAME = Annotated[
 _USER_PROFILE_USERNAME = Annotated[StrictStr, StringConstraints(max_length=128)]
 _USER_EMAIL = Annotated[StrictStr, StringConstraints(max_length=320)]
 _USER_FULL_NAME = Annotated[StrictStr, StringConstraints(max_length=512)]
+_GROUP_NAME = Annotated[StrictStr, StringConstraints(max_length=256)]
+_GROUP_CREATE_NAME = Annotated[
+    StrictStr,
+    StringConstraints(min_length=3, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+]
+_GROUP_MEMBERSHIP_ACCESS_EFFECT = (
+    "Group ACEs may affect access; effective rights are not computed."
+)
 _SHA256 = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _PREVIEW_NONCE = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 _API_KEY_BEARER = Annotated[
@@ -166,6 +176,372 @@ class AccessUserDetailComplete(_AccessOutputModel):
     def validate_target(self) -> "AccessUserDetailComplete":
         if self.user.user_id != self.requested_user_id:
             raise ValueError("user detail identity does not match the requested ID")
+        return self
+
+
+class AccessGroup(_AccessOutputModel):
+    user_group_id: _UUID_TEXT
+    name: _GROUP_NAME | None
+    is_builtin: StrictBool
+
+
+class AccessGroupLimits(_AccessOutputModel):
+    response_bytes: Literal[1_048_576]
+    record_limit: Literal[_GROUP_LIMIT]
+    name_characters: Literal[256]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessGroupListComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["list"]
+    count: Annotated[StrictInt, Field(ge=0, le=_GROUP_LIMIT)]
+    groups: list[AccessGroup] = Field(max_length=_GROUP_LIMIT)
+    limits: AccessGroupLimits
+
+    @model_validator(mode="after")
+    def validate_inventory(self) -> "AccessGroupListComplete":
+        group_ids = [item.user_group_id for item in self.groups]
+        if self.count != len(self.groups) or len(set(group_ids)) != len(group_ids):
+            raise ValueError("group inventory count or identities are inconsistent")
+        return self
+
+
+class AccessGroupDetailComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["get"]
+    requested_group_id: _UUID_TEXT
+    group: AccessGroup
+    limits: AccessGroupLimits
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessGroupDetailComplete":
+        if self.group.user_group_id != self.requested_group_id:
+            raise ValueError("group detail identity does not match the requested ID")
+        return self
+
+
+class AccessGroupCreatePlan(_AccessOutputModel):
+    action: Literal["create"]
+    scope: Literal["controller_group"]
+    owner_user_id: _UUID_TEXT
+    name: _GROUP_CREATE_NAME
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[Literal["Create one non-built-in GNS3 access group."]] = Field(
+        min_length=1, max_length=1
+    )
+    plan_sha256: _SHA256
+
+
+class AccessGroupCreatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessGroupCreatePlan
+
+
+class AccessGroupCreateComplete(_AccessOutputModel):
+    status: Literal["created"]
+    action: Literal["create"]
+    name: _GROUP_CREATE_NAME
+    plan_sha256: _SHA256
+    group: AccessGroup
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_created_group(self) -> "AccessGroupCreateComplete":
+        if self.group.name != self.name or self.group.is_builtin:
+            raise ValueError("created group read-back does not match the request")
+        return self
+
+
+class AccessGroupCreateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["create"]
+    name: _GROUP_CREATE_NAME
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_group: AccessGroup | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat create. Inspect the group inventory and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessGroupCreateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_group is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed group read-back is inconsistent")
+        elif self.observed_group is not None or self.desired_state_observed is not None:
+            raise ValueError("missing group read-back is inconsistent")
+        return self
+
+
+class AccessGroupRenamePlan(_AccessOutputModel):
+    action: Literal["rename"]
+    scope: Literal["controller_group"]
+    owner_user_id: _UUID_TEXT
+    target: AccessGroup
+    desired_name: _GROUP_CREATE_NAME
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[Literal["Rename one non-built-in GNS3 access group."]] = Field(
+        min_length=1, max_length=1
+    )
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessGroupRenamePlan":
+        if self.target.is_builtin:
+            raise ValueError("built-in groups cannot be renamed")
+        return self
+
+
+class AccessGroupRenamePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessGroupRenamePlan
+
+
+class AccessGroupRenameComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["rename"]
+    desired_name: _GROUP_CREATE_NAME
+    plan_sha256: _SHA256
+    group: AccessGroup
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_renamed_group(self) -> "AccessGroupRenameComplete":
+        if self.group.name != self.desired_name or self.group.is_builtin:
+            raise ValueError("renamed group read-back does not match the request")
+        return self
+
+
+class AccessGroupRenameNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["rename"]
+    desired_name: _GROUP_CREATE_NAME
+    group: AccessGroup
+    controller_acknowledged: Literal[False]
+    readback_status: Literal["inventory_observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_noop_group(self) -> "AccessGroupRenameNoop":
+        if self.group.name != self.desired_name or self.group.is_builtin:
+            raise ValueError("already-satisfied group does not match the request")
+        return self
+
+
+class AccessGroupRenameUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["rename"]
+    target_group_id: _UUID_TEXT
+    desired_name: _GROUP_CREATE_NAME
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_group: AccessGroup | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat rename. Inspect the exact group and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessGroupRenameUncertain":
+        if self.readback_status == "observed":
+            if self.observed_group is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed group read-back is inconsistent")
+            if self.observed_group.user_group_id != self.target_group_id:
+                raise ValueError("observed group identity does not match the target")
+        elif self.observed_group is not None or self.desired_state_observed is not None:
+            raise ValueError("missing group read-back is inconsistent")
+        return self
+
+
+class AccessGroupMember(_AccessOutputModel):
+    user_id: _UUID_TEXT
+
+
+class AccessGroupMembersLimits(_AccessOutputModel):
+    response_bytes: Literal[1_048_576]
+    member_limit: Literal[_GROUP_MEMBER_LIMIT]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessGroupMembersComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["members"]
+    group_id: _UUID_TEXT
+    count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)]
+    members: list[AccessGroupMember] = Field(max_length=_GROUP_MEMBER_LIMIT)
+    limits: AccessGroupMembersLimits
+
+    @model_validator(mode="after")
+    def validate_members(self) -> "AccessGroupMembersComplete":
+        member_ids = [item.user_id for item in self.members]
+        if self.count != len(self.members) or len(set(member_ids)) != len(member_ids):
+            raise ValueError("group member count or identities are inconsistent")
+        return self
+
+
+class AccessGroupMembershipPlan(_AccessOutputModel):
+    action: Literal["add_member", "remove_member"]
+    scope: Literal["controller_group_membership"]
+    owner_user_id: _UUID_TEXT
+    group: AccessGroup
+    user_id: _UUID_TEXT
+    current_member: StrictBool
+    desired_member: StrictBool
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    access_effect: Literal[_GROUP_MEMBERSHIP_ACCESS_EFFECT]
+    effects: list[
+        Literal[
+            "Add one group member; group ACEs may affect access and effective rights are not computed.",
+            "Remove one group member; group ACEs may affect access and effective rights are not computed.",
+        ]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_membership_plan(self) -> "AccessGroupMembershipPlan":
+        if self.group.is_builtin:
+            raise ValueError("built-in group membership cannot be changed")
+        expected = (False, True) if self.action == "add_member" else (True, False)
+        expected_effect = (
+            "Add one group member; group ACEs may affect access and effective rights are not computed."
+            if self.action == "add_member"
+            else "Remove one group member; group ACEs may affect access and effective rights are not computed."
+        )
+        if (self.current_member, self.desired_member) != expected or self.effects != [expected_effect]:
+            raise ValueError("group membership plan has inconsistent desired state")
+        return self
+
+
+class AccessGroupMembershipPreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessGroupMembershipPlan
+
+
+class AccessGroupMembershipComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["add_member", "remove_member"]
+    group_id: _UUID_TEXT
+    user_id: _UUID_TEXT
+    member: StrictBool
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    access_effect: Literal[_GROUP_MEMBERSHIP_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_membership_result(self) -> "AccessGroupMembershipComplete":
+        expected = self.action == "add_member"
+        if self.member is not expected:
+            raise ValueError("group membership result does not match the requested action")
+        return self
+
+
+class AccessGroupMembershipNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["add_member", "remove_member"]
+    group_id: _UUID_TEXT
+    user_id: _UUID_TEXT
+    member: StrictBool
+    controller_acknowledged: Literal[False]
+    readback_status: Literal["inventory_observed"]
+    desired_state_observed: Literal[True]
+    access_effect: Literal[_GROUP_MEMBERSHIP_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_membership_noop(self) -> "AccessGroupMembershipNoop":
+        expected = self.action == "add_member"
+        if self.member is not expected:
+            raise ValueError("group membership no-op does not match the requested action")
+        return self
+
+
+class AccessGroupMembershipUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["add_member", "remove_member"]
+    group_id: _UUID_TEXT
+    user_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    observed_member: StrictBool | None
+    desired_state_observed: StrictBool | None
+    access_effect: Literal[_GROUP_MEMBERSHIP_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat membership change. Inspect group membership and request a fresh "
+        "preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_membership_readback(self) -> "AccessGroupMembershipUncertain":
+        if self.readback_status == "observed":
+            if self.observed_member is None or self.desired_state_observed is None:
+                raise ValueError("observed membership read-back is inconsistent")
+        elif self.observed_member is not None or self.desired_state_observed is not None:
+            raise ValueError("missing membership read-back is inconsistent")
         return self
 
 
@@ -717,6 +1093,11 @@ class AccessError(_AccessOutputModel):
         "invalid_patch",
         "empty_patch",
         "protected_target",
+        "group_not_found",
+        "invalid_group_name",
+        "group_conflict",
+        "protected_group",
+        "invalid_member",
     ]
 
 
@@ -744,6 +1125,24 @@ AccessUserOutput = (
     | AccessError
     | AccessInvalidResponse
 )
+AccessGroupOutput = (
+    AccessGroupListComplete
+    | AccessGroupDetailComplete
+    | AccessGroupCreatePreview
+    | AccessGroupCreateComplete
+    | AccessGroupCreateUncertain
+    | AccessGroupRenamePreview
+    | AccessGroupRenameComplete
+    | AccessGroupRenameNoop
+    | AccessGroupRenameUncertain
+    | AccessGroupMembersComplete
+    | AccessGroupMembershipPreview
+    | AccessGroupMembershipComplete
+    | AccessGroupMembershipNoop
+    | AccessGroupMembershipUncertain
+    | AccessError
+    | AccessInvalidResponse
+)
 AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
 AccessApiKeyOutput = (
     AccessApiKeyListComplete
@@ -760,6 +1159,7 @@ AccessApiKeyOutput = (
 _WHOAMI_ADAPTER = TypeAdapter(AccessWhoAmIOutput)
 _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
 _ACCESS_USER_ADAPTER = TypeAdapter(AccessUserOutput)
+_ACCESS_GROUP_ADAPTER = TypeAdapter(AccessGroupOutput)
 _API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
 _API_KEY_ADAPTER = TypeAdapter(AccessApiKeyOutput)
 
@@ -789,6 +1189,11 @@ def structure_access_privilege_catalog_output(value: str) -> AccessPrivilegeCata
 def structure_access_user_output(value: str) -> AccessUserOutput:
     """Strictly validate the bounded user inventory or detail projection."""
     return _structure(value, _ACCESS_USER_ADAPTER)
+
+
+def structure_access_group_output(value: str) -> AccessGroupOutput:
+    """Strictly validate bounded group inventory, detail, or create output."""
+    return _structure(value, _ACCESS_GROUP_ADAPTER)
 
 
 def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:

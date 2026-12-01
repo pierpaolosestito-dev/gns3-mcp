@@ -289,10 +289,12 @@ from tools.server_statistics_output_models import (
 )
 from tools.access_output_models import (
     AccessApiKeyOutput,
+    AccessGroupOutput,
     AccessPrivilegeCatalogOutput,
     AccessUserOutput,
     AccessWhoAmIOutput,
     structure_access_api_key_output,
+    structure_access_group_output,
     structure_access_privilege_catalog_output,
     structure_access_user_output,
     structure_access_whoami_output,
@@ -373,6 +375,7 @@ from tools.project_tools import (
 from tools.server_statistics_tools import server_statistics_impl
 from tools.access_tools import (
     access_api_key_impl,
+    access_group_impl,
     access_privilege_catalog_impl,
     access_user_impl,
     access_whoami_impl,
@@ -2169,6 +2172,60 @@ async def access_user(
         ),
     )
     return structure_access_user_output(result)
+
+
+@mcp.tool(
+    name="access_group",
+    tags={"access", "groups", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+)
+async def access_group(
+    ctx: Context,
+    action: Annotated[
+        Literal[
+            "list",
+            "get",
+            "create",
+            "rename",
+            "members",
+            "add_member",
+            "remove_member",
+        ],
+        "Read groups/members or preview/confirm group create, rename, or membership change",
+    ],
+    group_id: Annotated[
+        StrictStr | None,
+        "Exact canonical group UUID for get, rename, members, add_member, or remove_member",
+    ] = None,
+    name: Annotated[
+        StrictStr | None,
+        "For create/rename: 3-128 ASCII letters, digits, underscore or hyphen",
+    ] = None,
+    user_id: Annotated[
+        StrictStr | None,
+        "Exact canonical user UUID for add_member or remove_member",
+    ] = None,
+    confirm: Annotated[
+        StrictBool,
+        "Execute a group mutation only after reviewing its exact preview",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
+    ] = None,
+) -> AccessGroupOutput:
+    """Read groups/members or preview and confirm a group mutation as verified superadmin."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_group_impl(
+        app.gns3,
+        action=action,
+        group_id=group_id,
+        admin_profile_enabled=app.admin_profile_enabled,
+        name=name,
+        user_id=user_id,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_access_group_output(result)
 
 
 @mcp.tool(
@@ -6838,6 +6895,31 @@ TOOL_REGISTRY = {
             "supports redacted cancellation receipts"
         ),
         "actions": ["list", "get", "create", "update", "delete"],
+    },
+    "access_group": {
+        "categories": ["access", "groups", "admin"],
+        "capabilities": [
+            "mutating",
+            "bounded",
+            "plan",
+            "requires-confirmation",
+            "strict-output",
+            "redacted",
+        ],
+        "resources": [],
+        "description": (
+            "Read groups/members or preview/confirm group create/rename/membership; mutation requires "
+            "the admin profile and verified superadmin identity"
+        ),
+        "actions": [
+            "list",
+            "get",
+            "create",
+            "rename",
+            "members",
+            "add_member",
+            "remove_member",
+        ],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],

@@ -23,6 +23,8 @@ from admin_profile import (
     require_verified_superadmin,
 )
 from exceptions import (
+    GNS3AccessGroupCreateResponseError,
+    GNS3AccessGroupMembershipResponseError,
     GNS3AccessUserCreateResponseError,
     GNS3AccessUserDeleteResponseError,
     GNS3AccessUserUpdateResponseError,
@@ -39,9 +41,11 @@ _IDENTITY_RESPONSE_BYTES = 64 * 1024
 _PRIVILEGE_RESPONSE_BYTES = 1024 * 1024
 _API_KEY_RESPONSE_BYTES = 1024 * 1024
 _USER_RESPONSE_BYTES = 1024 * 1024
+_GROUP_RESPONSE_BYTES = 1024 * 1024
 _PRIVILEGE_LIMIT = 2048
 _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
+_GROUP_LIMIT = 2048
 _TEXT_LIMIT = 2048
 _API_KEY_NAME_LIMIT = 128
 _API_KEY_PREFIX_LENGTH = 8
@@ -64,10 +68,21 @@ _USER_UPDATE_PREVIEW_TTL_SECONDS = 300
 _MAX_USER_UPDATE_PREVIEWS = 128
 _USER_DELETE_PREVIEW_TTL_SECONDS = 300
 _MAX_USER_DELETE_PREVIEWS = 128
+_GROUP_CREATE_PREVIEW_TTL_SECONDS = 300
+_MAX_GROUP_CREATE_PREVIEWS = 128
+_GROUP_RENAME_PREVIEW_TTL_SECONDS = 300
+_MAX_GROUP_RENAME_PREVIEWS = 128
+_GROUP_MEMBERSHIP_PREVIEW_TTL_SECONDS = 300
+_MAX_GROUP_MEMBERSHIP_PREVIEWS = 128
+_GROUP_MUTATION_DEADLINE_SECONDS = 120.0
 _DEADLINE_SECONDS = 30.0
 _OUTPUT_BYTES = 1024 * 1024
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _USER_CREATE_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_GROUP_CREATE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+_GROUP_NAME_LIMIT = 256
+_GROUP_MEMBER_LIMIT = 2048
+_GROUP_MEMBER_RESPONSE_BYTES = 1024 * 1024
 _USER_CREATE_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+$")
 _USER_CREATE_BINDING_KEY = secrets.token_bytes(32)
 _USER_UPDATE_BINDING_KEY = secrets.token_bytes(32)
@@ -87,6 +102,16 @@ _USER_DELETE_PREVIEWS: OrderedDict[
     str, tuple[float, str, dict[str, Any], str]
 ] = OrderedDict()
 _USER_DELETE_PREVIEW_LOCK = Lock()
+_GROUP_CREATE_PREVIEWS: OrderedDict[str, tuple[float, str, str, str]] = OrderedDict()
+_GROUP_CREATE_PREVIEW_LOCK = Lock()
+_GROUP_RENAME_PREVIEWS: OrderedDict[
+    str, tuple[float, str, dict[str, Any], str, str]
+] = OrderedDict()
+_GROUP_RENAME_PREVIEW_LOCK = Lock()
+_GROUP_MEMBERSHIP_PREVIEWS: OrderedDict[
+    str, tuple[float, str, dict[str, Any], str, bool, bool, str]
+] = OrderedDict()
+_GROUP_MEMBERSHIP_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -158,6 +183,20 @@ def _normalize_access_user(raw: Any) -> dict[str, Any]:
         "full_name": full_name,
         "last_login": last_login,
         "is_superadmin": is_superadmin,
+    }
+
+
+def _normalize_access_group(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid group record")
+    name = _bounded_text(raw.get("name"), limit=_GROUP_NAME_LIMIT, optional=True)
+    is_builtin = raw.get("is_builtin")
+    if type(is_builtin) is not bool:
+        raise ValueError("invalid group flags")
+    return {
+        "user_group_id": _canonical_uuid(raw.get("user_group_id")),
+        "name": name,
+        "is_builtin": is_builtin,
     }
 
 
@@ -280,13 +319,237 @@ def _user_create_preview(fingerprint: str, *, consume: bool = False) -> dict[str
         }
 
 
+def _group_create_plan(name: str, owner_id: str, nonce: str) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "create",
+        "scope": "controller_group",
+        "owner_user_id": owner_id,
+        "name": name,
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _GROUP_CREATE_PREVIEW_TTL_SECONDS,
+        "effects": ["Create one non-built-in GNS3 access group."],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_group_create_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _owner, _name, _nonce)
+        in _GROUP_CREATE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _GROUP_CREATE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_group_create_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _GROUP_CREATE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_group_create_previews(now)
+        _GROUP_CREATE_PREVIEWS[fingerprint] = (
+            now + _GROUP_CREATE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            plan["name"],
+            plan["preview_nonce"],
+        )
+        _GROUP_CREATE_PREVIEWS.move_to_end(fingerprint)
+        while len(_GROUP_CREATE_PREVIEWS) > _MAX_GROUP_CREATE_PREVIEWS:
+            _GROUP_CREATE_PREVIEWS.popitem(last=False)
+
+
+def _group_create_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _GROUP_CREATE_PREVIEW_LOCK:
+        _purge_group_create_previews(time.monotonic())
+        record = (
+            _GROUP_CREATE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _GROUP_CREATE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "name": record[2],
+            "preview_nonce": record[3],
+        }
+
+
+def _group_rename_plan(
+    target: dict[str, Any], desired_name: str, owner_id: str, nonce: str
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "rename",
+        "scope": "controller_group",
+        "owner_user_id": owner_id,
+        "target": dict(target),
+        "desired_name": desired_name,
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _GROUP_RENAME_PREVIEW_TTL_SECONDS,
+        "effects": ["Rename one non-built-in GNS3 access group."],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_group_rename_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _owner, _target, _name, _nonce)
+        in _GROUP_RENAME_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _GROUP_RENAME_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_group_rename_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _GROUP_RENAME_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_group_rename_previews(now)
+        _GROUP_RENAME_PREVIEWS[fingerprint] = (
+            now + _GROUP_RENAME_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            dict(plan["target"]),
+            plan["desired_name"],
+            plan["preview_nonce"],
+        )
+        _GROUP_RENAME_PREVIEWS.move_to_end(fingerprint)
+        while len(_GROUP_RENAME_PREVIEWS) > _MAX_GROUP_RENAME_PREVIEWS:
+            _GROUP_RENAME_PREVIEWS.popitem(last=False)
+
+
+def _group_rename_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _GROUP_RENAME_PREVIEW_LOCK:
+        _purge_group_rename_previews(time.monotonic())
+        record = (
+            _GROUP_RENAME_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _GROUP_RENAME_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "target": dict(record[2]),
+            "desired_name": record[3],
+            "preview_nonce": record[4],
+        }
+
+
+def _group_membership_plan(
+    action: str,
+    group: dict[str, Any],
+    user_id: str,
+    current_member: bool,
+    owner_id: str,
+    nonce: str,
+) -> dict[str, Any]:
+    desired_member = action == "add_member"
+    effect = (
+        "Add one group member; group ACEs may affect access and effective rights are not computed."
+        if desired_member
+        else "Remove one group member; group ACEs may affect access and effective rights are not computed."
+    )
+    plan: dict[str, Any] = {
+        "action": action,
+        "scope": "controller_group_membership",
+        "owner_user_id": owner_id,
+        "group": dict(group),
+        "user_id": user_id,
+        "current_member": current_member,
+        "desired_member": desired_member,
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _GROUP_MEMBERSHIP_PREVIEW_TTL_SECONDS,
+        "access_effect": "Group ACEs may affect access; effective rights are not computed.",
+        "effects": [effect],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_group_membership_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _owner, _group, _user, _current, _desired, _nonce)
+        in _GROUP_MEMBERSHIP_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _GROUP_MEMBERSHIP_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_group_membership_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _GROUP_MEMBERSHIP_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_group_membership_previews(now)
+        _GROUP_MEMBERSHIP_PREVIEWS[fingerprint] = (
+            now + _GROUP_MEMBERSHIP_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            dict(plan["group"]),
+            plan["user_id"],
+            plan["current_member"],
+            plan["desired_member"],
+            plan["preview_nonce"],
+        )
+        _GROUP_MEMBERSHIP_PREVIEWS.move_to_end(fingerprint)
+        while len(_GROUP_MEMBERSHIP_PREVIEWS) > _MAX_GROUP_MEMBERSHIP_PREVIEWS:
+            _GROUP_MEMBERSHIP_PREVIEWS.popitem(last=False)
+
+
+def _group_membership_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _GROUP_MEMBERSHIP_PREVIEW_LOCK:
+        _purge_group_membership_previews(time.monotonic())
+        record = (
+            _GROUP_MEMBERSHIP_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _GROUP_MEMBERSHIP_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "group": dict(record[2]),
+            "user_id": record[3],
+            "current_member": record[4],
+            "desired_member": record[5],
+            "preview_nonce": record[6],
+        }
+
+
 async def _read_verified_user_admin(
-    gns3: "IGns3Client", *, enabled: bool, deadline: float
+    gns3: "IGns3Client",
+    *,
+    enabled: bool,
+    deadline: float,
+    operation: str = "user management",
 ) -> tuple[str | None, str | None]:
     try:
         await asyncio.wait_for(
             require_verified_superadmin(
-                gns3, enabled=enabled, operation="user management"
+                gns3, enabled=enabled, operation=operation
             ),
             timeout=min(10.0, _within_deadline(deadline)),
         )
@@ -343,6 +606,98 @@ async def _read_access_user_inventory(
     if asyncio.get_running_loop().time() > deadline:
         return None, "deadline_exceeded"
     return users, None
+
+
+async def _read_access_group_inventory(
+    gns3: "IGns3Client", deadline: float
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user_groups(max_response_bytes=_GROUP_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, "deadline_exceeded"
+    except Exception as exc:
+        return None, _read_error_category(exc)
+    if not isinstance(raw, list) or len(raw) > _GROUP_LIMIT:
+        return None, "invalid_upstream_response"
+    try:
+        groups = [_normalize_access_group(item) for item in raw]
+        ids = [item["user_group_id"] for item in groups]
+        names = [item["name"] for item in groups if item["name"] is not None]
+        if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+            return None, "invalid_upstream_response"
+        groups.sort(key=lambda item: item["user_group_id"])
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, "deadline_exceeded"
+    return groups, None
+
+
+async def _read_access_group_detail(
+    gns3: "IGns3Client", group_id: str, deadline: float
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user_group(group_id, max_response_bytes=_GROUP_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, "deadline_exceeded"
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return None, "group_not_found"
+        return None, _read_error_category(exc)
+    try:
+        group = _normalize_access_group(raw)
+        if group["user_group_id"] != group_id:
+            return None, "invalid_upstream_response"
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, "deadline_exceeded"
+    return group, None
+
+
+async def _read_access_group_members(
+    gns3: "IGns3Client", group_id: str, deadline: float
+) -> tuple[dict[str, Any] | None, list[str] | None, str | None]:
+    group, group_error = await _read_access_group_detail(gns3, group_id, deadline)
+    if group_error is not None or group is None:
+        return None, None, group_error or "invalid_upstream_response"
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user_group_members(
+                group_id, max_response_bytes=_GROUP_MEMBER_RESPONSE_BYTES
+            ),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, None, "deadline_exceeded"
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return None, None, "group_not_found"
+        return None, None, _read_error_category(exc)
+    if not isinstance(raw, list) or len(raw) > _GROUP_MEMBER_LIMIT:
+        return None, None, "invalid_upstream_response"
+    try:
+        member_ids = [_canonical_uuid(item.get("user_id")) for item in raw if isinstance(item, dict)]
+        if len(member_ids) != len(raw) or len(set(member_ids)) != len(member_ids):
+            return None, None, "invalid_upstream_response"
+        member_ids.sort()
+    except (TypeError, ValueError, OverflowError):
+        return None, None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, None, "deadline_exceeded"
+    return group, member_ids, None
 
 
 def _user_create_conflict(
@@ -1853,6 +2208,1183 @@ async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
                 "response_bytes": _PRIVILEGE_RESPONSE_BYTES,
                 "record_limit": _PRIVILEGE_LIMIT,
                 "text_characters": _TEXT_LIMIT,
+                "deadline_seconds": int(_DEADLINE_SECONDS),
+                "output_bytes": _OUTPUT_BYTES,
+            },
+        }
+    )
+
+
+def _access_group_create_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_group: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_group is not None:
+        safe_group = observed_group
+    else:
+        safe_group = None
+        desired_observed = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "create",
+            "name": plan["name"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_group": safe_group,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat create. Inspect the group inventory and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_group_create(
+    gns3: "IGns3Client",
+    *,
+    deadline: float,
+    group_id: str | None,
+    name: str,
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    if group_id is not None:
+        try:
+            raw = await asyncio.wait_for(
+                gns3.get_user_group(
+                    group_id, max_response_bytes=_GROUP_RESPONSE_BYTES
+                ),
+                timeout=min(20.0, _within_deadline(deadline)),
+            )
+            observed = _normalize_access_group(raw)
+            if observed["user_group_id"] != group_id:
+                return "unknown", None, None
+            desired = observed["name"] == name and observed["is_builtin"] is False
+            return "observed", observed, desired
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            return "unknown", None, None
+        except Exception as exc:
+            if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+                return "not_observed", None, None
+            return "unknown", None, None
+
+    groups, error = await _read_access_group_inventory(gns3, deadline)
+    if error is not None or groups is None:
+        return "unknown", None, None
+    matches = [group for group in groups if group["name"] == name]
+    if not matches:
+        return "not_observed", None, None
+    if len(matches) != 1:
+        return "unknown", None, None
+    observed = matches[0]
+    return (
+        "observed",
+        observed,
+        observed["is_builtin"] is False,
+    )
+
+
+async def access_group_create_impl(
+    gns3: "IGns3Client",
+    *,
+    name: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and create one bounded non-built-in group without automatic retry."""
+    if (
+        not isinstance(name, str)
+        or _GROUP_CREATE_NAME_PATTERN.fullmatch(name) is None
+    ):
+        return _failure("invalid_group_name")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _GROUP_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    groups, inventory_error = await _read_access_group_inventory(gns3, deadline)
+    if inventory_error is not None or groups is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    if any(group["name"] == name for group in groups):
+        return _failure("group_conflict")
+
+    if not confirm:
+        plan = _group_create_plan(name, owner_id, secrets.token_hex(16))
+        _store_group_create_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _group_create_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["name"] != name
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _group_create_plan(name, owner_id, preview["preview_nonce"])
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 group creation")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    final_owner_id, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group management",
+    )
+    if final_identity_error is not None or final_owner_id is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner_id, owner_id):
+        return _failure("plan_changed")
+    final_groups, final_inventory_error = await _read_access_group_inventory(
+        gns3, deadline
+    )
+    if final_inventory_error is not None or final_groups is None:
+        return _failure(final_inventory_error or "invalid_upstream_response")
+    if any(group["name"] == name for group in final_groups):
+        return _failure("group_conflict")
+
+    consumed = _group_create_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["name"] != name
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        raw_created = await asyncio.wait_for(
+            gns3.create_user_group(name),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        status, observed, desired = await _readback_access_group_create(
+            gns3, deadline=deadline, group_id=None, name=name
+        )
+        return _access_group_create_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    except GNS3AccessGroupCreateResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "response_parse_error",
+            "request_error",
+            "unexpected_status",
+            "response_schema_mismatch",
+        }:
+            category = "request_error"
+        status, observed, desired = await _readback_access_group_create(
+            gns3, deadline=deadline, group_id=None, name=name
+        )
+        return _access_group_create_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 201,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    except Exception:
+        status, observed, desired = await _readback_access_group_create(
+            gns3, deadline=deadline, group_id=None, name=name
+        )
+        return _access_group_create_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+
+    try:
+        created = _normalize_access_group(raw_created)
+    except (TypeError, ValueError, OverflowError):
+        status, observed, desired = await _readback_access_group_create(
+            gns3, deadline=deadline, group_id=None, name=name
+        )
+        return _access_group_create_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    if created["name"] != name or created["is_builtin"]:
+        status, observed, desired = await _readback_access_group_create(
+            gns3,
+            deadline=deadline,
+            group_id=created["user_group_id"],
+            name=name,
+        )
+        return _access_group_create_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    readback_status, observed, desired = await _readback_access_group_create(
+        gns3,
+        deadline=deadline,
+        group_id=created["user_group_id"],
+        name=name,
+    )
+    if readback_status != "observed" or observed is None or desired is not True:
+        category = (
+            "readback_unavailable"
+            if readback_status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_group_create_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=readback_status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    return _serialize(
+        {
+            "status": "created",
+            "action": "create",
+            "name": name,
+            "plan_sha256": plan["plan_sha256"],
+            "group": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_group_rename_noop(group: dict[str, Any], desired_name: str) -> str:
+    return _serialize(
+        {
+            "status": "already_satisfied",
+            "action": "rename",
+            "desired_name": desired_name,
+            "group": group,
+            "controller_acknowledged": False,
+            "readback_status": "inventory_observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_group_rename_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_group: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_group is not None:
+        safe_group = observed_group
+    else:
+        safe_group = None
+        desired_observed = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "rename",
+            "target_group_id": plan["target"]["user_group_id"],
+            "desired_name": plan["desired_name"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_group": safe_group,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat rename. Inspect the exact group and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_group_rename(
+    gns3: "IGns3Client", *, group_id: str, desired_name: str, deadline: float
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user_group(group_id, max_response_bytes=_GROUP_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+        observed = _normalize_access_group(raw)
+        if observed["user_group_id"] != group_id:
+            return "unknown", None, None
+        desired = observed["name"] == desired_name and observed["is_builtin"] is False
+        return "observed", observed, desired
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return "unknown", None, None
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return "not_observed", None, None
+        return "unknown", None, None
+
+
+async def access_group_rename_impl(
+    gns3: "IGns3Client",
+    *,
+    target_group_id: str,
+    desired_name: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and rename one non-built-in group without automatic retry."""
+    if (
+        not isinstance(desired_name, str)
+        or _GROUP_CREATE_NAME_PATTERN.fullmatch(desired_name) is None
+    ):
+        return _failure("invalid_group_name")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _GROUP_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    groups, inventory_error = await _read_access_group_inventory(gns3, deadline)
+    if inventory_error is not None or groups is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    target = next(
+        (group for group in groups if group["user_group_id"] == target_group_id),
+        None,
+    )
+    if target is None:
+        return _failure("group_not_found")
+    if target["is_builtin"]:
+        return _failure("protected_group")
+    if any(
+        group["user_group_id"] != target_group_id and group["name"] == desired_name
+        for group in groups
+    ):
+        return _failure("group_conflict")
+    if target["name"] == desired_name:
+        return _access_group_rename_noop(target, desired_name)
+
+    if not confirm:
+        plan = _group_rename_plan(
+            target, desired_name, owner_id, secrets.token_hex(16)
+        )
+        _store_group_rename_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _group_rename_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["target"] != target
+        or preview["desired_name"] != desired_name
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _group_rename_plan(
+        target, desired_name, owner_id, preview["preview_nonce"]
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 group rename")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    final_owner_id, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group management",
+    )
+    if final_identity_error is not None or final_owner_id is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner_id, owner_id):
+        return _failure("plan_changed")
+    final_groups, final_inventory_error = await _read_access_group_inventory(
+        gns3, deadline
+    )
+    if final_inventory_error is not None or final_groups is None:
+        return _failure(final_inventory_error or "invalid_upstream_response")
+    final_target = next(
+        (group for group in final_groups if group["user_group_id"] == target_group_id),
+        None,
+    )
+    if final_target is None:
+        return _failure("group_not_found")
+    if final_target["is_builtin"]:
+        return _failure("protected_group")
+    if final_target != target:
+        return _failure("plan_changed")
+    if any(
+        group["user_group_id"] != target_group_id
+        and group["name"] == desired_name
+        for group in final_groups
+    ):
+        return _failure("group_conflict")
+
+    consumed = _group_rename_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target"] != target
+        or consumed["desired_name"] != desired_name
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        raw_updated = await asyncio.wait_for(
+            gns3.update_user_group(target_group_id, desired_name),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        status, observed, desired = await _readback_access_group_rename(
+            gns3,
+            group_id=target_group_id,
+            desired_name=desired_name,
+            deadline=deadline,
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    except GNS3AccessGroupUpdateResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 404:
+                return _failure("group_not_found")
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "response_parse_error",
+            "request_error",
+            "unexpected_status",
+            "response_schema_mismatch",
+        }:
+            category = "request_error"
+        status, observed, desired = await _readback_access_group_rename(
+            gns3,
+            group_id=target_group_id,
+            desired_name=desired_name,
+            deadline=deadline,
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 200,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    except Exception:
+        status, observed, desired = await _readback_access_group_rename(
+            gns3,
+            group_id=target_group_id,
+            desired_name=desired_name,
+            deadline=deadline,
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+
+    try:
+        updated = _normalize_access_group(raw_updated)
+    except (TypeError, ValueError, OverflowError):
+        status, observed, desired = await _readback_access_group_rename(
+            gns3,
+            group_id=target_group_id,
+            desired_name=desired_name,
+            deadline=deadline,
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    if (
+        updated["user_group_id"] != target_group_id
+        or updated["name"] != desired_name
+        or updated["is_builtin"]
+    ):
+        status, observed, desired = await _readback_access_group_rename(
+            gns3,
+            group_id=target_group_id,
+            desired_name=desired_name,
+            deadline=deadline,
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    status, observed, desired = await _readback_access_group_rename(
+        gns3,
+        group_id=target_group_id,
+        desired_name=desired_name,
+        deadline=deadline,
+    )
+    if status != "observed" or observed is None or desired is not True:
+        category = (
+            "readback_unavailable"
+            if status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_group_rename_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=status,
+            observed_group=observed,
+            desired_observed=desired,
+        )
+    return _serialize(
+        {
+            "status": "updated",
+            "action": "rename",
+            "desired_name": desired_name,
+            "plan_sha256": plan["plan_sha256"],
+            "group": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_group_membership_noop(
+    action: str, group_id: str, user_id: str, member: bool
+) -> str:
+    return _serialize(
+        {
+            "status": "already_satisfied",
+            "action": action,
+            "group_id": group_id,
+            "user_id": user_id,
+            "member": member,
+            "controller_acknowledged": False,
+            "readback_status": "inventory_observed",
+            "desired_state_observed": True,
+            "access_effect": "Group ACEs may affect access; effective rights are not computed.",
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_group_membership_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_member: bool | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "unexpected_status",
+        "request_error",
+        "unexpected_response_body",
+        "invalid_response_length",
+        "unexpected_response_encoding",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status != "observed":
+        observed_member = None
+        desired_observed = None
+    elif observed_member is None or desired_observed is None:
+        readback_status = "unknown"
+        observed_member = None
+        desired_observed = None
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": plan["action"],
+            "group_id": plan["group"]["user_group_id"],
+            "user_id": plan["user_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "observed_member": observed_member,
+            "desired_state_observed": desired_observed,
+            "access_effect": "Group ACEs may affect access; effective rights are not computed.",
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat membership change. Inspect group membership and request a fresh "
+                "preview before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_group_membership(
+    gns3: "IGns3Client",
+    *,
+    group_id: str,
+    user_id: str,
+    desired_member: bool,
+    deadline: float,
+) -> tuple[str, bool | None, bool | None]:
+    _group, member_ids, error = await _read_access_group_members(
+        gns3, group_id, deadline
+    )
+    if error == "group_not_found":
+        return "not_observed", None, None
+    if error is not None or member_ids is None:
+        return "unknown", None, None
+    observed = user_id in member_ids
+    return "observed", observed, observed is desired_member
+
+
+async def access_group_members_impl(
+    gns3: "IGns3Client",
+    *,
+    action: str,
+    group_id: str,
+    user_id: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """List exact member IDs or preview/confirm one membership transition."""
+    if action not in {"members", "add_member", "remove_member"}:
+        return _failure("invalid_action")
+    if action == "members":
+        if user_id is not None or confirm is not False or expected_plan_sha256 is not None:
+            return _failure("invalid_arguments")
+    else:
+        if type(confirm) is not bool:
+            return _failure("invalid_confirmation")
+        if not confirm and expected_plan_sha256 is not None:
+            return _failure("invalid_confirmation")
+        if confirm and (
+            not isinstance(expected_plan_sha256, str)
+            or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+        ):
+            return _failure("invalid_confirmation")
+        try:
+            user_id = _canonical_uuid(user_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_member")
+
+    mutation = action != "members"
+    deadline = asyncio.get_running_loop().time() + (
+        _GROUP_MUTATION_DEADLINE_SECONDS if mutation else _DEADLINE_SECONDS
+    )
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group membership management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+
+    group, member_ids, membership_error = await _read_access_group_members(
+        gns3, group_id, deadline
+    )
+    if membership_error is not None or group is None or member_ids is None:
+        return _failure(membership_error or "invalid_upstream_response")
+    if action == "members":
+        members = [{"user_id": member_id} for member_id in member_ids]
+        return _serialize(
+            {
+                "status": "complete",
+                "action": "members",
+                "group_id": group_id,
+                "count": len(members),
+                "members": members,
+                "limits": {
+                    "response_bytes": _GROUP_MEMBER_RESPONSE_BYTES,
+                    "member_limit": _GROUP_MEMBER_LIMIT,
+                    "deadline_seconds": int(_DEADLINE_SECONDS),
+                    "output_bytes": _OUTPUT_BYTES,
+                },
+            }
+        )
+
+    if group["is_builtin"]:
+        return _failure("protected_group")
+    users, user_error = await _read_access_user_inventory(gns3, deadline)
+    if user_error is not None or users is None:
+        return _failure(user_error or "invalid_upstream_response")
+    if not any(user["user_id"] == user_id for user in users):
+        return _failure("user_not_found")
+
+    current_member = user_id in member_ids
+    desired_member = action == "add_member"
+    if current_member is desired_member:
+        return _access_group_membership_noop(
+            action, group_id, user_id, current_member
+        )
+
+    if not confirm:
+        plan = _group_membership_plan(
+            action,
+            group,
+            user_id,
+            current_member,
+            owner_id,
+            secrets.token_hex(16),
+        )
+        _store_group_membership_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _group_membership_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["group"] != group
+        or preview["user_id"] != user_id
+        or preview["current_member"] is not current_member
+        or preview["desired_member"] is not desired_member
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _group_membership_plan(
+        action, group, user_id, current_member, owner_id, preview["preview_nonce"]
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed(f"GNS3 group {action}")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except Exception:
+        return _failure("policy_unavailable")
+
+    final_owner_id, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="group membership management",
+    )
+    if final_identity_error is not None or final_owner_id is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner_id, owner_id):
+        return _failure("plan_changed")
+    final_users, final_user_error = await _read_access_user_inventory(gns3, deadline)
+    if final_user_error is not None or final_users is None:
+        return _failure(final_user_error or "invalid_upstream_response")
+    if not any(user["user_id"] == user_id for user in final_users):
+        return _failure("user_not_found")
+    final_group, final_member_ids, final_membership_error = (
+        await _read_access_group_members(gns3, group_id, deadline)
+    )
+    if final_membership_error is not None or final_group is None or final_member_ids is None:
+        return _failure(final_membership_error or "invalid_upstream_response")
+    if final_group["is_builtin"]:
+        return _failure("protected_group")
+    if final_group != group or (user_id in final_member_ids) is not current_member:
+        return _failure("plan_changed")
+
+    consumed = _group_membership_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["group"] != group
+        or consumed["user_id"] != user_id
+        or consumed["current_member"] is not current_member
+        or consumed["desired_member"] is not desired_member
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        if desired_member:
+            await asyncio.wait_for(
+                gns3.add_user_group_member(group_id, user_id),
+                timeout=min(20.0, _within_deadline(deadline)),
+            )
+        else:
+            await asyncio.wait_for(
+                gns3.remove_user_group_member(group_id, user_id),
+                timeout=min(20.0, _within_deadline(deadline)),
+            )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        status, observed, desired = await _readback_access_group_membership(
+            gns3,
+            group_id=group_id,
+            user_id=user_id,
+            desired_member=desired_member,
+            deadline=deadline,
+        )
+        return _access_group_membership_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=status,
+            observed_member=observed,
+            desired_observed=desired,
+        )
+    except GNS3AccessGroupMembershipResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        category = exc.failure_category
+        status, observed, desired = await _readback_access_group_membership(
+            gns3,
+            group_id=group_id,
+            user_id=user_id,
+            desired_member=desired_member,
+            deadline=deadline,
+        )
+        return _access_group_membership_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 204,
+            readback_status=status,
+            observed_member=observed,
+            desired_observed=desired,
+        )
+    except Exception:
+        status, observed, desired = await _readback_access_group_membership(
+            gns3,
+            group_id=group_id,
+            user_id=user_id,
+            desired_member=desired_member,
+            deadline=deadline,
+        )
+        return _access_group_membership_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=status,
+            observed_member=observed,
+            desired_observed=desired,
+        )
+
+    status, observed, desired = await _readback_access_group_membership(
+        gns3,
+        group_id=group_id,
+        user_id=user_id,
+        desired_member=desired_member,
+        deadline=deadline,
+    )
+    if status != "observed" or observed is None or desired is not True:
+        category = (
+            "readback_unavailable"
+            if status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_group_membership_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=status,
+            observed_member=observed,
+            desired_observed=desired,
+        )
+    return _serialize(
+        {
+            "status": "updated",
+            "action": action,
+            "group_id": group_id,
+            "user_id": user_id,
+            "member": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "access_effect": "Group ACEs may affect access; effective rights are not computed.",
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+async def access_group_impl(
+    gns3: "IGns3Client",
+    *,
+    action: str,
+    group_id: Any,
+    admin_profile_enabled: bool,
+    name: Any = None,
+    user_id: Any = None,
+    confirm: Any = False,
+    expected_plan_sha256: Any = None,
+) -> str:
+    """Read groups or preview/confirm creation as a verified controller superadmin."""
+    if action == "create":
+        if group_id is not None or user_id is not None:
+            return _failure("invalid_arguments")
+        return await access_group_create_impl(
+            gns3,
+            name=name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action == "rename":
+        if user_id is not None:
+            return _failure("invalid_arguments")
+        try:
+            target_id = _canonical_uuid(group_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+        return await access_group_rename_impl(
+            gns3,
+            target_group_id=target_id,
+            desired_name=name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action in {"members", "add_member", "remove_member"}:
+        if name is not None:
+            return _failure("invalid_arguments")
+        try:
+            target_id = _canonical_uuid(group_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+        return await access_group_members_impl(
+            gns3,
+            action=action,
+            group_id=target_id,
+            user_id=user_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action not in {"list", "get"}:
+        return _failure("invalid_action")
+    if (
+        name is not None
+        or user_id is not None
+        or confirm is not False
+        or expected_plan_sha256 is not None
+    ):
+        return _failure("invalid_arguments")
+    if action == "list":
+        if group_id is not None:
+            return _failure("invalid_arguments")
+        target_id = None
+    else:
+        try:
+            target_id = _canonical_uuid(group_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+
+    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
+    try:
+        await asyncio.wait_for(
+            require_verified_superadmin(
+                gns3,
+                enabled=admin_profile_enabled,
+                operation="group inventory",
+            ),
+            timeout=min(10.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except AdminProfileDisabledError:
+        return _failure("admin_profile_disabled")
+    except AdminIdentityRequiredError:
+        return _failure("superadmin_identity_required")
+    except asyncio.TimeoutError:
+        return _failure("deadline_exceeded")
+    except Exception:
+        return _failure("controller_unavailable")
+
+    if action == "list":
+        groups, error = await _read_access_group_inventory(gns3, deadline)
+        if error is not None or groups is None:
+            return _failure(error or "invalid_upstream_response")
+        return _serialize(
+            {
+                "status": "complete",
+                "action": "list",
+                "count": len(groups),
+                "groups": groups,
+                "limits": {
+                    "response_bytes": _GROUP_RESPONSE_BYTES,
+                    "record_limit": _GROUP_LIMIT,
+                    "name_characters": _GROUP_NAME_LIMIT,
+                    "deadline_seconds": int(_DEADLINE_SECONDS),
+                    "output_bytes": _OUTPUT_BYTES,
+                },
+            }
+        )
+
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_user_group(
+                target_id or "", max_response_bytes=_GROUP_RESPONSE_BYTES
+            ),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return _failure("deadline_exceeded")
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return _failure("group_not_found")
+        return _failure(_read_error_category(exc))
+
+    try:
+        group = _normalize_access_group(raw)
+        if group["user_group_id"] != target_id:
+            return _failure("invalid_upstream_response")
+    except (TypeError, ValueError, OverflowError):
+        return _failure("invalid_upstream_response")
+    if asyncio.get_running_loop().time() > deadline:
+        return _failure("deadline_exceeded")
+    return _serialize(
+        {
+            "status": "complete",
+            "action": "get",
+            "requested_group_id": target_id,
+            "group": group,
+            "limits": {
+                "response_bytes": _GROUP_RESPONSE_BYTES,
+                "record_limit": _GROUP_LIMIT,
+                "name_characters": _GROUP_NAME_LIMIT,
                 "deadline_seconds": int(_DEADLINE_SECONDS),
                 "output_bytes": _OUTPUT_BYTES,
             },

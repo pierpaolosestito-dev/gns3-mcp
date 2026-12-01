@@ -18,6 +18,9 @@ from uuid import UUID
 import httpx
 from exceptions import (
     GNS3AccessUserCreateResponseError,
+    GNS3AccessGroupCreateResponseError,
+    GNS3AccessGroupMembershipResponseError,
+    GNS3AccessGroupUpdateResponseError,
     GNS3AccessUserDeleteResponseError,
     GNS3AccessUserUpdateResponseError,
     GNS3ApiKeyCreateResponseError,
@@ -82,6 +85,13 @@ _ACCESS_USER_CREATE_REQUEST_BYTES = 16 * 1024
 _ACCESS_USER_UPDATE_RESPONSE_BYTES = 32 * 1024
 _ACCESS_USER_UPDATE_REQUEST_BYTES = 16 * 1024
 _ACCESS_USER_DELETE_RESPONSE_BYTES = 4 * 1024
+_ACCESS_GROUP_CREATE_RESPONSE_BYTES = 16 * 1024
+_ACCESS_GROUP_CREATE_REQUEST_BYTES = 4 * 1024
+_ACCESS_GROUP_UPDATE_RESPONSE_BYTES = 16 * 1024
+_ACCESS_GROUP_UPDATE_REQUEST_BYTES = 4 * 1024
+_ACCESS_GROUP_MEMBERS_RESPONSE_BYTES = 1024 * 1024
+_ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES = 4 * 1024
+_ACCESS_GROUP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _GNS3_API_KEY_PATTERN = re.compile(
     r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
 )
@@ -540,6 +550,69 @@ class GNS3Client(IGns3Client):
                     )
                 body.extend(chunk)
         return json.loads(body), etag
+
+    async def _request_bodyless_204(
+        self,
+        method: str,
+        url: str,
+        *,
+        max_response_bytes: int,
+        timeout: float | httpx.Timeout,
+    ) -> tuple[str, int | None] | None:
+        """Send one bodyless mutation and require exact HTTP 204 with no body."""
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= 64 * 1024:
+            raise ValueError("bodyless response limit is outside the supported range")
+        request_headers = self._headers()
+        request_headers["Accept-Encoding"] = "identity"
+        try:
+            async with self.client.stream(
+                method, url, headers=request_headers, timeout=timeout
+            ) as response:
+                if response.status_code != 204:
+                    status = response.status_code
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError:
+                        category = (
+                            "request_rejected"
+                            if 400 <= status < 500
+                            else "unexpected_status"
+                        )
+                        return category, status
+                    return "unexpected_status", status
+                content_encoding = (
+                    response.headers.get("Content-Encoding", "identity")
+                    .strip()
+                    .casefold()
+                )
+                if content_encoding not in {"", "identity"}:
+                    return "unexpected_response_encoding", 204
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        declared_length = int(content_length)
+                    except ValueError:
+                        declared_length = -1
+                    if declared_length < 0:
+                        return "invalid_response_length", 204
+                    if declared_length > max_response_bytes:
+                        return "response_too_large", 204
+                    if declared_length != 0:
+                        return "unexpected_response_body", 204
+                received_bytes = 0
+                async for chunk in response.aiter_bytes(
+                    chunk_size=min(64 * 1024, max_response_bytes + 1)
+                ):
+                    received_bytes += len(chunk)
+                    if received_bytes > max_response_bytes:
+                        return "response_too_large", 204
+                    if chunk:
+                        return "unexpected_response_body", 204
+        except httpx.TimeoutException:
+            return "timeout", None
+        except Exception:
+            return "request_error", None
+        return None
 
     @staticmethod
     def _project_metadata_snapshot(
@@ -1415,6 +1488,212 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise ValueError("GNS3 user detail response must be a JSON object")
         return data
+
+    async def get_user_groups(
+        self, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET /v3/access/groups - return the bounded controller group inventory."""
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/groups",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, list):
+            raise ValueError("GNS3 group inventory response must be a JSON array")
+        return data
+
+    async def get_user_group(
+        self, group_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/groups/{group_id} - return one bounded group record."""
+        if not isinstance(group_id, str):
+            raise ValueError("GNS3 group ID must be a UUID")
+        try:
+            canonical_id = str(UUID(group_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 group ID must be a UUID") from None
+        if group_id.casefold() != canonical_id:
+            raise ValueError("GNS3 group ID must be a canonical UUID")
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/groups/{quote(canonical_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 group detail response must be a JSON object")
+        return data
+
+    @guard_controller_mutation
+    async def create_user_group(self, name: str) -> Dict[str, Any]:
+        """POST one bounded group-create request; never retry or log its body."""
+        if not isinstance(name, str) or _ACCESS_GROUP_NAME_PATTERN.fullmatch(name) is None:
+            raise ValueError("GNS3 group name is invalid")
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/access/groups",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_GROUP_CREATE_RESPONSE_BYTES,
+                json_body={"name": name},
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3AccessGroupCreateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_GROUP_CREATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessGroupCreateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessGroupCreateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessGroupCreateResponseError("response_too_large", 201) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessGroupCreateResponseError("response_parse_error", 201) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessGroupCreateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessGroupCreateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessGroupCreateResponseError("response_schema_mismatch", 201)
+        return data
+
+    @guard_controller_mutation
+    async def update_user_group(self, group_id: str, name: str) -> Dict[str, Any]:
+        """PUT one bounded group rename; never retry or log its body."""
+        if not isinstance(group_id, str):
+            raise ValueError("GNS3 group ID must be a UUID")
+        try:
+            canonical_id = str(UUID(group_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 group ID must be a UUID") from None
+        if group_id.casefold() != canonical_id:
+            raise ValueError("GNS3 group ID must be a canonical UUID")
+        if not isinstance(name, str) or _ACCESS_GROUP_NAME_PATTERN.fullmatch(name) is None:
+            raise ValueError("GNS3 group name is invalid")
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "PUT",
+                f"{self.base_url}/v3/access/groups/{quote(canonical_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_GROUP_UPDATE_RESPONSE_BYTES,
+                json_body={"name": name},
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3AccessGroupUpdateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_GROUP_UPDATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessGroupUpdateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessGroupUpdateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessGroupUpdateResponseError("response_too_large", 200) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessGroupUpdateResponseError("response_parse_error", 200) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessGroupUpdateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessGroupUpdateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessGroupUpdateResponseError("response_schema_mismatch", 200)
+        return data
+
+    async def get_user_group_members(
+        self, group_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
+        """GET one group's bounded member list; group existence is checked by the tool."""
+        if not isinstance(group_id, str):
+            raise ValueError("GNS3 group ID must be a UUID")
+        try:
+            canonical_id = str(UUID(group_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 group ID must be a UUID") from None
+        if group_id.casefold() != canonical_id:
+            raise ValueError("GNS3 group ID must be a canonical UUID")
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/groups/{quote(canonical_id, safe='')}/members",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, list):
+            raise ValueError("GNS3 group members response must be a JSON array")
+        return data
+
+    @guard_controller_mutation
+    async def add_user_group_member(self, group_id: str, user_id: str) -> None:
+        """Add one member with an exact bodyless HTTP 204 request; never retry."""
+        canonical_group_id = self._canonical_access_group_id(group_id)
+        canonical_user_id = self._canonical_access_group_user_id(user_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "PUT",
+            (
+                f"{self.base_url}/v3/access/groups/"
+                f"{quote(canonical_group_id, safe='')}/members/"
+                f"{quote(canonical_user_id, safe='')}"
+            ),
+            max_response_bytes=_ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessGroupMembershipResponseError(*failure)
+
+    @guard_controller_mutation
+    async def remove_user_group_member(self, group_id: str, user_id: str) -> None:
+        """Remove one member with an exact bodyless HTTP 204 request; never retry."""
+        canonical_group_id = self._canonical_access_group_id(group_id)
+        canonical_user_id = self._canonical_access_group_user_id(user_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "DELETE",
+            (
+                f"{self.base_url}/v3/access/groups/"
+                f"{quote(canonical_group_id, safe='')}/members/"
+                f"{quote(canonical_user_id, safe='')}"
+            ),
+            max_response_bytes=_ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessGroupMembershipResponseError(*failure)
+
+    @staticmethod
+    def _canonical_access_group_id(group_id: str) -> str:
+        if not isinstance(group_id, str):
+            raise ValueError("GNS3 group ID must be a UUID")
+        try:
+            canonical_id = str(UUID(group_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 group ID must be a UUID") from None
+        if group_id.casefold() != canonical_id:
+            raise ValueError("GNS3 group ID must be a canonical UUID")
+        return canonical_id
+
+    @staticmethod
+    def _canonical_access_group_user_id(user_id: str) -> str:
+        if not isinstance(user_id, str):
+            raise ValueError("GNS3 user ID must be a UUID")
+        try:
+            canonical_id = str(UUID(user_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 user ID must be a UUID") from None
+        if user_id.casefold() != canonical_id:
+            raise ValueError("GNS3 user ID must be a canonical UUID")
+        return canonical_id
 
     @guard_controller_mutation
     async def create_user(
