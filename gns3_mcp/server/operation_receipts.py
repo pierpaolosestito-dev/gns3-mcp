@@ -25,6 +25,7 @@ ReceiptScope = Literal[
     "drawing_mutation",
     "controller_settings",
     "iou_license",
+    "controller_reload",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -42,6 +43,7 @@ _SCOPES = frozenset(
         "drawing_mutation",
         "controller_settings",
         "iou_license",
+        "controller_reload",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -65,6 +67,7 @@ _OPERATION_NAMES = frozenset(
         "controller_mutation",
         "controller_settings",
         "iou_license",
+        "controller_reload",
         "guest_command",
         "image_upload",
     }
@@ -188,6 +191,14 @@ class _IOULicenseReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _ControllerReloadReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["controller_reload"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -197,6 +208,7 @@ ReceiptOperationOutput = Annotated[
         _DrawingMutationReceiptOperation,
         _ControllerSettingsReceiptOperation,
         _IOULicenseReceiptOperation,
+        _ControllerReloadReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -532,6 +544,28 @@ class ActiveOperationReceipt:
             safe_status = status if status in _OPERATION_STATUSES else "uncertain"
             row: dict[str, object] = {
                 "operation": "iou_license",
+                "status": safe_status,
+                "phase": (
+                    self.current_phase
+                    if self.current_phase in {"preflight", "dispatch", "readback"}
+                    else "dispatch"
+                ),
+                "readback_status": (
+                    self.current_readback
+                    if self.current_readback in {"observed", "not_observed", "unknown"}
+                    else "unknown"
+                ),
+                "causality_established": False,
+            }
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
+        if operation == "controller_reload":
+            safe_status = status if status in _OPERATION_STATUSES else "uncertain"
+            row: dict[str, object] = {
+                "operation": "controller_reload",
                 "status": safe_status,
                 "phase": (
                     self.current_phase
@@ -1001,6 +1035,20 @@ def mark_iou_license_mutation_response(method: str, request_path: str) -> None:
         receipt.mark_dispatch_result("sent")
 
 
+def mark_controller_reload_mutation_response(method: str, request_path: str) -> None:
+    """Record an HTTP response only for the confirmed global reload POST."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "controller_reload"
+        and receipt.current_operation == "controller_reload"
+        and method.upper() == "POST"
+        and request_path.rstrip("/") == "/v3/reload"
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_link_mutation_readback(observed: bool | None) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if (
@@ -1029,6 +1077,17 @@ def mark_iou_license_readback(observed: bool | None) -> None:
         receipt is not None
         and receipt.scope == "iou_license"
         and receipt.current_operation == "iou_license"
+    ):
+        receipt.set_phase("readback")
+        receipt.mark_readback(observed)
+
+
+def mark_controller_reload_readback(observed: bool | None) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "controller_reload"
+        and receipt.current_operation == "controller_reload"
     ):
         receipt.set_phase("readback")
         receipt.mark_readback(observed)
@@ -1101,7 +1160,12 @@ class CancellationReceiptStore:
                                     "Read fresh controller settings and request a new settings preview "
                                     "before another update."
                                     if scope == "controller_settings"
-                                    else "Read a fresh lab diff or workflow preview before any new confirmation."
+                                    else (
+                                        "Read a fresh project inventory and review a new controller_reload preview "
+                                        "before any new reload."
+                                        if scope == "controller_reload"
+                                        else "Read a fresh lab diff or workflow preview before any new confirmation."
+                                    )
                                 )
                             )
                         )

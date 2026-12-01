@@ -107,6 +107,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def reload_controller(self, *, timeout: float) -> None:
+        """POST /v3/reload and require the upstream 204 No Content response."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:

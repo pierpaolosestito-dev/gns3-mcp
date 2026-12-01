@@ -303,6 +303,10 @@ from tools.iou_license_update_output_models import (
     IOULicenseUpdateOutput,
     structure_iou_license_update_output,
 )
+from tools.controller_reload_output_models import (
+    ControllerReloadOutput,
+    structure_controller_reload_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -359,6 +363,7 @@ from tools.server_settings_update_tools import (
 )
 from tools.iou_license_status_tools import iou_license_status_impl
 from tools.iou_license_update_tools import iou_license_update_impl
+from tools.controller_reload_tools import controller_reload_impl
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -600,6 +605,33 @@ async def _run_iou_license_mutation_with_receipt(
         return await operation
     receipt = ActiveOperationReceipt("iou_license", fingerprint.casefold())
     receipt.begin("iou_license")
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_controller_reload_with_receipt(
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a redacted receipt when a confirmed global reload is cancelled."""
+    if (
+        not confirm
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("controller_reload", fingerprint.casefold())
+    receipt.begin("controller_reload")
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -2034,6 +2066,33 @@ async def iou_license_update(
         ),
     )
     return structure_iou_license_update_output(result)
+
+
+@mcp.tool(
+    name="controller_reload",
+    tags={"controller", "admin", "reload", "plan", "mutating", "requires-confirmation"},
+)
+async def controller_reload(
+    ctx: Context,
+    confirm: Annotated[StrictBool, "Reload only after reviewing the exact global impact preview"] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 returned by the latest preview; required with confirm=True",
+    ] = None,
+) -> ControllerReloadOutput:
+    """Preview and confirm one global controller reload; a 204 does not prove readiness."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await _run_controller_reload_with_receipt(
+        confirm,
+        expected_plan_sha256,
+        controller_reload_impl(
+            app.gns3,
+            admin_profile_enabled=app.admin_profile_enabled,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
+    )
+    return structure_controller_reload_output(result)
 
 
 @mcp.tool(
@@ -3886,6 +3945,7 @@ def operation_receipt(
             "drawing_mutation",
             "controller_settings",
             "iou_license",
+            "controller_reload",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6534,6 +6594,25 @@ TOOL_REGISTRY = {
             "Preview and confirm a controller IOU license replacement from a non-empty mounted secret reference; "
             "does not expose reference, content, length or non-keyed digest, never claims disk persistence, "
             "and supports cancellation lookup with operation_receipt(scope=iou_license)"
+        ),
+        "actions": ["preview", "confirm"],
+    },
+    "controller_reload": {
+        "categories": ["controller", "admin", "reload"],
+        "capabilities": [
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "bounded",
+            "strict-output",
+            "redacted",
+            "reconciliation",
+        ],
+        "resources": [],
+        "description": (
+            "Preview and confirm one global controller reload from a bounded loaded-project inventory; "
+            "requires admin profile, verified superadmin and mutation policy allow, never retries, "
+            "and supports cancellation lookup with operation_receipt(scope=controller_reload)"
         ),
         "actions": ["preview", "confirm"],
     },
