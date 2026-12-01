@@ -61,6 +61,7 @@ _NODE_LIFECYCLE_RESPONSE_MAX_BYTES = 512 * 1024
 _LINK_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 _SERVER_SETTINGS_UPDATE_RESPONSE_BYTES = 1024 * 1024
+_IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -618,6 +619,31 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise ValueError("GNS3 server settings update response must be a JSON object")
         return data
+
+    async def get_iou_license(
+        self, *, max_response_bytes: int, timeout: float
+    ) -> Dict[str, Any]:
+        """GET IOU license settings with strict response and body bounds."""
+        if (
+            type(max_response_bytes) is not int
+            or not 1 <= max_response_bytes <= _IOU_LICENSE_RESPONSE_BYTES
+        ):
+            raise ValueError("IOU license response limit is outside the supported range")
+        if type(timeout) not in {int, float} or not 0 < timeout <= 20:
+            raise ValueError("IOU license request timeout is outside the supported range")
+        await self._ensure_authenticated()
+        payload, _etag = await self._request_bounded_json_with_etag(
+            "GET",
+            f"{self.base_url}/v3/iou_license",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+            expected_status=200,
+            expected_content_type="application/json",
+            timeout=float(timeout),
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 IOU license response must be a JSON object")
+        return payload
 
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int

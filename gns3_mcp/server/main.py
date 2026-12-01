@@ -295,6 +295,10 @@ from tools.server_settings_update_output_models import (
     ServerSettingsUpdateOutput,
     structure_server_settings_update_output,
 )
+from tools.iou_license_status_output_models import (
+    IOULicenseStatusOutput,
+    structure_iou_license_status_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -349,6 +353,7 @@ from tools.server_settings_update_tools import (
     ServerSettingsPatch,
     server_settings_update_impl,
 )
+from tools.iou_license_status_tools import iou_license_status_impl
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -1945,6 +1950,21 @@ async def server_settings(ctx: Context) -> ServerSettingsOutput:
         admin_profile_enabled=app.admin_profile_enabled,
     )
     return structure_server_settings_output(result)
+
+
+@mcp.tool(
+    name="iou_license_status",
+    tags={"controller", "iou-license", "read-only", "admin"},
+    annotations={"read_only": True},
+)
+async def iou_license_status(ctx: Context) -> IOULicenseStatusOutput:
+    """Read IOU license presence and controller check flag without exposing license content."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await iou_license_status_impl(
+        app.gns3,
+        admin_profile_enabled=app.admin_profile_enabled,
+    )
+    return structure_iou_license_status_output(result)
 
 
 @mcp.tool(
@@ -6415,6 +6435,16 @@ TOOL_REGISTRY = {
         "description": (
             "Read allowlisted running controller and emulator settings with paths, credentials, repository URLs, "
             "usernames and interface lists redacted; requires admin profile and verified superadmin identity"
+        ),
+        "actions": ["get"],
+    },
+    "iou_license_status": {
+        "categories": ["controller", "iou-license", "admin"],
+        "capabilities": ["read-only", "bounded", "strict-output", "redacted"],
+        "resources": [],
+        "description": (
+            "Read only IOU license content presence and the controller-side check flag; "
+            "never returns license content and requires the admin profile plus verified superadmin"
         ),
         "actions": ["get"],
     },

@@ -89,6 +89,13 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_iou_license(
+        self, *, max_response_bytes: int, timeout: float
+    ) -> Dict[str, Any]:
+        """GET bounded IOU license state from /v3/iou_license."""
+        pass
+
+    @abstractmethod
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
     ) -> Dict[str, Any]:
