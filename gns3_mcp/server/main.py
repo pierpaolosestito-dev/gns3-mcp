@@ -485,6 +485,35 @@ logger = logging.getLogger(__name__)
 mcp = FastMCP("GNS3 Lab Controller", lifespan=app_lifespan, instructions=SERVER_INSTRUCTIONS)
 
 
+async def _run_api_key_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain only a redacted receipt when a confirmed API-key action is cancelled."""
+    if (
+        action not in {"create", "revoke", "restore", "delete"}
+        or confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("access_api_key", fingerprint.casefold())
+    receipt.begin_api_key_action(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_node_mutation_with_receipt(
     action: str,
     confirm: bool,
@@ -2088,21 +2117,27 @@ async def access_api_key(
         StrictStr | None,
         "For revoke/restore/delete only: the exact UUID from the current user's API key inventory",
     ] = None,
-    confirm: Annotated[StrictBool, "Create only after reviewing the exact preview"] = False,
+    confirm: Annotated[StrictBool, "Execute the selected mutation only after reviewing its exact preview"] = False,
     expected_plan_sha256: Annotated[
         StrictStr | None,
-        "Exact plan_sha256 from the latest create preview; expires in 5 minutes and is single-use",
+        "Exact plan_sha256 from the latest selected-action preview; "
+        "create fingerprints expire after five minutes and are single-use",
     ] = None,
 ) -> AccessApiKeyOutput:
-    """List owned key metadata or preview/confirm creation with the bearer returned once on success."""
+    """List owned keys or preview/confirm an action; validated creation returns its bearer once."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_api_key_impl(
-        app.gns3,
-        action=action,
-        name=name,
-        api_key_id=api_key_id,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result = await _run_api_key_mutation_with_receipt(
+        action,
+        confirm,
+        expected_plan_sha256,
+        access_api_key_impl(
+            app.gns3,
+            action=action,
+            name=name,
+            api_key_id=api_key_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_access_api_key_output(result)
 
@@ -4080,6 +4115,7 @@ def operation_receipt(
             "iou_license",
             "controller_reload",
             "controller_shutdown",
+            "access_api_key",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
@@ -6723,7 +6759,8 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "List current-user key metadata; preview/confirm create, revoke, restore, or permanent delete; "
-            "the bearer is returned once only after validated create success"
+            "the bearer is returned once only after validated create success; "
+            "query operation_receipt after cancellation"
         ),
         "actions": ["list", "create", "revoke", "restore", "delete"],
     },
@@ -7183,7 +7220,8 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only", "query", "process-local", "bounded", "redacted"],
         "resources": [],
         "description": (
-            "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint; "
+            "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
+            "including API-key actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],

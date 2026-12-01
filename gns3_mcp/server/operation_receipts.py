@@ -27,6 +27,7 @@ ReceiptScope = Literal[
     "iou_license",
     "controller_reload",
     "controller_shutdown",
+    "access_api_key",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -46,6 +47,7 @@ _SCOPES = frozenset(
         "iou_license",
         "controller_reload",
         "controller_shutdown",
+        "access_api_key",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -53,6 +55,7 @@ _NODE_MUTATION_ACTIONS = frozenset(
 )
 _LINK_MUTATION_ACTIONS = frozenset({"connect", "disconnect", "update", "reset"})
 _DRAWING_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
+_API_KEY_MUTATION_ACTIONS = frozenset({"create", "revoke", "restore", "delete"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -73,6 +76,7 @@ _OPERATION_NAMES = frozenset(
         "controller_shutdown",
         "guest_command",
         "image_upload",
+        "access_api_key",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -210,6 +214,16 @@ class _ControllerShutdownReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _ApiKeyReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["access_api_key"]
+    action: Literal["create", "revoke", "restore", "delete"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: bool | None
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -221,6 +235,7 @@ ReceiptOperationOutput = Annotated[
         _IOULicenseReceiptOperation,
         _ControllerReloadReceiptOperation,
         _ControllerShutdownReceiptOperation,
+        _ApiKeyReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -348,6 +363,17 @@ class ActiveOperationReceipt:
         self.current_target_index = (
             target_index if type(target_index) is int and 0 <= target_index <= 63 else None
         )
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def begin_api_key_action(self, action: str) -> None:
+        """Begin one redacted API-key lifecycle action without retaining its target."""
+        if self.scope != "access_api_key" or action not in _API_KEY_MUTATION_ACTIONS:
+            return
+        self.current_operation = "access_api_key"
+        self.current_action = action
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
         self.current_readback = "unknown"
@@ -666,6 +692,8 @@ class ActiveOperationReceipt:
             return self._link_cancellation_snapshot()
         if self.scope == "drawing_mutation":
             return self._drawing_cancellation_snapshot()
+        if self.scope == "access_api_key":
+            return self._api_key_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -694,6 +722,38 @@ class ActiveOperationReceipt:
             "operations": operations,
             "later_steps_status": "not_attempted",
             "operation_count_truncated": self.operation_count_truncated,
+        }
+
+    def _api_key_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if self.current_operation != "access_api_key" or action not in _API_KEY_MUTATION_ACTIONS:
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        status: ReceiptStatus = "uncertain" if self.current_dispatched else "not_attempted"
+        phase = (
+            self.current_phase
+            if self.current_phase in {"preflight", "dispatch", "readback"}
+            else "dispatch"
+        )
+        return {
+            "status": status,
+            "operations": [
+                {
+                    "operation": "access_api_key",
+                    "action": action,
+                    "status": status,
+                    "phase": phase,
+                    "readback_status": "unknown",
+                    "desired_state_observed": None,
+                    "causality_established": False,
+                }
+            ],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
         }
 
     def _link_current_row(self) -> dict[str, object] | None:
@@ -1010,6 +1070,39 @@ def mark_link_controller_mutation_response(method: str, request_path: str) -> No
         receipt.mark_dispatch_result("sent")
 
 
+def mark_api_key_controller_mutation_response(method: str, request_path: str) -> None:
+    """Record responses only for the exact confirmed API-key lifecycle routes."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "access_api_key"
+        or receipt.current_operation != "access_api_key"
+        or receipt.current_action not in _API_KEY_MUTATION_ACTIONS
+    ):
+        return
+    method = method.upper()
+    if receipt.current_action == "create":
+        if method == "POST" and request_path == "/v3/access/api-keys":
+            receipt.mark_dispatch_result("sent")
+        return
+    match = re.fullmatch(
+        r"/v3/access/api-keys/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(revoke|restore)",
+        request_path,
+    )
+    if match is not None:
+        expected_method = "POST" if receipt.current_action in {"revoke", "restore"} else None
+        if method == expected_method and match.group(2) == receipt.current_action:
+            receipt.mark_dispatch_result("sent")
+        return
+    delete_match = re.fullmatch(
+        r"/v3/access/api-keys/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        request_path,
+    )
+    if receipt.current_action == "delete" and method == "DELETE" and delete_match is not None:
+        receipt.mark_dispatch_result("sent")
+
+
 def mark_drawing_controller_mutation_response(method: str, request_path: str) -> None:
     """Record a response only for a confirmed drawing mutation route."""
     receipt = _ACTIVE_RECEIPT.get()
@@ -1187,48 +1280,35 @@ class CancellationReceiptStore:
             "expires_in_seconds": max(
                 0, int(OPERATION_RECEIPT_TTL_SECONDS - (now - created))
             ),
-            "resume": (
-                "Inspect image_inventory and request a fresh image_upload preview before another upload."
-                if scope == "image_upload"
-                else (
-                    "Inspect the exact link state and request a fresh link preview before another mutation."
-                    if scope == "link_mutation"
-                    else (
-                        "Inspect node/project state and request a fresh node-action preview before another mutation."
-                        if scope == "node_mutation"
-                        else (
-                            "Inspect the exact drawing state and request a fresh drawing preview "
-                            "before another mutation."
-                            if scope == "drawing_mutation"
-                            else (
-                                "Read iou_license_status and request a fresh iou_license_update preview "
-                                "before another update."
-                                if scope == "iou_license"
-                                else (
-                                    "Read fresh controller settings and request a new settings preview "
-                                    "before another update."
-                                    if scope == "controller_settings"
-                                    else (
-                                        "Re-establish and verify the controller, then review a fresh shutdown preview "
-                                        "if shutdown is still intended; do not retry blindly."
-                                        if scope == "controller_shutdown"
-                                        else (
-                                            "Read a fresh project inventory and review a new controller_reload preview "
-                                            "before any new reload."
-                                            if scope == "controller_reload"
-                                            else (
-                                                "Read a fresh lab diff or workflow preview "
-                                                "before any new confirmation."
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            ),
+            "resume": _resume_instruction(scope),
         }
+
+
+def _resume_instruction(scope: str) -> str:
+    instructions = {
+        "access_api_key": (
+            "Inspect the owned API-key inventory and request a fresh preview; "
+            "never retry an uncertain key action blindly."
+        ),
+        "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
+        "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",
+        "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",
+        "drawing_mutation": (
+            "Inspect the exact drawing state and request a fresh drawing preview before another mutation."
+        ),
+        "iou_license": (
+            "Read iou_license_status and request a fresh iou_license_update preview before another update."
+        ),
+        "controller_settings": (
+            "Read fresh controller settings and request a new settings preview before another update."
+        ),
+        "controller_shutdown": (
+            "Re-establish and verify the controller, then review a fresh shutdown preview if still intended; "
+            "do not retry blindly."
+        ),
+        "controller_reload": "Read a fresh project inventory and review a new controller_reload preview before reload.",
+    }
+    return instructions.get(scope, "Read a fresh lab diff or workflow preview before another confirmation.")
 
 
 _STORE = CancellationReceiptStore()
