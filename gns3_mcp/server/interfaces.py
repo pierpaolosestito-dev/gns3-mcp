@@ -32,7 +32,7 @@ class IGns3Client(ABC):
     async def authenticate(
         self, retry: bool = False, retry_interval: int = 30, max_retries: int | None = None
     ) -> bool:
-        """Authenticate and obtain JWT token
+        """Authenticate with configured GNS3 credentials or validate a direct bearer API key.
 
         Args:
             retry: If True, retry on failure

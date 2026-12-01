@@ -73,6 +73,9 @@ _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
 _API_KEY_CREATE_RESPONSE_BYTES = 16 * 1024
 _API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
 _API_KEY_MUTATION_RESPONSE_BYTES = 16 * 1024
+_GNS3_API_KEY_PATTERN = re.compile(
+    r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
+)
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -222,6 +225,8 @@ class GNS3Client(IGns3Client):
         password: str = "",
         use_https: bool = False,
         verify_ssl: bool = True,
+        *,
+        api_key: str | None = None,
     ):
         """Initialize GNS3 API client
 
@@ -232,11 +237,17 @@ class GNS3Client(IGns3Client):
             password: GNS3 password
             use_https: Use HTTPS instead of HTTP (default: False)
             verify_ssl: Verify SSL certificate, set False for self-signed (default: True)
+            api_key: Optional GNS3 API key used directly as a bearer credential
         """
+        if api_key is not None and _GNS3_API_KEY_PATTERN.fullmatch(api_key) is None:
+            raise ValueError("GNS3 API key has an invalid format")
+        if api_key is not None and password:
+            raise ValueError("Configure either GNS3_API_KEY or GNS3_PASSWORD, not both")
         scheme = "https" if use_https else "http"
         self.base_url = f"{scheme}://{host}:{port}"
         self.username = username
         self.password = password
+        self._api_key = api_key
         self.token: str | None = None
         # Connection status tracking (v0.38.0)
         self.is_connected: bool = False
@@ -256,11 +267,13 @@ class GNS3Client(IGns3Client):
     async def authenticate(
         self, retry: bool = False, retry_interval: int = 30, max_retries: int | None = None
     ) -> bool:
-        """Authenticate and obtain JWT token
+        """Authenticate with a password to obtain JWT or validate a direct API-key bearer.
 
-        POST /v3/access/users/authenticate
+        Password mode: POST /v3/access/users/authenticate
         Body: {"username": "admin", "password": "password"}
         Response: {"access_token": "JWT", "token_type": "bearer"}
+
+        API-key mode: bounded GET /v3/access/users/me; the key itself remains the bearer.
 
         Args:
             retry: If True, retry on failure (default: False)
@@ -275,13 +288,36 @@ class GNS3Client(IGns3Client):
             attempt += 1
             self.last_auth_attempt = datetime.now()
             try:
-                response = await self.client.post(
-                    f"{self.base_url}/v3/access/users/authenticate",
-                    json={"username": self.username, "password": self.password},
-                )
-                response.raise_for_status()
-                data = response.json()
-                self.token = data["access_token"]
+                if self._api_key is not None:
+                    self.token = None
+                    data = await asyncio.wait_for(
+                        self._get_json(
+                            f"{self.base_url}/v3/access/users/me",
+                            headers={"Authorization": f"Bearer {self._api_key}"},
+                            max_response_bytes=64 * 1024,
+                        ),
+                        timeout=10.0,
+                    )
+                    if (
+                        not isinstance(data, dict)
+                        or data.get("is_active") is not True
+                        or not isinstance(data.get("user_id"), str)
+                    ):
+                        raise ValueError("GNS3 API key identity response is invalid")
+                    try:
+                        if str(UUID(data["user_id"])) != data["user_id"]:
+                            raise ValueError("GNS3 API key identity response is invalid")
+                    except (TypeError, ValueError, AttributeError):
+                        raise ValueError("GNS3 API key identity response is invalid") from None
+                    self.token = self._api_key
+                else:
+                    response = await self.client.post(
+                        f"{self.base_url}/v3/access/users/authenticate",
+                        json={"username": self.username, "password": self.password},
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    self.token = data["access_token"]
                 # Update connection status on success
                 self.is_connected = True
                 self.connection_error = None
@@ -291,7 +327,9 @@ class GNS3Client(IGns3Client):
                     )
                 else:
                     logger.info(
-                        f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authenticated to GNS3 controller"
+                        "[%s] Authenticated to GNS3 controller%s",
+                        datetime.now().strftime("%H:%M:%S %d.%m.%Y"),
+                        " with API key" if self._api_key is not None else "",
                     )
                 return True
             except Exception as e:
