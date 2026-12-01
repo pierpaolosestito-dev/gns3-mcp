@@ -260,6 +260,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def create_api_key(self, name: str) -> Dict[str, Any]:
+        """POST /v3/access/api-keys - create a current-user API key; secret returned once."""
+        pass
+
+    @abstractmethod
     async def create_project(self, name: str, path: str | None = None) -> Dict[str, Any]:
         """POST /v3/projects - create a new project
 

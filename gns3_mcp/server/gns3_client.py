@@ -18,6 +18,7 @@ from uuid import UUID
 import httpx
 from exceptions import (
     GNS3LinkCreateResponseError,
+    GNS3ApiKeyCreateResponseError,
     GNS3NodeCreateResponseError,
     GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
@@ -67,6 +68,8 @@ _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 _SERVER_SETTINGS_UPDATE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
+_API_KEY_CREATE_RESPONSE_BYTES = 16 * 1024
+_API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -1343,6 +1346,39 @@ class GNS3Client(IGns3Client):
         )
         if not isinstance(data, list):
             raise ValueError("GNS3 API key inventory response must be a JSON array")
+        return data
+
+    @guard_controller_mutation
+    async def create_api_key(self, name: str) -> Dict[str, Any]:
+        """POST /v3/access/api-keys with bounded I/O; never retry the one-time secret response."""
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/access/api-keys",
+                headers=self._headers(),
+                max_response_bytes=_API_KEY_CREATE_RESPONSE_BYTES,
+                json_body={"name": name},
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3ApiKeyCreateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_API_KEY_CREATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3ApiKeyCreateResponseError:
+            raise
+        except GNS3ResponseTooLargeError:
+            raise GNS3ApiKeyCreateResponseError("response_too_large", 201) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3ApiKeyCreateResponseError("response_parse_error", 201) from None
+        except httpx.TimeoutException:
+            raise GNS3ApiKeyCreateResponseError("timeout") from None
+        except Exception:
+            raise GNS3ApiKeyCreateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3ApiKeyCreateResponseError("response_schema_mismatch", 201)
         return data
 
     @guard_controller_mutation

@@ -156,6 +156,15 @@ class GNS3ProjectOpenResponseError(ValueError):
         super().__init__("GNS3 project-open response was invalid")
 
 
+class GNS3ApiKeyCreateResponseError(ValueError):
+    """An API-key creation request failed without retaining request/response secrets."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 API-key creation response was invalid")
+
+
 class GNS3NodeCreateResponseError(ValueError):
     """A successful node-create response could not provide a usable node identity."""
 

@@ -288,10 +288,10 @@ from tools.server_statistics_output_models import (
     structure_server_statistics_output,
 )
 from tools.access_output_models import (
-    AccessApiKeyListOutput,
+    AccessApiKeyOutput,
     AccessPrivilegeCatalogOutput,
     AccessWhoAmIOutput,
-    structure_access_api_key_list_output,
+    structure_access_api_key_output,
     structure_access_privilege_catalog_output,
     structure_access_whoami_output,
 )
@@ -369,7 +369,7 @@ from tools.project_tools import (
 )
 from tools.server_statistics_tools import server_statistics_impl
 from tools.access_tools import (
-    access_api_key_list_impl,
+    access_api_key_impl,
     access_privilege_catalog_impl,
     access_whoami_impl,
 )
@@ -2072,20 +2072,34 @@ async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput
 
 @mcp.tool(
     name="access_api_key",
-    tags={"access", "api-key", "read-only", "bounded"},
-    annotations={"read_only": True},
+    tags={"access", "api-key", "bounded", "plan", "requires-confirmation", "mutating"},
 )
 async def access_api_key(
     ctx: Context,
     action: Annotated[
-        Literal["list"],
-        "List metadata for API keys owned by the authenticated user",
+        Literal["list", "create"],
+        "List owned key metadata, or preview and confirm creation of a current-user API key",
     ] = "list",
-) -> AccessApiKeyListOutput:
-    """List only metadata for the authenticated user's GNS3 API keys; never returns a secret."""
+    name: Annotated[
+        StrictStr | None,
+        "For create only: a safe display name up to 128 characters; token-like names are rejected",
+    ] = None,
+    confirm: Annotated[StrictBool, "Create only after reviewing the exact preview"] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 from the latest create preview; expires in 5 minutes and is single-use",
+    ] = None,
+) -> AccessApiKeyOutput:
+    """List owned key metadata or preview/confirm creation with the bearer returned once on success."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_api_key_list_impl(app.gns3)
-    return structure_access_api_key_list_output(result)
+    result = await access_api_key_impl(
+        app.gns3,
+        action=action,
+        name=name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_access_api_key_output(result)
 
 
 @mcp.tool(
@@ -6691,13 +6705,22 @@ TOOL_REGISTRY = {
     },
     "access_api_key": {
         "categories": ["access", "api-key", "identity"],
-        "capabilities": ["read-only", "bounded", "strict-output", "owner-scoped", "redacted"],
+        "capabilities": [
+            "read-only",
+            "bounded",
+            "strict-output",
+            "owner-scoped",
+            "redacted",
+            "mutating",
+            "plan",
+            "requires-confirmation",
+        ],
         "resources": [],
         "description": (
-            "List allowlisted metadata for the authenticated user's GNS3 API keys; "
-            "the bearer secret is never returned"
+            "List owned key metadata or preview/confirm creation of a current-user key; "
+            "the bearer is returned once only after a validated confirmed success"
         ),
-        "actions": ["list"],
+        "actions": ["list", "create"],
     },
     "server_settings": {
         "categories": ["controller", "settings", "admin"],

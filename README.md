@@ -147,7 +147,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `project_stats` | Read-only bounded native object counts with strict MCP structured output; requires the exact project UUID and an open project |
 | `access_whoami` | Read-only authenticated GNS3 username, user ID, active state and superadmin flag; sensitive profile fields are omitted |
 | `access_privilege_catalog` | Read-only bounded catalog of controller privilege definitions; does not report privileges granted to the current user |
-| `access_api_key(action="list")` | Read-only bounded metadata for API keys owned by the authenticated GNS3 user; the bearer secret is never returned |
+| `access_api_key` | List bounded metadata for the authenticated user's keys, or preview/confirm creation with the exact plan hash; the full bearer is returned once only after a validated success |
 | `server_statistics` | Read-only controller-wide compute, project, node, link, and Web Wireshark statistics; admin profile and verified superadmin required; strict output reports compute coverage and partial results |
 | `server_settings` | Read-only bounded controller settings; admin profile and verified superadmin required; strict output redacts paths, credentials, repository URLs, usernames, image references, and interface/host lists |
 | `iou_license_status` | Read-only IOU license content presence and controller check flag; never returns license content; admin profile and verified superadmin required |

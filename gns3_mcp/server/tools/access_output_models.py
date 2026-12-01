@@ -33,6 +33,19 @@ _API_KEY_NAME = Annotated[StrictStr, StringConstraints(min_length=1, max_length=
 _API_KEY_PREFIX = Annotated[StrictStr, StringConstraints(pattern=r"^gns3_[0-9a-f]{3}$")]
 _TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
 _API_KEY_LIMIT = 2048
+_SHA256 = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+_PREVIEW_NONCE = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+_API_KEY_BEARER = Annotated[
+    StrictStr,
+    StringConstraints(
+        pattern=(
+            r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+            r"[0-9a-f]{12}_[0-9a-f]{64}$"
+        ),
+        min_length=106,
+        max_length=106,
+    ),
+]
 
 
 class _AccessOutputModel(BaseModel):
@@ -124,6 +137,71 @@ class AccessApiKeyListComplete(_AccessOutputModel):
         return self
 
 
+class AccessApiKeyCreatePlan(_AccessOutputModel):
+    action: Literal["create"]
+    scope: Literal["authenticated_user_owned_api_key"]
+    owner_user_id: _UUID_TEXT
+    name: _API_KEY_NAME
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[Literal["Create one API key inheriting this user's GNS3 privileges."]] = Field(
+        min_length=1, max_length=1
+    )
+    secret_delivery: Literal["Full bearer returned once in the confirmed result only."]
+    plan_sha256: _SHA256
+
+
+class AccessApiKeyCreatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessApiKeyCreatePlan
+
+
+class AccessApiKeyCreated(_AccessOutputModel):
+    status: Literal["created"]
+    plan_sha256: _SHA256
+    api_key_id: _UUID_TEXT
+    name: _API_KEY_NAME
+    key_prefix: _API_KEY_PREFIX
+    created_at: _TIMESTAMP | None
+    api_key: _API_KEY_BEARER
+
+    @field_validator("created_at")
+    @classmethod
+    def validate_created_at(cls, value: str | None) -> str | None:
+        if value is not None:
+            from datetime import datetime
+
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+    @model_validator(mode="after")
+    def bearer_matches_metadata(self) -> "AccessApiKeyCreated":
+        if (
+            not self.api_key.startswith(f"gns3_{self.api_key_id}_")
+            or self.key_prefix != self.api_key[:8]
+        ):
+            raise ValueError("created API key metadata does not match the bearer")
+        return self
+
+
+class AccessApiKeyCreateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "invalid_upstream_response",
+    ]
+    plan_sha256: _SHA256
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat create. List this user's API key metadata and identify any newly created key "
+        "before deciding whether to revoke or delete it."
+    ]
+
+
 class AccessError(_AccessOutputModel):
     status: Literal["error"]
     failure_category: Literal[
@@ -132,6 +210,15 @@ class AccessError(_AccessOutputModel):
         "deadline_exceeded",
         "invalid_upstream_response",
         "output_limit_exceeded",
+        "invalid_arguments",
+        "invalid_action",
+        "invalid_name",
+        "invalid_confirmation",
+        "inactive_user",
+        "plan_changed",
+        "mutation_blocked",
+        "policy_unavailable",
+        "preview_missing_or_expired",
     ]
 
 
@@ -145,10 +232,19 @@ AccessPrivilegeCatalogOutput = (
     AccessPrivilegeCatalogComplete | AccessError | AccessInvalidResponse
 )
 AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
+AccessApiKeyOutput = (
+    AccessApiKeyListComplete
+    | AccessApiKeyCreatePreview
+    | AccessApiKeyCreated
+    | AccessApiKeyCreateUncertain
+    | AccessError
+    | AccessInvalidResponse
+)
 
 _WHOAMI_ADAPTER = TypeAdapter(AccessWhoAmIOutput)
 _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
 _API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
+_API_KEY_ADAPTER = TypeAdapter(AccessApiKeyOutput)
 
 
 def _structure(value: str, adapter: TypeAdapter):
@@ -176,3 +272,8 @@ def structure_access_privilege_catalog_output(value: str) -> AccessPrivilegeCata
 def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:
     """Validate emitted metadata and reject any output that includes unknown fields."""
     return _structure(value, _API_KEY_LIST_ADAPTER)
+
+
+def structure_access_api_key_output(value: str) -> AccessApiKeyOutput:
+    """Strictly validate list, preview, secret-once, and uncertain key outcomes."""
+    return _structure(value, _API_KEY_ADAPTER)
