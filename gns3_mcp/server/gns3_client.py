@@ -19,6 +19,7 @@ import httpx
 from exceptions import (
     GNS3AccessAceCreateResponseError,
     GNS3AccessAceDeleteResponseError,
+    GNS3AccessAceUpdateResponseError,
     GNS3AccessUserCreateResponseError,
     GNS3AccessGroupCreateResponseError,
     GNS3AccessGroupDeleteResponseError,
@@ -4107,6 +4108,96 @@ class GNS3Client(IGns3Client):
             raise GNS3AccessAceCreateResponseError("request_error") from None
         if not isinstance(data, dict):
             raise GNS3AccessAceCreateResponseError("response_schema_mismatch", 201)
+        return data
+
+    @guard_controller_mutation
+    async def update_ace(self, ace_id: str, ace: Dict[str, Any]) -> Dict[str, Any]:
+        """PUT one full ACL entry; require bounded JSON/200 and never retry."""
+        canonical_ace_id = self._canonical_access_ace_id(ace_id)
+        if not isinstance(ace, dict) or set(ace) != {
+            "ace_type",
+            "path",
+            "role_id",
+            "user_id",
+            "group_id",
+            "allowed",
+            "propagate",
+        }:
+            raise ValueError("GNS3 ACL update fields are invalid")
+        ace_type = ace.get("ace_type")
+        if not isinstance(ace_type, str) or ace_type not in {"user", "group"}:
+            raise ValueError("GNS3 ACL entry type is invalid")
+        path = ace.get("path")
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or len(path) > 2048
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        ):
+            raise ValueError("GNS3 ACL path is invalid")
+        path.encode("utf-8", errors="strict")
+        role_id = self._canonical_access_role_id(ace.get("role_id"))
+        user_id = (
+            self._canonical_access_group_user_id(ace["user_id"])
+            if ace["user_id"] is not None
+            else None
+        )
+        group_id = (
+            self._canonical_access_group_id(ace["group_id"])
+            if ace["group_id"] is not None
+            else None
+        )
+        if (ace_type == "user" and (user_id is None or group_id is not None)) or (
+            ace_type == "group" and (group_id is None or user_id is not None)
+        ):
+            raise ValueError("GNS3 ACL principal does not match the entry type")
+        allowed = ace.get("allowed")
+        propagate = ace.get("propagate")
+        if (allowed is not None and type(allowed) is not bool) or (
+            propagate is not None and type(propagate) is not bool
+        ):
+            raise ValueError("GNS3 ACL policy flags must be booleans or null")
+        body = {
+            "ace_type": ace_type,
+            "path": path,
+            "role_id": role_id,
+            "user_id": user_id,
+            "group_id": group_id,
+            "allowed": allowed,
+            "propagate": propagate,
+        }
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "PUT",
+                f"{self.base_url}/v3/access/acl/{quote(canonical_ace_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_ACE_CREATE_RESPONSE_BYTES,
+                json_body=body,
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3AccessAceUpdateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_ACE_CREATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessAceUpdateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessAceUpdateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessAceUpdateResponseError("response_too_large", 200) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessAceUpdateResponseError("response_parse_error", 200) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessAceUpdateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessAceUpdateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessAceUpdateResponseError("response_schema_mismatch", 200)
         return data
 
     @guard_controller_mutation

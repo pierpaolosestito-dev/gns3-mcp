@@ -254,6 +254,24 @@ class AccessAclCreateTarget(_AccessOutputModel):
         return self
 
 
+class AccessAclUpdateTarget(_AccessOutputModel):
+    ace_type: Literal["user", "group"]
+    path: _ACCESS_ACL_PATH
+    role_id: _UUID_TEXT
+    user_id: _UUID_TEXT | None
+    group_id: _UUID_TEXT | None
+    allowed: StrictBool | None
+    propagate: StrictBool | None
+
+    @model_validator(mode="after")
+    def validate_principal(self) -> "AccessAclUpdateTarget":
+        if (self.ace_type == "user" and (self.user_id is None or self.group_id is not None)) or (
+            self.ace_type == "group" and (self.group_id is None or self.user_id is not None)
+        ):
+            raise ValueError("ACL update principal does not match the entry type")
+        return self
+
+
 class AccessAclCreatePlan(_AccessOutputModel):
     action: Literal["create"]
     scope: Literal["controller_access_control_entry"]
@@ -272,6 +290,7 @@ class AccessAclCreatePlan(_AccessOutputModel):
     exact_duplicate_count: Literal[0]
     reference_snapshot_sha256: _SHA256
     required_privilege: Literal["ACE.Allocate"]
+    mutation_deadline_seconds: Literal[120]
     effective_rights_note: Literal[
         "Effective rights are not computed; other ACEs, principal memberships, role privileges, "
         "deny rules, precedence, and propagation can change the result."
@@ -365,6 +384,180 @@ class AccessAclCreateUncertain(_AccessOutputModel):
                 raise ValueError("observed ACL read-back is inconsistent")
         elif self.observed_ace is not None or self.desired_state_observed is not None:
             raise ValueError("missing ACL read-back is inconsistent")
+        return self
+
+
+class AccessAclUpdatePlan(_AccessOutputModel):
+    action: Literal["update"]
+    scope: Literal["controller_access_control_entry"]
+    owner_user_id: _UUID_TEXT
+    target_ace_id: _UUID_TEXT
+    old_ace: AccessAclAce
+    desired: AccessAclUpdateTarget
+    old_principal_name: Annotated[StrictStr, StringConstraints(max_length=512)] | None
+    old_principal_active: StrictBool | None
+    old_principal_is_builtin: StrictBool | None
+    old_group_member_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    new_principal_name: Annotated[StrictStr, StringConstraints(max_length=512)] | None
+    new_principal_active: StrictBool | None
+    new_principal_is_builtin: StrictBool | None
+    new_group_member_count: Annotated[StrictInt, Field(ge=0, le=_GROUP_MEMBER_LIMIT)] | None
+    old_role_name: Annotated[StrictStr, StringConstraints(max_length=256)] | None
+    old_role_is_builtin: StrictBool
+    old_role_privilege_count: Annotated[StrictInt, Field(ge=0, le=_ROLE_PRIVILEGE_LIMIT)]
+    new_role_name: Annotated[StrictStr, StringConstraints(max_length=256)] | None
+    new_role_is_builtin: StrictBool
+    new_role_privilege_count: Annotated[StrictInt, Field(ge=0, le=_ROLE_PRIVILEGE_LIMIT)]
+    old_endpoint_type: _ACCESS_ACL_ENDPOINT_TYPE | Literal["stale"]
+    new_endpoint_type: _ACCESS_ACL_ENDPOINT_TYPE
+    old_access_effect: Literal["grant", "deny", "unspecified"]
+    new_access_effect: Literal["grant", "deny", "unspecified"]
+    old_propagation_scope: Literal[
+        "selected_path_only", "selected_path_and_descendants", "unspecified"
+    ]
+    new_propagation_scope: Literal[
+        "selected_path_only", "selected_path_and_descendants", "unspecified"
+    ]
+    reference_snapshot_sha256: _SHA256
+    required_privilege: Literal["ACE.Modify"]
+    mutation_deadline_seconds: Literal[120]
+    effective_rights_note: Literal[
+        "Effective rights are not computed; group membership, other ACEs, role privileges, "
+        "deny rules, precedence, and propagation can change the result."
+    ]
+    plan_sha256: _SHA256
+    preview_nonce: _PREVIEW_NONCE
+    limits: AccessAclLimits
+
+    @model_validator(mode="after")
+    def validate_update_plan(self) -> "AccessAclUpdatePlan":
+        if self.old_ace.ace_id != self.target_ace_id:
+            raise ValueError("ACL update old ACE identity is inconsistent")
+        if self.new_endpoint_type == "root":
+            raise ValueError("ACL update cannot target the synthetic root endpoint")
+        for ace_type, active, is_builtin, member_count in (
+            (
+                self.old_ace.ace_type,
+                self.old_principal_active,
+                self.old_principal_is_builtin,
+                self.old_group_member_count,
+            ),
+            (
+                self.desired.ace_type,
+                self.new_principal_active,
+                self.new_principal_is_builtin,
+                self.new_group_member_count,
+            ),
+        ):
+            if ace_type == "user" and (active is None or is_builtin is not None or member_count is not None):
+                raise ValueError("user ACE update principal metadata is inconsistent")
+            if ace_type == "group" and (active is not None or is_builtin is None or member_count is None):
+                raise ValueError("group ACE update membership metadata is inconsistent")
+        old_effect = (
+            "unspecified" if self.old_ace.allowed is None else "grant" if self.old_ace.allowed else "deny"
+        )
+        new_effect = (
+            "unspecified" if self.desired.allowed is None else "grant" if self.desired.allowed else "deny"
+        )
+        if self.old_access_effect != old_effect:
+            raise ValueError("old ACL effect does not match allowed")
+        if self.new_access_effect != new_effect:
+            raise ValueError("new ACL effect does not match allowed")
+        expected_old_scope = (
+            "unspecified"
+            if self.old_ace.propagate is None
+            else "selected_path_and_descendants"
+            if self.old_ace.propagate
+            else "selected_path_only"
+        )
+        expected_new_scope = (
+            "unspecified"
+            if self.desired.propagate is None
+            else "selected_path_and_descendants"
+            if self.desired.propagate
+            else "selected_path_only"
+        )
+        if self.old_propagation_scope != expected_old_scope or self.new_propagation_scope != expected_new_scope:
+            raise ValueError("ACL update propagation scope does not match the ACE flags")
+        return self
+
+
+class AccessAclUpdatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessAclUpdatePlan
+
+
+class AccessAclUpdateNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["update"]
+    target_ace_id: _UUID_TEXT
+    ace: AccessAclAce
+    desired_state_observed: Literal[True]
+    controller_acknowledged: Literal[False]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessAclUpdateNoop":
+        if self.ace.ace_id != self.target_ace_id:
+            raise ValueError("ACL update no-op identity does not match the target")
+        return self
+
+
+class AccessAclUpdateComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["update"]
+    target_ace_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    ace: AccessAclAce
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessAclUpdateComplete":
+        if self.ace.ace_id != self.target_ace_id:
+            raise ValueError("updated ACL identity does not match the target")
+        return self
+
+
+class AccessAclUpdateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["update"]
+    target_ace_id: _UUID_TEXT
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    observed_ace: AccessAclAce | None
+    desired_state_observed: StrictBool | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not retry. Inspect this ACE and the current ACL inventory before requesting a fresh preview."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessAclUpdateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_ace is None or self.observed_ace.ace_id != self.target_ace_id:
+                raise ValueError("observed ACL update identity is inconsistent")
+            if self.desired_state_observed not in {True, False}:
+                raise ValueError("observed ACL update state is inconsistent")
+        elif self.observed_ace is not None or self.desired_state_observed is not None:
+            raise ValueError("missing ACL update read-back is inconsistent")
         return self
 
 
@@ -2273,6 +2466,7 @@ class AccessError(_AccessOutputModel):
         "group_delete_cleanup_limit_exceeded",
         "invalid_member",
         "ace_not_found",
+        "ace_duplicate",
     ]
 
 
@@ -2351,6 +2545,10 @@ AccessAclOutput = (
     | AccessAclCreateNoop
     | AccessAclCreateComplete
     | AccessAclCreateUncertain
+    | AccessAclUpdatePreview
+    | AccessAclUpdateNoop
+    | AccessAclUpdateComplete
+    | AccessAclUpdateUncertain
     | AccessError
     | AccessInvalidResponse
 )

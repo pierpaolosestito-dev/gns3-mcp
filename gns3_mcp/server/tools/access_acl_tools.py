@@ -18,7 +18,7 @@ from admin_profile import (
     AdminProfileDisabledError,
     require_verified_superadmin,
 )
-from exceptions import GNS3AccessAceCreateResponseError
+from exceptions import GNS3AccessAceCreateResponseError, GNS3AccessAceUpdateResponseError
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from tools.access_tools import (
     _read_access_group_members,
@@ -46,12 +46,17 @@ _ACL_ENDPOINT_TYPES = {"root", "project", "node", "link", "user", "group", "role
 _ACL_CREATE_PREVIEW_TTL_SECONDS = 300
 _ACL_CREATE_PREVIEW_LIMIT = 128
 _ACL_CREATE_DEADLINE_SECONDS = 120.0
+_ACL_UPDATE_PREVIEW_TTL_SECONDS = 300
+_ACL_UPDATE_PREVIEW_LIMIT = 128
+_ACL_UPDATE_DEADLINE_SECONDS = 120.0
 _ACL_CREATE_REQUEST_FIELDS = frozenset(
     {"ace_type", "path", "role_id", "user_id", "group_id", "allowed", "propagate"}
 )
 _ACL_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 _ACL_CREATE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _ACL_CREATE_PREVIEW_LOCK = Lock()
+_ACL_UPDATE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_ACL_UPDATE_PREVIEW_LOCK = Lock()
 _ACL_LIMITS = {
     "response_bytes": ACCESS_ACL_RESPONSE_BYTES,
     "detail_response_bytes": _ACL_DETAIL_RESPONSE_BYTES,
@@ -83,6 +88,9 @@ def _failure(category: str) -> str:
         "user_not_found",
         "group_not_found",
         "role_not_found",
+        "invalid_patch",
+        "empty_patch",
+        "ace_duplicate",
     }
     if category not in allowed:
         category = "controller_unavailable"
@@ -246,6 +254,90 @@ def _normalize_acl_create_target(raw: Any) -> tuple[dict[str, Any] | None, str |
     }, None
 
 
+def _normalize_acl_update_patch(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    fields = {"ace_type", "path", "role_id", "user_id", "group_id", "allowed", "propagate"}
+    if not isinstance(raw, dict) or not raw or not set(raw).issubset(fields):
+        return None, "empty_patch" if isinstance(raw, dict) and not raw else "invalid_patch"
+    patch: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key in {"user_id", "group_id", "allowed", "propagate"} and value is None:
+            patch[key] = None
+            continue
+        if value is None:
+            return None, "invalid_patch"
+        if key == "ace_type":
+            if not isinstance(value, str) or value not in {"user", "group"}:
+                return None, "invalid_patch"
+            patch[key] = value
+        elif key == "path":
+            if (
+                not isinstance(value, str)
+                or not value.startswith("/")
+                or len(value) > ACCESS_ACL_PATH_LIMIT
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            ):
+                return None, "invalid_patch"
+            try:
+                value.encode("utf-8", errors="strict")
+            except UnicodeError:
+                return None, "invalid_patch"
+            patch[key] = value
+        elif key in {"role_id", "user_id", "group_id"}:
+            try:
+                patch[key] = canonical_acl_uuid(value)
+            except (TypeError, ValueError, UnicodeError, OverflowError):
+                return None, "invalid_patch"
+        elif key in {"allowed", "propagate"}:
+            if type(value) is not bool:
+                return None, "invalid_patch"
+            patch[key] = value
+        else:
+            return None, "invalid_patch"
+    return patch, None
+
+
+def _apply_acl_update_patch(
+    old_ace: dict[str, Any], patch: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    ace_type = patch.get("ace_type", old_ace["ace_type"])
+    if ace_type == "user":
+        if patch.get("group_id") is not None:
+            return None, "invalid_target"
+        if "user_id" in patch:
+            user_id = patch["user_id"]
+        elif old_ace["ace_type"] == "user":
+            user_id = old_ace["user_id"]
+        else:
+            return None, "invalid_target"
+        if user_id is None:
+            return None, "invalid_target"
+        group_id = None
+    elif ace_type == "group":
+        if patch.get("user_id") is not None:
+            return None, "invalid_target"
+        if "group_id" in patch:
+            group_id = patch["group_id"]
+        elif old_ace["ace_type"] == "group":
+            group_id = old_ace["group_id"]
+        else:
+            return None, "invalid_target"
+        if group_id is None:
+            return None, "invalid_target"
+        user_id = None
+    else:
+        return None, "invalid_target"
+    target = {
+        "ace_type": ace_type,
+        "path": patch.get("path", old_ace["path"]),
+        "role_id": patch.get("role_id", old_ace["role_id"]),
+        "user_id": user_id,
+        "group_id": group_id,
+        "allowed": patch.get("allowed", old_ace["allowed"]),
+        "propagate": patch.get("propagate", old_ace["propagate"]),
+    }
+    return target, None
+
+
 def _acl_target_fields(ace: dict[str, Any]) -> dict[str, Any]:
     return {
         key: ace[key]
@@ -261,7 +353,7 @@ def _acl_target_fields(ace: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _acl_create_target_matches(ace: dict[str, Any], target: dict[str, Any]) -> bool:
+def _acl_target_matches(ace: dict[str, Any], target: dict[str, Any]) -> bool:
     return _acl_target_fields(ace) == target
 
 
@@ -353,6 +445,145 @@ async def _read_acl_create_state(
     }, None
 
 
+async def _read_acl_update_state(
+    gns3: "IGns3Client",
+    ace_id: str,
+    patch: dict[str, Any],
+    *,
+    admin_profile_enabled: bool,
+    deadline: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    owner_id, error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="ACL management",
+    )
+    if error is not None or owner_id is None:
+        return None, error or "invalid_upstream_response"
+    old_ace, error = await _read_acl_detail(gns3, ace_id, deadline)
+    if error is not None or old_ace is None:
+        return None, error or "invalid_upstream_response"
+    desired, error = _apply_acl_update_patch(old_ace, patch)
+    if error is not None or desired is None:
+        return None, error or "invalid_target"
+    aces, error = await read_access_acl_inventory(gns3, deadline)
+    if error is not None or aces is None:
+        return None, error or "invalid_upstream_response"
+    inventory_ace = next((item for item in aces if item["ace_id"] == ace_id), None)
+    if inventory_ace is None:
+        return None, "ace_not_found"
+    if inventory_ace != old_ace:
+        return None, "plan_changed"
+
+    endpoints, error = await _read_acl_endpoints(gns3, deadline)
+    if error is not None or endpoints is None:
+        return None, error or "invalid_upstream_response"
+    endpoint_by_path = {item["endpoint"]: item for item in endpoints}
+    new_endpoint = endpoint_by_path.get(desired["path"])
+    if new_endpoint is None or new_endpoint["endpoint_type"] == "root":
+        return None, "invalid_target"
+    old_endpoint = endpoint_by_path.get(old_ace["path"])
+    old_endpoint_type = old_endpoint["endpoint_type"] if old_endpoint is not None else "stale"
+
+    roles, error = await _read_access_role_inventory(gns3, deadline)
+    if error is not None or roles is None:
+        return None, error or "invalid_upstream_response"
+    role_by_id = {item["role_id"]: item for item in roles}
+    old_role = role_by_id.get(old_ace["role_id"])
+    new_role = role_by_id.get(desired["role_id"])
+    if old_role is None or new_role is None:
+        return None, "role_not_found"
+
+    user_ids = {
+        principal_id
+        for ace_type, principal_id in (
+            (old_ace["ace_type"], old_ace["user_id"] or old_ace["group_id"]),
+            (desired["ace_type"], desired["user_id"] or desired["group_id"]),
+        )
+        if ace_type == "user" and principal_id is not None
+    }
+    users_by_id: dict[str, dict[str, Any]] = {}
+    if user_ids:
+        users, error = await _read_access_user_inventory(gns3, deadline)
+        if error is not None or users is None:
+            return None, error or "invalid_upstream_response"
+        users_by_id = {item["user_id"]: item for item in users}
+        if any(user_id not in users_by_id for user_id in user_ids):
+            return None, "user_not_found"
+
+    group_ids = {
+        principal_id
+        for ace_type, principal_id in (
+            (old_ace["ace_type"], old_ace["group_id"] or old_ace["user_id"]),
+            (desired["ace_type"], desired["group_id"] or desired["user_id"]),
+        )
+        if ace_type == "group" and principal_id is not None
+    }
+    groups_by_id: dict[str, dict[str, Any]] = {}
+    for group_id in sorted(group_ids):
+        group, member_ids, error = await _read_access_group_members(gns3, group_id, deadline)
+        if error is not None or group is None or member_ids is None:
+            return None, error or "invalid_upstream_response"
+        groups_by_id[group_id] = {
+            "group": group,
+            "member_count": len(member_ids),
+            "members_sha256": _canonical_json_sha256(member_ids),
+        }
+
+    def principal_snapshot(ace: dict[str, Any]) -> dict[str, Any]:
+        if ace["ace_type"] == "user":
+            return users_by_id[ace["user_id"]]
+        group_state = groups_by_id[ace["group_id"]]
+        return {
+            "group": group_state["group"],
+            "member_count": group_state["member_count"],
+            "members_sha256": group_state["members_sha256"],
+        }
+
+    old_principal = principal_snapshot(old_ace)
+    new_principal = principal_snapshot(desired)
+    old_group = old_principal if old_ace["ace_type"] == "group" else None
+    new_group = new_principal if desired["ace_type"] == "group" else None
+    if old_group is not None:
+        old_group = {
+            **old_group,
+            "is_builtin": old_group["group"]["is_builtin"],
+        }
+    if new_group is not None:
+        new_group = {
+            **new_group,
+            "is_builtin": new_group["group"]["is_builtin"],
+        }
+    snapshot = {
+        "owner_user_id": owner_id,
+        "old_ace": old_ace,
+        "desired": desired,
+        "old_principal": old_principal,
+        "new_principal": new_principal,
+        "old_role": old_role,
+        "new_role": new_role,
+        "old_endpoint_type": old_endpoint_type,
+        "new_endpoint": new_endpoint,
+        "acl_sha256": _canonical_json_sha256(aces),
+    }
+    return {
+        "owner_user_id": owner_id,
+        "old_ace": old_ace,
+        "desired": desired,
+        "old_principal": old_principal,
+        "new_principal": new_principal,
+        "old_group": old_group,
+        "new_group": new_group,
+        "old_role": old_role,
+        "new_role": new_role,
+        "old_endpoint_type": old_endpoint_type,
+        "new_endpoint_type": new_endpoint["endpoint_type"],
+        "aces": aces,
+        "reference_snapshot_sha256": _canonical_json_sha256(snapshot),
+    }, None
+
+
 def _access_acl_create_plan(
     target: dict[str, Any], state: dict[str, Any], nonce: str
 ) -> dict[str, Any]:
@@ -386,8 +617,86 @@ def _access_acl_create_plan(
         "exact_duplicate_count": 0,
         "reference_snapshot_sha256": state["reference_snapshot_sha256"],
         "required_privilege": "ACE.Allocate",
+        "mutation_deadline_seconds": int(_ACL_CREATE_DEADLINE_SECONDS),
         "effective_rights_note": (
             "Effective rights are not computed; other ACEs, principal memberships, role privileges, "
+            "deny rules, precedence, and propagation can change the result."
+        ),
+        "preview_nonce": nonce,
+        "limits": _ACL_LIMITS,
+    }
+    plan["plan_sha256"] = _canonical_json_sha256(plan)
+    return plan
+
+
+def _access_acl_update_plan(
+    state: dict[str, Any], nonce: str
+) -> dict[str, Any]:
+    old_ace = state["old_ace"]
+    desired = state["desired"]
+
+    def principal_fields(
+        ace_type: str, principal: dict[str, Any], group: dict[str, Any] | None
+    ) -> tuple[str | None, bool | None, bool | None, int | None]:
+        if ace_type == "user":
+            return principal.get("username"), principal["is_active"], None, None
+        assert group is not None
+        return (
+            group["group"]["name"],
+            None,
+            group["is_builtin"],
+            group["member_count"],
+        )
+
+    old_name, old_active, old_builtin, old_member_count = principal_fields(
+        old_ace["ace_type"], state["old_principal"], state["old_group"]
+    )
+    new_name, new_active, new_builtin, new_member_count = principal_fields(
+        desired["ace_type"], state["new_principal"], state["new_group"]
+    )
+    old_role = state["old_role"]
+    new_role = state["new_role"]
+
+    def effect(value: bool | None) -> str:
+        return "unspecified" if value is None else "grant" if value else "deny"
+
+    def propagation(value: bool | None) -> str:
+        if value is None:
+            return "unspecified"
+        return "selected_path_and_descendants" if value else "selected_path_only"
+
+    plan: dict[str, Any] = {
+        "action": "update",
+        "scope": "controller_access_control_entry",
+        "owner_user_id": state["owner_user_id"],
+        "target_ace_id": old_ace["ace_id"],
+        "old_ace": old_ace,
+        "desired": desired,
+        "old_principal_name": old_name,
+        "old_principal_active": old_active,
+        "old_principal_is_builtin": old_builtin,
+        "old_group_member_count": old_member_count,
+        "new_principal_name": new_name,
+        "new_principal_active": new_active,
+        "new_principal_is_builtin": new_builtin,
+        "new_group_member_count": new_member_count,
+        "old_role_name": old_role["name"],
+        "old_role_is_builtin": old_role["is_builtin"],
+        "old_role_privilege_count": len(old_role["privileges"]),
+        "new_role_name": new_role["name"],
+        "new_role_is_builtin": new_role["is_builtin"],
+        "new_role_privilege_count": len(new_role["privileges"]),
+        "old_endpoint_type": state["old_endpoint_type"],
+        "new_endpoint_type": state["new_endpoint_type"],
+        "old_access_effect": effect(old_ace["allowed"]),
+        "new_access_effect": effect(desired["allowed"]),
+        "old_propagation_scope": propagation(old_ace["propagate"]),
+        "new_propagation_scope": propagation(desired["propagate"]),
+        "reference_snapshot_sha256": state["reference_snapshot_sha256"],
+        "required_privilege": "ACE.Modify",
+        "mutation_deadline_seconds": int(_ACL_UPDATE_DEADLINE_SECONDS),
+        "effective_rights_note": (
+            "Effective rights are not computed; group membership, other ACEs, role privileges, "
             "deny rules, precedence, and propagation can change the result."
         ),
         "preview_nonce": nonce,
@@ -432,10 +741,48 @@ def _get_acl_create_preview(
         return dict(cached[1])
 
 
+def _store_acl_update_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    cached = {
+        "owner_user_id": plan["owner_user_id"],
+        "target_ace_id": plan["target_ace_id"],
+        "old_ace": plan["old_ace"],
+        "desired": plan["desired"],
+        "reference_snapshot_sha256": plan["reference_snapshot_sha256"],
+        "preview_nonce": plan["preview_nonce"],
+    }
+    expires_at = time.monotonic() + _ACL_UPDATE_PREVIEW_TTL_SECONDS
+    with _ACL_UPDATE_PREVIEW_LOCK:
+        now = time.monotonic()
+        for key, (expiry, _value) in list(_ACL_UPDATE_PREVIEWS.items()):
+            if expiry <= now:
+                _ACL_UPDATE_PREVIEWS.pop(key, None)
+        _ACL_UPDATE_PREVIEWS[fingerprint] = (expires_at, cached)
+        _ACL_UPDATE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ACL_UPDATE_PREVIEWS) > _ACL_UPDATE_PREVIEW_LIMIT:
+            _ACL_UPDATE_PREVIEWS.popitem(last=False)
+
+
+def _get_acl_update_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _ACL_UPDATE_PREVIEW_LOCK:
+        for key, (expiry, _value) in list(_ACL_UPDATE_PREVIEWS.items()):
+            if expiry <= now:
+                _ACL_UPDATE_PREVIEWS.pop(key, None)
+        cached = _ACL_UPDATE_PREVIEWS.get(fingerprint)
+        if cached is None:
+            return None
+        if consume:
+            _ACL_UPDATE_PREVIEWS.pop(fingerprint, None)
+        return dict(cached[1])
+
+
 def _matching_acl_create_aces(
     aces: list[dict[str, Any]], target: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    return [ace for ace in aces if _acl_create_target_matches(ace, target)]
+    return [ace for ace in aces if _acl_target_matches(ace, target)]
 
 
 def _acl_create_noop(matching: list[dict[str, Any]]) -> str:
@@ -445,6 +792,21 @@ def _acl_create_noop(matching: list[dict[str, Any]]) -> str:
             "action": "create",
             "existing_ace": matching[0],
             "matching_entry_count": len(matching),
+            "desired_state_observed": True,
+            "controller_acknowledged": False,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _acl_update_noop(ace: dict[str, Any]) -> str:
+    return _serialize(
+        {
+            "status": "already_satisfied",
+            "action": "update",
+            "target_ace_id": ace["ace_id"],
+            "ace": ace,
             "desired_state_observed": True,
             "controller_acknowledged": False,
             "causality_established": False,
@@ -463,6 +825,20 @@ async def _readback_acl_create(
     if not matching:
         return "not_observed", None, False
     return "observed", matching[0], True
+
+
+async def _readback_acl_update(
+    gns3: "IGns3Client",
+    ace_id: str,
+    desired: dict[str, Any],
+    deadline: float,
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    observed, error = await _read_acl_detail(gns3, ace_id, deadline)
+    if error == "ace_not_found":
+        return "not_observed", None, None
+    if error is not None or observed is None:
+        return "unknown", None, None
+    return "observed", observed, _acl_target_fields(observed) == desired
 
 
 def _acl_create_uncertain(
@@ -511,6 +887,60 @@ def _acl_create_uncertain(
             "recovery": (
                 "Do not retry. Inspect the current ACL inventory and request a fresh preview "
                 "before any further mutation."
+            ),
+        }
+    )
+
+
+def _acl_update_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status not in {"observed", "not_observed", "unknown"}:
+        readback_status = "unknown"
+    if readback_status != "observed":
+        observed = None
+        desired_observed = None
+        if category != "readback_unavailable" and readback_status == "not_observed":
+            category = "desired_state_not_observed"
+        elif category != "readback_unavailable":
+            category = "readback_unavailable"
+    elif desired_observed is not True and category not in {"response_schema_mismatch", "invalid_upstream_response"}:
+        category = "desired_state_not_observed"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "update",
+            "target_ace_id": plan["target_ace_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "observed_ace": observed,
+            "desired_state_observed": desired_observed,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not retry. Inspect this ACE and the current ACL inventory before requesting "
+                "a fresh preview."
             ),
         }
     )
@@ -642,7 +1072,7 @@ async def access_acl_create_impl(
         created = normalize_access_ace(raw_created)
     except (TypeError, ValueError, UnicodeError, OverflowError):
         created = None
-    if created is None or not _acl_create_target_matches(created, target):
+    if created is None or not _acl_target_matches(created, target):
         read_status, observed, desired = await _readback_acl_create(gns3, target, deadline)
         return _acl_create_uncertain(
             plan,
@@ -653,7 +1083,7 @@ async def access_acl_create_impl(
             desired_observed=desired,
         )
     readback, read_error = await _read_acl_detail(gns3, created["ace_id"], deadline)
-    if read_error is None and readback == created and _acl_create_target_matches(readback, target):
+    if read_error is None and readback == created and _acl_target_matches(readback, target):
         return _serialize(
             {
                 "status": "created",
@@ -678,6 +1108,211 @@ async def access_acl_create_impl(
     )
 
 
+async def access_acl_update_impl(
+    gns3: "IGns3Client",
+    *,
+    ace_id: Any,
+    patch: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    try:
+        target_id = canonical_acl_uuid(ace_id)
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        return _failure("invalid_target")
+    normalized_patch, patch_error = _normalize_acl_update_patch(patch)
+    if patch_error is not None or normalized_patch is None:
+        return _failure(patch_error or "invalid_patch")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _ACL_SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+    fingerprint = expected_plan_sha256.casefold() if confirm else None
+    deadline = asyncio.get_running_loop().time() + _ACL_UPDATE_DEADLINE_SECONDS
+    state, error = await _read_acl_update_state(
+        gns3,
+        target_id,
+        normalized_patch,
+        admin_profile_enabled=admin_profile_enabled,
+        deadline=deadline,
+    )
+    if error is not None or state is None:
+        return _failure(error or "invalid_upstream_response")
+    if _acl_target_fields(state["old_ace"]) == state["desired"]:
+        if confirm and fingerprint is not None:
+            _get_acl_update_preview(fingerprint, consume=True)
+        return _acl_update_noop(state["old_ace"])
+    duplicates = [
+        ace
+        for ace in state["aces"]
+        if ace["ace_id"] != target_id and _acl_target_fields(ace) == state["desired"]
+    ]
+    if duplicates:
+        return _failure("ace_duplicate")
+
+    if not confirm:
+        plan = _access_acl_update_plan(state, secrets.token_hex(16))
+        _store_acl_update_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    preview = _get_acl_update_preview(fingerprint or "")
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    plan = _access_acl_update_plan(state, preview["preview_nonce"])
+    if (
+        preview["target_ace_id"] != target_id
+        or preview["owner_user_id"] != state["owner_user_id"]
+        or preview["old_ace"] != state["old_ace"]
+        or preview["desired"] != state["desired"]
+        or preview["reference_snapshot_sha256"] != state["reference_snapshot_sha256"]
+        or not hmac.compare_digest(plan["plan_sha256"], fingerprint or "")
+    ):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 ACL entry update")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+
+    final_state, final_error = await _read_acl_update_state(
+        gns3,
+        target_id,
+        normalized_patch,
+        admin_profile_enabled=admin_profile_enabled,
+        deadline=deadline,
+    )
+    if final_error is not None or final_state is None:
+        return _failure(final_error or "invalid_upstream_response")
+    if _acl_target_fields(final_state["old_ace"]) == final_state["desired"]:
+        _get_acl_update_preview(fingerprint or "", consume=True)
+        return _acl_update_noop(final_state["old_ace"])
+    final_duplicates = [
+        ace
+        for ace in final_state["aces"]
+        if ace["ace_id"] != target_id and _acl_target_fields(ace) == final_state["desired"]
+    ]
+    if final_duplicates:
+        return _failure("ace_duplicate")
+    final_plan = _access_acl_update_plan(final_state, preview["preview_nonce"])
+    if not hmac.compare_digest(final_plan["plan_sha256"], fingerprint or ""):
+        return _failure("plan_changed")
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return _failure("deadline_exceeded")
+    consumed = _get_acl_update_preview(fingerprint or "", consume=True)
+    if consumed is None or consumed != preview:
+        return _failure("preview_missing_or_expired")
+
+    try:
+        raw_updated = await asyncio.wait_for(
+            gns3.update_ace(target_id, final_state["desired"]),
+            timeout=min(20.0, remaining),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        read_status, observed, desired_observed = await _readback_acl_update(
+            gns3, target_id, final_state["desired"], deadline
+        )
+        return _acl_update_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+    except GNS3AccessAceUpdateResponseError as exc:
+        if exc.failure_category == "request_rejected" and exc.status_code is not None:
+            if exc.status_code == 404:
+                return _failure("ace_not_found")
+            if 400 <= exc.status_code < 500:
+                return _failure("request_rejected")
+        read_status, observed, desired_observed = await _readback_acl_update(
+            gns3, target_id, final_state["desired"], deadline
+        )
+        return _acl_update_uncertain(
+            plan,
+            exc.failure_category,
+            acknowledged=exc.status_code == 200,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+    except Exception:
+        read_status, observed, desired_observed = await _readback_acl_update(
+            gns3, target_id, final_state["desired"], deadline
+        )
+        return _acl_update_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+
+    try:
+        updated = normalize_access_ace(raw_updated)
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        updated = None
+    if (
+        updated is None
+        or updated["ace_id"] != target_id
+        or not _acl_target_matches(updated, final_state["desired"])
+    ):
+        read_status, observed, desired_observed = await _readback_acl_update(
+            gns3, target_id, final_state["desired"], deadline
+        )
+        return _acl_update_uncertain(
+            plan,
+            "response_schema_mismatch" if updated is None else "invalid_upstream_response",
+            acknowledged=True,
+            readback_status=read_status,
+            observed=observed,
+            desired_observed=desired_observed,
+        )
+    readback, read_error = await _read_acl_detail(gns3, target_id, deadline)
+    if (
+        read_error is None
+        and readback == updated
+        and readback is not None
+        and _acl_target_matches(readback, final_state["desired"])
+    ):
+        return _serialize(
+            {
+                "status": "updated",
+                "action": "update",
+                "target_ace_id": target_id,
+                "plan_sha256": plan["plan_sha256"],
+                "ace": readback,
+                "controller_acknowledged": True,
+                "readback_status": "observed",
+                "desired_state_observed": True,
+                "causality_established": False,
+                "automatic_retry": False,
+            }
+        )
+    read_status, observed, desired_observed = await _readback_acl_update(
+        gns3, target_id, final_state["desired"], deadline
+    )
+    return _acl_update_uncertain(
+        plan,
+        "readback_unavailable" if read_error is not None else "desired_state_not_observed",
+        acknowledged=True,
+        readback_status=read_status,
+        observed=observed,
+        desired_observed=desired_observed,
+    )
+
+
 async def access_acl_impl(
     gns3: "IGns3Client",
     *,
@@ -685,12 +1320,13 @@ async def access_acl_impl(
     ace_id: Any = None,
     admin_profile_enabled: bool,
     ace: Any = None,
+    patch: Any = None,
     confirm: Any = False,
     expected_plan_sha256: Any = None,
 ) -> str:
-    """Read ACL endpoints/entries or preview and create one confirmed ACE."""
+    """Read ACL endpoints/entries or preview and confirm a strict ACE mutation."""
     if action == "create":
-        if ace_id is not None:
+        if ace_id is not None or patch is not None:
             return _failure("invalid_arguments")
         return await access_acl_create_impl(
             gns3,
@@ -699,9 +1335,20 @@ async def access_acl_impl(
             expected_plan_sha256=expected_plan_sha256,
             admin_profile_enabled=admin_profile_enabled,
         )
+    if action == "update":
+        if ace is not None:
+            return _failure("invalid_arguments")
+        return await access_acl_update_impl(
+            gns3,
+            ace_id=ace_id,
+            patch=patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
     if action not in {"endpoints", "list", "get"}:
         return _failure("invalid_action")
-    if ace is not None or confirm is not False or expected_plan_sha256 is not None:
+    if ace is not None or patch is not None or confirm is not False or expected_plan_sha256 is not None:
         return _failure("invalid_arguments")
     if action == "get":
         try:

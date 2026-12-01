@@ -305,6 +305,7 @@ from tools.access_output_models import (
 )
 from tools.access_input_models import (
     AccessAclCreateRequest,
+    AccessAclUpdatePatch,
     AccessRoleUpdatePatch,
     AccessUserUpdatePatch,
 )
@@ -2319,8 +2320,8 @@ async def access_group(
 async def access_acl(
     ctx: Context,
     action: Annotated[
-        Literal["endpoints", "list", "get", "create"],
-        "List endpoint paths/ACL entries, read one ACE, or preview/confirm an ACE create",
+        Literal["endpoints", "list", "get", "create", "update"],
+        "Read ACL endpoints/entries or preview and confirm one ACE create/update",
     ],
     ace_id: Annotated[
         StrictStr | None,
@@ -2329,6 +2330,10 @@ async def access_acl(
     ace: Annotated[
         AccessAclCreateRequest | None,
         "For create only: exact principal, catalog endpoint path, role, allowed and propagate flags",
+    ] = None,
+    patch: Annotated[
+        AccessAclUpdatePatch | None,
+        "For update only: strict partial ACE fields; explicit null is accepted only for principal IDs",
     ] = None,
     confirm: Annotated[
         StrictBool,
@@ -2339,7 +2344,7 @@ async def access_acl(
         "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
     ] = None,
 ) -> AccessAclOutput:
-    """Read ACL endpoints/entries or preview and create one ACE as verified superadmin."""
+    """Read ACL endpoints/entries or preview and confirm one ACE create/update as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
     result = await access_acl_impl(
         app.gns3,
@@ -2347,6 +2352,7 @@ async def access_acl(
         ace_id=ace_id,
         admin_profile_enabled=app.admin_profile_enabled,
         ace=ace.model_dump() if ace is not None else None,
+        patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -7169,11 +7175,11 @@ TOOL_REGISTRY = {
         ],
         "resources": [],
         "description": (
-            "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE creation using "
+            "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE create/update using "
             "an exact catalog path, principal, role, allowed, and propagation; requires the admin profile "
             "and verified superadmin identity"
         ),
-        "actions": ["endpoints", "list", "get", "create"],
+        "actions": ["endpoints", "list", "get", "create", "update"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],

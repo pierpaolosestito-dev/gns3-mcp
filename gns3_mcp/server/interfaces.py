@@ -989,6 +989,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def update_ace(self, ace_id: str, ace: Dict[str, Any]) -> Dict[str, Any]:
+        """PUT /v3/access/acl/{ace_id} - update one ACL entry (ACE.Modify)"""
+        pass
+
+    @abstractmethod
     async def delete_ace(self, ace_id: str) -> None:
         """DELETE /v3/access/acl/{ace_id} - delete one ACL entry (ACE.Allocate)"""
         pass

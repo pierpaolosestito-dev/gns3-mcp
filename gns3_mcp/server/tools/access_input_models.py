@@ -47,6 +47,30 @@ class AccessAclCreateRequest(BaseModel):
         return self
 
 
+class AccessAclUpdatePatch(BaseModel):
+    """Strict ACL patch preserving omission separately from explicit nulls."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    ace_type: Literal["user", "group"] | None = None
+    path: _ACL_PATH | None = None
+    role_id: _ACL_UUID | None = None
+    user_id: _ACL_UUID | None = None
+    group_id: _ACL_UUID | None = None
+    allowed: StrictBool | None = None
+    propagate: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> "AccessAclUpdatePatch":
+        fields = self.model_fields_set
+        if not fields:
+            raise ValueError("at least one ACL field must be provided")
+        for field in fields - {"user_id", "group_id", "allowed", "propagate"}:
+            if getattr(self, field) is None:
+                raise ValueError(f"ACL field {field} cannot be null")
+        return self
+
+
 class AccessUserUpdatePatch(BaseModel):
     """Partial user update preserving omitted fields separately from explicit nulls."""
 
