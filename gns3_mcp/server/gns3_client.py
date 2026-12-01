@@ -23,6 +23,8 @@ from exceptions import (
     GNS3AccessGroupDeleteResponseError,
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessGroupUpdateResponseError,
+    GNS3AccessRoleCreateResponseError,
+    GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserDeleteResponseError,
     GNS3AccessUserUpdateResponseError,
     GNS3ApiKeyCreateResponseError,
@@ -92,6 +94,10 @@ _ACCESS_GROUP_CREATE_RESPONSE_BYTES = 16 * 1024
 _ACCESS_GROUP_CREATE_REQUEST_BYTES = 4 * 1024
 _ACCESS_GROUP_UPDATE_RESPONSE_BYTES = 16 * 1024
 _ACCESS_GROUP_UPDATE_REQUEST_BYTES = 4 * 1024
+_ACCESS_ROLE_CREATE_RESPONSE_BYTES = 64 * 1024
+_ACCESS_ROLE_CREATE_REQUEST_BYTES = 8 * 1024
+_ACCESS_ROLE_UPDATE_RESPONSE_BYTES = 64 * 1024
+_ACCESS_ROLE_UPDATE_REQUEST_BYTES = 8 * 1024
 _ACCESS_GROUP_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_MEMBERS_RESPONSE_BYTES = 1024 * 1024
 _ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES = 4 * 1024
@@ -1497,6 +1503,155 @@ class GNS3Client(IGns3Client):
         if not isinstance(data, dict):
             raise ValueError("GNS3 user detail response must be a JSON object")
         return data
+
+    async def get_roles(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/roles - return the bounded controller role inventory."""
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/roles",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, list):
+            raise ValueError("GNS3 role inventory response must be a JSON array")
+        return data
+
+    async def get_role(
+        self, role_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/roles/{role_id} - return one bounded role record."""
+        if not isinstance(role_id, str):
+            raise ValueError("GNS3 role ID must be a UUID")
+        try:
+            canonical_id = str(UUID(role_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 role ID must be a UUID") from None
+        if role_id.casefold() != canonical_id:
+            raise ValueError("GNS3 role ID must be a canonical UUID")
+        await self._ensure_authenticated()
+        data = await self._get_json(
+            f"{self.base_url}/v3/access/roles/{quote(canonical_id, safe='')}",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 role detail response must be a JSON object")
+        return data
+
+    @guard_controller_mutation
+    async def create_role(
+        self, name: str, description: str | None = None
+    ) -> Dict[str, Any]:
+        """POST one bounded role-create request; never retry or log its body."""
+        self._validate_access_role_text(name, optional=False, limit=256)
+        if description is not None:
+            self._validate_access_role_text(description, optional=True, limit=2048)
+        body: Dict[str, Any] = {"name": name}
+        if description is not None:
+            body["description"] = description
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "POST",
+                f"{self.base_url}/v3/access/roles",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_ROLE_CREATE_RESPONSE_BYTES,
+                json_body=body,
+                expected_status=201,
+                expected_status_error_factory=lambda status: GNS3AccessRoleCreateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_ROLE_CREATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessRoleCreateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessRoleCreateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessRoleCreateResponseError("response_too_large", 201) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessRoleCreateResponseError("response_parse_error", 201) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessRoleCreateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessRoleCreateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessRoleCreateResponseError("response_schema_mismatch", 201)
+        return data
+
+    @guard_controller_mutation
+    async def update_role(
+        self, role_id: str, patch: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """PUT selected role metadata fields once, with bounded redacted errors."""
+        if not isinstance(role_id, str):
+            raise ValueError("GNS3 role ID must be a UUID")
+        try:
+            canonical_id = str(UUID(role_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 role ID must be a UUID") from None
+        if role_id.casefold() != canonical_id:
+            raise ValueError("GNS3 role ID must be a canonical UUID")
+        if not isinstance(patch, dict) or not patch or set(patch) - {"name", "description"}:
+            raise ValueError("GNS3 role update patch is invalid")
+        if "name" in patch:
+            self._validate_access_role_text(patch["name"], optional=False, limit=256)
+        if "description" in patch and patch["description"] is not None:
+            self._validate_access_role_text(
+                patch["description"], optional=True, limit=2048
+            )
+        await self._ensure_authenticated()
+        try:
+            data, _etag = await self._request_bounded_json_with_etag(
+                "PUT",
+                f"{self.base_url}/v3/access/roles/{quote(canonical_id, safe='')}",
+                headers=self._headers(),
+                max_response_bytes=_ACCESS_ROLE_UPDATE_RESPONSE_BYTES,
+                json_body=patch,
+                expected_status=200,
+                expected_status_error_factory=lambda status: GNS3AccessRoleUpdateResponseError(
+                    "unexpected_status", status
+                ),
+                expected_content_type="application/json",
+                max_request_bytes=_ACCESS_ROLE_UPDATE_REQUEST_BYTES,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except GNS3AccessRoleUpdateResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            category = "request_rejected" if 400 <= status < 500 else "unexpected_status"
+            raise GNS3AccessRoleUpdateResponseError(category, status) from None
+        except GNS3ResponseTooLargeError:
+            raise GNS3AccessRoleUpdateResponseError("response_too_large", 200) from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise GNS3AccessRoleUpdateResponseError("response_parse_error", 200) from None
+        except httpx.TimeoutException:
+            raise GNS3AccessRoleUpdateResponseError("timeout") from None
+        except Exception:
+            raise GNS3AccessRoleUpdateResponseError("request_error") from None
+        if not isinstance(data, dict):
+            raise GNS3AccessRoleUpdateResponseError("response_schema_mismatch", 200)
+        return data
+
+    @staticmethod
+    def _validate_access_role_text(
+        value: Any, *, optional: bool, limit: int
+    ) -> None:
+        if value is None and optional:
+            return
+        if not isinstance(value, str) or (not optional and not value) or len(value) > limit:
+            raise ValueError("GNS3 role text is invalid")
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("GNS3 role text is invalid")
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeError:
+            raise ValueError("GNS3 role text is invalid") from None
 
     async def get_user_groups(
         self, *, max_response_bytes: int | None = None

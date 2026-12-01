@@ -291,15 +291,17 @@ from tools.access_output_models import (
     AccessApiKeyOutput,
     AccessGroupOutput,
     AccessPrivilegeCatalogOutput,
+    AccessRoleOutput,
     AccessUserOutput,
     AccessWhoAmIOutput,
     structure_access_api_key_output,
     structure_access_group_output,
     structure_access_privilege_catalog_output,
+    structure_access_role_output,
     structure_access_user_output,
     structure_access_whoami_output,
 )
-from tools.access_input_models import AccessUserUpdatePatch
+from tools.access_input_models import AccessRoleUpdatePatch, AccessUserUpdatePatch
 from tools.server_settings_output_models import (
     ServerSettingsOutput,
     structure_server_settings_output,
@@ -377,6 +379,7 @@ from tools.access_tools import (
     access_api_key_impl,
     access_group_impl,
     access_privilege_catalog_impl,
+    access_role_impl,
     access_user_impl,
     access_whoami_impl,
 )
@@ -2261,6 +2264,57 @@ async def access_group(
         ),
     )
     return structure_access_group_output(result)
+
+
+@mcp.tool(
+    name="access_role",
+    tags={"access", "roles", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+)
+async def access_role(
+    ctx: Context,
+    action: Annotated[
+        Literal["list", "get", "create", "update"],
+        "Read roles or preview/confirm role creation or metadata update",
+    ],
+    role_id: Annotated[
+        StrictStr | None,
+        "Exact canonical role UUID for get or update",
+    ] = None,
+    name: Annotated[
+        StrictStr | None,
+        "For create only: non-empty role name up to 256 characters",
+    ] = None,
+    description: Annotated[
+        StrictStr | None,
+        "For create only: optional description up to 2,048 characters",
+    ] = None,
+    patch: Annotated[
+        AccessRoleUpdatePatch | None,
+        "For update only: strict name/description fields; name cannot be null; description null clears it",
+    ] = None,
+    confirm: Annotated[
+        StrictBool,
+        "Execute create/update only after reviewing the exact preview",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
+    ] = None,
+) -> AccessRoleOutput:
+    """Read roles or preview/confirm role metadata mutations as verified superadmin."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_role_impl(
+        app.gns3,
+        action=action,
+        role_id=role_id,
+        name=name,
+        description=description,
+        patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+        admin_profile_enabled=app.admin_profile_enabled,
+    )
+    return structure_access_role_output(result)
 
 
 @mcp.tool(
@@ -6958,6 +7012,16 @@ TOOL_REGISTRY = {
             "add_member",
             "remove_member",
         ],
+    },
+    "access_role": {
+        "categories": ["access", "roles", "admin"],
+        "capabilities": ["read-only", "mutating", "bounded", "plan", "strict-output"],
+        "resources": [],
+        "description": (
+            "Read roles or preview/confirm role creation and metadata update; requires the admin profile "
+            "and verified superadmin identity"
+        ),
+        "actions": ["list", "get", "create", "update"],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],

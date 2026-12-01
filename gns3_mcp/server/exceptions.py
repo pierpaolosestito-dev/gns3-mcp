@@ -210,6 +210,24 @@ class GNS3AccessGroupMembershipResponseError(ValueError):
         super().__init__("GNS3 access-group membership response was invalid")
 
 
+class GNS3AccessRoleCreateResponseError(ValueError):
+    """An access-role create failed without retaining request/response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-role creation response was invalid")
+
+
+class GNS3AccessRoleUpdateResponseError(ValueError):
+    """An access-role update failed without retaining request/response data."""
+
+    def __init__(self, failure_category: str, status_code: int | None = None):
+        self.failure_category = failure_category
+        self.status_code = status_code
+        super().__init__("GNS3 access-role update response was invalid")
+
+
 class GNS3AccessAceDeleteResponseError(ValueError):
     """An access-control entry delete failed without retaining upstream response data."""
 

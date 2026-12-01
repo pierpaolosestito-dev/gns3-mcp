@@ -262,6 +262,32 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def get_roles(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
+        """GET /v3/access/roles - list controller roles; requires Role.Audit."""
+        pass
+
+    @abstractmethod
+    async def get_role(
+        self, role_id: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
+        """GET /v3/access/roles/{role_id} - read a role and its assigned privileges."""
+        pass
+
+    @abstractmethod
+    async def create_role(
+        self, name: str, description: str | None = None
+    ) -> Dict[str, Any]:
+        """POST /v3/access/roles - create one role without assigned privileges."""
+        pass
+
+    @abstractmethod
+    async def update_role(
+        self, role_id: str, patch: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """PUT /v3/access/roles/{role_id} - update selected role metadata fields."""
+        pass
+
+    @abstractmethod
     async def get_user_groups(
         self, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:

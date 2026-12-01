@@ -28,6 +28,8 @@ from exceptions import (
     GNS3AccessGroupDeleteResponseError,
     GNS3AccessGroupCreateResponseError,
     GNS3AccessGroupMembershipResponseError,
+    GNS3AccessRoleCreateResponseError,
+    GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserCreateResponseError,
     GNS3AccessUserDeleteResponseError,
     GNS3AccessUserUpdateResponseError,
@@ -52,10 +54,13 @@ _PRIVILEGE_RESPONSE_BYTES = 1024 * 1024
 _API_KEY_RESPONSE_BYTES = 1024 * 1024
 _USER_RESPONSE_BYTES = 1024 * 1024
 _GROUP_RESPONSE_BYTES = 1024 * 1024
+_ROLE_RESPONSE_BYTES = 1024 * 1024
 _PRIVILEGE_LIMIT = 2048
 _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
 _GROUP_LIMIT = 2048
+_ROLE_LIMIT = 2048
+_ROLE_PRIVILEGE_LIMIT = 2048
 _TEXT_LIMIT = 2048
 _API_KEY_NAME_LIMIT = 128
 _API_KEY_PREFIX_LENGTH = 8
@@ -85,6 +90,11 @@ _MAX_GROUP_RENAME_PREVIEWS = 128
 _GROUP_MEMBERSHIP_PREVIEW_TTL_SECONDS = 300
 _MAX_GROUP_MEMBERSHIP_PREVIEWS = 128
 _GROUP_MUTATION_DEADLINE_SECONDS = 120.0
+_ROLE_MUTATION_DEADLINE_SECONDS = 120.0
+_ROLE_CREATE_PREVIEW_TTL_SECONDS = 300
+_MAX_ROLE_CREATE_PREVIEWS = 128
+_ROLE_UPDATE_PREVIEW_TTL_SECONDS = 300
+_MAX_ROLE_UPDATE_PREVIEWS = 128
 _GROUP_DELETE_PREVIEW_TTL_SECONDS = 300
 _MAX_GROUP_DELETE_PREVIEWS = 128
 _GROUP_DELETE_DEADLINE_SECONDS = 300.0
@@ -96,6 +106,7 @@ _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _USER_CREATE_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _GROUP_CREATE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _GROUP_NAME_LIMIT = 256
+_ROLE_NAME_LIMIT = 256
 _GROUP_MEMBER_LIMIT = 2048
 _GROUP_MEMBER_RESPONSE_BYTES = 1024 * 1024
 _USER_CREATE_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+$")
@@ -129,6 +140,14 @@ _GROUP_MEMBERSHIP_PREVIEWS: OrderedDict[
 _GROUP_MEMBERSHIP_PREVIEW_LOCK = Lock()
 _GROUP_DELETE_PREVIEWS: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _GROUP_DELETE_PREVIEW_LOCK = Lock()
+_ROLE_CREATE_PREVIEWS: OrderedDict[
+    str, tuple[float, str, str, str | None, str]
+] = OrderedDict()
+_ROLE_CREATE_PREVIEW_LOCK = Lock()
+_ROLE_UPDATE_PREVIEWS: OrderedDict[
+    str, tuple[float, str, dict[str, Any], dict[str, Any], str]
+] = OrderedDict()
+_ROLE_UPDATE_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -214,6 +233,62 @@ def _normalize_access_group(raw: Any) -> dict[str, Any]:
         "user_group_id": _canonical_uuid(raw.get("user_group_id")),
         "name": name,
         "is_builtin": is_builtin,
+    }
+
+
+def _normalize_access_privilege(raw: Any) -> dict[str, str | None]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid privilege record")
+    privilege_id = _canonical_uuid(raw.get("privilege_id"))
+    name = _bounded_text(raw.get("name"), limit=128)
+    if name is None:
+        raise ValueError("missing privilege name")
+    description = _bounded_text(
+        raw.get("description"), limit=_TEXT_LIMIT, optional=True
+    )
+    for text in (name, description):
+        if text is not None:
+            text.encode("utf-8", errors="strict")
+    return {
+        "privilege_id": privilege_id,
+        "name": name,
+        "description": description,
+    }
+
+
+def _normalize_access_role(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid role record")
+    role_id = _canonical_uuid(raw.get("role_id"))
+    name = _bounded_text(raw.get("name"), limit=_ROLE_NAME_LIMIT, optional=True)
+    description = _bounded_text(
+        raw.get("description"), limit=_TEXT_LIMIT, optional=True
+    )
+    is_builtin = raw.get("is_builtin")
+    privileges_raw = raw.get("privileges")
+    if type(is_builtin) is not bool:
+        raise ValueError("invalid role flags")
+    if not isinstance(privileges_raw, list) or len(privileges_raw) > _ROLE_PRIVILEGE_LIMIT:
+        raise ValueError("invalid role privilege list")
+    if name is not None:
+        name.encode("utf-8", errors="strict")
+    if description is not None:
+        description.encode("utf-8", errors="strict")
+    privileges = [_normalize_access_privilege(item) for item in privileges_raw]
+    privilege_ids = [item["privilege_id"] for item in privileges]
+    privilege_names = [item["name"] for item in privileges]
+    if (
+        len(set(privilege_ids)) != len(privilege_ids)
+        or len(set(privilege_names)) != len(privilege_names)
+    ):
+        raise ValueError("duplicate role privilege assignment")
+    privileges.sort(key=lambda item: (item["name"] or "", item["privilege_id"] or ""))
+    return {
+        "role_id": role_id,
+        "name": name,
+        "description": description,
+        "is_builtin": is_builtin,
+        "privileges": privileges,
     }
 
 
@@ -465,6 +540,147 @@ def _group_rename_preview(
             "owner_user_id": record[1],
             "target": dict(record[2]),
             "desired_name": record[3],
+            "preview_nonce": record[4],
+        }
+
+
+def _role_create_plan(
+    name: str, description: str | None, owner_id: str, nonce: str
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "create",
+        "scope": "controller_role",
+        "owner_user_id": owner_id,
+        "name": name,
+        "description": description,
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _ROLE_CREATE_PREVIEW_TTL_SECONDS,
+        "effects": ["Create one non-built-in GNS3 access role without privileges."],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_role_create_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _owner, _name, _description, _nonce)
+        in _ROLE_CREATE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _ROLE_CREATE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_role_create_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _ROLE_CREATE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_role_create_previews(now)
+        _ROLE_CREATE_PREVIEWS[fingerprint] = (
+            now + _ROLE_CREATE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            plan["name"],
+            plan["description"],
+            plan["preview_nonce"],
+        )
+        _ROLE_CREATE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ROLE_CREATE_PREVIEWS) > _MAX_ROLE_CREATE_PREVIEWS:
+            _ROLE_CREATE_PREVIEWS.popitem(last=False)
+
+
+def _role_create_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _ROLE_CREATE_PREVIEW_LOCK:
+        _purge_role_create_previews(time.monotonic())
+        record = (
+            _ROLE_CREATE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _ROLE_CREATE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "name": record[2],
+            "description": record[3],
+            "preview_nonce": record[4],
+        }
+
+
+def _role_update_plan(
+    target: dict[str, Any],
+    patch: dict[str, Any],
+    owner_id: str,
+    nonce: str,
+) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "action": "update",
+        "scope": "controller_role",
+        "owner_user_id": owner_id,
+        "target": copy.deepcopy(target),
+        "patch": copy.deepcopy(patch),
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _ROLE_UPDATE_PREVIEW_TTL_SECONDS,
+        "effects": ["Update selected metadata on one non-built-in GNS3 access role."],
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_role_update_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, _owner, _target, _patch, _nonce)
+        in _ROLE_UPDATE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _ROLE_UPDATE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_role_update_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _ROLE_UPDATE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_role_update_previews(now)
+        _ROLE_UPDATE_PREVIEWS[fingerprint] = (
+            now + _ROLE_UPDATE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            copy.deepcopy(plan["target"]),
+            copy.deepcopy(plan["patch"]),
+            plan["preview_nonce"],
+        )
+        _ROLE_UPDATE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ROLE_UPDATE_PREVIEWS) > _MAX_ROLE_UPDATE_PREVIEWS:
+            _ROLE_UPDATE_PREVIEWS.popitem(last=False)
+
+
+def _role_update_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _ROLE_UPDATE_PREVIEW_LOCK:
+        _purge_role_update_previews(time.monotonic())
+        record = (
+            _ROLE_UPDATE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _ROLE_UPDATE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "target": copy.deepcopy(record[2]),
+            "patch": copy.deepcopy(record[3]),
             "preview_nonce": record[4],
         }
 
@@ -755,6 +971,83 @@ async def _read_access_group_inventory(
     if asyncio.get_running_loop().time() > deadline:
         return None, "deadline_exceeded"
     return groups, None
+
+
+async def _read_access_role_inventory(
+    gns3: "IGns3Client", deadline: float
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_roles(max_response_bytes=_ROLE_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, "deadline_exceeded"
+    except Exception as exc:
+        return None, _read_error_category(exc)
+    if not isinstance(raw, list) or len(raw) > _ROLE_LIMIT:
+        return None, "invalid_upstream_response"
+    try:
+        roles = [_normalize_access_role(item) for item in raw]
+        ids = [item["role_id"] for item in roles]
+        names = [item["name"] for item in roles if item["name"] is not None]
+        if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+            return None, "invalid_upstream_response"
+        roles.sort(key=lambda item: item["role_id"])
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, "deadline_exceeded"
+    return roles, None
+
+
+async def _read_access_role_detail(
+    gns3: "IGns3Client", role_id: str, deadline: float
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        raw = await asyncio.wait_for(
+            gns3.get_role(role_id, max_response_bytes=_ROLE_RESPONSE_BYTES),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return None, "deadline_exceeded"
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+            return None, "role_not_found"
+        return None, _read_error_category(exc)
+    try:
+        role = _normalize_access_role(raw)
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return None, "invalid_upstream_response"
+    if role["role_id"] != role_id:
+        return None, "invalid_upstream_response"
+    if asyncio.get_running_loop().time() > deadline:
+        return None, "deadline_exceeded"
+    return role, None
+
+
+def _normalize_role_patch(raw: Any) -> dict[str, str | None]:
+    if not isinstance(raw, dict) or not raw or set(raw) - {"name", "description"}:
+        raise ValueError("invalid role patch")
+    patch: dict[str, str | None] = {}
+    if "name" in raw:
+        name = _bounded_text(raw["name"], limit=_ROLE_NAME_LIMIT)
+        if name is None:
+            raise ValueError("invalid role name")
+        name.encode("utf-8", errors="strict")
+        patch["name"] = name
+    if "description" in raw:
+        description = _bounded_text(
+            raw["description"], limit=_TEXT_LIMIT, optional=True
+        )
+        if description is not None:
+            description.encode("utf-8", errors="strict")
+        patch["description"] = description
+    return patch
 
 
 async def _read_access_group_detail(
@@ -2342,6 +2635,912 @@ async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
                 "deadline_seconds": int(_DEADLINE_SECONDS),
                 "output_bytes": _OUTPUT_BYTES,
             },
+        }
+    )
+
+
+async def access_role_impl(
+    gns3: "IGns3Client",
+    *,
+    action: str,
+    role_id: Any,
+    admin_profile_enabled: bool,
+    name: Any = None,
+    description: Any = None,
+    patch: Any = None,
+    confirm: Any = False,
+    expected_plan_sha256: Any = None,
+) -> str:
+    """Dispatch bounded role reads and confirmed metadata mutations."""
+    if action == "create":
+        if role_id is not None or patch is not None:
+            return _failure("invalid_arguments")
+        return await access_role_create_impl(
+            gns3,
+            name=name,
+            description=description,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action == "update":
+        if name is not None or description is not None:
+            return _failure("invalid_arguments")
+        return await access_role_update_impl(
+            gns3,
+            target_role_id=role_id,
+            patch=patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
+    if action not in {"list", "get"}:
+        return _failure("invalid_action")
+    if (
+        name is not None
+        or description is not None
+        or patch is not None
+        or confirm is not False
+        or expected_plan_sha256 is not None
+    ):
+        return _failure("invalid_arguments")
+    if action == "list":
+        if role_id is not None:
+            return _failure("invalid_arguments")
+        target_id = None
+    else:
+        try:
+            target_id = _canonical_uuid(role_id)
+        except (TypeError, ValueError, OverflowError):
+            return _failure("invalid_target")
+
+    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
+    try:
+        await asyncio.wait_for(
+            require_verified_superadmin(
+                gns3,
+                enabled=admin_profile_enabled,
+                operation="role inventory",
+            ),
+            timeout=min(10.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except AdminProfileDisabledError:
+        return _failure("admin_profile_disabled")
+    except AdminIdentityRequiredError:
+        return _failure("superadmin_identity_required")
+    except asyncio.TimeoutError:
+        return _failure("deadline_exceeded")
+    except Exception:
+        return _failure("controller_unavailable")
+
+    try:
+        if action == "list":
+            raw = await asyncio.wait_for(
+                gns3.get_roles(max_response_bytes=_ROLE_RESPONSE_BYTES),
+                timeout=min(20.0, _within_deadline(deadline)),
+            )
+        else:
+            raw = await asyncio.wait_for(
+                gns3.get_role(
+                    target_id or "", max_response_bytes=_ROLE_RESPONSE_BYTES
+                ),
+                timeout=min(20.0, _within_deadline(deadline)),
+            )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        return _failure("deadline_exceeded")
+    except Exception as exc:
+        if action == "get" and getattr(
+            getattr(exc, "response", None), "status_code", None
+        ) == 404:
+            return _failure("role_not_found")
+        return _failure(_read_error_category(exc))
+
+    limits = {
+        "response_bytes": _ROLE_RESPONSE_BYTES,
+        "record_limit": _ROLE_LIMIT,
+        "role_name_characters": _ROLE_NAME_LIMIT,
+        "privilege_limit_per_role": _ROLE_PRIVILEGE_LIMIT,
+        "text_characters": _TEXT_LIMIT,
+        "deadline_seconds": int(_DEADLINE_SECONDS),
+        "output_bytes": _OUTPUT_BYTES,
+    }
+    try:
+        if action == "list":
+            if not isinstance(raw, list) or len(raw) > _ROLE_LIMIT:
+                return _failure("invalid_upstream_response")
+            roles = [_normalize_access_role(item) for item in raw]
+            role_ids = [item["role_id"] for item in roles]
+            role_names = [item["name"] for item in roles if item["name"] is not None]
+            if (
+                len(set(role_ids)) != len(role_ids)
+                or len(set(role_names)) != len(role_names)
+            ):
+                return _failure("invalid_upstream_response")
+            roles.sort(key=lambda item: item["role_id"])
+            if asyncio.get_running_loop().time() > deadline:
+                return _failure("deadline_exceeded")
+            return _serialize(
+                {
+                    "status": "complete",
+                    "action": "list",
+                    "count": len(roles),
+                    "roles": roles,
+                    "limits": limits,
+                }
+            )
+
+        role = _normalize_access_role(raw)
+        if role["role_id"] != target_id:
+            return _failure("invalid_upstream_response")
+        if asyncio.get_running_loop().time() > deadline:
+            return _failure("deadline_exceeded")
+        return _serialize(
+            {
+                "status": "complete",
+                "action": "get",
+                "requested_role_id": target_id,
+                "role": role,
+                "limits": limits,
+            }
+        )
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return _failure("invalid_upstream_response")
+
+
+def _access_role_create_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_role: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "request_rejected",
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_role is not None:
+        safe_role = observed_role
+    else:
+        safe_role = None
+        desired_observed = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "create",
+            "name": plan["name"],
+            "description": plan["description"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_role": safe_role,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat create. Inspect the role inventory and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_role_create(
+    gns3: "IGns3Client",
+    *,
+    role_id: str | None,
+    name: str,
+    description: str | None,
+    deadline: float,
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    if role_id is not None:
+        role, error = await _read_access_role_detail(gns3, role_id, deadline)
+        if role is not None:
+            desired = (
+                role["name"] == name
+                and role["description"] == description
+                and role["is_builtin"] is False
+                and not role["privileges"]
+            )
+            return "observed", role, desired
+        if error not in {"role_not_found"}:
+            return "unknown", None, None
+
+    roles, error = await _read_access_role_inventory(gns3, deadline)
+    if error is not None or roles is None:
+        return "unknown", None, None
+    matches = [role for role in roles if role["name"] == name]
+    if not matches:
+        return "not_observed", None, None
+    if len(matches) != 1:
+        return "unknown", None, None
+    role = matches[0]
+    desired = (
+        role["description"] == description
+        and role["is_builtin"] is False
+        and not role["privileges"]
+    )
+    return "observed", role, desired
+
+
+async def access_role_create_impl(
+    gns3: "IGns3Client",
+    *,
+    name: Any,
+    description: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and create one role with a single bounded POST and read-back."""
+    try:
+        normalized_name = _bounded_text(name, limit=_ROLE_NAME_LIMIT)
+        if normalized_name is None:
+            return _failure("invalid_role_name")
+        normalized_name.encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return _failure("invalid_role_name")
+    try:
+        normalized_description = _bounded_text(
+            description, limit=_TEXT_LIMIT, optional=True
+        )
+        if normalized_description is not None:
+            normalized_description.encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return _failure("invalid_role_description")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _ROLE_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    roles, inventory_error = await _read_access_role_inventory(gns3, deadline)
+    if inventory_error is not None or roles is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    if any(role["name"] == normalized_name for role in roles):
+        return _failure("role_conflict")
+
+    if not confirm:
+        plan = _role_create_plan(
+            normalized_name,
+            normalized_description,
+            owner_id,
+            secrets.token_hex(16),
+        )
+        _store_role_create_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _role_create_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["name"] != normalized_name
+        or preview["description"] != normalized_description
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _role_create_plan(
+        normalized_name,
+        normalized_description,
+        owner_id,
+        preview["preview_nonce"],
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 role creation")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    final_owner, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role management confirmation",
+    )
+    if final_identity_error is not None or final_owner is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner, owner_id):
+        return _failure("plan_changed")
+    final_roles, final_inventory_error = await _read_access_role_inventory(
+        gns3, deadline
+    )
+    if final_inventory_error is not None or final_roles is None:
+        return _failure(final_inventory_error or "invalid_upstream_response")
+    if any(role["name"] == normalized_name for role in final_roles):
+        return _failure("role_conflict")
+    consumed = _role_create_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["name"] != normalized_name
+        or consumed["description"] != normalized_description
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        raw_created = await asyncio.wait_for(
+            gns3.create_role(normalized_name, normalized_description),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        read_status, observed, desired = await _readback_access_role_create(
+            gns3,
+            role_id=None,
+            name=normalized_name,
+            description=normalized_description,
+            deadline=deadline,
+        )
+        return _access_role_create_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    except GNS3AccessRoleCreateResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 400:
+                return _failure("role_conflict")
+            if (
+                exc.status_code is not None
+                and 400 <= exc.status_code < 500
+                and exc.status_code != 409
+            ):
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category == "request_rejected":
+            category = "unexpected_status"
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "response_parse_error",
+            "request_error",
+            "unexpected_status",
+            "response_schema_mismatch",
+        }:
+            category = "request_error"
+        candidate_id = None
+        if exc.status_code == 201:
+            # The body was rejected locally after the controller acknowledged POST.
+            candidate_id = None
+        read_status, observed, desired = await _readback_access_role_create(
+            gns3,
+            role_id=candidate_id,
+            name=normalized_name,
+            description=normalized_description,
+            deadline=deadline,
+        )
+        return _access_role_create_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 201,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    except Exception:
+        read_status, observed, desired = await _readback_access_role_create(
+            gns3,
+            role_id=None,
+            name=normalized_name,
+            description=normalized_description,
+            deadline=deadline,
+        )
+        return _access_role_create_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+
+    try:
+        created = _normalize_access_role(raw_created)
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        read_status, observed, desired = await _readback_access_role_create(
+            gns3,
+            role_id=None,
+            name=normalized_name,
+            description=normalized_description,
+            deadline=deadline,
+        )
+        return _access_role_create_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    if (
+        created["name"] != normalized_name
+        or created["description"] != normalized_description
+        or created["is_builtin"]
+        or created["privileges"]
+    ):
+        read_status, observed, desired = await _readback_access_role_create(
+            gns3,
+            role_id=created["role_id"],
+            name=normalized_name,
+            description=normalized_description,
+            deadline=deadline,
+        )
+        return _access_role_create_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    read_status, observed, desired = await _readback_access_role_create(
+        gns3,
+        role_id=created["role_id"],
+        name=normalized_name,
+        description=normalized_description,
+        deadline=deadline,
+    )
+    if read_status != "observed" or observed is None or desired is not True:
+        category = (
+            "readback_unavailable"
+            if read_status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_role_create_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    return _serialize(
+        {
+            "status": "created",
+            "action": "create",
+            "name": normalized_name,
+            "description": normalized_description,
+            "plan_sha256": plan["plan_sha256"],
+            "role": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_role_update_noop(
+    role: dict[str, Any], patch: dict[str, str | None]
+) -> str:
+    return _serialize(
+        {
+            "status": "already_satisfied",
+            "action": "update",
+            "patch": patch,
+            "role": role,
+            "controller_acknowledged": False,
+            "readback_status": "inventory_observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_role_update_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_role: dict[str, Any] | None,
+    desired_observed: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_role is not None:
+        safe_role = observed_role
+    else:
+        safe_role = None
+        desired_observed = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": "update",
+            "target_role_id": plan["target"]["role_id"],
+            "patch": plan["patch"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "desired_state_observed": desired_observed,
+            "observed_role": safe_role,
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat update. Inspect the exact role and request a fresh preview "
+                "before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_role_update(
+    gns3: "IGns3Client",
+    *,
+    role_id: str,
+    patch: dict[str, str | None],
+    deadline: float,
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    role, error = await _read_access_role_detail(gns3, role_id, deadline)
+    if role is None:
+        return ("not_observed", None, None) if error == "role_not_found" else ("unknown", None, None)
+    desired = (
+        role["is_builtin"] is False
+        and all(role.get(key) == value for key, value in patch.items())
+    )
+    return "observed", role, desired
+
+
+async def access_role_update_impl(
+    gns3: "IGns3Client",
+    *,
+    target_role_id: str,
+    patch: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Preview and update selected role metadata without retrying ambiguous writes."""
+    try:
+        canonical_role_id = _canonical_uuid(target_role_id)
+    except (TypeError, ValueError, OverflowError):
+        return _failure("invalid_target")
+    if not isinstance(patch, dict):
+        return _failure("invalid_role_patch")
+    if not patch:
+        return _failure("empty_patch")
+    if set(patch) - {"name", "description"}:
+        return _failure("invalid_role_patch")
+    if "name" in patch:
+        name_value = patch["name"]
+        if (
+            not isinstance(name_value, str)
+            or not name_value
+            or len(name_value) > _ROLE_NAME_LIMIT
+            or _CONTROL_CHARACTERS.search(name_value)
+        ):
+            return _failure("invalid_role_name")
+    if "description" in patch:
+        description_value = patch["description"]
+        if description_value is not None and (
+            not isinstance(description_value, str)
+            or len(description_value) > _TEXT_LIMIT
+            or _CONTROL_CHARACTERS.search(description_value)
+        ):
+            return _failure("invalid_role_description")
+    try:
+        normalized_patch = _normalize_role_patch(patch)
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return _failure("invalid_role_patch")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    deadline = asyncio.get_running_loop().time() + _ROLE_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    roles, inventory_error = await _read_access_role_inventory(gns3, deadline)
+    if inventory_error is not None or roles is None:
+        return _failure(inventory_error or "invalid_upstream_response")
+    target = next(
+        (role for role in roles if role["role_id"] == canonical_role_id), None
+    )
+    if target is None:
+        return _failure("role_not_found")
+    if target["is_builtin"]:
+        return _failure("protected_role")
+    if "name" in normalized_patch and any(
+        role["role_id"] != canonical_role_id
+        and role["name"] == normalized_patch["name"]
+        for role in roles
+    ):
+        return _failure("role_conflict")
+    effective_patch = {
+        key: value
+        for key, value in normalized_patch.items()
+        if target[key] != value
+    }
+    if not effective_patch:
+        return _access_role_update_noop(target, normalized_patch)
+
+    if not confirm:
+        plan = _role_update_plan(
+            target, effective_patch, owner_id, secrets.token_hex(16)
+        )
+        _store_role_update_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _role_update_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["target"] != target
+        or preview["patch"] != effective_patch
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _role_update_plan(
+        target, effective_patch, owner_id, preview["preview_nonce"]
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 role update")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    final_owner, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role update confirmation",
+    )
+    if final_identity_error is not None or final_owner is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner, owner_id):
+        return _failure("plan_changed")
+    final_roles, final_inventory_error = await _read_access_role_inventory(
+        gns3, deadline
+    )
+    if final_inventory_error is not None or final_roles is None:
+        return _failure(final_inventory_error or "invalid_upstream_response")
+    final_target = next(
+        (role for role in final_roles if role["role_id"] == canonical_role_id),
+        None,
+    )
+    if final_target is None:
+        return _failure("role_not_found")
+    if final_target["is_builtin"]:
+        return _failure("protected_role")
+    if "name" in effective_patch and any(
+        role["role_id"] != canonical_role_id
+        and role["name"] == effective_patch["name"]
+        for role in final_roles
+    ):
+        return _failure("role_conflict")
+    final_effective_patch = {
+        key: value
+        for key, value in effective_patch.items()
+        if final_target[key] != value
+    }
+    if final_target != target or final_effective_patch != effective_patch:
+        return _failure("plan_changed")
+    consumed = _role_update_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["target"] != target
+        or consumed["patch"] != effective_patch
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        raw_updated = await asyncio.wait_for(
+            gns3.update_role(canonical_role_id, effective_patch),
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        read_status, observed, desired = await _readback_access_role_update(
+            gns3,
+            role_id=canonical_role_id,
+            patch=effective_patch,
+            deadline=deadline,
+        )
+        return _access_role_update_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    except GNS3AccessRoleUpdateResponseError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 404:
+                return _failure("role_not_found")
+            if (
+                exc.status_code is not None
+                and 400 <= exc.status_code < 500
+                and exc.status_code != 409
+            ):
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category == "request_rejected":
+            category = "unexpected_status"
+        if category not in {
+            "timeout",
+            "response_too_large",
+            "response_parse_error",
+            "request_error",
+            "unexpected_status",
+            "response_schema_mismatch",
+        }:
+            category = "request_error"
+        read_status, observed, desired = await _readback_access_role_update(
+            gns3,
+            role_id=canonical_role_id,
+            patch=effective_patch,
+            deadline=deadline,
+        )
+        return _access_role_update_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 200,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    except Exception:
+        read_status, observed, desired = await _readback_access_role_update(
+            gns3,
+            role_id=canonical_role_id,
+            patch=effective_patch,
+            deadline=deadline,
+        )
+        return _access_role_update_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+
+    try:
+        updated = _normalize_access_role(raw_updated)
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        read_status, observed, desired = await _readback_access_role_update(
+            gns3,
+            role_id=canonical_role_id,
+            patch=effective_patch,
+            deadline=deadline,
+        )
+        return _access_role_update_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    if (
+        updated["role_id"] != canonical_role_id
+        or updated["is_builtin"]
+        or any(updated.get(key) != value for key, value in effective_patch.items())
+    ):
+        read_status, observed, desired = await _readback_access_role_update(
+            gns3,
+            role_id=canonical_role_id,
+            patch=effective_patch,
+            deadline=deadline,
+        )
+        return _access_role_update_uncertain(
+            plan,
+            "response_schema_mismatch",
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    read_status, observed, desired = await _readback_access_role_update(
+        gns3,
+        role_id=canonical_role_id,
+        patch=effective_patch,
+        deadline=deadline,
+    )
+    if read_status != "observed" or observed is None or desired is not True:
+        category = (
+            "readback_unavailable"
+            if read_status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_role_update_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            desired_observed=desired,
+        )
+    return _serialize(
+        {
+            "status": "updated",
+            "action": "update",
+            "target_role_id": canonical_role_id,
+            "patch": effective_patch,
+            "plan_sha256": plan["plan_sha256"],
+            "role": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
         }
     )
 

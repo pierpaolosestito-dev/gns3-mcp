@@ -36,6 +36,8 @@ _TIMESTAMP = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)
 _API_KEY_LIMIT = 2048
 _USER_LIMIT = 2048
 _GROUP_LIMIT = 2048
+_ROLE_LIMIT = 2048
+_ROLE_PRIVILEGE_LIMIT = 2048
 _GROUP_MEMBER_LIMIT = 2048
 _ACCESS_ACL_LIMIT = 10_000
 _ACCESS_ACL_PATH_LIMIT = 2_048
@@ -54,6 +56,11 @@ _GROUP_CREATE_NAME = Annotated[
     StrictStr,
     StringConstraints(min_length=3, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
 ]
+_ROLE_MUTATION_NAME = Annotated[
+    StrictStr, StringConstraints(min_length=1, max_length=256)
+]
+_ROLE_MUTATION_DESCRIPTION = Annotated[StrictStr, StringConstraints(max_length=2048)]
+_ROLE_PATCH = dict[Literal["name", "description"], StrictStr | None]
 _GROUP_MEMBERSHIP_ACCESS_EFFECT = (
     "Group ACEs may affect access; effective rights are not computed."
 )
@@ -108,6 +115,25 @@ class AccessPrivilege(_AccessOutputModel):
     privilege_id: _UUID_TEXT
     name: _SHORT_TEXT
     description: _DESCRIPTION | None
+
+
+class AccessRole(_AccessOutputModel):
+    role_id: _UUID_TEXT
+    name: Annotated[StrictStr, StringConstraints(max_length=256)] | None
+    description: _DESCRIPTION | None
+    is_builtin: StrictBool
+    privileges: list[AccessPrivilege] = Field(max_length=_ROLE_PRIVILEGE_LIMIT)
+
+    @model_validator(mode="after")
+    def validate_privileges(self) -> "AccessRole":
+        privilege_ids = [item.privilege_id for item in self.privileges]
+        privilege_names = [item.name for item in self.privileges]
+        if (
+            len(set(privilege_ids)) != len(privilege_ids)
+            or len(set(privilege_names)) != len(privilege_names)
+        ):
+            raise ValueError("role privilege assignments contain duplicates")
+        return self
 
 
 class AccessApiKeyMetadata(_AccessOutputModel):
@@ -224,6 +250,268 @@ class AccessGroupDetailComplete(_AccessOutputModel):
     def validate_target(self) -> "AccessGroupDetailComplete":
         if self.group.user_group_id != self.requested_group_id:
             raise ValueError("group detail identity does not match the requested ID")
+        return self
+
+
+class AccessRoleLimits(_AccessOutputModel):
+    response_bytes: Literal[1_048_576]
+    record_limit: Literal[_ROLE_LIMIT]
+    role_name_characters: Literal[256]
+    privilege_limit_per_role: Literal[_ROLE_PRIVILEGE_LIMIT]
+    text_characters: Literal[2048]
+    deadline_seconds: Literal[30]
+    output_bytes: Literal[1_048_576]
+
+
+class AccessRoleListComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["list"]
+    count: Annotated[StrictInt, Field(ge=0, le=_ROLE_LIMIT)]
+    roles: list[AccessRole] = Field(max_length=_ROLE_LIMIT)
+    limits: AccessRoleLimits
+
+    @model_validator(mode="after")
+    def validate_inventory(self) -> "AccessRoleListComplete":
+        role_ids = [item.role_id for item in self.roles]
+        role_names = [item.name for item in self.roles if item.name is not None]
+        if (
+            self.count != len(self.roles)
+            or len(set(role_ids)) != len(role_ids)
+            or len(set(role_names)) != len(role_names)
+        ):
+            raise ValueError("role inventory count or identities are inconsistent")
+        return self
+
+
+class AccessRoleDetailComplete(_AccessOutputModel):
+    status: Literal["complete"]
+    action: Literal["get"]
+    requested_role_id: _UUID_TEXT
+    role: AccessRole
+    limits: AccessRoleLimits
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AccessRoleDetailComplete":
+        if self.role.role_id != self.requested_role_id:
+            raise ValueError("role detail identity does not match the requested ID")
+        return self
+
+
+def _validate_role_patch(patch: dict[str, StrictStr | None]) -> None:
+    if not patch or len(patch) > 2:
+        raise ValueError("role patch must contain one or two fields")
+    if "name" in patch:
+        value = patch["name"]
+        if value is None or not value or len(value) > 256:
+            raise ValueError("role patch name is invalid")
+    if "description" in patch:
+        value = patch["description"]
+        if value is not None and len(value) > 2048:
+            raise ValueError("role patch description is invalid")
+    for value in patch.values():
+        if value is not None:
+            if any(ord(char) < 32 or ord(char) == 127 for char in value):
+                raise ValueError("role patch text contains control characters")
+            value.encode("utf-8", errors="strict")
+
+
+def _role_patch_satisfied(
+    patch: dict[str, StrictStr | None], role: AccessRole
+) -> bool:
+    return all(getattr(role, key) == value for key, value in patch.items())
+
+
+class AccessRoleCreatePlan(_AccessOutputModel):
+    action: Literal["create"]
+    scope: Literal["controller_role"]
+    owner_user_id: _UUID_TEXT
+    name: _ROLE_MUTATION_NAME
+    description: _ROLE_MUTATION_DESCRIPTION | None
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[
+        Literal["Create one non-built-in GNS3 access role without privileges."]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+
+class AccessRoleCreatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessRoleCreatePlan
+
+
+class AccessRoleCreateComplete(_AccessOutputModel):
+    status: Literal["created"]
+    action: Literal["create"]
+    name: _ROLE_MUTATION_NAME
+    description: _ROLE_MUTATION_DESCRIPTION | None
+    plan_sha256: _SHA256
+    role: AccessRole
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_created_role(self) -> "AccessRoleCreateComplete":
+        if (
+            self.role.name != self.name
+            or self.role.description != self.description
+            or self.role.is_builtin
+            or self.role.privileges
+        ):
+            raise ValueError("created role read-back does not match the request")
+        return self
+
+
+class AccessRoleCreateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["create"]
+    name: _ROLE_MUTATION_NAME
+    description: _ROLE_MUTATION_DESCRIPTION | None
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "request_rejected",
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_role: AccessRole | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat create. Inspect the role inventory and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessRoleCreateUncertain":
+        if self.readback_status == "observed":
+            if self.observed_role is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed role read-back is inconsistent")
+        elif self.observed_role is not None or self.desired_state_observed is not None:
+            raise ValueError("missing role read-back is inconsistent")
+        return self
+
+
+class AccessRoleUpdatePlan(_AccessOutputModel):
+    action: Literal["update"]
+    scope: Literal["controller_role"]
+    owner_user_id: _UUID_TEXT
+    target: AccessRole
+    patch: _ROLE_PATCH = Field(min_length=1, max_length=2)
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[
+        Literal["Update selected metadata on one non-built-in GNS3 access role."]
+    ] = Field(min_length=1, max_length=1)
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> "AccessRoleUpdatePlan":
+        if self.target.is_builtin:
+            raise ValueError("built-in roles cannot be updated")
+        _validate_role_patch(self.patch)
+        return self
+
+
+class AccessRoleUpdatePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessRoleUpdatePlan
+
+
+class AccessRoleUpdateComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["update"]
+    target_role_id: _UUID_TEXT
+    patch: _ROLE_PATCH = Field(min_length=1, max_length=2)
+    plan_sha256: _SHA256
+    role: AccessRole
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_updated_role(self) -> "AccessRoleUpdateComplete":
+        _validate_role_patch(self.patch)
+        if (
+            self.role.role_id != self.target_role_id
+            or self.role.is_builtin
+            or not _role_patch_satisfied(self.patch, self.role)
+        ):
+            raise ValueError("updated role read-back does not match the request")
+        return self
+
+
+class AccessRoleUpdateNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["update"]
+    patch: _ROLE_PATCH = Field(min_length=1, max_length=2)
+    role: AccessRole
+    controller_acknowledged: Literal[False]
+    readback_status: Literal["inventory_observed"]
+    desired_state_observed: Literal[True]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_noop_role(self) -> "AccessRoleUpdateNoop":
+        _validate_role_patch(self.patch)
+        if self.role.is_builtin or not _role_patch_satisfied(self.patch, self.role):
+            raise ValueError("already-satisfied role does not match the request")
+        return self
+
+
+class AccessRoleUpdateUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["update"]
+    target_role_id: _UUID_TEXT
+    patch: _ROLE_PATCH = Field(min_length=1, max_length=2)
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "response_parse_error",
+        "request_error",
+        "unexpected_status",
+        "response_schema_mismatch",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: StrictBool | None
+    observed_role: AccessRole | None
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat update. Inspect the exact role and request a fresh preview "
+        "before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessRoleUpdateUncertain":
+        _validate_role_patch(self.patch)
+        if self.readback_status == "observed":
+            if self.observed_role is None or self.desired_state_observed not in {True, False}:
+                raise ValueError("observed role read-back is inconsistent")
+            if self.observed_role.role_id != self.target_role_id:
+                raise ValueError("observed role identity does not match the target")
+        elif self.observed_role is not None or self.desired_state_observed is not None:
+            raise ValueError("missing role read-back is inconsistent")
         return self
 
 
@@ -1341,6 +1629,12 @@ class AccessError(_AccessOutputModel):
         "empty_patch",
         "protected_target",
         "group_not_found",
+        "role_not_found",
+        "role_conflict",
+        "protected_role",
+        "invalid_role_name",
+        "invalid_role_description",
+        "invalid_role_patch",
         "invalid_group_name",
         "group_conflict",
         "protected_group",
@@ -1395,6 +1689,19 @@ AccessGroupOutput = (
     | AccessError
     | AccessInvalidResponse
 )
+AccessRoleOutput = (
+    AccessRoleListComplete
+    | AccessRoleDetailComplete
+    | AccessRoleCreatePreview
+    | AccessRoleCreateComplete
+    | AccessRoleCreateUncertain
+    | AccessRoleUpdatePreview
+    | AccessRoleUpdateComplete
+    | AccessRoleUpdateNoop
+    | AccessRoleUpdateUncertain
+    | AccessError
+    | AccessInvalidResponse
+)
 AccessApiKeyListOutput = AccessApiKeyListComplete | AccessError | AccessInvalidResponse
 AccessApiKeyOutput = (
     AccessApiKeyListComplete
@@ -1412,6 +1719,7 @@ _WHOAMI_ADAPTER = TypeAdapter(AccessWhoAmIOutput)
 _PRIVILEGE_CATALOG_ADAPTER = TypeAdapter(AccessPrivilegeCatalogOutput)
 _ACCESS_USER_ADAPTER = TypeAdapter(AccessUserOutput)
 _ACCESS_GROUP_ADAPTER = TypeAdapter(AccessGroupOutput)
+_ACCESS_ROLE_ADAPTER = TypeAdapter(AccessRoleOutput)
 _API_KEY_LIST_ADAPTER = TypeAdapter(AccessApiKeyListOutput)
 _API_KEY_ADAPTER = TypeAdapter(AccessApiKeyOutput)
 
@@ -1446,6 +1754,11 @@ def structure_access_user_output(value: str) -> AccessUserOutput:
 def structure_access_group_output(value: str) -> AccessGroupOutput:
     """Strictly validate bounded group inventory, detail, or create output."""
     return _structure(value, _ACCESS_GROUP_ADAPTER)
+
+
+def structure_access_role_output(value: str) -> AccessRoleOutput:
+    """Strictly validate bounded role inventory/detail and assigned privileges."""
+    return _structure(value, _ACCESS_ROLE_ADAPTER)
 
 
 def structure_access_api_key_list_output(value: str) -> AccessApiKeyListOutput:
