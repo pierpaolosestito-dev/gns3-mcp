@@ -24,6 +24,7 @@ from exceptions import (
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessGroupUpdateResponseError,
     GNS3AccessRoleCreateResponseError,
+    GNS3AccessRolePrivilegeMutationError,
     GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserDeleteResponseError,
     GNS3AccessUserUpdateResponseError,
@@ -98,6 +99,7 @@ _ACCESS_ROLE_CREATE_RESPONSE_BYTES = 64 * 1024
 _ACCESS_ROLE_CREATE_REQUEST_BYTES = 8 * 1024
 _ACCESS_ROLE_UPDATE_RESPONSE_BYTES = 64 * 1024
 _ACCESS_ROLE_UPDATE_REQUEST_BYTES = 8 * 1024
+_ACCESS_ROLE_PRIVILEGE_MUTATION_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_DELETE_RESPONSE_BYTES = 4 * 1024
 _ACCESS_GROUP_MEMBERS_RESPONSE_BYTES = 1024 * 1024
 _ACCESS_GROUP_MEMBERSHIP_WRITE_RESPONSE_BYTES = 4 * 1024
@@ -1652,6 +1654,62 @@ class GNS3Client(IGns3Client):
             value.encode("utf-8", errors="strict")
         except UnicodeError:
             raise ValueError("GNS3 role text is invalid") from None
+
+    @staticmethod
+    def _canonical_access_role_id(role_id: str) -> str:
+        if not isinstance(role_id, str):
+            raise ValueError("GNS3 role ID must be a UUID")
+        try:
+            canonical_id = str(UUID(role_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 role ID must be a UUID") from None
+        if role_id.casefold() != canonical_id:
+            raise ValueError("GNS3 role ID must be a canonical UUID")
+        return canonical_id
+
+    @staticmethod
+    def _canonical_access_privilege_id(privilege_id: str) -> str:
+        if not isinstance(privilege_id, str):
+            raise ValueError("GNS3 privilege ID must be a UUID")
+        try:
+            canonical_id = str(UUID(privilege_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("GNS3 privilege ID must be a UUID") from None
+        if privilege_id.casefold() != canonical_id:
+            raise ValueError("GNS3 privilege ID must be a canonical UUID")
+        return canonical_id
+
+    @guard_controller_mutation
+    async def add_role_privilege(self, role_id: str, privilege_id: str) -> None:
+        """Add one role privilege using exact body-free HTTP 204; never retry."""
+        canonical_role_id = self._canonical_access_role_id(role_id)
+        canonical_privilege_id = self._canonical_access_privilege_id(privilege_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "PUT",
+            f"{self.base_url}/v3/access/roles/{quote(canonical_role_id, safe='')}"
+            f"/privileges/{quote(canonical_privilege_id, safe='')}",
+            max_response_bytes=_ACCESS_ROLE_PRIVILEGE_MUTATION_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessRolePrivilegeMutationError(*failure)
+
+    @guard_controller_mutation
+    async def remove_role_privilege(self, role_id: str, privilege_id: str) -> None:
+        """Remove one role privilege using exact body-free HTTP 204; never retry."""
+        canonical_role_id = self._canonical_access_role_id(role_id)
+        canonical_privilege_id = self._canonical_access_privilege_id(privilege_id)
+        await self._ensure_authenticated()
+        failure = await self._request_bodyless_204(
+            "DELETE",
+            f"{self.base_url}/v3/access/roles/{quote(canonical_role_id, safe='')}"
+            f"/privileges/{quote(canonical_privilege_id, safe='')}",
+            max_response_bytes=_ACCESS_ROLE_PRIVILEGE_MUTATION_RESPONSE_BYTES,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+        if failure is not None:
+            raise GNS3AccessRolePrivilegeMutationError(*failure)
 
     async def get_user_groups(
         self, *, max_response_bytes: int | None = None

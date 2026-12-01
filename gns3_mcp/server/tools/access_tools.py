@@ -29,6 +29,7 @@ from exceptions import (
     GNS3AccessGroupCreateResponseError,
     GNS3AccessGroupMembershipResponseError,
     GNS3AccessRoleCreateResponseError,
+    GNS3AccessRolePrivilegeMutationError,
     GNS3AccessRoleUpdateResponseError,
     GNS3AccessUserCreateResponseError,
     GNS3AccessUserDeleteResponseError,
@@ -95,6 +96,8 @@ _ROLE_CREATE_PREVIEW_TTL_SECONDS = 300
 _MAX_ROLE_CREATE_PREVIEWS = 128
 _ROLE_UPDATE_PREVIEW_TTL_SECONDS = 300
 _MAX_ROLE_UPDATE_PREVIEWS = 128
+_ROLE_PRIVILEGE_PREVIEW_TTL_SECONDS = 300
+_MAX_ROLE_PRIVILEGE_PREVIEWS = 128
 _GROUP_DELETE_PREVIEW_TTL_SECONDS = 300
 _MAX_GROUP_DELETE_PREVIEWS = 128
 _GROUP_DELETE_DEADLINE_SECONDS = 300.0
@@ -148,6 +151,10 @@ _ROLE_UPDATE_PREVIEWS: OrderedDict[
     str, tuple[float, str, dict[str, Any], dict[str, Any], str]
 ] = OrderedDict()
 _ROLE_UPDATE_PREVIEW_LOCK = Lock()
+_ROLE_PRIVILEGE_PREVIEWS: OrderedDict[
+    str, tuple[float, str, dict[str, Any], dict[str, Any], bool, str, str]
+] = OrderedDict()
+_ROLE_PRIVILEGE_PREVIEW_LOCK = Lock()
 
 
 def _failure(category: str) -> str:
@@ -682,6 +689,95 @@ def _role_update_preview(
             "target": copy.deepcopy(record[2]),
             "patch": copy.deepcopy(record[3]),
             "preview_nonce": record[4],
+        }
+
+
+def _role_privilege_plan(
+    action: str,
+    target: dict[str, Any],
+    privilege: dict[str, str | None],
+    owner_id: str,
+    desired_assignment: bool,
+    nonce: str,
+) -> dict[str, Any]:
+    assignment_before = any(
+        item["privilege_id"] == privilege["privilege_id"]
+        for item in target["privileges"]
+    )
+    plan: dict[str, Any] = {
+        "action": action,
+        "scope": "controller_role",
+        "owner_user_id": owner_id,
+        "target": copy.deepcopy(target),
+        "privilege": dict(privilege),
+        "assignment_before": assignment_before,
+        "desired_assignment": desired_assignment,
+        "preview_nonce": nonce,
+        "preview_ttl_seconds": _ROLE_PRIVILEGE_PREVIEW_TTL_SECONDS,
+        "effects": [
+            "Change one role privilege assignment; effective rights are not computed."
+        ],
+        "access_effect": (
+            "Role privilege changes may affect access through ACEs; effective rights are not computed."
+        ),
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan["plan_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8", errors="strict")
+    ).hexdigest()
+    return plan
+
+
+def _purge_role_privilege_previews(now: float) -> None:
+    expired = [
+        fingerprint
+        for fingerprint, (expires_at, *_rest)
+        in _ROLE_PRIVILEGE_PREVIEWS.items()
+        if expires_at <= now
+    ]
+    for fingerprint in expired:
+        _ROLE_PRIVILEGE_PREVIEWS.pop(fingerprint, None)
+
+
+def _store_role_privilege_preview(plan: dict[str, Any]) -> None:
+    fingerprint = plan["plan_sha256"]
+    with _ROLE_PRIVILEGE_PREVIEW_LOCK:
+        now = time.monotonic()
+        _purge_role_privilege_previews(now)
+        _ROLE_PRIVILEGE_PREVIEWS[fingerprint] = (
+            now + _ROLE_PRIVILEGE_PREVIEW_TTL_SECONDS,
+            plan["owner_user_id"],
+            copy.deepcopy(plan["target"]),
+            dict(plan["privilege"]),
+            plan["desired_assignment"],
+            plan["preview_nonce"],
+            plan["action"],
+        )
+        _ROLE_PRIVILEGE_PREVIEWS.move_to_end(fingerprint)
+        while len(_ROLE_PRIVILEGE_PREVIEWS) > _MAX_ROLE_PRIVILEGE_PREVIEWS:
+            _ROLE_PRIVILEGE_PREVIEWS.popitem(last=False)
+
+
+def _role_privilege_preview(
+    fingerprint: str, *, consume: bool = False
+) -> dict[str, Any] | None:
+    with _ROLE_PRIVILEGE_PREVIEW_LOCK:
+        _purge_role_privilege_previews(time.monotonic())
+        record = (
+            _ROLE_PRIVILEGE_PREVIEWS.pop(fingerprint, None)
+            if consume
+            else _ROLE_PRIVILEGE_PREVIEWS.get(fingerprint)
+        )
+        if record is None:
+            return None
+        return {
+            "plan_sha256": fingerprint,
+            "owner_user_id": record[1],
+            "target": copy.deepcopy(record[2]),
+            "privilege": dict(record[3]),
+            "desired_assignment": record[4],
+            "preview_nonce": record[5],
+            "action": record[6],
         }
 
 
@@ -2574,9 +2670,9 @@ async def access_whoami_impl(gns3: "IGns3Client") -> str:
     return _serialize({"status": "complete", "identity": identity})
 
 
-async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
-    """Return the bounded controller privilege definitions, not user grants."""
-    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
+async def _read_access_privilege_catalog(
+    gns3: "IGns3Client", deadline: float
+) -> tuple[list[dict[str, str | None]] | None, str | None]:
     try:
         raw = await asyncio.wait_for(
             gns3.get_privileges(max_response_bytes=_PRIVILEGE_RESPONSE_BYTES),
@@ -2585,42 +2681,34 @@ async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
-        return _failure("deadline_exceeded")
+        return None, "deadline_exceeded"
     except Exception as exc:
-        return _failure(_read_error_category(exc))
-
+        return None, _read_error_category(exc)
     if not isinstance(raw, list) or len(raw) > _PRIVILEGE_LIMIT:
-        return _failure("invalid_upstream_response")
+        return None, "invalid_upstream_response"
     try:
-        privileges: list[dict[str, str | None]] = []
-        seen_ids: set[str] = set()
-        seen_names: set[str] = set()
-        for item in raw:
-            if not isinstance(item, dict):
-                raise ValueError("invalid privilege record")
-            privilege_id = _canonical_uuid(item.get("privilege_id"))
-            name = _bounded_text(item.get("name"), limit=128)
-            if name is None:
-                raise ValueError("missing privilege name")
-            description = _bounded_text(
-                item.get("description"), limit=_TEXT_LIMIT, optional=True
-            )
-            if privilege_id in seen_ids or name in seen_names:
-                raise ValueError("duplicate privilege record")
-            seen_ids.add(privilege_id)
-            seen_names.add(name)
-            privileges.append(
-                {
-                    "privilege_id": privilege_id,
-                    "name": name,
-                    "description": description,
-                }
-            )
+        privileges = [_normalize_access_privilege(item) for item in raw]
+        privilege_ids = [item["privilege_id"] for item in privileges]
+        privilege_names = [item["name"] for item in privileges]
+        if (
+            len(set(privilege_ids)) != len(privilege_ids)
+            or len(set(privilege_names)) != len(privilege_names)
+        ):
+            return None, "invalid_upstream_response"
         privileges.sort(key=lambda item: (item["name"] or "", item["privilege_id"] or ""))
         if asyncio.get_running_loop().time() > deadline:
-            return _failure("deadline_exceeded")
-    except (TypeError, ValueError, OverflowError):
-        return _failure("invalid_upstream_response")
+            return None, "deadline_exceeded"
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return None, "invalid_upstream_response"
+    return privileges, None
+
+
+async def access_privilege_catalog_impl(gns3: "IGns3Client") -> str:
+    """Return the bounded controller privilege definitions, not user grants."""
+    deadline = asyncio.get_running_loop().time() + _DEADLINE_SECONDS
+    privileges, error = await _read_access_privilege_catalog(gns3, deadline)
+    if error is not None or privileges is None:
+        return _failure(error or "invalid_upstream_response")
 
     return _serialize(
         {
@@ -2644,6 +2732,7 @@ async def access_role_impl(
     *,
     action: str,
     role_id: Any,
+    privilege_id: Any = None,
     admin_profile_enabled: bool,
     name: Any = None,
     description: Any = None,
@@ -2651,9 +2740,21 @@ async def access_role_impl(
     confirm: Any = False,
     expected_plan_sha256: Any = None,
 ) -> str:
-    """Dispatch bounded role reads and confirmed metadata mutations."""
+    """Dispatch bounded role reads and confirmed role mutations."""
+    if action in {"grant_privilege", "revoke_privilege"}:
+        if name is not None or description is not None or patch is not None:
+            return _failure("invalid_arguments")
+        return await access_role_privilege_impl(
+            gns3,
+            action=action,
+            target_role_id=role_id,
+            privilege_id=privilege_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            admin_profile_enabled=admin_profile_enabled,
+        )
     if action == "create":
-        if role_id is not None or patch is not None:
+        if role_id is not None or patch is not None or privilege_id is not None:
             return _failure("invalid_arguments")
         return await access_role_create_impl(
             gns3,
@@ -2664,7 +2765,7 @@ async def access_role_impl(
             admin_profile_enabled=admin_profile_enabled,
         )
     if action == "update":
-        if name is not None or description is not None:
+        if name is not None or description is not None or privilege_id is not None:
             return _failure("invalid_arguments")
         return await access_role_update_impl(
             gns3,
@@ -2680,6 +2781,7 @@ async def access_role_impl(
         name is not None
         or description is not None
         or patch is not None
+        or privilege_id is not None
         or confirm is not False
         or expected_plan_sha256 is not None
     ):
@@ -3539,6 +3641,418 @@ async def access_role_update_impl(
             "controller_acknowledged": True,
             "readback_status": "observed",
             "desired_state_observed": True,
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _role_has_privilege(role: dict[str, Any], privilege_id: str) -> bool:
+    return any(
+        item["privilege_id"] == privilege_id for item in role["privileges"]
+    )
+
+
+def _access_role_privilege_noop(
+    action: str,
+    role: dict[str, Any],
+    privilege: dict[str, str | None],
+    desired_assignment: bool,
+) -> str:
+    return _serialize(
+        {
+            "status": "already_satisfied",
+            "action": action,
+            "privilege": privilege,
+            "desired_assignment": desired_assignment,
+            "role": role,
+            "controller_acknowledged": False,
+            "readback_status": "detail_observed",
+            "desired_state_observed": True,
+            "access_effect": (
+                "Role privilege changes may affect access through ACEs; effective rights are not computed."
+            ),
+            "causality_established": False,
+            "automatic_retry": False,
+        }
+    )
+
+
+def _access_role_privilege_uncertain(
+    plan: dict[str, Any],
+    category: str,
+    *,
+    acknowledged: bool,
+    readback_status: str,
+    observed_role: dict[str, Any] | None,
+    observed_assignment: bool | None,
+) -> str:
+    allowed_categories = {
+        "timeout",
+        "response_too_large",
+        "unexpected_response_encoding",
+        "invalid_response_length",
+        "request_error",
+        "unexpected_status",
+        "unexpected_response_body",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    }
+    if category not in allowed_categories:
+        category = "request_error"
+    if readback_status == "observed" and observed_role is not None:
+        safe_role = observed_role
+    else:
+        safe_role = None
+        observed_assignment = None
+        if readback_status == "observed":
+            readback_status = "unknown"
+    return _serialize(
+        {
+            "status": "uncertain",
+            "action": plan["action"],
+            "target_role_id": plan["target"]["role_id"],
+            "privilege": plan["privilege"],
+            "desired_assignment": plan["desired_assignment"],
+            "plan_sha256": plan["plan_sha256"],
+            "failure_category": category,
+            "controller_acknowledged": acknowledged,
+            "readback_status": readback_status,
+            "observed_assignment": observed_assignment,
+            "observed_role": safe_role,
+            "access_effect": (
+                "Role privilege changes may affect access through ACEs; effective rights are not computed."
+            ),
+            "causality_established": False,
+            "automatic_retry": False,
+            "recovery": (
+                "Do not repeat the privilege mutation. Inspect the exact role and request a fresh "
+                "preview before any further change."
+            ),
+        }
+    )
+
+
+async def _readback_access_role_privilege(
+    gns3: "IGns3Client",
+    *,
+    role_id: str,
+    privilege_id: str,
+    deadline: float,
+) -> tuple[str, dict[str, Any] | None, bool | None]:
+    role, error = await _read_access_role_detail(gns3, role_id, deadline)
+    if role is None:
+        return ("not_observed", None, None) if error == "role_not_found" else ("unknown", None, None)
+    return "observed", role, _role_has_privilege(role, privilege_id)
+
+
+async def _classify_role_privilege_not_found(
+    gns3: "IGns3Client",
+    *,
+    role_id: str,
+    privilege_id: str,
+    deadline: float,
+) -> str:
+    role, role_error = await _read_access_role_detail(gns3, role_id, deadline)
+    if role_error == "role_not_found":
+        return "role_not_found"
+    if role is None:
+        return "request_rejected"
+    privileges, catalog_error = await _read_access_privilege_catalog(gns3, deadline)
+    if privileges is not None and not any(
+        item["privilege_id"] == privilege_id for item in privileges
+    ):
+        return "privilege_not_found"
+    if catalog_error == "invalid_upstream_response":
+        return catalog_error
+    return "request_rejected"
+
+
+async def access_role_privilege_impl(
+    gns3: "IGns3Client",
+    *,
+    action: str,
+    target_role_id: Any,
+    privilege_id: Any,
+    confirm: Any,
+    expected_plan_sha256: Any,
+    admin_profile_enabled: bool,
+) -> str:
+    """Grant/revoke one catalog privilege with built-in protection and read-back."""
+    if action not in {"grant_privilege", "revoke_privilege"}:
+        return _failure("invalid_action")
+    try:
+        canonical_role_id = _canonical_uuid(target_role_id)
+        canonical_privilege_id = _canonical_uuid(privilege_id)
+    except (TypeError, ValueError, OverflowError):
+        return _failure("invalid_target")
+    if type(confirm) is not bool:
+        return _failure("invalid_confirmation")
+    if not confirm and expected_plan_sha256 is not None:
+        return _failure("invalid_confirmation")
+    if confirm and (
+        not isinstance(expected_plan_sha256, str)
+        or _SHA256_PATTERN.fullmatch(expected_plan_sha256) is None
+    ):
+        return _failure("invalid_confirmation")
+
+    desired_assignment = action == "grant_privilege"
+    deadline = asyncio.get_running_loop().time() + _ROLE_MUTATION_DEADLINE_SECONDS
+    owner_id, identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role privilege management",
+    )
+    if identity_error is not None or owner_id is None:
+        return _failure(identity_error or "invalid_upstream_response")
+    target, role_error = await _read_access_role_detail(
+        gns3, canonical_role_id, deadline
+    )
+    if target is None:
+        return _failure(role_error or "invalid_upstream_response")
+    if target["is_builtin"]:
+        return _failure("protected_role")
+    privileges, catalog_error = await _read_access_privilege_catalog(
+        gns3, deadline
+    )
+    if catalog_error is not None or privileges is None:
+        return _failure(catalog_error or "invalid_upstream_response")
+    privilege = next(
+        (
+            item
+            for item in privileges
+            if item["privilege_id"] == canonical_privilege_id
+        ),
+        None,
+    )
+    if privilege is None:
+        return _failure("privilege_not_found")
+    assigned_privilege = next(
+        (
+            item
+            for item in target["privileges"]
+            if item["privilege_id"] == canonical_privilege_id
+        ),
+        None,
+    )
+    if assigned_privilege is not None and assigned_privilege != privilege:
+        return _failure("invalid_upstream_response")
+    assignment_before = assigned_privilege is not None
+    if assignment_before == desired_assignment:
+        return _access_role_privilege_noop(
+            action, target, privilege, desired_assignment
+        )
+
+    if not confirm:
+        plan = _role_privilege_plan(
+            action,
+            target,
+            privilege,
+            owner_id,
+            desired_assignment,
+            secrets.token_hex(16),
+        )
+        _store_role_privilege_preview(plan)
+        return _serialize({"status": "preview", "plan": plan})
+
+    fingerprint = expected_plan_sha256.casefold()
+    preview = _role_privilege_preview(fingerprint)
+    if preview is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        preview["action"] != action
+        or preview["target"] != target
+        or preview["privilege"] != privilege
+        or preview["desired_assignment"] != desired_assignment
+        or not hmac.compare_digest(preview["owner_user_id"], owner_id)
+        or not hmac.compare_digest(preview["plan_sha256"], fingerprint)
+    ):
+        return _failure("plan_changed")
+    plan = _role_privilege_plan(
+        action,
+        target,
+        privilege,
+        owner_id,
+        desired_assignment,
+        preview["preview_nonce"],
+    )
+    if not hmac.compare_digest(plan["plan_sha256"], fingerprint):
+        return _failure("plan_changed")
+    try:
+        ensure_mutations_allowed("GNS3 role privilege assignment")
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    final_owner, final_identity_error = await _read_verified_user_admin(
+        gns3,
+        enabled=admin_profile_enabled,
+        deadline=deadline,
+        operation="role privilege confirmation",
+    )
+    if final_identity_error is not None or final_owner is None:
+        return _failure(final_identity_error or "invalid_upstream_response")
+    if not hmac.compare_digest(final_owner, owner_id):
+        return _failure("plan_changed")
+    final_target, final_role_error = await _read_access_role_detail(
+        gns3, canonical_role_id, deadline
+    )
+    if final_target is None:
+        return _failure(final_role_error or "invalid_upstream_response")
+    if final_target["is_builtin"]:
+        return _failure("protected_role")
+    final_privileges, final_catalog_error = await _read_access_privilege_catalog(
+        gns3, deadline
+    )
+    if final_catalog_error is not None or final_privileges is None:
+        return _failure(final_catalog_error or "invalid_upstream_response")
+    final_privilege = next(
+        (
+            item
+            for item in final_privileges
+            if item["privilege_id"] == canonical_privilege_id
+        ),
+        None,
+    )
+    if final_privilege is None:
+        return _failure("privilege_not_found")
+    if (
+        final_target != target
+        or final_privilege != privilege
+        or _role_has_privilege(final_target, canonical_privilege_id)
+        == desired_assignment
+    ):
+        return _failure("plan_changed")
+    consumed = _role_privilege_preview(fingerprint, consume=True)
+    if consumed is None:
+        return _failure("preview_missing_or_expired")
+    if (
+        consumed["action"] != action
+        or consumed["target"] != target
+        or consumed["privilege"] != privilege
+        or consumed["desired_assignment"] != desired_assignment
+        or not hmac.compare_digest(consumed["owner_user_id"], owner_id)
+        or not hmac.compare_digest(consumed["preview_nonce"], preview["preview_nonce"])
+    ):
+        return _failure("plan_changed")
+
+    try:
+        mutation = (
+            gns3.add_role_privilege(canonical_role_id, canonical_privilege_id)
+            if desired_assignment
+            else gns3.remove_role_privilege(canonical_role_id, canonical_privilege_id)
+        )
+        await asyncio.wait_for(
+            mutation,
+            timeout=min(20.0, _within_deadline(deadline)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except MutationPolicyError:
+        return _failure("mutation_blocked")
+    except asyncio.TimeoutError:
+        read_status, observed, observed_assignment = await _readback_access_role_privilege(
+            gns3,
+            role_id=canonical_role_id,
+            privilege_id=canonical_privilege_id,
+            deadline=deadline,
+        )
+        return _access_role_privilege_uncertain(
+            plan,
+            "timeout",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            observed_assignment=observed_assignment,
+        )
+    except GNS3AccessRolePrivilegeMutationError as exc:
+        if exc.failure_category == "request_rejected":
+            if exc.status_code == 404:
+                category = await _classify_role_privilege_not_found(
+                    gns3,
+                    role_id=canonical_role_id,
+                    privilege_id=canonical_privilege_id,
+                    deadline=deadline,
+                )
+                return _failure(category)
+            if (
+                exc.status_code is not None
+                and 400 <= exc.status_code < 500
+                and exc.status_code != 409
+            ):
+                return _failure("request_rejected")
+        category = exc.failure_category
+        if category in {"request_rejected", "unexpected_status"}:
+            category = "unexpected_status"
+        read_status, observed, observed_assignment = await _readback_access_role_privilege(
+            gns3,
+            role_id=canonical_role_id,
+            privilege_id=canonical_privilege_id,
+            deadline=deadline,
+        )
+        return _access_role_privilege_uncertain(
+            plan,
+            category,
+            acknowledged=exc.status_code == 204,
+            readback_status=read_status,
+            observed_role=observed,
+            observed_assignment=observed_assignment,
+        )
+    except Exception:
+        read_status, observed, observed_assignment = await _readback_access_role_privilege(
+            gns3,
+            role_id=canonical_role_id,
+            privilege_id=canonical_privilege_id,
+            deadline=deadline,
+        )
+        return _access_role_privilege_uncertain(
+            plan,
+            "request_error",
+            acknowledged=False,
+            readback_status=read_status,
+            observed_role=observed,
+            observed_assignment=observed_assignment,
+        )
+
+    read_status, observed, observed_assignment = await _readback_access_role_privilege(
+        gns3,
+        role_id=canonical_role_id,
+        privilege_id=canonical_privilege_id,
+        deadline=deadline,
+    )
+    if (
+        read_status != "observed"
+        or observed is None
+        or observed_assignment is not desired_assignment
+    ):
+        category = (
+            "readback_unavailable"
+            if read_status == "unknown"
+            else "desired_state_not_observed"
+        )
+        return _access_role_privilege_uncertain(
+            plan,
+            category,
+            acknowledged=True,
+            readback_status=read_status,
+            observed_role=observed,
+            observed_assignment=observed_assignment,
+        )
+    return _serialize(
+        {
+            "status": "updated",
+            "action": action,
+            "target_role_id": canonical_role_id,
+            "privilege": privilege,
+            "desired_assignment": desired_assignment,
+            "plan_sha256": plan["plan_sha256"],
+            "role": observed,
+            "controller_acknowledged": True,
+            "readback_status": "observed",
+            "desired_state_observed": True,
+            "access_effect": (
+                "Role privilege changes may affect access through ACEs; effective rights are not computed."
+            ),
             "causality_established": False,
             "automatic_retry": False,
         }

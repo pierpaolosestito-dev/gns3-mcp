@@ -61,6 +61,9 @@ _ROLE_MUTATION_NAME = Annotated[
 ]
 _ROLE_MUTATION_DESCRIPTION = Annotated[StrictStr, StringConstraints(max_length=2048)]
 _ROLE_PATCH = dict[Literal["name", "description"], StrictStr | None]
+_ROLE_PRIVILEGE_ACCESS_EFFECT = (
+    "Role privilege changes may affect access through ACEs; effective rights are not computed."
+)
 _GROUP_MEMBERSHIP_ACCESS_EFFECT = (
     "Group ACEs may affect access; effective rights are not computed."
 )
@@ -512,6 +515,152 @@ class AccessRoleUpdateUncertain(_AccessOutputModel):
                 raise ValueError("observed role identity does not match the target")
         elif self.observed_role is not None or self.desired_state_observed is not None:
             raise ValueError("missing role read-back is inconsistent")
+        return self
+
+
+class AccessRolePrivilegePlan(_AccessOutputModel):
+    action: Literal["grant_privilege", "revoke_privilege"]
+    scope: Literal["controller_role"]
+    owner_user_id: _UUID_TEXT
+    target: AccessRole
+    privilege: AccessPrivilege
+    assignment_before: StrictBool
+    desired_assignment: StrictBool
+    preview_nonce: _PREVIEW_NONCE
+    preview_ttl_seconds: Literal[300]
+    effects: list[
+        Literal["Change one role privilege assignment; effective rights are not computed."]
+    ] = Field(min_length=1, max_length=1)
+    access_effect: Literal[_ROLE_PRIVILEGE_ACCESS_EFFECT]
+    plan_sha256: _SHA256
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> "AccessRolePrivilegePlan":
+        if self.target.is_builtin:
+            raise ValueError("built-in roles cannot be changed")
+        assigned = any(
+            item.privilege_id == self.privilege.privilege_id
+            for item in self.target.privileges
+        )
+        if assigned != self.assignment_before:
+            raise ValueError("privilege plan assignment snapshot is inconsistent")
+        if self.assignment_before == self.desired_assignment:
+            raise ValueError("privilege plan must change assignment state")
+        if (self.action == "grant_privilege") != self.desired_assignment:
+            raise ValueError("privilege action does not match desired assignment")
+        return self
+
+
+class AccessRolePrivilegePreview(_AccessOutputModel):
+    status: Literal["preview"]
+    plan: AccessRolePrivilegePlan
+
+
+class AccessRolePrivilegeComplete(_AccessOutputModel):
+    status: Literal["updated"]
+    action: Literal["grant_privilege", "revoke_privilege"]
+    target_role_id: _UUID_TEXT
+    privilege: AccessPrivilege
+    desired_assignment: StrictBool
+    plan_sha256: _SHA256
+    role: AccessRole
+    controller_acknowledged: Literal[True]
+    readback_status: Literal["observed"]
+    desired_state_observed: Literal[True]
+    access_effect: Literal[_ROLE_PRIVILEGE_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_assignment(self) -> "AccessRolePrivilegeComplete":
+        if (
+            self.role.role_id != self.target_role_id
+            or self.role.is_builtin
+            or (self.action == "grant_privilege") != self.desired_assignment
+            or any(
+                item.privilege_id == self.privilege.privilege_id
+                for item in self.role.privileges
+            )
+            != self.desired_assignment
+        ):
+            raise ValueError("role privilege read-back does not match the request")
+        return self
+
+
+class AccessRolePrivilegeNoop(_AccessOutputModel):
+    status: Literal["already_satisfied"]
+    action: Literal["grant_privilege", "revoke_privilege"]
+    privilege: AccessPrivilege
+    desired_assignment: StrictBool
+    role: AccessRole
+    controller_acknowledged: Literal[False]
+    readback_status: Literal["detail_observed"]
+    desired_state_observed: Literal[True]
+    access_effect: Literal[_ROLE_PRIVILEGE_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_noop(self) -> "AccessRolePrivilegeNoop":
+        if (
+            self.role.is_builtin
+            or (self.action == "grant_privilege") != self.desired_assignment
+            or any(
+                item.privilege_id == self.privilege.privilege_id
+                for item in self.role.privileges
+            )
+            != self.desired_assignment
+        ):
+            raise ValueError("already-satisfied privilege state is inconsistent")
+        return self
+
+
+class AccessRolePrivilegeUncertain(_AccessOutputModel):
+    status: Literal["uncertain"]
+    action: Literal["grant_privilege", "revoke_privilege"]
+    target_role_id: _UUID_TEXT
+    privilege: AccessPrivilege
+    desired_assignment: StrictBool
+    plan_sha256: _SHA256
+    failure_category: Literal[
+        "timeout",
+        "response_too_large",
+        "unexpected_response_encoding",
+        "invalid_response_length",
+        "request_error",
+        "unexpected_status",
+        "unexpected_response_body",
+        "invalid_upstream_response",
+        "readback_unavailable",
+        "desired_state_not_observed",
+    ]
+    controller_acknowledged: StrictBool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    observed_assignment: StrictBool | None
+    observed_role: AccessRole | None
+    access_effect: Literal[_ROLE_PRIVILEGE_ACCESS_EFFECT]
+    causality_established: Literal[False]
+    automatic_retry: Literal[False]
+    recovery: Literal[
+        "Do not repeat the privilege mutation. Inspect the exact role and request a fresh "
+        "preview before any further change."
+    ]
+
+    @model_validator(mode="after")
+    def validate_readback(self) -> "AccessRolePrivilegeUncertain":
+        if self.readback_status == "observed":
+            if self.observed_role is None or self.observed_assignment is None:
+                raise ValueError("observed role privilege read-back is inconsistent")
+            if self.observed_role.role_id != self.target_role_id:
+                raise ValueError("observed role identity does not match the target")
+            actual = any(
+                item.privilege_id == self.privilege.privilege_id
+                for item in self.observed_role.privileges
+            )
+            if actual != self.observed_assignment:
+                raise ValueError("observed assignment flag does not match the role")
+        elif self.observed_role is not None or self.observed_assignment is not None:
+            raise ValueError("missing role privilege read-back is inconsistent")
         return self
 
 
@@ -1630,6 +1779,7 @@ class AccessError(_AccessOutputModel):
         "protected_target",
         "group_not_found",
         "role_not_found",
+        "privilege_not_found",
         "role_conflict",
         "protected_role",
         "invalid_role_name",
@@ -1699,6 +1849,10 @@ AccessRoleOutput = (
     | AccessRoleUpdateComplete
     | AccessRoleUpdateNoop
     | AccessRoleUpdateUncertain
+    | AccessRolePrivilegePreview
+    | AccessRolePrivilegeComplete
+    | AccessRolePrivilegeNoop
+    | AccessRolePrivilegeUncertain
     | AccessError
     | AccessInvalidResponse
 )

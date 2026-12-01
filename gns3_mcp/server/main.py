@@ -2273,12 +2273,23 @@ async def access_group(
 async def access_role(
     ctx: Context,
     action: Annotated[
-        Literal["list", "get", "create", "update"],
-        "Read roles or preview/confirm role creation or metadata update",
+        Literal[
+            "list",
+            "get",
+            "create",
+            "update",
+            "grant_privilege",
+            "revoke_privilege",
+        ],
+        "Read roles or preview/confirm role, metadata, or privilege-assignment changes",
     ],
     role_id: Annotated[
         StrictStr | None,
-        "Exact canonical role UUID for get or update",
+        "Exact canonical role UUID for get, update, grant_privilege, or revoke_privilege",
+    ] = None,
+    privilege_id: Annotated[
+        StrictStr | None,
+        "For grant_privilege/revoke_privilege only: exact canonical UUID from access_privilege_catalog",
     ] = None,
     name: Annotated[
         StrictStr | None,
@@ -2294,19 +2305,20 @@ async def access_role(
     ] = None,
     confirm: Annotated[
         StrictBool,
-        "Execute create/update only after reviewing the exact preview",
+        "Execute a mutation only after reviewing the exact preview",
     ] = False,
     expected_plan_sha256: Annotated[
         StrictStr | None,
         "Exact plan_sha256 from the matching preview; expires after five minutes and is single-use",
     ] = None,
 ) -> AccessRoleOutput:
-    """Read roles or preview/confirm role metadata mutations as verified superadmin."""
+    """Read roles or preview/confirm role mutations as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
     result = await access_role_impl(
         app.gns3,
         action=action,
         role_id=role_id,
+        privilege_id=privilege_id,
         name=name,
         description=description,
         patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
@@ -7018,10 +7030,18 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only", "mutating", "bounded", "plan", "strict-output"],
         "resources": [],
         "description": (
-            "Read roles or preview/confirm role creation and metadata update; requires the admin profile "
+            "Read roles or preview/confirm role creation, metadata update and privilege grants/revokes; "
+            "requires the admin profile "
             "and verified superadmin identity"
         ),
-        "actions": ["list", "get", "create", "update"],
+        "actions": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "grant_privilege",
+            "revoke_privilege",
+        ],
     },
     "access_privilege_catalog": {
         "categories": ["access", "privileges"],
