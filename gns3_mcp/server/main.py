@@ -287,6 +287,12 @@ from tools.server_statistics_output_models import (
     ServerStatisticsOutput,
     structure_server_statistics_output,
 )
+from tools.access_output_models import (
+    AccessPrivilegeCatalogOutput,
+    AccessWhoAmIOutput,
+    structure_access_privilege_catalog_output,
+    structure_access_whoami_output,
+)
 from tools.server_settings_output_models import (
     ServerSettingsOutput,
     structure_server_settings_output,
@@ -360,6 +366,7 @@ from tools.project_tools import (
     project_stats_impl,
 )
 from tools.server_statistics_tools import server_statistics_impl
+from tools.access_tools import access_privilege_catalog_impl, access_whoami_impl
 from tools.server_settings_tools import server_settings_impl
 from tools.server_settings_update_tools import (
     ServerSettingsPatch,
@@ -2031,6 +2038,30 @@ async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
         admin_profile_enabled=app.admin_profile_enabled,
     )
     return structure_server_statistics_output(result)
+
+
+@mcp.tool(
+    name="access_whoami",
+    tags={"access", "identity", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def access_whoami(ctx: Context) -> AccessWhoAmIOutput:
+    """Show the authenticated GNS3 username, user ID, active state and superadmin flag."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_whoami_impl(app.gns3)
+    return structure_access_whoami_output(result)
+
+
+@mcp.tool(
+    name="access_privilege_catalog",
+    tags={"access", "privileges", "read-only", "bounded"},
+    annotations={"read_only": True},
+)
+async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput:
+    """List controller privilege definitions; this is not the authenticated user's effective grants."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await access_privilege_catalog_impl(app.gns3)
+    return structure_access_privilege_catalog_output(result)
 
 
 @mcp.tool(
@@ -6617,6 +6648,22 @@ TOOL_REGISTRY = {
             "requires the admin profile and verified superadmin identity"
         ),
         "actions": ["get"],
+    },
+    "access_whoami": {
+        "categories": ["access", "identity"],
+        "capabilities": ["read-only", "bounded", "strict-output", "redacted"],
+        "resources": [],
+        "description": "Read only the authenticated GNS3 user ID, username, active flag and superadmin flag",
+        "actions": ["get"],
+    },
+    "access_privilege_catalog": {
+        "categories": ["access", "privileges"],
+        "capabilities": ["read-only", "bounded", "strict-output"],
+        "resources": [],
+        "description": (
+            "Read controller privilege definitions; they do not indicate the authenticated user's grants"
+        ),
+        "actions": ["list"],
     },
     "server_settings": {
         "categories": ["controller", "settings", "admin"],

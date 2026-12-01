@@ -1740,7 +1740,7 @@ Fonti upstream v3.1.0a7: [route e repository pool](https://github.com/GNS3/gns3-
 
 ## F4b3 - Eliminazione controllata resource pool (2026-11-29, verifica statica)
 
-`resource_pool_manage(action="delete", resource_pool_id=...)` richiede identita GNS3 superadmin verificata per ottenere inventari globali completi. Il preflight usa GET `/v3/acl` (`ACE.Audit`) per enumerare l'inventario globale non paginato: corpo massimo 2 MiB, 10.000 entry, path massimo 2.048 caratteri e deadline 20 s. Il parser fail-closed su record o path non validi e blocca se trova ACE sul path `/pools/{pool_id}` esatto o sui discendenti; l'output espone soltanto conteggio, path pool pertinenti (sample massimo 32) e fingerprint.
+`resource_pool_manage(action="delete", resource_pool_id=...)` richiede identita GNS3 superadmin verificata per ottenere inventari globali completi. Il preflight usa GET `/v3/access/acl` (`ACE.Audit`) per enumerare l'inventario globale non paginato: corpo massimo 2 MiB, 10.000 entry, path massimo 2.048 caratteri e deadline 20 s. Il parser fail-closed su record o path non validi e blocca se trova ACE sul path `/pools/{pool_id}` esatto o sui discendenti; l'output espone soltanto conteggio, path pool pertinenti (sample massimo 32) e fingerprint. Il path iniziale `/v3/acl` era errato ed e stato corretto dopo l'audit G2a0.
 
 Il tool enumera pool e membership con gli stessi limiti F4b2a: 64 pool, 10.000 membership aggregate, 256 KiB per risposta membership, concorrenza 8, 20 s per lettura e 90 s per batch. Legge l'inventario progetti superadmin entro 2 MiB/10.000 record. Blocca membership multiple/condivise, project/resource non presente nell'inventario completo e pool oltre 200 membri (limite per mostrare tutti i progetti coinvolti nella preview). Preview hashata include pool e ogni progetto; confirm richiede hash esatto, mutation policy, nuova scansione completa e un unico DELETE.
 
@@ -3242,3 +3242,51 @@ Verifiche statiche: `python -m compileall -q gns3_mcp/server`, AST/wiring con 84
 Il nuovo `admin_profile.py` fornisce `ensure_admin_profile_enabled` per il gate per-operazione e `require_verified_superadmin` per verificare `/v3/access/users/me` con body massimo 64 KiB e timeout 10 secondi. Il helper rifiuta il profilo spento prima di ogni richiesta identita, accetta solo `is_superadmin is True`, scarta tutto il payload utente, converte gli errori in un messaggio fisso e ripropaga `CancelledError`. La guard riusabile e predisposta per i tool G1; non cambia la policy mutazioni (`allow`/`read_only`, default `allow`) ne le funzioni GNS3 esistenti.
 
 Aggiornati `AppContext`, `IAppContext`, `gns3_connection(check)`, `.env.example`, README e instructions. Profilo da abilitare solo in un processo dedicato al controller e all'operatore previsti; non concede privilegi GNS3 e non isola client MCP che condividono un processo. Verifiche statiche: compileall dei quattro moduli toccati, parsing AST, source assertions su default/parser/startup/status/wiring e `git diff --check`. Nessun test, import runtime o accesso controller.
+
+
+## G2-audit - Gestione accessi e API key (2026-12-01)
+
+### Perimetro upstream verificato
+
+L'audit usa il tag ufficiale GNS3 Server v3.1.0a7. Sono state lette le route, i router di montaggio, gli schemi Pydantic, le dependency di autenticazione/RBAC e il repository API key; nessun controller, compute, proxy o guest e stato contattato.
+
+| Area e route v3 | Autorizzazione upstream | Funzioni ed effetti |
+|---|---|---|
+| `/access/users/me`, `/access/privileges` | Utente attivo; il catalogo privilegi non ha un ulteriore requisito RBAC | Identita corrente (`User`, incluso `is_superadmin`), aggiornamento del profilo proprio; elenco dei privilegi del controller. |
+| `/access/users` | `User.Audit` per list/get, `User.Allocate` per create/delete, `User.Modify` per update | Schema password 8-100 caratteri, `SecretStr`; risposta utente senza password. La cancellazione rifiuta il superadmin e cancella le ACE sotto `/users/{id}`. |
+| `/access/groups` | `Group.Audit`, `Group.Allocate`, `Group.Modify` secondo metodo | CRUD gruppi, elenco membri e membership. Le membership usano `Group.Modify`; i gruppi built-in non sono modificabili/eliminabili; la cancellazione rimuove anche le ACE sotto `/groups/{id}`. |
+| `/access/roles` | `Role.Audit`, `Role.Allocate`, `Role.Modify` secondo metodo | CRUD ruoli, lettura privilegi del ruolo, assegnazione/rimozione di un privilege per chiamata. I ruoli built-in non sono modificabili/eliminabili; la cancellazione rimuove anche le ACE sotto `/roles/{id}`. |
+| `/access/acl` | `ACE.Audit` per inventario, dettaglio ed elenco endpoint; `ACE.Allocate` per create/delete; `ACE.Modify` per update | ACE indirizzate a utente o gruppo, path, propagate/allowed e role ID. La create controlla il path contro gli endpoint registrati. |
+| `/access/api-keys` | Utente attivo; ogni operazione controlla proprietario e user ID | Create/list/revoke/restore/delete solo delle chiavi dell'identita corrente; delete e permanente. La creazione restituisce il segreto completo una sola volta, la lista espone solo metadata e prefisso. |
+
+Le route protette da `has_privilege` bypassano il controllo puntuale per `is_superadmin`; il server richiede comunque un utente attivo. Gli endpoint di inventory sono liste non paginate. Le route mutative non dichiarano ETag/If-Match o idempotency key, per cui un preflight client-side non elimina la race con scrittori esterni.
+
+### Semantica delle API key
+
+Il server genera chiavi nel formato bearer `gns3_<UUID>_<secret>` con 32 byte random (`token_hex`), conserva un hash bcrypt del segreto e ritorna la chiave completa soltanto in `ApiKeyCreated`. La verifica bearer controlla formato, stato revoked, hash, associazione utente e stato attivo dell'utente. Lo schema non prevede scadenza n? scope; le autorizzazioni restano quelle dell'utente proprietario. Revoke blocca immediatamente la chiave ma e reversibile con restore; DELETE la rimuove definitivamente. La API key GNS3 e una credenziale per il controller, distinta da `MCP_API_KEY` (trasporto HTTP/SSE dell'MCP) e `SSH_PROXY_API_KEY` (proxy SSH). Se in futuro il tool crea una chiave, il valore completo deve apparire una sola volta nel risultato esplicito di creazione; mai in preview, fingerprint, log, receipt, README o storage del processo.
+
+### Copertura nella baseline MCP e correzione G2a0
+
+Prima della tranche G2a, il client MCP autentica con `POST /v3/access/users/authenticate` usando credenziali username/password e conserva il bearer token di sessione; dispone di `get_current_user()` per `/v3/access/users/me`. Alla baseline pre-G2a non esistevano metodi client/tool dedicati al catalogo privilegi, API key, users, groups, roles o ACE. `get_aces()` e un helper interno di `resource_pool_manage`: serve a controllare le ACE sui path pool prima delle cancellazioni; non e un tool di inventory ACL generale. Il profilo admin gia presente e opt-in, verifica `is_superadmin is True` con lettura bounded e viene riutilizzato per le operazioni controller-wide insieme alla policy mutazioni e a conferme azione-specifiche.
+
+Il confronto ha trovato un errore nella route dell'helper `get_aces`: il client usava `GET /v3/acl`, mentre il solo router ACL upstream e montato dal controller su `/v3/access/acl`. In G2a0 sono stati aggiornati interfaccia e `GNS3Client.get_aces()` al path corrente, lasciando invariati `max_response_bytes`, parsing e preflight resource-pool. La verifica statica ha confermato il path nuovo, l'assenza del path vecchio nel metodo, il forwarding del cap al chiamante, compilazione del package server e `git diff --check`. Nessuna chiamata live.
+
+### Direzione registrata nel backlog
+
+G2a espone in sola lettura identita corrente e catalogo privilegi; G2b gestisce le API key proprie con secret-once; G2b2 abilita l'uso opzionale di una GNS3 API key come credenziale bearer del client; G2c-G2f coprono users, groups/membership, roles/privileges e ACL. La gestione di utenti/ruoli/gruppi/ACL e controller-wide: richiede admin profile opt-in, superadmin verificato, mutation policy `allow`, preview/conferma e recheck bounded. Il percorso API key resta owner-scoped e non va trasformato in accesso amministrativo alle chiavi di altri utenti. Sequenza, criteri di accettazione e stato corrente sono mantenuti in [backlog.md](backlog.md).
+
+Fonti upstream ufficiali v3.1.0a7: [montaggio router controller](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/__init__.py), [users e schema](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/users.py), [groups](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/groups.py), [roles](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/roles.py), [privileges](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/privileges.py), [ACL](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/acl.py), [API key routes e schema](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/api_keys.py), [authentication](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/dependencies/authentication.py), [RBAC dependency](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/dependencies/rbac.py), [user/RBAC/token schemas](https://github.com/GNS3/gns3-server/tree/v3.1.0a7/gns3server/schemas/controller).
+
+
+## G2a - Identita autenticata e catalogo privilegi (2026-12-01)
+
+Sono stati aggiunti due tool read-only disponibili anche senza il profilo amministrativo:
+
+- `access_whoami` usa `GET /v3/access/users/me` via `get_current_user()` con cap di 64 KiB e timeout di 10 s. Espone solo UUID utente canonico, username bounded, `is_active` e `is_superadmin`; email, full name, token e ogni campo upstream ulteriore sono omessi. L'output Pydantic e strict; errori/risposte non valide sono ridotti a categorie fisse.
+- `access_privilege_catalog` usa il nuovo `IGns3Client.get_privileges`/`GNS3Client.get_privileges`, che garantisce autenticazione e fa `GET /v3/access/privileges` con `max_response_bytes`. Il payload e capped a 1 MiB, 2.048 record, 2.048 caratteri per descrizione, deadline di 30 s e output di 1 MiB. ID/nomi duplicati o valori non validi falliscono chiusi. I record sono allowlistati a ID, name e description e ordinati deterministicamente.
+
+La risposta del catalogo dichiara `controller_privilege_definitions_not_user_grants`: la route upstream restituisce i privilege definiti sul controller, non l'insieme dei privilegi concessi all'identita corrente. Nessun campo delle credenziali o del profilo privato viene inoltrato; entrambe le letture lasciano autenticazione e stato attivo dell'utente al server GNS3.
+
+`main.py` registra tool e descriptor per ricerca. Aggiornati README e istruzioni MCP. Il contatore statico e ora 86 tool decorati piu `export_topology_diagram` registrato manualmente = 87 descriptor; chiavi tutte uniche, senza missing/orphan. Verifiche: `compileall`, AST/source assertions per interfaccia/client/route, bounds/redazione e wiring, righe Python aggiunte <=120 e `git diff --check`. Nessun test, import runtime, controller/compute/proxy/guest live.
+
+Fonti upstream: [current user route/schema](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/users.py), [privilege catalog route](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/privileges.py), [controller route prefixes](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/__init__.py). Stato G2a e sequenza G2b-G2f sono in [backlog.md](backlog.md).

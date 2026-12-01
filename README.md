@@ -145,6 +145,8 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `gns3_connection` | `check`, `retry`, `reconnect` |
 | `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens; optional `resource_pool_id` creates in a pool for superadmins), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped). `open`, `close`, standard/pool `create`, `delete`, and `duplicate` return strict MCP structured content while preserving their JSON result shape |
 | `project_stats` | Read-only bounded native object counts with strict MCP structured output; requires the exact project UUID and an open project |
+| `access_whoami` | Read-only authenticated GNS3 username, user ID, active state and superadmin flag; sensitive profile fields are omitted |
+| `access_privilege_catalog` | Read-only bounded catalog of controller privilege definitions; does not report privileges granted to the current user |
 | `server_statistics` | Read-only controller-wide compute, project, node, link, and Web Wireshark statistics; admin profile and verified superadmin required; strict output reports compute coverage and partial results |
 | `server_settings` | Read-only bounded controller settings; admin profile and verified superadmin required; strict output redacts paths, credentials, repository URLs, usernames, image references, and interface/host lists |
 | `iou_license_status` | Read-only IOU license content presence and controller check flag; never returns license content; admin profile and verified superadmin required |

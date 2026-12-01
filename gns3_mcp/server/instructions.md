@@ -54,6 +54,8 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 |---|---|
 | `project` | `list`, `open`, `create` (preview and exact fingerprint confirmation; auto-opens), `close`, `delete`, `duplicate` (native copy with preview/confirmation; source must be open, unlocked and stopped; duplicate stays closed) |
 | `project_stats` | Read-only bounded native counts for an exact canonical project UUID; strict structured output distinguishes invalid target, missing, unavailable, available and error; all three reads share a 45-second deadline |
+| `access_whoami` | Read-only authenticated GNS3 username, user ID, active state and superadmin flag; sensitive profile fields are omitted |
+| `access_privilege_catalog` | Read-only bounded catalog of controller privilege definitions; does not report privileges granted to the current user |
 | `server_statistics` | Read-only controller-wide statistics; requires the opt-in admin profile and verified superadmin identity; strict output reports complete/partial coverage and bounded record counts |
 | `server_settings` | Read-only bounded controller settings; requires the opt-in admin profile and verified superadmin identity; strict output redacts paths, credentials, repository URLs, usernames, image references and interface/host lists |
 | `iou_license_status` | Read-only IOU license content presence and controller check flag; never returns license content; admin profile and verified superadmin required; strict output |
@@ -173,6 +175,10 @@ Workflow prerequisite attestations are operator claims unless a runner explicitl
 - Repeat the update with the same content, `confirm=True`, and the exact `expected_plan_sha256` from the latest preview. The confirmation uses a process-local HMAC and expires when the MCP server restarts. An empty string is a valid replacement; content is limited to 1 MiB.
 - The tool rereads project metadata and README before POST, then reads the file back to verify exact content. A missing README and an existing empty README are distinguished internally. GNS3 v3.1.0a7 returns 404 for a missing project file and the project-file POST has no `If-Match`; a concurrent writer can still race between the final GET and POST. The route accesses the project file directly, so the README operation does not require opening the topology. File updates are separate from guest node files and do not configure a device.
 - `projects://<id>/readme` is a separate read-only view. It verifies the canonical project UUID with a direct project GET, streams the README under a 1 MiB source cap, and shares a 45-second deadline across reads (20 seconds maximum per request). The JSON output cap is 4 MiB. If the README exceeds either budget, the resource returns a valid JSON error without partial Markdown or raw controller exception text. When the file GET returns 404, it rechecks the project before returning the default notes template.
+
+## Access
+
+- `access_whoami()` reads `/v3/access/users/me` for the authenticated active GNS3 user and returns only canonical user ID, username, active flag and superadmin flag; email, full name, token and other upstream fields are omitted. `access_privilege_catalog()` reads `/v3/access/privileges` with a 1 MiB body cap, 2,048-record cap, text bounds and 30-second deadline. Its output explicitly describes controller privilege definitions, not grants held by the current user. Both tools have strict structured output, no admin-profile requirement, and fixed redacted errors.
 
 ## Computes
 
