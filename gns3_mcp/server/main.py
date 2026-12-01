@@ -291,6 +291,10 @@ from tools.server_settings_output_models import (
     ServerSettingsOutput,
     structure_server_settings_output,
 )
+from tools.server_settings_update_output_models import (
+    ServerSettingsUpdateOutput,
+    structure_server_settings_update_output,
+)
 from tools.project_lock_tools import project_lock_impl
 from tools.project_lock_output_models import (
     ProjectLockMutationOutput,
@@ -341,6 +345,10 @@ from tools.project_tools import (
 )
 from tools.server_statistics_tools import server_statistics_impl
 from tools.server_settings_tools import server_settings_impl
+from tools.server_settings_update_tools import (
+    ServerSettingsPatch,
+    server_settings_update_impl,
+)
 from tools.qemu_disk_tools import (
     qemu_image_create_impl,
     qemu_node_disk_create_impl,
@@ -1937,6 +1945,38 @@ async def server_settings(ctx: Context) -> ServerSettingsOutput:
         admin_profile_enabled=app.admin_profile_enabled,
     )
     return structure_server_settings_output(result)
+
+
+@mcp.tool(
+    name="server_settings_update",
+    tags={"controller", "settings", "admin", "plan", "mutating", "requires-confirmation"},
+)
+async def server_settings_update(
+    ctx: Context,
+    settings_patch: Annotated[
+        ServerSettingsPatch,
+        Field(description="Non-empty strict patch of four no-restart Server settings; null is rejected"),
+    ],
+    confirm: Annotated[StrictBool, "Apply only after reviewing the exact settings preview"] = False,
+    expected_plan_sha256: Annotated[
+        str | None,
+        "Exact plan_sha256 returned by the latest preview; required with confirm=True",
+    ] = None,
+) -> ServerSettingsUpdateOutput:
+    """Preview and confirm a narrow, redacted, bounded controller settings update."""
+    app: AppContext = ctx.request_context.lifespan_context
+    result = await _run_controller_settings_mutation_with_receipt(
+        confirm,
+        expected_plan_sha256,
+        server_settings_update_impl(
+            app.gns3,
+            settings_patch=settings_patch,
+            admin_profile_enabled=app.admin_profile_enabled,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
+    )
+    return structure_server_settings_update_output(result)
 
 
 @mcp.tool(
@@ -6377,6 +6417,24 @@ TOOL_REGISTRY = {
             "usernames and interface lists redacted; requires admin profile and verified superadmin identity"
         ),
         "actions": ["get"],
+    },
+    "server_settings_update": {
+        "categories": ["controller", "settings", "admin"],
+        "capabilities": [
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "bounded",
+            "strict-output",
+            "redacted",
+            "reconciliation",
+        ],
+        "resources": [],
+        "description": (
+            "Preview and confirm a partial update of four allowlisted non-restart Server settings; "
+            "requires the admin profile, verified superadmin and mutation policy allow"
+        ),
+        "actions": ["preview", "confirm"],
     },
     "project_metadata": {
         "categories": ["project", "metadata", "management"],

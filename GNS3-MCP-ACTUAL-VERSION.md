@@ -3070,11 +3070,47 @@ L'infrastruttura `operation_receipts` esistente non include uno scope per le mut
 
 Fonti primarie: [route settings v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/settings.py), [schema settings v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/settings.py), [config.py v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/config.py). Nessuna chiamata controller live.
 
+## G1d2-audit - Tipi e flusso di aggiornamento settings (2026-12-01)
+
+Lo schema `ServerConfig` GNS3 v3.1.0a7 conferma `Server.auto_discover_images` e `Server.report_errors` booleani, `Server.image_sync_interval` intero con minimo 10, e `Server.default_symbol_theme` enum chiusa a sette valori: `Classic`, `Affinity-square-blue|red|gray`, `Affinity-circle-blue|red|gray`. La route `PUT /v3/settings` richiede `Server.Modify`, applica solo le chiavi inviate e restituisce la configurazione corrente con `restart_required`. Non fornisce ETag/If-Match né un lock contro writer concorrenti.
+
+G1d2 scelta input strict non vuoto di questi quattro campi e nessun `null`; il payload inviato è solo `{"Server": <patch>}`. Ogni piano conserva il solo controller label normalizzato e i quattro valori selezionati prima/patch/target; mai le altre sezioni che possono contenere segreti, path o host. `report_errors=true` dichiara che GNS3 invierà crash report al team. Conferma: profilo admin + superadmin verificato, mutation policy `allow`, hash esatto, rebuild del piano e confronto appena prima di una sola PUT. Timeout o risposta non valida portano a un solo GET di read-back; nessun retry. Un target osservato non prova causalità e resta possibile una race dopo l'ultimo GET.
+
+Bounds di progetto: ciascun GET usa cap response 1 MiB e budget <=30 s, il PUT ha timeout 25 s e response cap 1 MiB, la chiamata completa ha deadline 120 s, il read-back è singolo/bounded e l'output non supera 64 KiB. Nessun campo `RESTART_REQUIRED`, secret, path, impostazione di rete/emulatore o argomento CLI viene esposto o scritto.
+
+Fonti primarie: [schema `ServerConfig` v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/config.py), [route settings v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/api/routes/controller/settings.py), [config update v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/config.py). Nessuna chiamata live.
+
+## G1d2a - Client bounded per PUT settings (2026-12-01)
+
+Aggiunto `IGns3Client.update_server_settings` e il client HTTP `PUT /v3/settings`. Il metodo accetta esclusivamente `{"Server": {...}}`, con patch non vuota dei quattro campi G1d e valori validi: enum simboli esatta, bool strict e intervallo intero >=10; rigetta `null`, chiavi extra e altre sezioni prima dell'autenticazione o dispatch. `@guard_controller_mutation` applica la policy immediatamente prima della richiesta.
+
+La risposta deve essere HTTP 200, JSON, object e <=1 MiB con timeout numerico <=25 s. Il metodo client restituisce il JSON parsato solo al runner interno; il runner non serializza la risposta grezza, gli errori o sezioni non allowlistate nell'output MCP. Il response hook receipt G1d1 riconosce solo il PUT al path settings esatto. La policy di update e il client non permettono un PUT full-model.
+
+Verifiche statiche: `python -m compileall -q gns3_mcp/server`, `git diff --check`, AST/source assertions su interface/client/allowlist/validation/route/status/body/timeout e righe Python aggiunte <=120. Nessun test/import runtime o controller live.
+
+## G1d2b - Planner preview/conferma settings (2026-12-01)
+
+`server_settings_update_impl` accetta solo un `ServerSettingsPatch` strict, extra-forbid, non vuoto e senza `null`; l'intervallo usa integer strict >=10 e i booleani non accettano coercizione. Preview e conferma richiedono admin profile abilitato e identita superadmin appena verificata. Ogni GET `/v3/settings` è bounded a 1 MiB e il runner riduce subito la risposta ai quattro valori selezionati, senza conservare o esporre le altre sezioni.
+
+Il piano contiene label controller sanitizzata, valori prima/patch/target, no-op, origine runtime, prerequisiti, `restart_required` atteso vuoto, avviso e limiti di precedenza/concorrenza; SHA-256 copre il piano canonico completo, senza valori al di fuori dei quattro campi selezionati. Una conferma valida richiede policy `allow`, hash esatto del preview e secondo rebuild di identita/snapshot immediatamente prima del dispatch; mismatch/errore preflight non invia la PUT. `no_change` non invia alcuna mutazione.
+
+Il runner invia una sola patch parziale. Timeout, errore di richiesta/risposta o response schema non valido portano a un solo GET bounded; nessun retry/rollback. Il read-back confronta tutti e quattro i valori e classifica target, valori precedenti, altro stato oppure unknown; errori e output usano categorie/testi fissi. La receipt G1d1 viene spostata in fase `readback` e aggiornata con il risultato di questa lettura già prevista. `CancelledError` è ripropagato.
+
+Verifiche statiche: compileall, AST/source assertions su schema/input/flow/hash/policy/PUT/read-back/receipt/status, righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
+## G1d2c - Output strict e wiring `server_settings_update` (2026-12-01)
+
+`server_settings_update_output_models.py` definisce modelli extra-forbid/strict per patch, valori, piano e risultato. I validator controllano proiezione before/patch/after, warning coerente con `report_errors`, effetto/no-restart e fingerprint SHA-256; l'output correla status con tentativo PUT, response, read-back, categorie errore e flag causality/retry. Il parser converte input/output non validi in un errore fisso privo di contenuto raw; il JSON serializzato dal runner è limitato a 64 KiB.
+
+`main.py` espone il tool tipizzato `server_settings_update`, lo aggiunge a `TOOL_REGISTRY` e avvolge le conferme in una receipt `controller_settings`; solo la cancellazione di una conferma con hash sintatticamente valido abilita il contesto receipt. Le categorie di risultato distinguono preview/no-change/plan-changed/policy/admin/preflight da `applied`/`partial`/`uncertain`. No retry e `causality_established=false` restano invarianti.
+
+Verifiche statiche: compileall, AST/source assertions su modelli/parser/wiring/registry/hook, unicità e copertura descriptor (80 tool decorati + export manuale = 81 descriptor), righe Python aggiunte <=120 e `git diff --check`. Nessun test/import runtime/controller live.
+
 ## G1d1 - Receipt per cancellazione aggiornamento settings (2026-12-01)
 
 Aggiunto lo scope `controller_settings` a `operation_receipt` e al modello strict discriminato. Una riga contiene esclusivamente operation, status, fase (`preflight|dispatch|readback`), read-back (`observed|not_observed|unknown`) e `causality_established=false`: non ha campi per patch, valori, risposta o segreti. La receipt resta process-local, con cap condivisi di 128 record, TTL di 15 minuti e massimo 64 operazioni.
 
-Il wrapper predisposto per il futuro `server_settings_update` apre il receipt solo con `confirm=true`, fingerprint SHA-256 esatto e nessun receipt esterno attivo; abilita il tracciamento limitatamente al contesto confermato, registra la cancellazione e ripropaga `CancelledError`. Il response hook considera risposta della mutazione soltanto `PUT /v3/settings` (con slash finale opzionale) nello scope/operazione corretti. Un helper aggiorna fase e read-back tri-state per il read-back bounded che G1d2 collegherà; l'infrastruttura di cancellazione non effettua nuove letture, retry o rollback. `operation_receipt` e la store possono già accettare lo scope, ma il writer non è ancora esposto: è il prossimo G1d2.
+Il wrapper di `server_settings_update` apre il receipt solo con `confirm=true`, fingerprint SHA-256 sintatticamente valido e nessun receipt esterno attivo; abilita il tracciamento nel contesto della chiamata, registra la cancellazione e ripropaga `CancelledError`. Il response hook considera risposta della mutazione soltanto `PUT /v3/settings` (con slash finale opzionale) nello scope/operazione corretti. Il runner G1d2 aggiorna fase e read-back tri-state usando la singola lettura di riconciliazione già prevista; l'infrastruttura di cancellazione non effettua GET, retry o rollback aggiuntivi. La receipt non contiene patch, valori, response o segreti.
 
 README e instructions descrivono scope, fingerprint esatto e percorso di ripresa senza presentare il writer come già disponibile. Verifiche statiche: `python -m compileall -q gns3_mcp/server`, `git diff --check`, AST/source assertions su schema/campi redatti, metodo+route esatti, wrapper/cancellazione e scope pubblico, nuove righe Python <=120 caratteri. Nessun test/import runtime o contatto con controller, compute, proxy o guest.
 

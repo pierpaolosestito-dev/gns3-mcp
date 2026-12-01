@@ -60,6 +60,26 @@ _NODE_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _NODE_LIFECYCLE_RESPONSE_MAX_BYTES = 512 * 1024
 _LINK_CREATE_RESPONSE_MAX_BYTES = 512 * 1024
 _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
+_SERVER_SETTINGS_UPDATE_RESPONSE_BYTES = 1024 * 1024
+_SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
+    {
+        "default_symbol_theme",
+        "report_errors",
+        "auto_discover_images",
+        "image_sync_interval",
+    }
+)
+_SERVER_SYMBOL_THEMES = frozenset(
+    {
+        "Classic",
+        "Affinity-square-blue",
+        "Affinity-square-red",
+        "Affinity-square-gray",
+        "Affinity-circle-blue",
+        "Affinity-circle-red",
+        "Affinity-circle-gray",
+    }
+)
 
 
 def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
@@ -552,6 +572,52 @@ class GNS3Client(IGns3Client):
         if not isinstance(response, dict):
             raise ValueError("GNS3 server settings response must be a JSON object")
         return response
+
+    @guard_controller_mutation
+    async def update_server_settings(
+        self, settings_patch: Dict[str, Any], *, timeout: float
+    ) -> Dict[str, Any]:
+        """PUT one allowlisted partial settings patch with a bounded JSON response."""
+        if (
+            not isinstance(settings_patch, dict)
+            or set(settings_patch) != {"Server"}
+            or not isinstance(settings_patch.get("Server"), dict)
+            or not settings_patch["Server"]
+            or set(settings_patch["Server"]) - _SERVER_SETTINGS_UPDATE_FIELDS
+        ):
+            raise ValueError("GNS3 server settings patch is outside the supported allowlist")
+        server_patch = settings_patch["Server"]
+        for field in ("report_errors", "auto_discover_images"):
+            if field in server_patch and type(server_patch[field]) is not bool:
+                raise ValueError("GNS3 server settings boolean patch has an invalid value")
+        if "default_symbol_theme" in server_patch:
+            theme = server_patch["default_symbol_theme"]
+            if not isinstance(theme, str) or theme not in _SERVER_SYMBOL_THEMES:
+                raise ValueError("GNS3 server settings symbol theme is unsupported")
+        if "image_sync_interval" in server_patch and (
+            type(server_patch["image_sync_interval"]) is not int
+            or server_patch["image_sync_interval"] < 10
+        ):
+            raise ValueError("GNS3 server image sync interval must be an integer of at least 10")
+        if (
+            type(timeout) not in {int, float}
+            or not 0 < timeout <= 25
+        ):
+            raise ValueError("GNS3 server settings timeout is outside the supported range")
+        await self._ensure_authenticated()
+        data, _etag = await self._request_bounded_json_with_etag(
+            "PUT",
+            f"{self.base_url}/v3/settings",
+            headers=self._headers(),
+            max_response_bytes=_SERVER_SETTINGS_UPDATE_RESPONSE_BYTES,
+            json_body=settings_patch,
+            expected_status=200,
+            expected_content_type="application/json",
+            timeout=float(timeout),
+        )
+        if not isinstance(data, dict):
+            raise ValueError("GNS3 server settings update response must be a JSON object")
+        return data
 
     async def get_project_markers(
         self, project_id: str, *, max_response_bytes: int
