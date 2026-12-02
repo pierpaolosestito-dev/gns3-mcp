@@ -958,6 +958,23 @@ def _get_acl_delete_preview(
         return dict(cached[1])
 
 
+def access_acl_confirmation_is_pending(action: str, fingerprint: str | None) -> bool:
+    """Return whether a strict action-specific ACL preview is still cached."""
+    if (
+        not isinstance(action, str)
+        or action not in {"create", "update", "delete"}
+        or not isinstance(fingerprint, str)
+        or _ACL_SHA256_PATTERN.fullmatch(fingerprint) is None
+    ):
+        return False
+    getters = {
+        "create": _get_acl_create_preview,
+        "update": _get_acl_update_preview,
+        "delete": _get_acl_delete_preview,
+    }
+    return getters[action](fingerprint.casefold()) is not None
+
+
 def _matching_acl_create_aces(
     aces: list[dict[str, Any]], target: dict[str, Any]
 ) -> list[dict[str, Any]]:

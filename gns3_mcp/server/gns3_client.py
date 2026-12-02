@@ -58,6 +58,7 @@ from models import (
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
     mark_api_key_controller_mutation_response,
+    mark_access_acl_controller_mutation_response,
     mark_access_group_controller_mutation_response,
     mark_access_role_controller_mutation_response,
     mark_access_user_controller_mutation_response,
@@ -161,6 +162,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_access_user_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_access_acl_controller_mutation_response(
         method,
         request_path,
     )

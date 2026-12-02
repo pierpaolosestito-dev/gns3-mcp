@@ -31,6 +31,7 @@ ReceiptScope = Literal[
     "access_user",
     "access_group",
     "access_role",
+    "access_acl",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -54,6 +55,7 @@ _SCOPES = frozenset(
         "access_user",
         "access_group",
         "access_role",
+        "access_acl",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -69,6 +71,7 @@ _ACCESS_GROUP_MUTATION_ACTIONS = frozenset(
 _ACCESS_ROLE_MUTATION_ACTIONS = frozenset(
     {"create", "update", "delete", "grant_privilege", "revoke_privilege"}
 )
+_ACCESS_ACL_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -93,6 +96,7 @@ _OPERATION_NAMES = frozenset(
         "access_user",
         "access_group",
         "access_role",
+        "access_acl",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -267,6 +271,15 @@ class _AccessRoleReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _AccessAclReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["access_acl"]
+    action: Literal["create", "update", "delete"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["unknown"]
+    causality_established: Literal[False]
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -282,6 +295,7 @@ ReceiptOperationOutput = Annotated[
         _AccessUserReceiptOperation,
         _AccessGroupReceiptOperation,
         _AccessRoleReceiptOperation,
+        _AccessAclReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -452,6 +466,17 @@ class ActiveOperationReceipt:
         if self.scope != "access_role" or action not in _ACCESS_ROLE_MUTATION_ACTIONS:
             return
         self.current_operation = "access_role"
+        self.current_action = action
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def begin_access_acl_action(self, action: str) -> None:
+        """Begin one target-free access-control-entry mutation receipt."""
+        if self.scope != "access_acl" or action not in _ACCESS_ACL_MUTATION_ACTIONS:
+            return
+        self.current_operation = "access_acl"
         self.current_action = action
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
@@ -801,6 +826,8 @@ class ActiveOperationReceipt:
             return self._access_group_cancellation_snapshot()
         if self.scope == "access_role":
             return self._access_role_cancellation_snapshot()
+        if self.scope == "access_acl":
+            return self._access_acl_cancellation_snapshot()
         operations = list(self.operations)
         if self.current_operation is not None:
             if self.current_dispatched:
@@ -951,6 +978,37 @@ class ActiveOperationReceipt:
             "operations": [
                 {
                     "operation": "access_role",
+                    "action": action,
+                    "status": status,
+                    "phase": phase,
+                    "readback_status": "unknown",
+                    "causality_established": False,
+                }
+            ],
+            "later_steps_status": "unknown" if self.current_dispatched else "not_attempted",
+            "operation_count_truncated": False,
+        }
+
+    def _access_acl_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if self.current_operation != "access_acl" or action not in _ACCESS_ACL_MUTATION_ACTIONS:
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        status: ReceiptStatus = "uncertain" if self.current_dispatched else "not_attempted"
+        phase = (
+            self.current_phase
+            if self.current_phase in {"preflight", "dispatch", "readback"}
+            else "dispatch"
+        )
+        return {
+            "status": status,
+            "operations": [
+                {
+                    "operation": "access_acl",
                     "action": action,
                     "status": status,
                     "phase": phase,
@@ -1224,6 +1282,16 @@ def mark_controller_mutation_dispatch(
             ):
                 receipt.mark_dispatch()
             return
+        if receipt is not None and receipt.scope == "access_acl":
+            if (
+                method is not None
+                and request_path is not None
+                and _access_acl_mutation_route_matches(
+                    receipt.current_action, method, request_path
+                )
+            ):
+                receipt.mark_dispatch()
+            return
         mark_operation_dispatch()
 
 
@@ -1422,6 +1490,42 @@ def _access_role_mutation_route_matches(
             request_path,
         ) is not None
     return False
+
+
+def _access_acl_mutation_route_matches(
+    action: str | None, method: str, request_path: str
+) -> bool:
+    method = method.upper()
+    ace_path = (
+        r"/v3/access/acl/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+        r"[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+    if action == "create":
+        return method == "POST" and request_path == "/v3/access/acl"
+    if action == "update":
+        return method == "PUT" and re.fullmatch(ace_path, request_path) is not None
+    if action == "delete":
+        return method == "DELETE" and re.fullmatch(ace_path, request_path) is not None
+    return False
+
+
+def mark_access_acl_controller_mutation_response(
+    method: str, request_path: str
+) -> None:
+    """Record responses only for exact confirmed ACL mutation routes."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "access_acl"
+        or receipt.current_operation != "access_acl"
+        or receipt.current_action not in _ACCESS_ACL_MUTATION_ACTIONS
+        or not _access_acl_mutation_route_matches(
+            receipt.current_action, method, request_path
+        )
+    ):
+        return
+    receipt.mark_dispatch_result("sent")
 
 
 def mark_access_role_controller_mutation_response(
@@ -1653,6 +1757,10 @@ def _resume_instruction(scope: str) -> str:
         "access_role": (
             "Inspect the role, privilege, and ACL state and request a fresh preview; "
             "never retry an uncertain role mutation blindly."
+        ),
+        "access_acl": (
+            "Inspect the ACL entry and current endpoint, principal, group membership, and role state; "
+            "request a fresh access_acl preview and never retry an uncertain ACL mutation blindly."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",

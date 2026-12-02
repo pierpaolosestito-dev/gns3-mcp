@@ -390,7 +390,7 @@ from tools.access_tools import (
     access_user_impl,
     access_whoami_impl,
 )
-from tools.access_acl_tools import access_acl_impl
+from tools.access_acl_tools import access_acl_confirmation_is_pending, access_acl_impl
 from tools.server_settings_tools import server_settings_impl
 from tools.server_settings_update_tools import (
     ServerSettingsPatch,
@@ -607,6 +607,35 @@ async def _run_access_role_mutation_with_receipt(
         return await operation
     receipt = ActiveOperationReceipt("access_role", fingerprint.casefold())
     receipt.begin_access_role_action(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_access_acl_mutation_with_receipt(
+    action: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain one target-free receipt for a cached, confirmed ACL action."""
+    if (
+        action not in {"create", "update", "delete"}
+        or confirm is not True
+        or not isinstance(fingerprint, str)
+        or not access_acl_confirmation_is_pending(action, fingerprint)
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("access_acl", fingerprint.casefold())
+    receipt.begin_access_acl_action(action)
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -2346,15 +2375,20 @@ async def access_acl(
 ) -> AccessAclOutput:
     """Read ACL endpoints/entries or preview and confirm one ACE create/update/delete as verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
-    result = await access_acl_impl(
-        app.gns3,
-        action=action,
-        ace_id=ace_id,
-        admin_profile_enabled=app.admin_profile_enabled,
-        ace=ace.model_dump() if ace is not None else None,
-        patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result = await _run_access_acl_mutation_with_receipt(
+        action,
+        confirm,
+        expected_plan_sha256,
+        access_acl_impl(
+            app.gns3,
+            action=action,
+            ace_id=ace_id,
+            admin_profile_enabled=app.admin_profile_enabled,
+            ace=ace.model_dump() if ace is not None else None,
+            patch=patch.model_dump(exclude_unset=True) if patch is not None else None,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_access_acl_output(result)
 
@@ -4470,6 +4504,7 @@ def operation_receipt(
             "access_user",
             "access_group",
             "access_role",
+            "access_acl",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
