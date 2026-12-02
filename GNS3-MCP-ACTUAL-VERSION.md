@@ -3758,3 +3758,16 @@ La preview ha 15 campi: `status`, `message`, `action`, `target`, `project`, `lin
 Il tool output usa `acknowledged|uncertain`, mai `restarted`: solo il body controller `{"status":"restarted"}` con HTTP 200 diventa `acknowledged`; il client valida esattamente status e JSON. `viewer_state_verified=false`, `browser_controlled=false` e `ws_url_redacted=true` in ogni ramo; nessun read-back viewer, WebSocket URL o browser result e restituito. La preview ready richiede progetto open/unlocked e capture attiva; i side effects restano informativi.
 
 Verifica statica di H2f6g2: compileall; AST field-set builder/model 14/14, 13/13, 4/4 (start/stop) e 15/15, 12/12, 5/5 (viewer); 14 classi senza duplicati; parser lifecycle/viewer e fallback ricorsivo; linee <=120 e `git diff --check`. Nessun test automatico, import runtime o chiamata controller/compute/browser live. `main.py`, runner e registry non cambiano: H2f6g3 deve completare le cinque action di `link_capture` prima dell integrazione structuredContent.
+
+
+## H3h - Receipt process-local per cancellazione link capture (2026-12-02)
+
+`operation_receipt(scope="link_capture_mutation", fingerprint=<expected_plan_sha256 confermato>)` copre le sole azioni `link_capture(start|stop|restart_viewer)`. `main.py` crea il contesto soltanto per `confirm=true`, fingerprint SHA-256 sintatticamente valido e assenza di un receipt piu esterno; download e stream restano fuori scope. La query e store-only e riusa il limite globale di 128 record, TTL di 15 minuti e 64 righe per receipt.
+
+Il modello strict discriminato conserva una riga con action, fase, UUID canonici progetto/link, flag separati per risposta HTTP ricevuta e ACK validato dal client, read-back tri-state, desired-state boolean e `causality_established=false`. Non sono ammessi nome PCAP, path locale/remoto, `ws_url`, URL, body, risposta raw, eccezioni o byte PCAP. `controller_response_received` dimostra solo la ricezione di una risposta HTTP, non un ACK di successo.
+
+I request/response hook tracciano esclusivamente POST `/v3/projects/{project_uuid}/links/{link_uuid}/capture/start`, `/capture/stop` e `/capture/wireshark/restart`, con action e UUID uguali al receipt attivo. `GET`, route non corrispondenti, download e stream non marcano il dispatch. Start/stop segnano la fase e il desired state dal read-back bounded gia previsto; se la prima cancellation arriva durante dispatch, viene atteso lo stesso task protetto. Se read-back fallisce o una cancellation successiva lo interrompe, la prova rimane unknown. `restart_viewer` non genera alcun read-back: anche dopo risposta HTTP, lo stato browser/WebSocket resta unknown.
+
+Una cancellazione prima del dispatch e `not_attempted`; `partial` richiede ACK gia validato dal client, desired state osservato e dispatch non incerto; ogni altro possibile dispatch e `uncertain`, anche se una risposta HTTP e stata ricevuta. La causalita resta false. Il receipt e registrato e `CancelledError` continua a propagarsi. Non si aggiungono GET, retry o rollback; per riprendere, ispezionare link e viewer e richiedere un preview fresco.
+
+Verifica statica: compileall server, AST dei moduli toccati, corrispondenza route/action/client, scope/output/wrapper/descriptor/docs, righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o chiamata controller/compute/browser live.

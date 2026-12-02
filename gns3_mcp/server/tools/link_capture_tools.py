@@ -12,6 +12,11 @@ from typing import Any, Literal
 from uuid import UUID
 
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import (
+    mark_link_capture_acknowledged,
+    mark_link_capture_readback,
+    mark_link_capture_readback_started,
+)
 from tools.link_update_tools import (
     _LINK_UPDATE_TIMEOUT_SECONDS,
     _detail_projection,
@@ -66,6 +71,22 @@ def _capture_summary(detail: Any) -> dict[str, Any]:
         "capture_file_name": detail.capture_file_name,
         "capture_compute_id": detail.capture_compute_id,
     }
+
+
+def _capture_desired_state_observed(
+    action: Literal["start", "stop"],
+    observed: dict[str, Any],
+    capture_file_name: str | None,
+) -> bool:
+    detail = observed["link"]
+    if action == "start":
+        return bool(
+            detail.capturing is True
+            and detail.capture_file_name == capture_file_name
+            and isinstance(detail.capture_compute_id, str)
+            and detail.capture_compute_id
+        )
+    return detail.capturing is False
 
 
 def _json_result(payload: dict[str, Any]) -> str:
@@ -403,6 +424,8 @@ async def link_capture_plan_impl(
             response_status = 204
             controller_acknowledged = True
             response_valid = True
+        if controller_acknowledged and response_valid:
+            mark_link_capture_acknowledged()
     except MutationPolicyError:
         return _plan_result(
             fresh_plan,
@@ -418,6 +441,7 @@ async def link_capture_plan_impl(
         error_type = type(exc).__name__
         response_status = getattr(getattr(exc, "response", None), "status_code", None)
 
+    mark_link_capture_readback_started()
     readback_task = asyncio.create_task(_read_snapshot(gns3, project_uuid, link_uuid))
     try:
         observed = await asyncio.wait_for(
@@ -425,15 +449,23 @@ async def link_capture_plan_impl(
         )
     except asyncio.CancelledError as exc:
         try:
-            await asyncio.wait_for(
+            observed_after_cancel = await asyncio.wait_for(
                 asyncio.shield(readback_task), timeout=_LINK_UPDATE_TIMEOUT_SECONDS + 1
             )
         except asyncio.CancelledError:
+            mark_link_capture_readback(None)
             raise
         except Exception:
-            pass
+            mark_link_capture_readback(None)
+        else:
+            mark_link_capture_readback(
+                _capture_desired_state_observed(
+                    action, observed_after_cancel, capture_file_name
+                )
+            )
         raise request_cancelled or exc
     except Exception as exc:
+        mark_link_capture_readback(None)
         if request_cancelled is not None:
             raise request_cancelled
         return _outcome(
@@ -446,18 +478,14 @@ async def link_capture_plan_impl(
             observed=None,
             readback_error_type=type(exc).__name__,
         )
+    expected_state = _capture_desired_state_observed(
+        action, observed, capture_file_name
+    )
+    mark_link_capture_readback(expected_state)
     if request_cancelled is not None:
         raise request_cancelled
 
     observed_detail = observed["link"]
-    expected_state = (
-        observed_detail.capturing is True
-        and observed_detail.capture_file_name == capture_file_name
-        and isinstance(observed_detail.capture_compute_id, str)
-        and bool(observed_detail.capture_compute_id)
-        if action == "start"
-        else observed_detail.capturing is False
-    )
     if controller_acknowledged and response_valid and expected_state:
         return _outcome(
             status="acknowledged",
@@ -780,6 +808,7 @@ async def link_capture_viewer_restart_impl(
             error_type="UnexpectedRestartResponse",
         )
 
+    mark_link_capture_acknowledged()
     return _viewer_restart_outcome(
         plan=fresh_plan,
         status="acknowledged",

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 ReceiptScope = Literal[
@@ -24,6 +24,7 @@ ReceiptScope = Literal[
     "dynamips_idlepc",
     "node_mutation",
     "link_mutation",
+    "link_capture_mutation",
     "drawing_mutation",
     "controller_settings",
     "iou_license",
@@ -50,6 +51,7 @@ _SCOPES = frozenset(
         "dynamips_idlepc",
         "node_mutation",
         "link_mutation",
+        "link_capture_mutation",
         "drawing_mutation",
         "controller_settings",
         "iou_license",
@@ -203,6 +205,52 @@ class _LinkMutationReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _LinkCaptureMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["link_capture_mutation"]
+    action: Literal["start", "stop", "restart_viewer"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    project_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+    link_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+    controller_response_received: bool
+    controller_acknowledged: bool
+    readback_status: Literal["observed", "not_observed", "unknown"]
+    desired_state_observed: bool | None
+    causality_established: Literal[False]
+
+    @model_validator(mode="after")
+    def _validate_readback_evidence(self) -> _LinkCaptureMutationReceiptOperation:
+        if self.controller_acknowledged and not self.controller_response_received:
+            raise ValueError("a controller acknowledgement requires a received response")
+        if self.status == "partial" and (
+            self.action == "restart_viewer"
+            or self.phase != "readback"
+            or not self.controller_acknowledged
+            or self.desired_state_observed is not True
+        ):
+            raise ValueError("partial capture status requires a validated ACK and desired state")
+        if self.status == "not_attempted" and (
+            self.controller_response_received
+            or self.controller_acknowledged
+        ):
+            raise ValueError("not_attempted capture status cannot include dispatch evidence")
+        if self.action == "restart_viewer":
+            if self.readback_status != "unknown" or self.desired_state_observed is not None:
+                raise ValueError("viewer restart receipts cannot claim capture read-back")
+        elif self.desired_state_observed is None:
+            if self.readback_status != "unknown":
+                raise ValueError("unknown capture state requires unknown read-back")
+        elif self.readback_status != (
+            "observed" if self.desired_state_observed else "not_observed"
+        ):
+            raise ValueError("capture read-back status must match desired state evidence")
+        return self
+
+
 class _DrawingMutationReceiptOperation(_ReceiptOutputModel):
     operation: Literal["drawing_mutation"]
     action: Literal["create", "update", "delete"]
@@ -302,6 +350,7 @@ ReceiptOperationOutput = Annotated[
         _ImageDeleteReceiptOperation,
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
+        _LinkCaptureMutationReceiptOperation,
         _DrawingMutationReceiptOperation,
         _ControllerSettingsReceiptOperation,
         _IOULicenseReceiptOperation,
@@ -356,6 +405,10 @@ class ActiveOperationReceipt:
     current_action: str | None = None
     current_target_id: str | None = None
     current_target_index: int | None = None
+    current_project_id: str | None = None
+    current_controller_response_received: bool = False
+    current_controller_acknowledged: bool = False
+    current_desired_state_observed: bool | None = None
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
     expected_node_target_count: int | None = None
     _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
@@ -441,6 +494,36 @@ class ActiveOperationReceipt:
         )
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
+        self.current_readback = "unknown"
+        self.current_phase = "preflight"
+
+    def begin_link_capture_action(
+        self,
+        action: str,
+        *,
+        project_id: str | None,
+        link_id: str | None,
+    ) -> None:
+        """Begin one redacted, exact-link capture lifecycle action."""
+        if self.scope != "link_capture_mutation" or action not in {
+            "start",
+            "stop",
+            "restart_viewer",
+        }:
+            return
+        canonical_project_id = self._canonical_target_id(project_id)
+        canonical_link_id = self._canonical_target_id(link_id)
+        if canonical_project_id is None or canonical_link_id is None:
+            return
+        self.current_operation = "link_capture_mutation"
+        self.current_action = action
+        self.current_project_id = canonical_project_id
+        self.current_target_id = canonical_link_id
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_controller_response_received = False
+        self.current_controller_acknowledged = False
+        self.current_desired_state_observed = None
         self.current_readback = "unknown"
         self.current_phase = "preflight"
 
@@ -573,6 +656,38 @@ class ActiveOperationReceipt:
             self.current_dispatch_uncertain = True
             self.current_phase = "dispatch"
 
+    def mark_link_capture_response_received(self) -> None:
+        if (
+            self.scope == "link_capture_mutation"
+            and self.current_operation == "link_capture_mutation"
+        ):
+            self.current_dispatched = True
+            self.current_controller_response_received = True
+
+    def mark_link_capture_acknowledged(self) -> None:
+        if (
+            self.scope == "link_capture_mutation"
+            and self.current_operation == "link_capture_mutation"
+        ):
+            self.current_dispatched = True
+            self.current_dispatch_uncertain = False
+            self.current_controller_response_received = True
+            self.current_controller_acknowledged = True
+
+    def mark_link_capture_readback(self, desired_state_observed: bool | None) -> None:
+        if (
+            self.scope == "link_capture_mutation"
+            and self.current_operation == "link_capture_mutation"
+        ):
+            self.current_phase = "readback"
+            self.current_desired_state_observed = desired_state_observed
+            if desired_state_observed is None:
+                self.current_readback = "unknown"
+            else:
+                self.current_readback = (
+                    "observed" if desired_state_observed else "not_observed"
+                )
+
     def mark_readback(self, observed: bool | None) -> None:
         if self.current_operation is not None:
             if observed is None:
@@ -595,11 +710,15 @@ class ActiveOperationReceipt:
         self.current_operation = None
         self.current_dispatched = False
         self.current_dispatch_uncertain = False
+        self.current_controller_response_received = False
+        self.current_controller_acknowledged = False
+        self.current_desired_state_observed = None
         self.current_readback = "unknown"
         self.current_phase = "preflight"
         self.current_action = None
         self.current_target_id = None
         self.current_target_index = None
+        self.current_project_id = None
 
     def _append(self, operation: str, status: str) -> None:
         if operation == "node_mutation" and self.current_action is not None:
@@ -848,6 +967,8 @@ class ActiveOperationReceipt:
             return self._node_cancellation_snapshot()
         if self.scope == "link_mutation":
             return self._link_cancellation_snapshot()
+        if self.scope == "link_capture_mutation":
+            return self._link_capture_cancellation_snapshot()
         if self.scope == "drawing_mutation":
             return self._drawing_cancellation_snapshot()
         if self.scope == "access_api_key":
@@ -888,6 +1009,49 @@ class ActiveOperationReceipt:
             "operations": operations,
             "later_steps_status": "not_attempted",
             "operation_count_truncated": self.operation_count_truncated,
+        }
+
+    def _link_capture_cancellation_snapshot(self) -> dict[str, object]:
+        if (
+            self.current_operation != "link_capture_mutation"
+            or self.current_action not in {"start", "stop", "restart_viewer"}
+            or self.current_project_id is None
+            or self.current_target_id is None
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        if not self.current_dispatched:
+            status: ReceiptStatus = "not_attempted"
+        elif (
+            self.current_desired_state_observed is True
+            and self.current_controller_acknowledged
+            and not self.current_dispatch_uncertain
+        ):
+            status = "partial"
+        else:
+            status = "uncertain"
+        row = {
+            "operation": "link_capture_mutation",
+            "action": self.current_action,
+            "status": status,
+            "phase": self.current_phase,
+            "project_id": self.current_project_id,
+            "link_id": self.current_target_id,
+            "controller_response_received": self.current_controller_response_received,
+            "controller_acknowledged": self.current_controller_acknowledged,
+            "readback_status": self.current_readback,
+            "desired_state_observed": self.current_desired_state_observed,
+            "causality_established": False,
+        }
+        return {
+            "status": status,
+            "operations": [row],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
         }
 
     def _api_key_cancellation_snapshot(self) -> dict[str, object]:
@@ -1321,6 +1485,43 @@ def dynamips_idlepc_route_matches(method: str, request_path: str) -> bool:
     return method.upper() == "GET" and _DYNAMIPS_IDLEPC_PATH.fullmatch(request_path) is not None
 
 
+def link_capture_mutation_route_matches(
+    action: str | None,
+    project_id: str | None,
+    link_id: str | None,
+    method: str,
+    request_path: str,
+) -> bool:
+    """Match only one exact POST route for the current capture lifecycle action."""
+    suffixes = {
+        "start": ("capture", "start"),
+        "stop": ("capture", "stop"),
+        "restart_viewer": ("capture", "wireshark", "restart"),
+    }
+    expected_suffix = suffixes.get(action or "")
+    if expected_suffix is None or method.upper() != "POST":
+        return False
+    segments = request_path.split("/")
+    if (
+        segments[1:3] != ["v3", "projects"]
+        or len(segments) != 6 + len(expected_suffix)
+        or segments[4] != "links"
+        or tuple(segments[6:]) != expected_suffix
+    ):
+        return False
+    try:
+        request_project_id = str(UUID(segments[3]))
+        request_link_id = str(UUID(segments[5]))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return (
+        request_project_id == segments[3]
+        and request_link_id == segments[5]
+        and request_project_id == project_id
+        and request_link_id == link_id
+    )
+
+
 def mark_controller_mutation_dispatch(
     method: str | None = None, request_path: str | None = None
 ) -> None:
@@ -1343,6 +1544,21 @@ def mark_controller_mutation_dispatch(
                 and request_path is not None
                 and _access_acl_mutation_route_matches(
                     receipt.current_action, method, request_path
+                )
+            ):
+                receipt.mark_dispatch()
+            return
+        if receipt is not None and receipt.scope == "link_capture_mutation":
+            if (
+                method is not None
+                and request_path is not None
+                and receipt.current_operation == "link_capture_mutation"
+                and link_capture_mutation_route_matches(
+                    receipt.current_action,
+                    receipt.current_project_id,
+                    receipt.current_target_id,
+                    method,
+                    request_path,
                 )
             ):
                 receipt.mark_dispatch()
@@ -1426,6 +1642,28 @@ def mark_link_controller_mutation_response(method: str, request_path: str) -> No
         and not request_path.endswith("/access/users/authenticate")
     ):
         receipt.mark_dispatch_result("sent")
+
+
+def mark_link_capture_controller_mutation_response(
+    method: str, request_path: str
+) -> None:
+    """Record an HTTP response only for the exact confirmed capture route."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "link_capture_mutation"
+        or receipt.current_operation != "link_capture_mutation"
+        or not link_capture_mutation_route_matches(
+            receipt.current_action,
+            receipt.current_project_id,
+            receipt.current_target_id,
+            method,
+            request_path,
+        )
+    ):
+        return
+    receipt.mark_link_capture_response_received()
 
 
 def mark_image_delete_controller_mutation_response(
@@ -1758,6 +1996,36 @@ def mark_link_mutation_readback(observed: bool | None) -> None:
         receipt.mark_readback(observed)
 
 
+def mark_link_capture_readback_started() -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "link_capture_mutation"
+        and receipt.current_operation == "link_capture_mutation"
+    ):
+        receipt.current_phase = "readback"
+
+
+def mark_link_capture_acknowledged() -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "link_capture_mutation"
+        and receipt.current_operation == "link_capture_mutation"
+    ):
+        receipt.mark_link_capture_acknowledged()
+
+
+def mark_link_capture_readback(desired_state_observed: bool | None) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == "link_capture_mutation"
+        and receipt.current_operation == "link_capture_mutation"
+    ):
+        receipt.mark_link_capture_readback(desired_state_observed)
+
+
 def mark_controller_settings_readback(observed: bool | None) -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if (
@@ -1873,6 +2141,10 @@ def _resume_instruction(scope: str) -> str:
             "do not repeat an uncertain calibration blindly."
         ),
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",
+        "link_capture_mutation": (
+            "Inspect the exact link capture state and viewer manually; request a fresh link_capture preview "
+            "before another action and never retry an uncertain capture action blindly."
+        ),
         "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",
         "drawing_mutation": (
             "Inspect the exact drawing state and request a fresh drawing preview before another mutation."

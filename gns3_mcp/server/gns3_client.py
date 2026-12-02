@@ -71,6 +71,7 @@ from operation_receipts import (
     mark_dynamips_idlepc_controller_mutation_response,
     dynamips_idlepc_route_matches,
     mark_image_delete_controller_mutation_response,
+    mark_link_capture_controller_mutation_response,
     mark_iou_license_mutation_response,
     mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
@@ -169,6 +170,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_link_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_link_capture_controller_mutation_response(
         method,
         request_path,
     )

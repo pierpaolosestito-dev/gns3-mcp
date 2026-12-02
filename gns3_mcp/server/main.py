@@ -776,6 +776,42 @@ async def _run_link_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_link_capture_mutation_with_receipt(
+    action: Literal["start", "stop", "restart_viewer"],
+    project_id: str,
+    link_id: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a bounded receipt for a confirmed exact-link capture action."""
+    if (
+        confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("link_capture_mutation", fingerprint.casefold())
+    receipt.begin_link_capture_action(
+        action,
+        project_id=project_id,
+        link_id=link_id,
+    )
+    if receipt.current_operation != "link_capture_mutation":
+        return await operation
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_drawing_mutation_with_receipt(
     action: str,
     target_id: str | None,
@@ -4109,25 +4145,39 @@ async def link_capture(
     if action == "restart_viewer":
         if capture_file_name is not None or output_path is not None:
             raise ValueError("capture_file_name and output_path are not accepted for restart_viewer")
-        return await link_capture_viewer_restart_impl(
-            app.gns3,
-            project_id,
-            link_id,
+        return await _run_link_capture_mutation_with_receipt(
+            action="restart_viewer",
+            project_id=project_id,
+            link_id=link_id,
             confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+            fingerprint=expected_plan_sha256,
+            operation=link_capture_viewer_restart_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
     if action not in {"start", "stop"}:
         raise ValueError("action must be start, stop, download, restart_viewer, or stream")
     if output_path is not None:
         raise ValueError("output_path is accepted only for download")
-    return await link_capture_plan_impl(
-        app.gns3,
-        action,
-        project_id,
-        link_id,
-        capture_file_name=capture_file_name,
+    return await _run_link_capture_mutation_with_receipt(
+        action=action,
+        project_id=project_id,
+        link_id=link_id,
         confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+        fingerprint=expected_plan_sha256,
+        operation=link_capture_plan_impl(
+            app.gns3,
+            action,
+            project_id,
+            link_id,
+            capture_file_name=capture_file_name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
 
 
@@ -4591,6 +4641,7 @@ def operation_receipt(
             "dynamips_idlepc",
             "node_mutation",
             "link_mutation",
+            "link_capture_mutation",
             "drawing_mutation",
             "controller_settings",
             "iou_license",
@@ -7609,9 +7660,23 @@ TOOL_REGISTRY = {
     },
     "link_capture": {
         "categories": ["connection", "packet-capture", "operations", "network"],
-        "capabilities": ["bounded", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation", "viewer-restart", "live-partial-stream"],
+        "capabilities": [
+            "bounded",
+            "plan",
+            "requires-confirmation",
+            "mutating",
+            "cancellation-receipt",
+            "local-file-export",
+            "reconciliation",
+            "viewer-restart",
+            "live-partial-stream",
+        ],
         "resources": ["links://{project_id}/"],
-        "description": "Preview and reconcile capture lifecycle or Web Wireshark restart, download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; use link detail for capture state",
+        "description": (
+            "Preview and reconcile capture lifecycle or Web Wireshark restart with cancellation receipts, "
+            "download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; "
+            "use link detail for capture state"
+        ),
         "actions": ["start", "stop", "download", "restart_viewer", "stream"],
     },
     "pcap_timeline": {
@@ -7928,7 +7993,8 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including image deletion, Dynamips Idle-PC calibration, and API-key, user, group, role, and ACL actions; "
+            "including link capture lifecycle, image deletion, Dynamips Idle-PC calibration, and "
+            "API-key, user, group, role, and ACL actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
