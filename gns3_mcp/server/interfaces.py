@@ -482,6 +482,18 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def calculate_dynamips_idlepc(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        timeout: float = 250.0,
+    ) -> str | None:
+        """GET the side-effecting Dynamips auto-Idle-PC route for one exact node."""
+        pass
+
+    @abstractmethod
     async def get_node_with_etag(
         self,
         project_id: str,

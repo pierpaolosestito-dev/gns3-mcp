@@ -68,6 +68,8 @@ from operation_receipts import (
     mark_controller_reload_mutation_response,
     mark_controller_shutdown_mutation_response,
     mark_drawing_controller_mutation_response,
+    mark_dynamips_idlepc_controller_mutation_response,
+    dynamips_idlepc_route_matches,
     mark_image_delete_controller_mutation_response,
     mark_iou_license_mutation_response,
     mark_link_controller_mutation_response,
@@ -141,9 +143,12 @@ _SERVER_SYMBOL_THEMES = frozenset(
 
 def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
     """Mark controller writes inside an explicitly confirmed mutation call."""
-    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and not request.url.path.endswith(
-        "/access/users/authenticate"
-    ):
+    method = request.method.upper()
+    request_path = request.url.path
+    if (
+        method not in {"GET", "HEAD", "OPTIONS"}
+        and not request_path.endswith("/access/users/authenticate")
+    ) or dynamips_idlepc_route_matches(method, request_path):
         mark_controller_mutation_dispatch(request.method, request.url.path)
 
 
@@ -156,6 +161,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
         request_path,
     )
     mark_image_delete_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_dynamips_idlepc_controller_mutation_response(
         method,
         request_path,
     )
@@ -2584,6 +2593,55 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
+
+    @guard_controller_mutation
+    async def calculate_dynamips_idlepc(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        expected_node_id: str | None = None,
+        timeout: float = 250.0,
+    ) -> str | None:
+        """Run GNS3's side-effecting auto-Idle-PC operation on one exact Dynamips node."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        node_id = _canonical_snapshot_uuid(node_id, "node_id")
+        if expected_node_id is not None:
+            expected_node_id = _canonical_snapshot_uuid(expected_node_id, "expected_node_id")
+            if expected_node_id != node_id:
+                raise ValueError("The expected node identity does not match the Idle-PC target")
+        if (
+            not isinstance(timeout, int | float)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 255
+        ):
+            raise ValueError("Dynamips Idle-PC timeout must be from 1 to 255 seconds")
+        await self._ensure_authenticated()
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/"
+            f"{quote(node_id, safe='')}/dynamips/auto_idlepc"
+        )
+        try:
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "GET",
+                url,
+                headers=self._headers(),
+                max_response_bytes=4 * 1024,
+                expected_status=200,
+                expected_content_type="application/json",
+                timeout=float(timeout),
+            )
+        except Exception as exc:
+            raise RuntimeError(self._extract_error(exc)) from None
+        if not isinstance(payload, dict) or set(payload) != {"idlepc"}:
+            raise ValueError("GNS3 returned an invalid Dynamips Idle-PC response")
+        idlepc = payload["idlepc"]
+        if idlepc is not None and (
+            not isinstance(idlepc, str)
+            or re.fullmatch(r"0x[0-9a-f]{8}", idlepc) is None
+        ):
+            raise ValueError("GNS3 returned an invalid Dynamips Idle-PC value")
+        return idlepc
 
     async def get_node_with_etag(
         self,

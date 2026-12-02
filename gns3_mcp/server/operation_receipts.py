@@ -21,6 +21,7 @@ ReceiptScope = Literal[
     "workflow_run",
     "image_upload",
     "image_delete",
+    "dynamips_idlepc",
     "node_mutation",
     "link_mutation",
     "drawing_mutation",
@@ -46,6 +47,7 @@ _SCOPES = frozenset(
         "workflow_run",
         "image_upload",
         "image_delete",
+        "dynamips_idlepc",
         "node_mutation",
         "link_mutation",
         "drawing_mutation",
@@ -95,6 +97,7 @@ _OPERATION_NAMES = frozenset(
         "guest_command",
         "image_upload",
         "image_delete",
+        "dynamips_idlepc",
         "access_api_key",
         "access_user",
         "access_group",
@@ -142,6 +145,7 @@ class _StandardReceiptOperation(_ReceiptOutputModel):
         "configuration",
         "verification",
         "controller_mutation",
+        "dynamips_idlepc",
         "guest_command",
     ]
     status: ReceiptStatus
@@ -1303,6 +1307,20 @@ def _image_delete_route_matches(method: str, request_path: str) -> bool:
     )
 
 
+_DYNAMIPS_IDLEPC_PATH = re.compile(
+    r"^/v3/projects/"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"/nodes/"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"/dynamips/auto_idlepc$"
+)
+
+
+def dynamips_idlepc_route_matches(method: str, request_path: str) -> bool:
+    """Match only the controller GET route that mutates one exact node's Idle-PC."""
+    return method.upper() == "GET" and _DYNAMIPS_IDLEPC_PATH.fullmatch(request_path) is not None
+
+
 def mark_controller_mutation_dispatch(
     method: str | None = None, request_path: str | None = None
 ) -> None:
@@ -1334,6 +1352,14 @@ def mark_controller_mutation_dispatch(
                 method is not None
                 and request_path is not None
                 and _image_delete_route_matches(method, request_path)
+            ):
+                receipt.mark_dispatch()
+            return
+        if receipt is not None and receipt.scope == "dynamips_idlepc":
+            if (
+                method is not None
+                and request_path is not None
+                and dynamips_idlepc_route_matches(method, request_path)
             ):
                 receipt.mark_dispatch()
             return
@@ -1413,6 +1439,21 @@ def mark_image_delete_controller_mutation_response(
         and receipt.scope == "image_delete"
         and receipt.current_operation == "image_delete"
         and _image_delete_route_matches(method, request_path)
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
+def mark_dynamips_idlepc_controller_mutation_response(
+    method: str, request_path: str
+) -> None:
+    """Record a response only for the confirmed side-effecting Idle-PC GET route."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "dynamips_idlepc"
+        and receipt.current_operation == "dynamips_idlepc"
+        and dynamips_idlepc_route_matches(method, request_path)
     ):
         receipt.mark_dispatch_result("sent")
 
@@ -1826,6 +1867,10 @@ def _resume_instruction(scope: str) -> str:
         "image_delete": (
             "Inspect the exact controller image path and request a fresh image_delete preview "
             "before another deletion."
+        ),
+        "dynamips_idlepc": (
+            "Inspect the exact Dynamips node and request a fresh dynamips_idlepc_calibrate preview; "
+            "do not repeat an uncertain calibration blindly."
         ),
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",
         "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",

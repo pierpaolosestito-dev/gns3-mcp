@@ -183,6 +183,11 @@ from tools.image_delete_output_models import (
     ImageDeleteToolOutput,
     structure_image_delete_output,
 )
+from tools.dynamips_idlepc_tools import dynamips_idlepc_calibrate_impl
+from tools.dynamips_idlepc_output_models import (
+    DynamipsIdlepcToolOutput,
+    structure_dynamips_idlepc_output,
+)
 from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
 from tools.iou_template_tools import create_iou_template_impl
@@ -552,6 +557,33 @@ async def _run_image_delete_with_receipt(
         return await operation
     receipt = ActiveOperationReceipt("image_delete", fingerprint.casefold())
     receipt.begin("image_delete")
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_dynamips_idlepc_with_receipt(
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a target-free receipt if a confirmed Idle-PC calibration is cancelled."""
+    if (
+        confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("dynamips_idlepc", fingerprint.casefold())
+    receipt.begin("dynamips_idlepc")
     receipt_token = set_active_operation_receipt(receipt)
     dispatch_token = set_controller_mutation_dispatch_enabled(True)
     try:
@@ -4527,6 +4559,7 @@ def operation_receipt(
             "workflow_run",
             "image_upload",
             "image_delete",
+            "dynamips_idlepc",
             "node_mutation",
             "link_mutation",
             "drawing_mutation",
@@ -5002,6 +5035,49 @@ async def image_delete(
         ),
     )
     return structure_image_delete_output(result_text)
+
+
+@mcp.tool(
+    name="dynamips_idlepc_calibrate",
+    tags={"dynamips", "idlepc", "mutating", "requires-confirmation", "bounded", "cancellation-receipt"},
+    annotations={"read_only": False},
+)
+async def dynamips_idlepc_calibrate(
+    ctx: Context,
+    project_id: Annotated[
+        StrictStr,
+        Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"),
+    ],
+    node_id: Annotated[
+        StrictStr,
+        Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"),
+    ],
+    confirm: Annotated[
+        StrictBool,
+        "False previews the exact node; true runs calibration after matching the current plan hash",
+    ] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        Field(
+            pattern=r"^[0-9a-fA-F]{64}$",
+            description="Exact plan_sha256 from the owner-bound preview; required with confirm=true",
+        ),
+    ] = None,
+) -> DynamipsIdlepcToolOutput:
+    """Preview or explicitly calibrate one existing Dynamips node's runtime Idle-PC."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    result_text = await _run_dynamips_idlepc_with_receipt(
+        confirm,
+        expected_plan_sha256,
+        dynamips_idlepc_calibrate_impl(
+            app.gns3,
+            project_id,
+            node_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
+    )
+    return structure_dynamips_idlepc_output(result_text)
 
 
 @mcp.tool(
@@ -7603,6 +7679,24 @@ TOOL_REGISTRY = {
         ),
         "actions": ["preview", "delete"],
     },
+    "dynamips_idlepc_calibrate": {
+        "categories": ["dynamips", "idlepc", "node", "calibration"],
+        "capabilities": [
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "bounded",
+            "strict-output",
+            "cancellation-receipt",
+        ],
+        "resources": ["projects://{project_id}", "nodes://{project_id}/{node_id}"],
+        "description": (
+            "Preview and confirm one exact-node Dynamips Idle-PC calibration; GNS3 applies values "
+            "during runtime measurement and may start or stop the node; confirmed cancellation "
+            "supports operation_receipt(scope=dynamips_idlepc)"
+        ),
+        "actions": ["preview", "calibrate"],
+    },
     "appliance": {
         "categories": ["appliance", "template", "inventory"],
         "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
@@ -7798,7 +7892,7 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including image deletion and API-key, user, group, role, and ACL actions; "
+            "including image deletion, Dynamips Idle-PC calibration, and API-key, user, group, role, and ACL actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
