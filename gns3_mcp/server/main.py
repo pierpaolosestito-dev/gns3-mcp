@@ -248,6 +248,7 @@ from tools.marker_tools import (
     link_markers_inventory_impl,
     link_markers_update_impl,
 )
+from tools.marker_output_models import MarkerToolOutput, structure_marker_output
 from tools.link_update_output_models import structure_link_update_output
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
@@ -3678,7 +3679,10 @@ async def link(
 
 @mcp.tool(
     name="link_markers",
-    tags={"network", "packet-inspection", "bounded", "plan", "requires-confirmation", "mutating"},
+    tags={
+        "network", "packet-inspection", "bounded", "strict-output", "plan",
+        "requires-confirmation", "mutating",
+    },
 )
 async def link_markers(
     ctx: Context,
@@ -3748,7 +3752,7 @@ async def link_markers(
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local HMAC fingerprint returned by the marker mutation preview"
     ] = None,
-) -> str:
+) -> MarkerToolOutput:
     """Read marker inventory or preview/confirm a private per-link marker mutation.
 
     `link(action="detail")` intentionally reports only whether marker data exists.
@@ -3773,6 +3777,8 @@ async def link_markers(
     compute convergence remains unverified. `definition_delete` is
     irreversible and reconciles definition/controller-copy removal, while
     compute and PCAP cleanup remain unverified.
+    All inventory and mutation branches validate their exact action/status
+    output before returning structured content; malformed payloads are not echoed.
     The mutation policy must allow writes.
     """
     app: IAppContext = ctx.request_context.lifespan_context
@@ -3799,12 +3805,15 @@ async def link_markers(
             direction="both",
             data_link_type=data_link_type or "DLT_EN10MB",
         )
-        return await link_markers_definition_create_impl(
-            app.gns3,
-            project_id,
-            request,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_definition_create_impl(
+                app.gns3,
+                project_id,
+                request,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action == "definition_update":
         if (
@@ -3833,13 +3842,16 @@ async def link_markers(
             if value is not None
         }
         request = TrafficMarkerDefinitionUpdateRequest.model_validate(changes)
-        return await link_markers_definition_update_impl(
-            app.gns3,
-            project_id,
-            definition_name,
-            request,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_definition_update_impl(
+                app.gns3,
+                project_id,
+                definition_name,
+                request,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action in {"definition_pause", "definition_resume"}:
         if definition_name is None:
@@ -3860,13 +3872,16 @@ async def link_markers(
             )
         ):
             raise ValueError(f"{action} does not accept link or marker configuration fields")
-        return await link_markers_definition_state_impl(
-            app.gns3,
-            project_id,
-            definition_name,
-            action=action,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_definition_state_impl(
+                app.gns3,
+                project_id,
+                definition_name,
+                action=action,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action == "definition_delete":
         if definition_name is None:
@@ -3887,12 +3902,15 @@ async def link_markers(
             )
         ):
             raise ValueError("definition_delete does not accept link or marker configuration fields")
-        return await link_markers_definition_delete_impl(
-            app.gns3,
-            project_id,
-            definition_name,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_definition_delete_impl(
+                app.gns3,
+                project_id,
+                definition_name,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action == "create":
         if definition_name is not None:
@@ -3911,13 +3929,16 @@ async def link_markers(
             direction=direction or "both",
             data_link_type=data_link_type or "DLT_EN10MB",
         )
-        return await link_markers_create_impl(
-            app.gns3,
-            project_id,
-            link_id,
-            request,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_create_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                request,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action == "update":
         if definition_name is not None:
@@ -3939,14 +3960,17 @@ async def link_markers(
             if value is not None
         }
         request = TrafficMarkerUpdateRequest.model_validate(changes)
-        return await link_markers_update_impl(
-            app.gns3,
-            project_id,
-            link_id,
-            marker_name,
-            request,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_update_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                marker_name,
+                request,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if action == "delete":
         if definition_name is not None:
@@ -3967,13 +3991,16 @@ async def link_markers(
             )
         ):
             raise ValueError("marker configuration fields are not accepted for action='delete'")
-        return await link_markers_delete_impl(
-            app.gns3,
-            project_id,
-            link_id,
-            marker_name,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        return structure_marker_output(
+            await link_markers_delete_impl(
+                app.gns3,
+                project_id,
+                link_id,
+                marker_name,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
+            action,
         )
     if any(
         value is not None
@@ -3993,7 +4020,9 @@ async def link_markers(
         raise ValueError("marker mutation fields and confirmation are accepted only for marker mutations")
     if action not in {"link", "project", "definitions"}:
         raise ValueError("unsupported marker action")
-    return await link_markers_inventory_impl(app.gns3, action, project_id, link_id)
+    return structure_marker_output(
+        await link_markers_inventory_impl(app.gns3, action, project_id, link_id), action
+    )
 
 
 @mcp.tool(
@@ -7566,9 +7595,16 @@ TOOL_REGISTRY = {
     },
     "link_markers": {
         "categories": ["connection", "packet-inspection", "marker", "inventory", "management", "network"],
-        "capabilities": ["read-only", "bounded", "typed", "project-inventory", "plan", "mutating", "requires-confirmation", "reconciliation"],
+        "capabilities": [
+            "read-only", "bounded", "typed", "strict-output", "project-inventory",
+            "plan", "mutating", "requires-confirmation", "reconciliation",
+        ],
         "resources": ["links://{project_id}/"],
-        "description": "Read bounded marker inventories or preview and reconcile private per-link markers and project-wide definition create/update/pause/resume/delete; compute state and PCAP paths are not exposed",
+        "description": (
+            "Return strict action-specific structured output for bounded marker inventories "
+            "and preview/reconcile private per-link and project-wide definition mutations; "
+            "compute state, PCAP paths, and packet bytes are not exposed"
+        ),
         "actions": ["link", "project", "definitions", "create", "update", "delete", "definition_create", "definition_update", "definition_pause", "definition_resume", "definition_delete"],
     },
     "link_capture": {
