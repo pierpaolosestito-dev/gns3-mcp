@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictFloat,
     StrictInt,
     StrictStr,
     ValidationError,
@@ -429,3 +430,600 @@ def structure_capture_viewer_restart_output(value: str) -> CaptureViewerRestartO
         return output_type.model_validate(payload, strict=True)
     except (UnicodeEncodeError, ValueError, TypeError, RecursionError, ValidationError):
         return _invalid_viewer_restart_output()
+
+
+_CAPTURE_EXPORT_OUTPUT_MAX_BYTES = 32 * 1024
+_CAPTURE_EXPORT_FILENAME_PATTERN = (
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[Pp][Cc][Aa][Pp]$"
+)
+_CAPTURE_EXPORT_STAGING_NAME_PATTERN = (
+    r"^\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[A-Za-z0-9_-]{1,64}\.pcap\.part$"
+)
+
+CaptureExportFilename = Annotated[
+    StrictStr,
+    Field(pattern=_CAPTURE_EXPORT_FILENAME_PATTERN, min_length=6, max_length=125),
+]
+CaptureExportStagingName = Annotated[
+    StrictStr,
+    Field(pattern=_CAPTURE_EXPORT_STAGING_NAME_PATTERN, min_length=16, max_length=256),
+]
+CaptureExportSha256 = Annotated[
+    StrictStr,
+    Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64),
+]
+CaptureExportFailureCategory = Literal[
+    "pcap_export_preflight_failed",
+    "pcap_export_state_unavailable",
+    "pcap_export_recheck_failed",
+]
+
+
+class CaptureExportProjectOutput(_CaptureOutputModel):
+    project_id: CaptureUuid
+    status: Annotated[StrictStr, Field(min_length=1, max_length=64)]
+    locked: StrictBool
+
+
+class CaptureExportLinkOutput(_CaptureOutputModel):
+    link_id: CaptureUuid
+    capturing: StrictBool | None
+    capture_file_name: CaptureObservedFileName | None
+    capture_compute_id: Annotated[StrictStr, Field(max_length=36)] | None
+
+
+class CaptureExportPreflightErrorOutput(_CaptureOutputModel):
+    status: Literal["blocked"]
+    failure_category: CaptureExportFailureCategory
+    error_type: CaptureErrorType
+    message: CaptureText
+
+
+class CaptureExportAllowlistBlockedOutput(_CaptureOutputModel):
+    status: Literal["blocked"]
+    failure_category: Literal["pcap_export_allowlist_blocked"]
+    message: CaptureText
+    next_action: CaptureText
+
+
+class CaptureExportAllowlistRecheckBlockedOutput(_CaptureOutputModel):
+    status: Literal["blocked"]
+    failure_category: Literal["pcap_export_allowlist_blocked"]
+    message: CaptureText
+
+
+class CaptureExportInvalidResponseOutput(_CaptureOutputModel):
+    status: Literal["invalid_response"]
+    failure_category: Literal[
+        "pcap_export_output_over_limit", "link_capture_output_invalid"
+    ]
+
+
+class CaptureExportPlanOutput(_CaptureOutputModel):
+    status: Literal[
+        "blocked", "ready_for_confirmation", "confirmation_required", "plan_changed"
+    ]
+    action: Literal["download"]
+    message: CaptureText
+    target: CaptureTargetOutput
+    project: CaptureExportProjectOutput
+    capture: CaptureExportLinkOutput
+    output_file_name: CaptureExportFilename
+    local_path_returned: Literal[False]
+    max_bytes: Annotated[StrictInt, Field(ge=1, le=100 * 1024**3)]
+    timeout_seconds: Annotated[StrictFloat, Field(ge=5, le=7_200)]
+    effects: Annotated[list[CaptureText], Field(max_length=4)]
+    caveats: Annotated[list[CaptureText], Field(max_length=4)]
+    blockers: Annotated[
+        list[Annotated[StrictStr, Field(min_length=1, max_length=256)]],
+        Field(max_length=16),
+    ]
+    plan_sha256: CapturePlanHash
+    confirmation_required: StrictBool
+    next_action: CaptureText | None
+
+    @model_validator(mode="after")
+    def validate_plan(self):
+        if self.target.project_id != self.project.project_id:
+            raise ValueError("capture export target does not match its project")
+        if self.target.link_id != self.capture.link_id:
+            raise ValueError("capture export target does not match its link")
+        ready_state = (
+            self.project.status.casefold() in {"open", "opened"}
+            and self.capture.capturing is False
+            and self.capture.capture_file_name is not None
+        )
+        if self.status in {"ready_for_confirmation", "confirmation_required", "plan_changed"}:
+            if not ready_state or self.blockers:
+                raise ValueError("confirmable capture export requires an eligible stopped link")
+        if (self.status == "blocked") != bool(self.blockers):
+            raise ValueError("capture export blockers do not match preview status")
+        should_confirm = self.status in {"ready_for_confirmation", "confirmation_required"}
+        if self.confirmation_required is not should_confirm:
+            raise ValueError("capture export confirmation flag does not match preview status")
+        should_have_next = should_confirm or self.status == "plan_changed"
+        if (self.next_action is not None) is not should_have_next:
+            raise ValueError("capture export next action does not match preview status")
+        return self
+
+
+def _validate_capture_export_cleanup(
+    staged_file_removed: bool,
+    staging_file_name: str | None,
+    manual_cleanup_required: bool,
+) -> None:
+    if manual_cleanup_required is staged_file_removed:
+        raise ValueError("capture export cleanup flags are inconsistent")
+    if (staging_file_name is None) is not staged_file_removed:
+        raise ValueError("capture export staging name does not match cleanup state")
+
+
+class CaptureExportDestinationPreflightOutput(_CaptureOutputModel):
+    status: Literal["destination_exists"]
+    message: CaptureText
+
+
+class CaptureExportDestinationOutcomeOutput(_CaptureOutputModel):
+    status: Literal["destination_exists"]
+    message: CaptureText
+    local_file_published: Literal[False]
+    staged_file_removed: StrictBool
+    staging_file_name: CaptureExportStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_cleanup(self):
+        _validate_capture_export_cleanup(
+            self.staged_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureExportStateChangedOutput(_CaptureOutputModel):
+    status: Literal["state_changed"]
+    message: CaptureText
+    target: CaptureTargetOutput
+    local_file_published: Literal[False]
+    staged_file_removed: StrictBool
+    staging_file_name: CaptureExportStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_cleanup(self):
+        _validate_capture_export_cleanup(
+            self.staged_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureExportPublishedOutput(_CaptureOutputModel):
+    status: Literal["success", "success_with_warning"]
+    message: CaptureText
+    target: CaptureTargetOutput
+    local_file_published: Literal[True]
+    output_file_name: CaptureExportFilename
+    local_path_returned: Literal[False]
+    bytes: Annotated[StrictInt, Field(ge=1, le=100 * 1024**3)]
+    sha256: CaptureExportSha256
+    capture_file_name: CaptureObservedFileName
+    capture_compute_id: Annotated[StrictStr, Field(max_length=36)] | None
+    staging_file_removed: StrictBool
+    staging_file_name: CaptureExportStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_published(self):
+        if self.status == "success" and not self.staging_file_removed:
+            raise ValueError("capture export success requires staging cleanup")
+        if self.status == "success_with_warning" and self.staging_file_removed:
+            raise ValueError("capture export warning requires a remaining staging file")
+        _validate_capture_export_cleanup(
+            self.staging_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureExportTimedOutOutput(_CaptureOutputModel):
+    status: Literal["timed_out"]
+    message: CaptureText
+    local_file_published: Literal[False]
+    staged_file_removed: StrictBool
+    staging_file_name: CaptureExportStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_cleanup(self):
+        _validate_capture_export_cleanup(
+            self.staged_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureExportTransferFailureOutput(_CaptureOutputModel):
+    status: Literal["failed_or_uncertain", "success_with_warning"]
+    message: CaptureText
+    error_type: CaptureErrorType
+    local_file_published: StrictBool
+    staged_file_removed: StrictBool
+    staging_file_name: CaptureExportStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_failure(self):
+        if (self.status == "success_with_warning") is not self.local_file_published:
+            raise ValueError("capture export failure status does not match publication state")
+        _validate_capture_export_cleanup(
+            self.staged_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+CaptureExportOutput = Union[
+    CaptureExportPreflightErrorOutput,
+    CaptureExportAllowlistBlockedOutput,
+    CaptureExportAllowlistRecheckBlockedOutput,
+    CaptureExportInvalidResponseOutput,
+    CaptureExportPlanOutput,
+    CaptureExportDestinationPreflightOutput,
+    CaptureExportDestinationOutcomeOutput,
+    CaptureExportStateChangedOutput,
+    CaptureExportPublishedOutput,
+    CaptureExportTimedOutOutput,
+    CaptureExportTransferFailureOutput,
+]
+
+
+def _invalid_capture_export_output(
+    category: str = "link_capture_output_invalid",
+) -> CaptureExportInvalidResponseOutput:
+    return CaptureExportInvalidResponseOutput(status="invalid_response", failure_category=category)
+
+
+def structure_capture_export_output(value: str) -> CaptureExportOutput:
+    """Validate one bounded download result without returning local paths or PCAP bytes."""
+    try:
+        if not isinstance(value, str):
+            raise ValueError("capture export output must be JSON text")
+        if len(value.encode("utf-8")) > _CAPTURE_EXPORT_OUTPUT_MAX_BYTES:
+            return _invalid_capture_export_output("pcap_export_output_over_limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("capture export output must be a JSON object")
+        status = payload.get("status")
+        fields = set(payload)
+        if fields == {"status", "failure_category"}:
+            return CaptureExportInvalidResponseOutput.model_validate(payload, strict=True)
+        if status == "blocked":
+            if "action" in fields:
+                output_type = CaptureExportPlanOutput
+            elif payload.get("failure_category") == "pcap_export_allowlist_blocked":
+                output_type = (
+                    CaptureExportAllowlistBlockedOutput
+                    if "next_action" in fields
+                    else CaptureExportAllowlistRecheckBlockedOutput
+                )
+            else:
+                output_type = CaptureExportPreflightErrorOutput
+        elif status == "destination_exists":
+            output_type = (
+                CaptureExportDestinationOutcomeOutput
+                if "staged_file_removed" in fields
+                else CaptureExportDestinationPreflightOutput
+            )
+        elif status in {"ready_for_confirmation", "confirmation_required", "plan_changed"}:
+            output_type = CaptureExportPlanOutput
+        elif status == "state_changed":
+            output_type = CaptureExportStateChangedOutput
+        elif status in {"success", "success_with_warning"}:
+            if "bytes" in fields:
+                output_type = CaptureExportPublishedOutput
+            else:
+                output_type = CaptureExportTransferFailureOutput
+        elif status == "timed_out":
+            output_type = CaptureExportTimedOutOutput
+        elif status == "failed_or_uncertain":
+            output_type = CaptureExportTransferFailureOutput
+        else:
+            raise ValueError("capture export output status is unsupported")
+        return output_type.model_validate(payload, strict=True)
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError, ValidationError):
+        return _invalid_capture_export_output()
+
+
+_CAPTURE_STREAM_STAGING_NAME_PATTERN = (
+    r"^\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[A-Za-z0-9_-]{1,64}\.pcap\.stream\.part$"
+)
+CaptureStreamStagingName = Annotated[
+    StrictStr,
+    Field(pattern=_CAPTURE_STREAM_STAGING_NAME_PATTERN, min_length=23, max_length=264),
+]
+CaptureStreamTermination = Literal[
+    "byte_limit", "deadline", "upstream_eof", "upstream_error"
+]
+CaptureStreamStateRead = Literal["observed", "unavailable"]
+
+
+class CaptureStreamPreflightErrorOutput(_CaptureOutputModel):
+    status: Literal["blocked"]
+    failure_category: Literal[
+        "pcap_stream_preflight_failed", "pcap_stream_state_unavailable"
+    ]
+    error_type: CaptureErrorType
+    message: CaptureText
+
+
+class CaptureStreamAllowlistBlockedOutput(_CaptureOutputModel):
+    status: Literal["blocked"]
+    failure_category: Literal["pcap_stream_allowlist_blocked"]
+    message: CaptureText
+    next_action: CaptureText
+
+
+class CaptureStreamInvalidResponseOutput(_CaptureOutputModel):
+    status: Literal["invalid_response"]
+    failure_category: Literal[
+        "pcap_export_output_over_limit", "link_capture_output_invalid"
+    ]
+
+
+class _CaptureStreamBaseOutput(_CaptureOutputModel):
+    message: CaptureText
+    action: Literal["stream"]
+    target: CaptureTargetOutput
+    project: CaptureProjectOutput
+    link_before: CaptureLinkSummaryOutput
+    output_file_name: CaptureExportFilename
+    local_path_returned: Literal[False]
+    max_bytes: Annotated[StrictInt, Field(ge=1, le=100 * 1024**3)]
+    timeout_seconds: Annotated[StrictFloat, Field(ge=5, le=7_200)]
+    partial: StrictBool
+    completeness_verified: Literal[False]
+    capture_stop_requested_by_mcp: Literal[False]
+    side_effects: Annotated[list[CaptureText], Field(max_length=8)]
+    caveats: Annotated[list[CaptureText], Field(max_length=8)]
+    blockers: Annotated[
+        list[Annotated[StrictStr, Field(min_length=1, max_length=256)]],
+        Field(max_length=16),
+    ]
+    plan_sha256: CapturePlanHash
+    confirmation_required: StrictBool
+    next_action: CaptureText | None
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        if self.target.project_id != self.project.project_id:
+            raise ValueError("capture stream target does not match its project")
+        if self.target.link_id != self.link_before.link_id:
+            raise ValueError("capture stream target does not match its link")
+        return self
+
+
+class CaptureStreamPlanOutput(_CaptureStreamBaseOutput):
+    status: Literal[
+        "blocked", "ready_for_confirmation", "confirmation_required", "plan_changed"
+    ]
+    partial: Literal[True]
+
+    @model_validator(mode="after")
+    def validate_plan(self):
+        if (self.status == "blocked") != bool(self.blockers):
+            raise ValueError("capture stream blockers do not match preview status")
+        should_confirm = self.status in {"ready_for_confirmation", "confirmation_required"}
+        if self.confirmation_required is not should_confirm:
+            raise ValueError("capture stream confirmation flag does not match preview status")
+        should_have_next = should_confirm or self.status == "plan_changed"
+        if (self.next_action is not None) is not should_have_next:
+            raise ValueError("capture stream next action does not match preview status")
+        if self.status != "blocked":
+            if self.blockers:
+                raise ValueError("confirmable capture stream cannot contain blockers")
+            if (
+                self.project.status.casefold() not in {"open", "opened"}
+                or self.project.locked
+                or self.link_before.capturing is not True
+                or not self.link_before.capture_compute_id
+            ):
+                raise ValueError("confirmable capture stream requires an active known capture")
+        return self
+
+
+class CaptureStreamDestinationPreflightOutput(_CaptureOutputModel):
+    status: Literal["destination_exists"]
+    message: CaptureText
+
+
+class CaptureStreamDestinationOutcomeOutput(_CaptureStreamBaseOutput):
+    status: Literal["destination_exists"]
+    local_file_published: Literal[False]
+    partial: Literal[False]
+    staging_file_removed: StrictBool
+    staging_file_name: CaptureStreamStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_cleanup(self):
+        if self.confirmation_required or self.next_action is not None or self.blockers:
+            raise ValueError("capture stream destination outcome has invalid plan fields")
+        _validate_capture_export_cleanup(
+            self.staging_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureStreamPublishedOutput(_CaptureStreamBaseOutput):
+    status: Literal["partial", "partial_with_warning"]
+    local_file_published: Literal[True]
+    partial: Literal[True]
+    bytes: Annotated[StrictInt, Field(ge=1, le=100 * 1024**3)]
+    sha256: CaptureExportSha256
+    truncated: StrictBool
+    termination_reason: CaptureStreamTermination
+    source_error_type: CaptureErrorType | None
+    capture_active_after: StrictBool | None
+    capture_compute_id_after: Annotated[StrictStr, Field(max_length=36)] | None
+    capture_state_changed_during_stream: StrictBool | None
+    capture_state_after_read: CaptureStreamStateRead
+    after_state_error_type: CaptureErrorType | None
+    staging_file_removed: StrictBool
+    staging_file_name: CaptureStreamStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_partial_artifact(self):
+        if self.confirmation_required or self.next_action is not None or self.blockers:
+            raise ValueError("published capture stream cannot require confirmation")
+        if self.bytes > self.max_bytes:
+            raise ValueError("capture stream byte count exceeds its configured cap")
+        if (self.termination_reason == "upstream_error") is not (
+            self.source_error_type is not None
+        ):
+            raise ValueError("capture stream source error does not match termination")
+        if self.capture_state_after_read == "observed":
+            if self.capture_state_changed_during_stream is None or self.after_state_error_type is not None:
+                raise ValueError("observed capture state requires a comparison without read error")
+        elif (
+            self.capture_state_changed_during_stream is not None
+            or self.after_state_error_type is None
+        ):
+            raise ValueError("unavailable capture state requires an explicit read error")
+        expected_truncated = self.termination_reason in {
+            "byte_limit", "deadline", "upstream_error"
+        } or (
+            self.termination_reason == "upstream_eof" and self.capture_active_after is not False
+        )
+        if self.truncated is not expected_truncated:
+            raise ValueError("capture stream truncation flag does not match termination/state")
+        warning = (
+            self.truncated
+            or self.capture_state_changed_during_stream is True
+            or self.capture_state_after_read != "observed"
+            or not self.staging_file_removed
+        )
+        if (self.status == "partial_with_warning") is not warning:
+            raise ValueError("capture stream warning status does not match its evidence")
+        _validate_capture_export_cleanup(
+            self.staging_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureStreamTimedOutOutput(_CaptureStreamBaseOutput):
+    status: Literal["timed_out"]
+    local_file_published: Literal[False]
+    partial: Literal[False]
+    termination_reason: Literal["deadline_before_data"]
+    staging_file_removed: StrictBool
+    staging_file_name: CaptureStreamStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_timeout(self):
+        if self.confirmation_required or self.next_action is not None or self.blockers:
+            raise ValueError("capture stream timeout cannot require confirmation")
+        _validate_capture_export_cleanup(
+            self.staging_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+class CaptureStreamTransferFailureOutput(_CaptureStreamBaseOutput):
+    status: Literal["failed_or_uncertain", "partial_with_warning"]
+    error_type: CaptureErrorType
+    local_file_published: StrictBool
+    partial: StrictBool
+    staging_file_removed: StrictBool
+    staging_file_name: CaptureStreamStagingName | None
+    manual_cleanup_required: StrictBool
+
+    @model_validator(mode="after")
+    def validate_failure(self):
+        published = self.status == "partial_with_warning"
+        if self.local_file_published is not published or self.partial is not published:
+            raise ValueError("capture stream failure status does not match publication state")
+        if self.confirmation_required or self.next_action is not None or self.blockers:
+            raise ValueError("capture stream transfer failure cannot require confirmation")
+        _validate_capture_export_cleanup(
+            self.staging_file_removed, self.staging_file_name, self.manual_cleanup_required
+        )
+        return self
+
+
+CaptureStreamOutput = Union[
+    CaptureStreamPreflightErrorOutput,
+    CaptureStreamAllowlistBlockedOutput,
+    CaptureStreamInvalidResponseOutput,
+    CaptureStreamPlanOutput,
+    CaptureStreamDestinationPreflightOutput,
+    CaptureStreamDestinationOutcomeOutput,
+    CaptureStreamPublishedOutput,
+    CaptureStreamTimedOutOutput,
+    CaptureStreamTransferFailureOutput,
+]
+
+
+def _invalid_capture_stream_output(
+    category: str = "link_capture_output_invalid",
+) -> CaptureStreamInvalidResponseOutput:
+    return CaptureStreamInvalidResponseOutput(status="invalid_response", failure_category=category)
+
+
+def structure_capture_stream_output(value: str) -> CaptureStreamOutput:
+    """Validate one bounded live-stream result while keeping it explicitly partial."""
+    try:
+        if not isinstance(value, str):
+            raise ValueError("capture stream output must be JSON text")
+        if len(value.encode("utf-8")) > _CAPTURE_EXPORT_OUTPUT_MAX_BYTES:
+            return _invalid_capture_stream_output("pcap_export_output_over_limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("capture stream output must be a JSON object")
+        status = payload.get("status")
+        fields = set(payload)
+        if fields == {"status", "failure_category"}:
+            return CaptureStreamInvalidResponseOutput.model_validate(payload, strict=True)
+        if status == "blocked":
+            if "action" in fields:
+                output_type = CaptureStreamPlanOutput
+            elif payload.get("failure_category") == "pcap_stream_allowlist_blocked":
+                output_type = CaptureStreamAllowlistBlockedOutput
+            else:
+                output_type = CaptureStreamPreflightErrorOutput
+        elif status == "destination_exists":
+            output_type = (
+                CaptureStreamDestinationOutcomeOutput
+                if "action" in fields
+                else CaptureStreamDestinationPreflightOutput
+            )
+        elif status in {"ready_for_confirmation", "confirmation_required", "plan_changed"}:
+            output_type = CaptureStreamPlanOutput
+        elif status in {"partial", "partial_with_warning"}:
+            output_type = (
+                CaptureStreamPublishedOutput
+                if "bytes" in fields
+                else CaptureStreamTransferFailureOutput
+            )
+        elif status == "timed_out":
+            output_type = CaptureStreamTimedOutOutput
+        elif status == "failed_or_uncertain":
+            output_type = CaptureStreamTransferFailureOutput
+        else:
+            raise ValueError("capture stream output status is unsupported")
+        return output_type.model_validate(payload, strict=True)
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError, ValidationError):
+        return _invalid_capture_stream_output()
+
+
+LinkCaptureToolOutput = Union[
+    CaptureLifecycleOutput,
+    CaptureViewerRestartOutput,
+    CaptureExportOutput,
+    CaptureStreamOutput,
+]

@@ -235,6 +235,13 @@ from tools.link_capture_tools import (
 )
 from tools.link_capture_export_tools import link_capture_file_export_impl
 from tools.link_capture_stream_tools import link_capture_stream_impl
+from tools.link_capture_output_models import (
+    LinkCaptureToolOutput,
+    structure_capture_export_output,
+    structure_capture_lifecycle_output,
+    structure_capture_stream_output,
+    structure_capture_viewer_restart_output,
+)
 from tools.pcap_analysis_tools import pcap_frame_search_impl, pcap_timeline_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
@@ -4063,7 +4070,11 @@ async def link_markers(
 
 @mcp.tool(
     name="link_capture",
-    tags={"network", "packet-capture", "plan", "requires-confirmation", "mutating", "local-file-export", "reconciliation", "viewer-restart", "live-partial-stream"},
+    tags={
+        "network", "packet-capture", "plan", "requires-confirmation", "mutating",
+        "strict-output", "local-file-export", "reconciliation", "viewer-restart",
+        "live-partial-stream",
+    },
 )
 async def link_capture(
     ctx: Context,
@@ -4085,7 +4096,7 @@ async def link_capture(
     expected_plan_sha256: Annotated[
         str | None, "Exact process-local fingerprint returned by the latest preview"
     ] = None,
-) -> str:
+) -> LinkCaptureToolOutput:
     """Manage one exact GNS3 link capture, restart its viewer, or export its stopped PCAP locally.
 
     Start uses the bounded native Link.Capture route with DLT_EN10MB and leaves
@@ -4114,6 +4125,12 @@ async def link_capture(
     caps use the PCAP export settings. The result is always marked partial and
     completeness is never verified; reaching either cap closes the HTTP stream
     but does not stop GNS3 capture.
+
+    All five actions return strict action/status-specific structured content
+    while preserving bounded JSON in the text content. Download and stream
+    parser inputs are capped at 32 KiB. No local full path or PCAP bytes are
+    returned; stream preview partial=true describes the intended artifact, not
+    a file already published.
     """
     app: IAppContext = ctx.request_context.lifespan_context
     if action == "download":
@@ -4121,7 +4138,7 @@ async def link_capture(
             raise ValueError("capture_file_name is accepted only for start")
         if not isinstance(output_path, str) or not output_path:
             raise ValueError("output_path is required for capture download")
-        return await link_capture_file_export_impl(
+        result = await link_capture_file_export_impl(
             app.gns3,
             project_id=project_id,
             link_id=link_id,
@@ -4129,12 +4146,13 @@ async def link_capture(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_capture_export_output(result)
     if action == "stream":
         if capture_file_name is not None:
             raise ValueError("capture_file_name is accepted only for start")
         if not isinstance(output_path, str) or not output_path:
             raise ValueError("output_path is required for live capture stream export")
-        return await link_capture_stream_impl(
+        result = await link_capture_stream_impl(
             app.gns3,
             project_id=project_id,
             link_id=link_id,
@@ -4142,10 +4160,11 @@ async def link_capture(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
+        return structure_capture_stream_output(result)
     if action == "restart_viewer":
         if capture_file_name is not None or output_path is not None:
             raise ValueError("capture_file_name and output_path are not accepted for restart_viewer")
-        return await _run_link_capture_mutation_with_receipt(
+        result = await _run_link_capture_mutation_with_receipt(
             action="restart_viewer",
             project_id=project_id,
             link_id=link_id,
@@ -4159,11 +4178,12 @@ async def link_capture(
                 expected_plan_sha256=expected_plan_sha256,
             ),
         )
+        return structure_capture_viewer_restart_output(result)
     if action not in {"start", "stop"}:
         raise ValueError("action must be start, stop, download, restart_viewer, or stream")
     if output_path is not None:
         raise ValueError("output_path is accepted only for download")
-    return await _run_link_capture_mutation_with_receipt(
+    result = await _run_link_capture_mutation_with_receipt(
         action=action,
         project_id=project_id,
         link_id=link_id,
@@ -4179,6 +4199,7 @@ async def link_capture(
             expected_plan_sha256=expected_plan_sha256,
         ),
     )
+    return structure_capture_lifecycle_output(result, action)
 
 
 @mcp.tool(
@@ -7665,6 +7686,7 @@ TOOL_REGISTRY = {
             "plan",
             "requires-confirmation",
             "mutating",
+            "strict-output",
             "cancellation-receipt",
             "local-file-export",
             "reconciliation",
@@ -7673,7 +7695,7 @@ TOOL_REGISTRY = {
         ],
         "resources": ["links://{project_id}/"],
         "description": (
-            "Preview and reconcile capture lifecycle or Web Wireshark restart with cancellation receipts, "
+            "Return strict action-specific structured output for capture lifecycle and viewer restart, "
             "download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; "
             "use link detail for capture state"
         ),
