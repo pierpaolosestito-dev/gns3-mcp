@@ -819,6 +819,40 @@ async def _run_link_capture_mutation_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_link_capture_export_with_receipt(
+    action: Literal["download", "stream"],
+    project_id: str,
+    link_id: str,
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain local cleanup evidence when a confirmed capture export is cancelled."""
+    if (
+        confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("link_capture_export", fingerprint.casefold())
+    receipt.begin_link_capture_export_action(
+        action,
+        project_id=project_id,
+        link_id=link_id,
+    )
+    if receipt.current_operation != "link_capture_export":
+        return await operation
+    receipt_token = set_active_operation_receipt(receipt)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_drawing_mutation_with_receipt(
     action: str,
     target_id: str | None,
@@ -4072,7 +4106,7 @@ async def link_markers(
     name="link_capture",
     tags={
         "network", "packet-capture", "plan", "requires-confirmation", "mutating",
-        "strict-output", "local-file-export", "reconciliation", "viewer-restart",
+        "strict-output", "local-file-export", "reconciliation", "cancellation-receipt", "viewer-restart",
         "live-partial-stream",
     },
 )
@@ -4114,6 +4148,11 @@ async def link_capture(
     window or WebSocket connection. Any notification WebSocket URL is redacted
     before it enters the shared notification buffer.
 
+    After cancellation of a confirmed download or stream, query the process-local
+    operation_receipt with scope link_capture_export and the confirmed preview hash.
+    It reports whether staging cleanup succeeded; unresolved cleanup includes
+    only the generated staging basename for deliberate manual cleanup.
+
     Download requires a stopped capture, an observed safe remote basename, and
     an allowlisted new local path. It uses bounded identity-encoded PCAP
     streaming, verifies media type and content length, stages beside the
@@ -4138,13 +4177,20 @@ async def link_capture(
             raise ValueError("capture_file_name is accepted only for start")
         if not isinstance(output_path, str) or not output_path:
             raise ValueError("output_path is required for capture download")
-        result = await link_capture_file_export_impl(
-            app.gns3,
-            project_id=project_id,
-            link_id=link_id,
-            output_path=output_path,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_link_capture_export_with_receipt(
+            "download",
+            project_id,
+            link_id,
+            confirm,
+            expected_plan_sha256,
+            link_capture_file_export_impl(
+                app.gns3,
+                project_id=project_id,
+                link_id=link_id,
+                output_path=output_path,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_capture_export_output(result)
     if action == "stream":
@@ -4152,13 +4198,20 @@ async def link_capture(
             raise ValueError("capture_file_name is accepted only for start")
         if not isinstance(output_path, str) or not output_path:
             raise ValueError("output_path is required for live capture stream export")
-        result = await link_capture_stream_impl(
-            app.gns3,
-            project_id=project_id,
-            link_id=link_id,
-            output_path=output_path,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        result = await _run_link_capture_export_with_receipt(
+            "stream",
+            project_id,
+            link_id,
+            confirm,
+            expected_plan_sha256,
+            link_capture_stream_impl(
+                app.gns3,
+                project_id=project_id,
+                link_id=link_id,
+                output_path=output_path,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_capture_stream_output(result)
     if action == "restart_viewer":
@@ -4663,6 +4716,7 @@ def operation_receipt(
             "node_mutation",
             "link_mutation",
             "link_capture_mutation",
+            "link_capture_export",
             "drawing_mutation",
             "controller_settings",
             "iou_license",
@@ -7697,7 +7751,7 @@ TOOL_REGISTRY = {
         "description": (
             "Return strict action-specific structured output for capture lifecycle and viewer restart, "
             "download a stopped PCAP, or save a bounded partial live PCAP stream on one exact link; "
-            "use link detail for capture state"
+            "confirmed cancellation supports lifecycle/export receipts; use link detail for capture state"
         ),
         "actions": ["start", "stop", "download", "restart_viewer", "stream"],
     },
@@ -8015,7 +8069,8 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including link capture lifecycle, image deletion, Dynamips Idle-PC calibration, and "
+            "including link capture lifecycle and local export cleanup, image deletion, "
+            "Dynamips Idle-PC calibration, and "
             "API-key, user, group, role, and ACL actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),

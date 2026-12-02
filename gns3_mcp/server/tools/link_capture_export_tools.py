@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import active_operation_receipt
 from tools.link_update_tools import (
     _LINK_UPDATE_TIMEOUT_SECONDS,
     _detail_projection,
@@ -465,6 +466,10 @@ async def link_capture_file_export_impl(
     digest: str | None = None
     try:
         fd, staging_path = _create_staging_file(target)
+        receipt = active_operation_receipt()
+        if receipt is not None and receipt.scope == "link_capture_export":
+            receipt.mark_link_capture_export_staging(staging_path.name)
+            receipt.set_link_capture_export_phase("transfer")
         with os.fdopen(fd, "wb") as destination:
             fd = -1
             byte_count, digest = await asyncio.wait_for(
@@ -484,6 +489,8 @@ async def link_capture_file_export_impl(
         if staged_size != byte_count or byte_count <= 0 or digest is None:
             raise ValueError("staged PCAP size or digest is invalid")
 
+        if receipt is not None and receipt.scope == "link_capture_export":
+            receipt.set_link_capture_export_phase("post_transfer_readback")
         after_snapshot = await _read_snapshot(gns3, project_id, link_id)
         if after_snapshot["link"].project_id not in (None, project_id):
             raise ValueError("link project identity mismatch after download")
@@ -526,6 +533,8 @@ async def link_capture_file_export_impl(
         if final_target != target or final_limits != limits:
             raise ValueError("destination or export limits changed during PCAP download")
         try:
+            if receipt is not None and receipt.scope == "link_capture_export":
+                receipt.set_link_capture_export_phase("publish")
             staged_file_removed = _publish_staging_file(staging_path, target)
         except FileExistsError:
             staged_file_removed = _cleanup_staging(staging_path)
@@ -603,4 +612,7 @@ async def link_capture_file_export_impl(
             except OSError:
                 pass
         if staging_path is not None:
-            _cleanup_staging(staging_path)
+            cleanup_ok = _cleanup_staging(staging_path)
+            receipt = active_operation_receipt()
+            if receipt is not None and receipt.scope == "link_capture_export":
+                receipt.mark_link_capture_export_cleanup(cleanup_ok)

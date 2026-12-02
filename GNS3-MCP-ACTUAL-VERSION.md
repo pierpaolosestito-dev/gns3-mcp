@@ -3809,3 +3809,35 @@ Verifica statica: `py_compile`; AST allinea 18/18 field-set dei payload runner (
 Download e stream mantengono il cap JSON di 32 KiB e output privi di full path e byte PCAP. Per stream, `partial=true` nei preview indica la natura dell artefatto richiesto; non dimostra che un file sia stato pubblicato. Solo gli esiti terminali `partial|partial_with_warning` indicano un artefatto salvato, sempre con `completeness_verified=false` e `capture_stop_requested_by_mcp=false`.
 
 Verifica statica: `python -m compileall -q gns3_mcp/server`; AST conferma i quattro parser-family dispatchati e inclusi nella union, capability/tag `strict-output`, 93 tool decorati invariati e gli exporter PCAP chiamati solo dal wrapper; `git diff --check`. Nessun test automatico/import runtime/chiamata controller o accesso a file/PCAP locali. H2f6g3 e chiuso. L audit preregistrato H3i esamina separatamente l esito cleanup quando `CancelledError` interrompe una export.
+
+
+## H3i-audit - Receipt per cancellazione export PCAP locale (2026-12-02)
+
+Source audit di `link_capture_export_tools.py`, `link_capture_stream_tools.py`, `gns3_client.py` e `operation_receipts.py`. Il download e lo stream scrivono chunk in thread tramite `asyncio.to_thread`; in cancellation il client attende il medesimo write task prima di ripropagare `CancelledError`. `_critical_io` fa la stessa cosa per flush/fsync. Il context manager chiude il file prima del `finally`; qui entrambi i runner chiamano `_cleanup_staging`, che restituisce bool, ma nel ramo cancellation il risultato e ignorato. Nessun receipt attuale copre le esportazioni locali: H3h e limitato alle mutazioni controller start/stop/viewer.
+
+Nei due runner il publish no-overwrite (`os.link`) avviene dopo l ultimo `await`; percio una cancellation osservata dal runner passa per il cleanup prima che il file finale sia pubblicato. Il gap pratico e la mancanza di evidenza se il cleanup sincrono fallisce, lasciando uno staging parziale. Un receipt e utile: query store-only sul fingerprint confermato, action/target/fase, cleanup result e solo basename dello staging se rimasto; l operatore puo individuarlo sotto la directory allowlisted configurata. Non deve eseguire cleanup o nuove stat/read, ne registrare full path, byte, hash, contenuto PCAP o errori raw. Un cleanup riuscito lascia stato `partial` (operazione interrotta ma staging assente); un orphan lascia `uncertain`; cancellation prima di creare staging = `not_attempted`. Publish finale e sempre false negli esiti cancellation osservati.
+
+Il riuso dello store esistente mantiene cap 128, TTL 15 minuti, 64 righe e unknown dopo eviction/restart. Scomposizione prima del codice: H3i1 scope/modello/snapshot/store; H3i2 checkpoint e cleanup negli exporter; H3i3 wrapper confermato, query/descriptor e documentazione. Nessuna chiamata controller, ispezione file/PCAP o prova runtime.
+
+
+### H3i1 - Scope e snapshot strict per export PCAP cancellati
+
+`operation_receipts.py` aggiunge scope `link_capture_export` al `ReceiptScope`/allowlist e una operation union discriminata strict con action `download|stream`, project/link UUID canonici, fase locale (`preflight|staging|transfer|post_transfer_readback|publish`), `local_file_published=false`, cleanup status e staging basename allowlisted. Cancellation prima dello staging = `not_attempted`; staging rimosso = `partial`; cleanup false/unknown = `uncertain` e manual cleanup richiesto. Il basename viene restituito soltanto quando cleanup non e confermato. Nessun path assoluto, output basename, byte, hash, contenuto PCAP o eccezione e memorizzato. Il receipt resta nel medesimo store process-local con cap 128, TTL 15 minuti, 64 operazioni e unknown dopo eviction/restart.
+
+Verifiche statiche: `py_compile operation_receipts.py`, AST su scope/allowlist/union/begin/snapshot, linee <=120 e `git diff --check`; nessun import runtime o chiamata controller. H3i2 collega i runner ai checkpoint e registra l esito reale dell unlink.
+
+
+## H3i2 - Checkpoint receipt nei runner export PCAP (2026-12-02)
+
+`link_capture_export_tools.py` e `link_capture_stream_tools.py` leggono il receipt attivo solo se e nello scope `link_capture_export`. Dopo la creazione dello staging registrano il basename prodotto da `tempfile` e la fase `transfer`; prima della lettura controller gia esistente registrano `post_transfer_readback`, e subito prima dell hard-link di publish `publish`. Il `finally`, dopo la chiusura dell eventuale file descriptor, chiama una sola volta il cleanup staging gia presente e registra il bool restituito. Non vengono aggiunte nuove letture di stato/file, richieste HTTP, retry o tentativi di publish. `CancelledError` continua a propagarsi; il wrapper esterno, in H3i3, registrera il receipt solo dopo che il finally ha completato cleanup.
+
+Verifiche statiche: AST dei due runner e di `operation_receipts.py`, checkpoint e ordine cleanup verificati da source assertions, linee aggiunte <=120, `python -m compileall -q gns3_mcp/server` e `git diff --check`. Nessun test automatico/import runtime/controller/compute/filesystem PCAP live. H3i3 collega il wrapper confermato e la query pubblica.
+
+
+## H3i3 - Integrazione receipt cancellation export in MCP (2026-12-02)
+
+`main.py` avvolge le sole action `link_capture(download|stream)` quando `confirm is True`, il fingerprint ha formato SHA-256 e non esiste un receipt padre attivo. Crea `link_capture_export` target-bound a project/link UUID canonici e allo stesso fingerprint atteso; non abilita gli hook di dispatch controller. Alla propagazione di `CancelledError`, registra il receipt dopo il `finally` del runner, quindi il bool del cleanup e gia noto, poi ripropaga l eccezione. Preview, fingerprint mancanti/malformati e contesti receipt annidati non creano un nuovo record. La query `operation_receipt` espone lo scope nella Literal pubblica, output strict discriminato e allowlist; il registry descrive il recupero del basename staging.
+
+Il receipt cancellation distingue `not_attempted` prima dello staging, `partial` con cleanup osservato riuscito e `uncertain` con cleanup false/unknown. Una cancellation osservata afferma `local_file_published=false`; quando il cleanup non e confermato, restituisce soltanto il basename generato, non il percorso assoluto. La query resta store-only e non fa stat/read, controller GET, retry, rollback o rimozione automatica. README e server instructions spiegano ispezione e pulizia manuale nella directory export configurata, TTL di 15 minuti e perdita su restart/eviction.
+
+Verifiche statiche: `compileall` server, parse AST dei moduli toccati, confronto scope `ReceiptScope`/allowlist/union/query Literal, wrapper download+stream, action tag/descriptor e documentazione; nessun flag dispatch controller viene abilitato dal nuovo wrapper; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico/import runtime/controller/compute/filesystem PCAP live. H3i e chiuso; H2f6g4-audit analyzer PCAP metadata-only diventa corrente.

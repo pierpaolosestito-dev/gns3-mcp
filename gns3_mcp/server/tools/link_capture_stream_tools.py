@@ -12,6 +12,7 @@ from uuid import UUID
 
 import httpx
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import active_operation_receipt
 from tools.link_capture_export_tools import (
     _PcapExportLimits,
     _capture_identity,
@@ -292,8 +293,12 @@ async def link_capture_stream_impl(
     fd = -1
     staging_path: Path | None = None
     published = False
+    receipt = active_operation_receipt()
     try:
         fd, staging_path = _create_staging_file(target, suffix=".pcap.stream.part")
+        if receipt is not None and receipt.scope == "link_capture_export":
+            receipt.mark_link_capture_export_staging(staging_path.name)
+            receipt.set_link_capture_export_phase("transfer")
         with os.fdopen(fd, "wb") as destination:
             fd = -1
             byte_count, digest, termination_reason, source_error_type = (
@@ -320,6 +325,8 @@ async def link_capture_stream_impl(
         capture_compute_after: str | None = None
         after_state_error_type: str | None = None
         try:
+            if receipt is not None and receipt.scope == "link_capture_export":
+                receipt.set_link_capture_export_phase("post_transfer_readback")
             after_snapshot = await _read_snapshot(gns3, project_id, link_id)
             if after_snapshot["link"].project_id not in (None, project_id):
                 raise ValueError("link project identity mismatch after live stream")
@@ -338,6 +345,8 @@ async def link_capture_stream_impl(
         if final_target != target or final_limits != limits:
             raise ValueError("destination or PCAP export limits changed during live stream")
 
+        if receipt is not None and receipt.scope == "link_capture_export":
+            receipt.set_link_capture_export_phase("publish")
         staged_file_removed = _publish_staging_file(staging_path, target)
         published = True
         staging_file_name = staging_path.name if not staged_file_removed else None
@@ -441,4 +450,6 @@ async def link_capture_stream_impl(
             except OSError:
                 pass
         if staging_path is not None:
-            _cleanup_staging(staging_path)
+            cleanup_ok = _cleanup_staging(staging_path)
+            if receipt is not None and receipt.scope == "link_capture_export":
+                receipt.mark_link_capture_export_cleanup(cleanup_ok)

@@ -25,6 +25,7 @@ ReceiptScope = Literal[
     "node_mutation",
     "link_mutation",
     "link_capture_mutation",
+    "link_capture_export",
     "drawing_mutation",
     "controller_settings",
     "iou_license",
@@ -42,6 +43,10 @@ MAX_OPERATION_RECEIPTS = 128
 OPERATION_RECEIPT_TTL_SECONDS = 15 * 60
 MAX_RECEIPT_OPERATIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CAPTURE_EXPORT_STAGING_NAME_RE = re.compile(
+    r"^\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[A-Za-z0-9_-]{1,64}"
+    r"\.pcap(?:\.stream)?\.part$"
+)
 _SCOPES = frozenset(
     {
         "lab_plan",
@@ -52,6 +57,7 @@ _SCOPES = frozenset(
         "node_mutation",
         "link_mutation",
         "link_capture_mutation",
+        "link_capture_export",
         "drawing_mutation",
         "controller_settings",
         "iou_license",
@@ -251,6 +257,60 @@ class _LinkCaptureMutationReceiptOperation(_ReceiptOutputModel):
         return self
 
 
+class _LinkCaptureExportReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["link_capture_export"]
+    action: Literal["download", "stream"]
+    status: Literal["partial", "uncertain", "not_attempted"]
+    phase: Literal[
+        "preflight", "staging", "transfer", "post_transfer_readback", "publish"
+    ]
+    project_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+    link_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+    local_file_published: Literal[False]
+    staged_file_removed: bool | None
+    staging_file_name: str | None = Field(
+        default=None,
+        pattern=(
+            r"^\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[A-Za-z0-9_-]{1,64}"
+            r"\.pcap(?:\.stream)?\.part$"
+        ),
+        max_length=264,
+    )
+    manual_cleanup_required: bool
+
+    @model_validator(mode="after")
+    def validate_local_cleanup(self):
+        if self.status == "not_attempted":
+            if (
+                self.phase != "preflight"
+                or self.staged_file_removed is not None
+                or self.staging_file_name is not None
+                or self.manual_cleanup_required
+            ):
+                raise ValueError("unattempted local capture export cannot include staging evidence")
+        elif self.status == "partial":
+            if (
+                self.phase == "preflight"
+                or self.staged_file_removed is not True
+                or self.staging_file_name is not None
+                or self.manual_cleanup_required
+            ):
+                raise ValueError("partial local export receipt requires confirmed staging cleanup")
+        elif (
+            self.phase == "preflight"
+            or self.staged_file_removed is True
+            or not self.manual_cleanup_required
+        ):
+            raise ValueError("uncertain local export receipt requires unresolved staging cleanup")
+        if self.staging_file_name is not None and self.staged_file_removed is True:
+            raise ValueError("staging basename is only returned for a remaining staging file")
+        return self
+
+
 class _DrawingMutationReceiptOperation(_ReceiptOutputModel):
     operation: Literal["drawing_mutation"]
     action: Literal["create", "update", "delete"]
@@ -351,6 +411,7 @@ ReceiptOperationOutput = Annotated[
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
         _LinkCaptureMutationReceiptOperation,
+        _LinkCaptureExportReceiptOperation,
         _DrawingMutationReceiptOperation,
         _ControllerSettingsReceiptOperation,
         _IOULicenseReceiptOperation,
@@ -409,6 +470,11 @@ class ActiveOperationReceipt:
     current_controller_response_received: bool = False
     current_controller_acknowledged: bool = False
     current_desired_state_observed: bool | None = None
+    current_capture_export_phase: Literal[
+        "preflight", "staging", "transfer", "post_transfer_readback", "publish"
+    ] = "preflight"
+    current_capture_export_staging_name: str | None = None
+    current_capture_export_staging_removed: bool | None = None
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
     expected_node_target_count: int | None = None
     _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
@@ -526,6 +592,63 @@ class ActiveOperationReceipt:
         self.current_desired_state_observed = None
         self.current_readback = "unknown"
         self.current_phase = "preflight"
+
+    def begin_link_capture_export_action(
+        self,
+        action: str,
+        *,
+        project_id: str | None,
+        link_id: str | None,
+    ) -> None:
+        """Begin one target-bound local PCAP export receipt without retaining paths."""
+        if self.scope != "link_capture_export" or action not in {"download", "stream"}:
+            return
+        canonical_project_id = self._canonical_target_id(project_id)
+        canonical_link_id = self._canonical_target_id(link_id)
+        if canonical_project_id is None or canonical_link_id is None:
+            return
+        self.current_operation = "link_capture_export"
+        self.current_action = action
+        self.current_project_id = canonical_project_id
+        self.current_target_id = canonical_link_id
+        self.current_capture_export_phase = "preflight"
+        self.current_capture_export_staging_name = None
+        self.current_capture_export_staging_removed = None
+
+    def mark_link_capture_export_staging(self, staging_file_name: str) -> None:
+        if (
+            self.scope != "link_capture_export"
+            or self.current_operation != "link_capture_export"
+        ):
+            return
+        self.current_capture_export_staging_name = (
+            staging_file_name
+            if isinstance(staging_file_name, str)
+            and _CAPTURE_EXPORT_STAGING_NAME_RE.fullmatch(staging_file_name) is not None
+            else None
+        )
+        self.current_capture_export_staging_removed = None
+        self.current_capture_export_phase = "staging"
+
+    def set_link_capture_export_phase(
+        self,
+        phase: Literal[
+            "transfer", "post_transfer_readback", "publish"
+        ],
+    ) -> None:
+        if (
+            self.scope == "link_capture_export"
+            and self.current_operation == "link_capture_export"
+        ):
+            self.current_capture_export_phase = phase
+
+    def mark_link_capture_export_cleanup(self, staging_file_removed: bool) -> None:
+        if (
+            self.scope == "link_capture_export"
+            and self.current_operation == "link_capture_export"
+        ):
+            if type(staging_file_removed) is bool:
+                self.current_capture_export_staging_removed = staging_file_removed
 
     def begin_api_key_action(self, action: str) -> None:
         """Begin one redacted API-key lifecycle action without retaining its target."""
@@ -719,6 +842,9 @@ class ActiveOperationReceipt:
         self.current_target_id = None
         self.current_target_index = None
         self.current_project_id = None
+        self.current_capture_export_phase = "preflight"
+        self.current_capture_export_staging_name = None
+        self.current_capture_export_staging_removed = None
 
     def _append(self, operation: str, status: str) -> None:
         if operation == "node_mutation" and self.current_action is not None:
@@ -969,6 +1095,8 @@ class ActiveOperationReceipt:
             return self._link_cancellation_snapshot()
         if self.scope == "link_capture_mutation":
             return self._link_capture_cancellation_snapshot()
+        if self.scope == "link_capture_export":
+            return self._link_capture_export_cancellation_snapshot()
         if self.scope == "drawing_mutation":
             return self._drawing_cancellation_snapshot()
         if self.scope == "access_api_key":
@@ -1046,6 +1174,51 @@ class ActiveOperationReceipt:
             "readback_status": self.current_readback,
             "desired_state_observed": self.current_desired_state_observed,
             "causality_established": False,
+        }
+        return {
+            "status": status,
+            "operations": [row],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
+        }
+
+    def _link_capture_export_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if (
+            self.current_operation != "link_capture_export"
+            or action not in {"download", "stream"}
+            or self.current_project_id is None
+            or self.current_target_id is None
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        phase = self.current_capture_export_phase
+        staging_removed = self.current_capture_export_staging_removed
+        if phase == "preflight":
+            status: Literal["partial", "uncertain", "not_attempted"] = "not_attempted"
+        elif staging_removed is True:
+            status = "partial"
+        else:
+            status = "uncertain"
+        row = {
+            "operation": "link_capture_export",
+            "action": action,
+            "status": status,
+            "phase": phase,
+            "project_id": self.current_project_id,
+            "link_id": self.current_target_id,
+            "local_file_published": False,
+            "staged_file_removed": staging_removed,
+            "staging_file_name": (
+                self.current_capture_export_staging_name
+                if staging_removed is not True and phase != "preflight"
+                else None
+            ),
+            "manual_cleanup_required": status == "uncertain",
         }
         return {
             "status": status,
@@ -2144,6 +2317,11 @@ def _resume_instruction(scope: str) -> str:
         "link_capture_mutation": (
             "Inspect the exact link capture state and viewer manually; request a fresh link_capture preview "
             "before another action and never retry an uncertain capture action blindly."
+        ),
+        "link_capture_export": (
+            "Inspect the exact destination and query the configured PCAP export directory for the reported "
+            "staging basename only when cleanup is unresolved; remove that staging artifact deliberately, "
+            "then request a fresh link_capture preview before another export."
         ),
         "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",
         "drawing_mutation": (
