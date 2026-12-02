@@ -2344,6 +2344,7 @@ async def access_group(
         "mutating",
         "admin",
         "redacted",
+        "cancellation-receipt",
     },
 )
 async def access_acl(
@@ -2362,7 +2363,7 @@ async def access_acl(
     ] = None,
     patch: Annotated[
         AccessAclUpdatePatch | None,
-        "For update only: strict partial ACE fields; explicit null is accepted only for principal IDs",
+        "Strict update patch; null is allowed for principal IDs and allowed/propagate, not required fields",
     ] = None,
     confirm: Annotated[
         StrictBool,
@@ -7198,7 +7199,7 @@ TOOL_REGISTRY = {
         ],
     },
     "access_acl": {
-        "categories": ["access", "acl", "endpoints"],
+        "categories": ["access", "acl", "endpoints", "cancellation"],
         "capabilities": [
             "read-only",
             "mutating",
@@ -7207,11 +7208,13 @@ TOOL_REGISTRY = {
             "requires-confirmation",
             "strict-output",
             "redacted",
+            "cancellation-receipt",
         ],
         "resources": [],
         "description": (
             "Read endpoint/ACE inventories or inspect one ACE; preview and confirm ACE create/update/delete using "
-            "an exact catalog path, principal, role, allowed, and propagation; requires the admin profile "
+            "an exact catalog path, principal, role, allowed, and propagation; group ACE plans bind membership "
+            "evidence, and confirmed actions support target-free cancellation receipts; requires the admin profile "
             "and verified superadmin identity"
         ),
         "actions": ["endpoints", "list", "get", "create", "update", "delete"],
@@ -7702,7 +7705,7 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
-            "including API-key, user, group, and role actions; "
+            "including API-key, user, group, role, and ACL actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
