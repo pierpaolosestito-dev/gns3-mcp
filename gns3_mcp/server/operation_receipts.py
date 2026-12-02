@@ -20,6 +20,7 @@ ReceiptScope = Literal[
     "lab_plan",
     "workflow_run",
     "image_upload",
+    "image_delete",
     "node_mutation",
     "link_mutation",
     "drawing_mutation",
@@ -44,6 +45,7 @@ _SCOPES = frozenset(
         "lab_plan",
         "workflow_run",
         "image_upload",
+        "image_delete",
         "node_mutation",
         "link_mutation",
         "drawing_mutation",
@@ -92,6 +94,7 @@ _OPERATION_NAMES = frozenset(
         "controller_shutdown",
         "guest_command",
         "image_upload",
+        "image_delete",
         "access_api_key",
         "access_user",
         "access_group",
@@ -149,6 +152,14 @@ class _ImageUploadReceiptOperation(_ReceiptOutputModel):
     status: ReceiptStatus
     readback_status: Literal["observed", "not_observed", "unknown"]
     desired_state_observed: bool | None
+    causality_established: Literal[False]
+
+
+class _ImageDeleteReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["image_delete"]
+    status: ReceiptStatus
+    phase: Literal["preflight", "dispatch", "readback"]
+    readback_status: Literal["observed", "not_observed", "unknown"]
     causality_established: Literal[False]
 
 
@@ -284,6 +295,7 @@ ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
         _ImageUploadReceiptOperation,
+        _ImageDeleteReceiptOperation,
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
         _DrawingMutationReceiptOperation,
@@ -789,6 +801,22 @@ class ActiveOperationReceipt:
                         "causality_established": False,
                     }
                 )
+            elif safe_operation == "image_delete":
+                row.update(
+                    {
+                        "phase": (
+                            self.current_phase
+                            if self.current_phase in {"preflight", "dispatch", "readback"}
+                            else "dispatch"
+                        ),
+                        "readback_status": (
+                            self.current_readback
+                            if self.current_readback in {"observed", "not_observed", "unknown"}
+                            else "unknown"
+                        ),
+                        "causality_established": False,
+                    }
+                )
             self.operations.append(row)
         else:
             self.operation_count_truncated = True
@@ -1266,6 +1294,15 @@ def mark_operation_dispatch() -> None:
         receipt.mark_dispatch()
 
 
+def _image_delete_route_matches(method: str, request_path: str) -> bool:
+    return (
+        method.upper() == "DELETE"
+        and request_path.startswith("/v3/images/")
+        and request_path != "/v3/images/prune"
+        and request_path != "/v3/images/"
+    )
+
+
 def mark_controller_mutation_dispatch(
     method: str | None = None, request_path: str | None = None
 ) -> None:
@@ -1289,6 +1326,14 @@ def mark_controller_mutation_dispatch(
                 and _access_acl_mutation_route_matches(
                     receipt.current_action, method, request_path
                 )
+            ):
+                receipt.mark_dispatch()
+            return
+        if receipt is not None and receipt.scope == "image_delete":
+            if (
+                method is not None
+                and request_path is not None
+                and _image_delete_route_matches(method, request_path)
             ):
                 receipt.mark_dispatch()
             return
@@ -1353,6 +1398,21 @@ def mark_link_controller_mutation_response(method: str, request_path: str) -> No
         and receipt.current_operation == "link_mutation"
         and method.upper() not in {"GET", "HEAD", "OPTIONS"}
         and not request_path.endswith("/access/users/authenticate")
+    ):
+        receipt.mark_dispatch_result("sent")
+
+
+def mark_image_delete_controller_mutation_response(
+    method: str, request_path: str
+) -> None:
+    """Record an HTTP response only for the exact controller image-delete route family."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        and receipt is not None
+        and receipt.scope == "image_delete"
+        and receipt.current_operation == "image_delete"
+        and _image_delete_route_matches(method, request_path)
     ):
         receipt.mark_dispatch_result("sent")
 
@@ -1763,6 +1823,10 @@ def _resume_instruction(scope: str) -> str:
             "request a fresh access_acl preview and never retry an uncertain ACL mutation blindly."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
+        "image_delete": (
+            "Inspect the exact controller image path and request a fresh image_delete preview "
+            "before another deletion."
+        ),
         "link_mutation": "Inspect the exact link state and request a fresh link preview before another mutation.",
         "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",
         "drawing_mutation": (

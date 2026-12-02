@@ -156,6 +156,13 @@ class GNS3ProjectOpenResponseError(ValueError):
         super().__init__("GNS3 project-open response was invalid")
 
 
+class GNS3ImageNotFoundError(FileNotFoundError):
+    """An exact controller image path returned HTTP 404, without retaining its path."""
+
+    def __init__(self) -> None:
+        super().__init__("GNS3 image path was not found")
+
+
 class GNS3ApiKeyCreateResponseError(ValueError):
     """An API-key creation request failed without retaining request/response secrets."""
 

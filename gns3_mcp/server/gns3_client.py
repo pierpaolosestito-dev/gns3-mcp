@@ -34,6 +34,7 @@ from exceptions import (
     GNS3ApiKeyCreateResponseError,
     GNS3ApiKeyMutationError,
     GNS3LinkCreateResponseError,
+    GNS3ImageNotFoundError,
     GNS3NodeCreateResponseError,
     GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
@@ -67,6 +68,7 @@ from operation_receipts import (
     mark_controller_reload_mutation_response,
     mark_controller_shutdown_mutation_response,
     mark_drawing_controller_mutation_response,
+    mark_image_delete_controller_mutation_response,
     mark_iou_license_mutation_response,
     mark_link_controller_mutation_response,
     mark_node_controller_mutation_response,
@@ -150,6 +152,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
     method = response.request.method
     request_path = response.request.url.path
     mark_node_controller_mutation_response(
+        method,
+        request_path,
+    )
+    mark_image_delete_controller_mutation_response(
         method,
         request_path,
     )
@@ -718,6 +724,25 @@ class GNS3Client(IGns3Client):
     def _extract_error(self, exception: Exception) -> str:
         """Return status/type metadata without exposing the URL or upstream body."""
         return redacted_exception_summary(exception, label="GNS3 request")
+
+    @staticmethod
+    def _validate_controller_image_path(image_path: str) -> str:
+        """Validate an exact image path for the controller's path route."""
+        if not isinstance(image_path, str) or not image_path.strip():
+            raise ValueError("GNS3 image path must be a non-empty string")
+        try:
+            encoded_path = image_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ValueError("GNS3 image path is not valid UTF-8") from None
+        if len(encoded_path) > 4096:
+            raise ValueError("GNS3 image path exceeds the 4096-byte limit")
+        if "%" in image_path or any(
+            ord(char) < 32 or ord(char) == 127 for char in image_path
+        ):
+            raise ValueError("GNS3 image path contains an unsupported character")
+        if any(part in {".", ".."} for part in re.split(r"[/\\]", image_path)):
+            raise ValueError("GNS3 image path contains a dot segment")
+        return image_path
 
     async def get_projects(self, *, max_response_bytes: int | None = None) -> List[Dict[str, Any]]:
         """GET /v3/projects - list all projects"""
@@ -3561,6 +3586,77 @@ class GNS3Client(IGns3Client):
             f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}", headers=self._headers()
         )
         response.raise_for_status()
+
+    async def get_image(
+        self,
+        image_path: str,
+        *,
+        max_response_bytes: int = 512 * 1024,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Read one exact controller image path with bounded JSON and timeout."""
+        image_path = self._validate_controller_image_path(image_path)
+        if (
+            type(max_response_bytes) is not int
+            or not 1 <= max_response_bytes <= 1024 * 1024
+        ):
+            raise ValueError("GNS3 image detail response limit must be from 1 byte to 1 MiB")
+        if (
+            not isinstance(timeout, int | float)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 30
+        ):
+            raise ValueError("GNS3 image detail timeout must be from 1 to 30 seconds")
+        await self._ensure_authenticated()
+        encoded_path = quote(image_path, safe="/")
+        try:
+            payload, _etag = await self._request_bounded_json_with_etag(
+                "GET",
+                f"{self.base_url}/v3/images/{encoded_path}",
+                headers=self._headers(),
+                max_response_bytes=max_response_bytes,
+                expected_status=200,
+                expected_content_type="application/json",
+                timeout=float(timeout),
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise GNS3ImageNotFoundError() from None
+            raise RuntimeError(self._extract_error(exc)) from None
+        except Exception as exc:
+            raise RuntimeError(self._extract_error(exc)) from None
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 image detail response must be a JSON object")
+        if payload.get("path") != image_path:
+            raise ValueError("GNS3 image detail response path did not match the requested path")
+        return payload
+
+    @guard_controller_mutation
+    async def delete_image(self, image_path: str, *, timeout: float = 15.0) -> None:
+        """Delete one exact controller image path with a single bodyless 204 request."""
+        image_path = self._validate_controller_image_path(image_path)
+        if image_path.strip("/") == "prune":
+            raise ValueError("GNS3 image path collides with the global image-prune route")
+        if (
+            not isinstance(timeout, int | float)
+            or isinstance(timeout, bool)
+            or not 1 <= timeout <= 30
+        ):
+            raise ValueError("GNS3 image delete timeout must be from 1 to 30 seconds")
+        await self._ensure_authenticated()
+        encoded_path = quote(image_path, safe="/")
+        result = await self._request_bodyless_204(
+            "DELETE",
+            f"{self.base_url}/v3/images/{encoded_path}",
+            max_response_bytes=4 * 1024,
+            timeout=float(timeout),
+        )
+        if result is not None:
+            category, status = result
+            status_suffix = f" with HTTP {status}" if status is not None else ""
+            raise RuntimeError(
+                f"GNS3 image delete was not acknowledged ({category}{status_suffix})"
+            )
 
     async def get_images(
         self,

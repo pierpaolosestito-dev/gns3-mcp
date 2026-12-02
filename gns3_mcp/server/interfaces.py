@@ -760,6 +760,17 @@ class IGns3Client(ABC):
 
     # Image inventory operations
     @abstractmethod
+    async def get_image(
+        self,
+        image_path: str,
+        *,
+        max_response_bytes: int = 512 * 1024,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """GET one exact controller image path with bounded JSON and timeout."""
+        pass
+
+    @abstractmethod
     async def get_images(
         self,
         image_type: str | None = None,
@@ -769,6 +780,11 @@ class IGns3Client(ABC):
         max_response_bytes: int | None = None,
     ) -> List[Dict[str, Any]]:
         """GET /v3/images - controller inventory, bounded to 8 MiB by default."""
+        pass
+
+    @abstractmethod
+    async def delete_image(self, image_path: str, *, timeout: float = 15.0) -> None:
+        """DELETE one exact controller image path and require a bodyless 204."""
         pass
 
     @abstractmethod
