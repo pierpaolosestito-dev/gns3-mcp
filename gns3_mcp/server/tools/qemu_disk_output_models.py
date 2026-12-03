@@ -30,6 +30,7 @@ _MAX_OUTPUT_ARRAY_ITEMS = 200_000
 _MAX_OUTPUT_JSON_VALUES = 500_000
 _MAX_OUTPUT_TEXT_BYTES = 16 * 1024
 _MAX_IMAGE_NAME_LENGTH = 127
+_MAX_NODE_DISK_FILE_COUNT = 20_000
 _MAX_SIZE_MB = 1_048_576
 _IMAGE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,126}$"
 _SHA256_PATTERN = r"^[a-fA-F0-9]{64}$"
@@ -188,6 +189,113 @@ _RESIZE_ERROR_FIELDS = {
             "status", "error", "project_id", "node_name", "disk_name", "after_status",
             "verification_error_type", "logical_capacity_verified", "plan_sha256",
         },
+    ),
+}
+_DELETE_OPERATION = "delete_qemu_node_disk"
+_DELETE_WARNING_SIDE_CAR = "GNS3 DELETE removes the disk file and its .md5sum sidecar when present."
+_DELETE_WARNING_SUPERADMIN = (
+    "Reference scanning requires a verified GNS3 superadmin; filesystem aliases cannot be ruled out."
+)
+_DELETE_WARNING_TOCTOU = (
+    "GNS3 exposes no conditional delete token, so another client could add a reference between "
+    "the final scan and DELETE."
+)
+_DELETE_WARNINGS = [
+    _DELETE_WARNING_SIDE_CAR,
+    _DELETE_WARNING_SUPERADMIN,
+    _DELETE_WARNING_TOCTOU,
+]
+_DELETE_ERROR_MESSAGES = {
+    "project_not_found": {"Open a GNS3 project before managing node-local QEMU disks"},
+    "invalid_project": {"The current GNS3 project identifier is invalid"},
+    "invalid_parameters": {
+        "node_name must be a non-empty exact node name",
+        "disk_name must be a safe filename-only ASCII basename",
+        "confirm must be boolean",
+        "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value",
+    },
+    "preflight_failed": {
+        "Unable to verify the target file or complete controller-wide QEMU reference scope. No request was sent.",
+        "Unable to repeat the disk/reference preflight. No request was sent.",
+    },
+    "node_not_stopped": {
+        "Node-local disk deletion is allowed only when the QEMU node is stopped."
+    },
+    "disk_referenced": {
+        "The disk is referenced by the target QEMU node or another QEMU node in the complete "
+        "controller-wide scan. No DELETE was sent."
+    },
+    "linked_clone_overlay_present": {
+        "A linked-clone overlay exists in the target node; its backing relation cannot be proven safe for deletion."
+    },
+    "linked_clone_state_unknown": {
+        "A possible linked-clone overlay exists but linked_clone is unavailable. No DELETE was sent."
+    },
+    "confirmation_required": {
+        "Repeat with confirm=true and the plan_sha256 returned by the preview."
+    },
+    "stale_plan": {
+        "The node, disk/sidecar metadata, or reference inventory changed after preview. Review "
+        "the refreshed plan before confirming."
+    },
+    "delete_outcome_unknown": {
+        "The DELETE request failed and the node file inventory could not be reread. Inspect GNS3 before retrying.",
+        "The DELETE request failed and the disk or sidecar remains present. Inspect GNS3 before retrying.",
+    },
+    "absent_after_request_error": {
+        "The request failed but the disk and sidecar are absent; their origin is uncertain. Do not retry blindly."
+    },
+    "delete_accepted_unverified": {
+        "GNS3 accepted the DELETE request, but the node file inventory could not verify the result.",
+        "GNS3 accepted the DELETE request, but the disk or its sidecar remains visible in the node file inventory.",
+    },
+}
+_DELETE_ERROR_FIELDS = {
+    "project_not_found": ({"status", "error"},),
+    "invalid_project": ({"status", "error"},),
+    "invalid_parameters": (
+        {"status", "error"},
+        {"status", "error", "code"},
+    ),
+    "preflight_failed": (
+        {"status", "error", "project_id", "node_name", "disk_name", "error_type"},
+    ),
+    "node_not_stopped": ({"status", "error", "target", "observed_status"},),
+    "disk_referenced": (
+        {"status", "error", "target", "target_references", "other_node_references"},
+    ),
+    "linked_clone_overlay_present": (
+        {"status", "error", "target", "overlay_filenames"},
+    ),
+    "linked_clone_state_unknown": (
+        {"status", "error", "target", "possible_overlay_filenames"},
+    ),
+    "confirmation_required": ({"status", "error", "preview"},),
+    "stale_plan": (
+        {"status", "error", "target", "file", "md5_sidecar", "plan_sha256"},
+    ),
+    "delete_outcome_unknown": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "request_error_type",
+            "reconcile_error_type", "plan_sha256",
+        },
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "remaining_files",
+            "request_error_type", "plan_sha256",
+        },
+    ),
+    "absent_after_request_error": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "remaining_files",
+            "request_error_type", "plan_sha256",
+        },
+    ),
+    "delete_accepted_unverified": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name",
+            "verification_error_type", "plan_sha256",
+        },
+        {"status", "error", "target", "remaining_files", "plan_sha256"},
     ),
 }
 _UUID_CANONICAL_PATTERN = (
@@ -1004,6 +1112,214 @@ QemuNodeDiskResizeOutput = Union[
 ]
 
 
+class QemuNodeDiskDeleteReferenceScanOutput(_QemuDiskOutputModel):
+    status: Literal["clear_for_visible_projects"]
+    scope: Literal[_RESIZE_SCOPE]
+    target_references: list[QemuDiskTargetSlot] = Field(max_length=9)
+    other_node_references: list[QemuDiskReferenceOutput] = Field(
+        max_length=_MAX_OUTPUT_ARRAY_ITEMS
+    )
+
+    @model_validator(mode="after")
+    def validate_delete_reference_scan(self) -> "QemuNodeDiskDeleteReferenceScanOutput":
+        if len(self.target_references) != len(set(self.target_references)):
+            raise ValueError("QEMU delete target reference fields must be unique")
+        return self
+
+
+class QemuNodeDiskDeletePreviewOutput(_QemuDiskOutputModel):
+    status: Literal["preview"]
+    operation: Literal[_DELETE_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    file: QemuNodeDiskFileOutput
+    md5_sidecar: QemuNodeDiskSidecarOutput | None
+    reference_scan: QemuNodeDiskDeleteReferenceScanOutput
+    warnings: list[QemuText] = Field(min_length=3, max_length=3)
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_delete_preview(self) -> "QemuNodeDiskDeletePreviewOutput":
+        disk_name = self.target.disk_name
+        if disk_name is None or self.target.status != "stopped":
+            raise ValueError("QEMU disk delete preview requires a stopped named target")
+        if self.file.filename.casefold() != disk_name.casefold():
+            raise ValueError("QEMU delete file does not match the target basename")
+        _validate_qemu_node_disk_sidecar(self.md5_sidecar, disk_name=disk_name)
+        if self.reference_scan.target_references or self.reference_scan.other_node_references:
+            raise ValueError("QEMU disk delete preview cannot report blocking references")
+        if self.warnings != _DELETE_WARNINGS:
+            raise ValueError("QEMU disk delete warnings do not match the runner")
+        return self
+
+
+class QemuNodeDiskDeletedOutput(_QemuDiskOutputModel):
+    status: Literal["deleted_and_verified"]
+    operation: Literal[_DELETE_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    disk_absent: Literal[True]
+    md5_sidecar_absent: Literal[True]
+    reference_scan_scope: Literal[_RESIZE_SCOPE]
+    warnings: list[QemuText] = Field(min_length=3, max_length=3)
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_deleted_output(self) -> "QemuNodeDiskDeletedOutput":
+        if self.target.disk_name is None:
+            raise ValueError("QEMU deleted target must include a disk filename")
+        if self.warnings != _DELETE_WARNINGS:
+            raise ValueError("QEMU disk delete warnings do not match the runner")
+        return self
+
+
+class QemuNodeDiskDeleteErrorOutput(_QemuDiskOutputModel):
+    status: Literal[
+        "project_not_found",
+        "invalid_project",
+        "invalid_parameters",
+        "preflight_failed",
+        "node_not_stopped",
+        "disk_referenced",
+        "linked_clone_overlay_present",
+        "linked_clone_state_unknown",
+        "confirmation_required",
+        "stale_plan",
+        "delete_outcome_unknown",
+        "absent_after_request_error",
+        "delete_accepted_unverified",
+    ]
+    error: QemuText
+    code: Literal["INVALID_PARAMETER"] | None = None
+    project_id: QemuCanonicalUuid | None = None
+    node_name: QemuText | None = None
+    disk_name: QemuImageName | None = None
+    error_type: QemuExceptionType | None = None
+    target: QemuNodeDiskTargetOutput | None = None
+    observed_status: QemuMetadataText | None = None
+    target_references: list[QemuDiskTargetSlot] | None = None
+    other_node_references: list[QemuDiskReferenceOutput] | None = None
+    overlay_filenames: list[QemuDiskOverlayFilename] | None = None
+    possible_overlay_filenames: list[QemuDiskOverlayFilename] | None = None
+    preview: QemuNodeDiskDeletePreviewOutput | None = None
+    file: QemuNodeDiskFileOutput | None = None
+    md5_sidecar: QemuNodeDiskSidecarOutput | None = None
+    remaining_files: list[QemuNodeDiskDeleteFileOutput] | None = Field(
+        default=None, max_length=_MAX_NODE_DISK_FILE_COUNT
+    )
+    request_error_type: QemuExceptionType | None = None
+    reconcile_error_type: QemuExceptionType | None = None
+    verification_error_type: QemuExceptionType | None = None
+    plan_sha256: QemuSha256 | None = None
+
+    @model_validator(mode="after")
+    def validate_delete_error(self) -> "QemuNodeDiskDeleteErrorOutput":
+        actual = set(self.model_fields_set)
+        if not any(actual == allowed for allowed in _DELETE_ERROR_FIELDS[self.status]):
+            raise ValueError("QEMU disk delete error output field-set does not match its status")
+        allowed_null = {"md5_sidecar"} if self.status == "stale_plan" else set()
+        if any(getattr(self, key) is None for key in actual - {"status", "error"} - allowed_null):
+            raise ValueError("QEMU disk delete error output cannot emit explicit null metadata")
+        if self.status != "stale_plan" and "md5_sidecar" in actual:
+            raise ValueError("QEMU delete sidecar may be null only in a stale plan")
+        if self.error not in _DELETE_ERROR_MESSAGES[self.status]:
+            raise ValueError("QEMU disk delete error message does not match its status")
+        if self.status == "node_not_stopped":
+            if (
+                self.target is None
+                or self.target.disk_name is None
+                or self.target.status == "stopped"
+                or self.observed_status != self.target.status
+            ):
+                raise ValueError("QEMU delete stopped-state error has inconsistent target metadata")
+        elif self.status in {
+            "disk_referenced",
+            "linked_clone_overlay_present",
+            "linked_clone_state_unknown",
+        }:
+            if self.target is None or self.target.disk_name is None or self.target.status != "stopped":
+                raise ValueError("QEMU delete blocker requires the stopped named target")
+        if self.status == "disk_referenced":
+            target_references = self.target_references or []
+            other_references = self.other_node_references or []
+            if (
+                not target_references
+                and not other_references
+            ) or len(target_references) != len(set(target_references)):
+                raise ValueError("QEMU referenced-disk error requires a unique observed reference")
+        if self.status == "linked_clone_overlay_present" and (
+            not self.overlay_filenames
+            or len(self.overlay_filenames) != len(set(self.overlay_filenames))
+        ):
+            raise ValueError("QEMU linked-clone error requires unique observed overlays")
+        if self.status == "linked_clone_state_unknown" and (
+            not self.possible_overlay_filenames
+            or len(self.possible_overlay_filenames) != len(set(self.possible_overlay_filenames))
+        ):
+            raise ValueError("QEMU linked-clone uncertainty requires unique possible overlays")
+        if self.status == "confirmation_required" and (
+            self.preview is None or self.preview.status != "preview"
+        ):
+            raise ValueError("QEMU delete confirmation error requires a fresh preview")
+        if self.status == "stale_plan":
+            if (
+                self.target is None
+                or self.target.disk_name is None
+                or self.target.status != "stopped"
+                or self.file is None
+                or self.file.filename.casefold() != self.target.disk_name.casefold()
+            ):
+                raise ValueError("QEMU stale delete plan requires the stopped target and current file")
+            _validate_qemu_node_disk_sidecar(self.md5_sidecar, disk_name=self.target.disk_name)
+        if self.status == "delete_outcome_unknown" and "remaining_files" in actual:
+            if not self.remaining_files or self.disk_name is None:
+                raise ValueError("QEMU delete unknown outcome requires observed remaining files")
+            if self.error != (
+                "The DELETE request failed and the disk or sidecar remains present. "
+                "Inspect GNS3 before retrying."
+            ):
+                raise ValueError("QEMU delete unknown error message does not match remaining files")
+            _validate_qemu_delete_remaining_files(self.remaining_files, disk_name=self.disk_name)
+        elif self.status == "delete_outcome_unknown" and self.error != (
+            "The DELETE request failed and the node file inventory could not be reread. "
+            "Inspect GNS3 before retrying."
+        ):
+            raise ValueError("QEMU delete unknown error message does not match reconciliation state")
+        if self.status == "absent_after_request_error" and self.remaining_files != []:
+            raise ValueError("QEMU absent-after-error output must report an empty remaining-file list")
+        if self.status == "delete_accepted_unverified":
+            if "verification_error_type" in actual:
+                if self.project_id is None or self.disk_name is None:
+                    raise ValueError("QEMU accepted-unverified delete target is incomplete")
+                if self.error != (
+                    "GNS3 accepted the DELETE request, but the node file inventory could not "
+                    "verify the result."
+                ):
+                    raise ValueError("QEMU accepted-unverified error does not match read-back failure")
+            else:
+                if (
+                    self.target is None
+                    or self.target.disk_name is None
+                    or not self.remaining_files
+                ):
+                    raise ValueError("QEMU accepted-unverified delete requires a target and remaining files")
+                if self.error != (
+                    "GNS3 accepted the DELETE request, but the disk or its sidecar remains visible "
+                    "in the node file inventory."
+                ):
+                    raise ValueError("QEMU accepted-unverified error does not match remaining files")
+                _validate_qemu_delete_remaining_files(
+                    self.remaining_files, disk_name=self.target.disk_name
+                )
+        return self
+
+
+QemuNodeDiskDeleteOutput = Union[
+    QemuNodeDiskDeletePreviewOutput,
+    QemuNodeDiskDeletedOutput,
+    QemuNodeDiskDeleteErrorOutput,
+    QemuDiskInvalidResponseOutput,
+]
+
+
 def _qemu_image_warnings(parameters: QemuImageParametersOutput) -> list[str]:
     warnings: list[str] = []
     if parameters.format == "raw":
@@ -1185,6 +1501,23 @@ _QEMU_NODE_DISK_RESIZE_ADAPTERS = {
     "stale_plan": TypeAdapter(QemuNodeDiskResizeErrorOutput),
     "resize_outcome_unknown": TypeAdapter(QemuNodeDiskResizeErrorOutput),
     "resize_accepted_unverified": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+}
+_QEMU_NODE_DISK_DELETE_ADAPTERS = {
+    "preview": TypeAdapter(QemuNodeDiskDeletePreviewOutput),
+    "deleted_and_verified": TypeAdapter(QemuNodeDiskDeletedOutput),
+    "project_not_found": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "invalid_project": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "invalid_parameters": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "preflight_failed": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "node_not_stopped": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "disk_referenced": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "linked_clone_overlay_present": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "linked_clone_state_unknown": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "confirmation_required": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "stale_plan": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "delete_outcome_unknown": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "absent_after_request_error": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
+    "delete_accepted_unverified": TypeAdapter(QemuNodeDiskDeleteErrorOutput),
 }
 _INVALID_QEMU_DISK_OUTPUT = QemuDiskInvalidResponseOutput(
     status="invalid_response", failure_category="qemu_disk_output_invalid"
@@ -1448,6 +1781,19 @@ def _validate_qemu_node_disk_sidecar(
 ) -> None:
     if sidecar is not None and sidecar.filename.casefold() != f"{disk_name}.md5sum".casefold():
         raise ValueError("QEMU node disk sidecar does not match the requested basename")
+
+
+def _validate_qemu_delete_remaining_files(
+    files: list[QemuNodeDiskDeleteFileOutput], *, disk_name: str
+) -> None:
+    sidecar_name = f"{disk_name}.md5sum".casefold()
+    for file in files:
+        filename = file.filename.casefold()
+        if filename == sidecar_name:
+            if isinstance(file, QemuNodeDiskSidecarOutput):
+                _validate_qemu_node_disk_sidecar(file, disk_name=disk_name)
+        elif filename != disk_name.casefold():
+            raise ValueError("QEMU delete remaining file does not match the disk or its sidecar")
 
 
 def structure_qemu_node_disk_create_output(
@@ -1874,6 +2220,192 @@ def structure_qemu_node_disk_resize_output(
                     result.plan_sha256.casefold() != expected_plan_sha256.casefold()
                 ):
                     raise ValueError("QEMU resize outcome plan does not match the confirmed digest")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_QEMU_DISK_OUTPUT
+
+
+def structure_qemu_node_disk_delete_output(
+    value: str,
+    *,
+    current_project_id: str | None,
+    node_name: str,
+    disk_name: str,
+    confirm: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> QemuNodeDiskDeleteOutput:
+    """Strictly validate QEMU node-local disk deletion outcomes without claiming causality."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("QEMU disk output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_qemu_keys,
+            parse_constant=_reject_qemu_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("QEMU node disk delete output must be a JSON object")
+        _validate_qemu_json_tree(payload)
+        status = payload.get("status")
+        if status not in _QEMU_NODE_DISK_DELETE_ADAPTERS:
+            raise ValueError("QEMU node disk delete output status is not supported")
+        for key in ("other_node_references", "remaining_files"):
+            records = payload.get(key)
+            if records is not None and (
+                not isinstance(records, list) or any(type(record) is not dict for record in records)
+            ):
+                raise ValueError("QEMU delete observations must be arrays of objects")
+        result = _QEMU_NODE_DISK_DELETE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, QemuDiskInvalidResponseOutput):
+            return result
+
+        project_missing = not isinstance(current_project_id, str) or not current_project_id
+        if project_missing:
+            if not isinstance(result, QemuNodeDiskDeleteErrorOutput) or result.status != "project_not_found":
+                raise ValueError("QEMU delete output does not match the missing project context")
+            return result
+        try:
+            expected_project_id = str(UUID(current_project_id))
+        except (ValueError, TypeError, AttributeError):
+            if not isinstance(result, QemuNodeDiskDeleteErrorOutput) or result.status != "invalid_project":
+                raise ValueError("QEMU delete output does not match the invalid project context")
+            return result
+        if isinstance(result, QemuNodeDiskDeleteErrorOutput) and result.status in {
+            "project_not_found",
+            "invalid_project",
+        }:
+            raise ValueError("QEMU delete output reports an incorrect project-context error")
+
+        invalid_request_error: str | None = None
+        invalid_request_has_code = True
+        if not isinstance(node_name, str) or not node_name.strip():
+            invalid_request_error = "node_name must be a non-empty exact node name"
+            invalid_request_has_code = False
+        elif (
+            not isinstance(disk_name, str)
+            or re.fullmatch(_IMAGE_NAME_PATTERN, disk_name) is None
+            or disk_name in {".", ".."}
+        ):
+            invalid_request_error = "disk_name must be a safe filename-only ASCII basename"
+        elif type(confirm) is not bool:
+            invalid_request_error = "confirm must be boolean"
+        elif expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ):
+            invalid_request_error = (
+                "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value"
+            )
+        if invalid_request_error is not None:
+            if (
+                not isinstance(result, QemuNodeDiskDeleteErrorOutput)
+                or result.status != "invalid_parameters"
+                or result.error != invalid_request_error
+                or ("code" in result.model_fields_set) != invalid_request_has_code
+            ):
+                raise ValueError("QEMU delete output does not match the invalid request")
+            return result
+        if isinstance(result, QemuNodeDiskDeleteErrorOutput) and result.status == "invalid_parameters":
+            raise ValueError("QEMU delete output reports invalid parameters for a valid request")
+
+        if isinstance(result, QemuNodeDiskDeletePreviewOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            if confirm is not False:
+                raise ValueError("QEMU delete preview requires confirm=false")
+        elif isinstance(result, QemuNodeDiskDeletedOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            if confirm is not True or expected_plan_sha256 is None:
+                raise ValueError("QEMU delete success requires confirm=true and its plan digest")
+            if result.plan_sha256.casefold() != expected_plan_sha256.casefold():
+                raise ValueError("QEMU delete plan does not match the confirmed digest")
+        elif isinstance(result, QemuNodeDiskDeleteErrorOutput):
+            if result.status == "preflight_failed":
+                if (
+                    result.project_id != expected_project_id
+                    or result.node_name != node_name
+                    or result.disk_name != disk_name
+                ):
+                    raise ValueError("QEMU delete preflight error target does not match the request")
+                repeat_message = (
+                    "Unable to repeat the disk/reference preflight. No request was sent."
+                )
+                if result.error == repeat_message and (
+                    confirm is not True or expected_plan_sha256 is None
+                ):
+                    raise ValueError("QEMU repeated delete preflight does not match confirmation state")
+            elif result.status in {
+                "node_not_stopped",
+                "disk_referenced",
+                "linked_clone_overlay_present",
+                "linked_clone_state_unknown",
+            }:
+                if result.target is None:
+                    raise ValueError("QEMU delete blocker is missing its target")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+            elif result.status == "confirmation_required":
+                if confirm is not True or expected_plan_sha256 is not None or result.preview is None:
+                    raise ValueError("QEMU delete confirmation-required output does not match the request")
+                _validate_qemu_node_disk_target(
+                    result.preview.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+            elif result.status == "stale_plan":
+                if result.target is None or result.file is None or result.target.disk_name is None:
+                    raise ValueError("QEMU stale delete output is missing refreshed state")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                _validate_qemu_node_disk_sidecar(result.md5_sidecar, disk_name=disk_name)
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU stale delete plan requires a confirmed preview digest")
+                if result.plan_sha256 is None or (
+                    result.plan_sha256.casefold() == expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("QEMU stale delete plan must differ from the confirmed digest")
+            elif result.status in {
+                "delete_outcome_unknown",
+                "absent_after_request_error",
+                "delete_accepted_unverified",
+            }:
+                if result.target is not None:
+                    _validate_qemu_node_disk_target(
+                        result.target,
+                        project_id=expected_project_id,
+                        node_name=node_name,
+                        disk_name=disk_name,
+                    )
+                elif (
+                    result.project_id != expected_project_id
+                    or result.node_name != node_name
+                    or result.disk_name != disk_name
+                ):
+                    raise ValueError("QEMU delete outcome target does not match the request")
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU delete outcome requires confirm=true and its plan digest")
+                if result.plan_sha256 is None or (
+                    result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("QEMU delete plan does not match the confirmed digest")
         return result
     except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
         return _INVALID_QEMU_DISK_OUTPUT

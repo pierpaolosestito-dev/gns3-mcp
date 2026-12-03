@@ -4121,3 +4121,14 @@ Il disk basename consentito dal runner arriva a 127 caratteri e il sidecar aggiu
 Introdotto `QemuNodeDiskSidecarOutput` con filename tra 8 e 134 caratteri, stem validato dallo stesso pattern ASCII dei dischi (1-127 caratteri), suffisso `.md5sum` case-insensitive, size stretta e soli file type/timestamp emessi dal runner. I timestamp null espliciti e i path sono esclusi. `_validate_qemu_node_disk_sidecar` correlera il filename al disk name richiesto; l'alias dei residui delete include file disk o sidecar.
 
 Verifica statica: AST/source assertions sui campi e validator, compilazione in-memory dei 196 file Python, 30 righe aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller/compute/guest.
+
+
+## H2f6i3d1 - Output strict bounded per `qemu_node_disk_delete` (2026-12-03)
+
+`tools/qemu_disk_output_models.py` aggiunge i modelli strict per i 15 status e le 16 varianti di errore/successo del runner delete. I 13 status d errore hanno field-set distinti e validati, con i messaggi esatti del runner e tre warning fissi. Il modello di reference scan separa i riferimenti agli slot del target dagli altri nodi e non espone path. Preview e stale-plan rappresentano il sidecar `.md5sum` come nullable dove il runner può osservarlo assente; i file residui ammettono soltanto il disco e il sidecar, con un modello dedicato al filename sidecar fino a 134 caratteri.
+
+Il parser associa il risultato al project UUID, nome e identità del target QEMU, stato stopped, basename richiesto, flag `confirm` e digest atteso. Preview richiede scan senza riferimenti; blocker reference/linked-clone, confirmation-required, stale plan, request-error, accepted-unverified e outcome unknown mantengono field-set e condizioni differenti. `absent_after_request_error` conserva `remaining_files: []`, ma non attribuisce l assenza alla richiesta: un altro client potrebbe aver rimosso i file. `deleted_and_verified` significa soltanto che la verifica dopo DELETE ha osservato disco e sidecar assenti; non afferma causalità. Gli esiti con residui o read-back fallito restano non verificati/incerti.
+
+Il digest include informazioni di path e fingerprint di scansione non restituite dal runner; il parser lo confronta con il digest atteso senza ricalcolarlo. I limiti osservati sono scan reference fino a 1.000 progetti e 20.000 nodi, batch 8 e 8 MiB per risposta; inventario file del nodo 4 MiB/10.000 record; acknowledgement DELETE 64 KiB; output MCP 4 MiB e massimo 20.000 record residui. Il parser non è ancora collegato ai wrapper pubblici, che restano `str`; H2f6i5 cura il wiring.
+
+Verifica statica: AST/source parity su status, 16 field-set, 19 messaggi, warning e payload di preview/successo; compilazione in-memory di 196 file Python, 532 righe aggiunte in `qemu_disk_output_models.py` entro 120 colonne e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
