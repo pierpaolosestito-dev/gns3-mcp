@@ -4868,6 +4868,7 @@ def operation_receipt(
             "image_upload",
             "ssh_file_upload",
             "image_delete",
+            "controller_resource_mutation",
             "dynamips_idlepc",
             "node_mutation",
             "link_mutation",

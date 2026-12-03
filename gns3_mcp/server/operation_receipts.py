@@ -22,6 +22,7 @@ ReceiptScope = Literal[
     "image_upload",
     "ssh_file_upload",
     "image_delete",
+    "controller_resource_mutation",
     "dynamips_idlepc",
     "node_mutation",
     "link_mutation",
@@ -55,6 +56,7 @@ _SCOPES = frozenset(
         "image_upload",
         "ssh_file_upload",
         "image_delete",
+        "controller_resource_mutation",
         "dynamips_idlepc",
         "node_mutation",
         "link_mutation",
@@ -86,6 +88,25 @@ _ACCESS_ROLE_MUTATION_ACTIONS = frozenset(
     {"create", "update", "delete", "grant_privilege", "revoke_privilege"}
 )
 _ACCESS_ACL_MUTATION_ACTIONS = frozenset({"create", "update", "delete"})
+_CONTROLLER_RESOURCE_MUTATION_ACTIONS = frozenset(
+    {
+        "image_catalog_sync_start",
+        "appliance_install",
+        "image_template_install",
+        "docker_image_pull",
+        "docker_image_load",
+        "docker_image_delete",
+        "qemu_image_create",
+        "qemu_node_disk_create",
+        "qemu_node_disk_resize",
+        "qemu_node_disk_delete",
+        "template_create",
+        "template_update",
+        "template_duplicate",
+        "template_delete",
+        "template_base_config_update",
+    }
+)
 _OPERATION_NAMES = frozenset(
     {
         "lab_plan",
@@ -213,6 +234,52 @@ class _ImageDeleteReceiptOperation(_ReceiptOutputModel):
     phase: Literal["preflight", "dispatch", "readback"]
     readback_status: Literal["observed", "not_observed", "unknown"]
     causality_established: Literal[False]
+
+
+class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["controller_resource_mutation"]
+    action: Literal[
+        "image_catalog_sync_start",
+        "appliance_install",
+        "image_template_install",
+        "docker_image_pull",
+        "docker_image_load",
+        "docker_image_delete",
+        "qemu_image_create",
+        "qemu_node_disk_create",
+        "qemu_node_disk_resize",
+        "qemu_node_disk_delete",
+        "template_create",
+        "template_update",
+        "template_duplicate",
+        "template_delete",
+        "template_base_config_update",
+    ]
+    status: Literal["not_attempted", "uncertain"]
+    phase: Literal["preflight", "dispatch", "response"]
+    controller_request_dispatched: bool
+    controller_response_received: bool
+    controller_status_code: int | None = Field(default=None, ge=100, le=599)
+    causality_established: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_controller_evidence(self):
+        if self.controller_response_received != (self.controller_status_code is not None):
+            raise ValueError("controller response status must match response evidence")
+        if self.controller_response_received != (self.phase == "response"):
+            raise ValueError("controller response evidence must match the receipt phase")
+        if self.controller_response_received and not self.controller_request_dispatched:
+            raise ValueError("a controller response requires a dispatched request")
+        if self.status == "not_attempted":
+            if (
+                self.phase != "preflight"
+                or self.controller_request_dispatched
+                or self.controller_response_received
+            ):
+                raise ValueError("not_attempted mutation cannot include dispatch evidence")
+        elif not self.controller_request_dispatched or self.phase == "preflight":
+            raise ValueError("uncertain mutation requires possible controller dispatch")
+        return self
 
 
 class _NodeMutationReceiptOperation(_ReceiptOutputModel):
@@ -449,6 +516,7 @@ ReceiptOperationOutput = Annotated[
         _ImageUploadReceiptOperation,
         _SshFileUploadReceiptOperation,
         _ImageDeleteReceiptOperation,
+        _ControllerResourceMutationReceiptOperation,
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
         _LinkCaptureMutationReceiptOperation,
@@ -509,6 +577,7 @@ class ActiveOperationReceipt:
     current_target_index: int | None = None
     current_project_id: str | None = None
     current_controller_response_received: bool = False
+    current_controller_status_code: int | None = None
     current_controller_acknowledged: bool = False
     current_desired_state_observed: bool | None = None
     current_ssh_file_upload_response_received: bool = False
@@ -519,6 +588,7 @@ class ActiveOperationReceipt:
     ] = "preflight"
     current_capture_export_staging_name: str | None = None
     current_capture_export_staging_removed: bool | None = None
+    current_controller_resource_phase: Literal["preflight", "dispatch", "response"] = "preflight"
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
     expected_node_target_count: int | None = None
     _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
@@ -751,6 +821,43 @@ class ActiveOperationReceipt:
         self.current_dispatch_uncertain = False
         self.current_readback = "unknown"
         self.current_phase = "preflight"
+
+    def begin_controller_resource_action(self, action: str) -> None:
+        """Begin one action-bound receipt for a confirmed GNS3 resource mutation."""
+        if (
+            self.scope != "controller_resource_mutation"
+            or action not in _CONTROLLER_RESOURCE_MUTATION_ACTIONS
+        ):
+            return
+        self.current_operation = "controller_resource_mutation"
+        self.current_action = action
+        self.current_dispatched = False
+        self.current_dispatch_uncertain = False
+        self.current_controller_response_received = False
+        self.current_controller_status_code = None
+        self.current_controller_resource_phase = "preflight"
+
+    def mark_controller_resource_response(self, status_code: int) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+        ):
+            return
+        self.current_dispatched = True
+        self.current_controller_response_received = True
+        self.current_controller_status_code = (
+            status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+        )
+        self.current_controller_resource_phase = "response"
+
+    def mark_controller_resource_dispatch(self) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+        ):
+            return
+        self.mark_dispatch()
+        self.current_controller_resource_phase = "dispatch"
 
     @staticmethod
     def _canonical_target_id(target_id: str | None) -> str | None:
@@ -1180,7 +1287,48 @@ class ActiveOperationReceipt:
             safe_status = "uncertain"
         self._append(name, safe_status)
 
+    def _controller_resource_mutation_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if (
+            self.current_operation != "controller_resource_mutation"
+            or action not in _CONTROLLER_RESOURCE_MUTATION_ACTIONS
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        dispatched = self.current_dispatched or self.current_controller_response_received
+        status: Literal["not_attempted", "uncertain"] = (
+            "uncertain" if dispatched else "not_attempted"
+        )
+        phase = (
+            self.current_controller_resource_phase
+            if dispatched
+            else "preflight"
+        )
+        return {
+            "status": status,
+            "operations": [
+                {
+                    "operation": "controller_resource_mutation",
+                    "action": action,
+                    "status": status,
+                    "phase": phase,
+                    "controller_request_dispatched": dispatched,
+                    "controller_response_received": self.current_controller_response_received,
+                    "controller_status_code": self.current_controller_status_code,
+                    "causality_established": False,
+                }
+            ],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
+        }
+
     def cancellation_snapshot(self) -> dict[str, object]:
+        if self.scope == "controller_resource_mutation":
+            return self._controller_resource_mutation_cancellation_snapshot()
         if self.scope == "node_mutation":
             return self._node_cancellation_snapshot()
         if self.scope == "link_mutation":
@@ -1805,12 +1953,120 @@ def link_capture_mutation_route_matches(
     )
 
 
+_RESOURCE_UUID_SEGMENT = (
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_RESOURCE_COMPUTE_SEGMENT = rf"(?:local|{_RESOURCE_UUID_SEGMENT})"
+_RESOURCE_ENCODED_SEGMENT = r"(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+"
+_RESOURCE_QEMU_FILENAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]|%2B){0,126}"
+_CONTROLLER_RESOURCE_MUTATION_ROUTES: dict[str, tuple[str, re.Pattern[str]]] = {
+    "image_catalog_sync_start": ("POST", re.compile(r"^/v3/images/sync$")),
+    "appliance_install": (
+        "POST",
+        re.compile(rf"^/v3/appliances/{_RESOURCE_UUID_SEGMENT}/install$"),
+    ),
+    "image_template_install": ("POST", re.compile(r"^/v3/images/install$")),
+    "docker_image_pull": (
+        "POST",
+        re.compile(rf"^/v3/computes/{_RESOURCE_COMPUTE_SEGMENT}/docker/images/pull$"),
+    ),
+    "docker_image_load": (
+        "POST",
+        re.compile(rf"^/v3/computes/{_RESOURCE_COMPUTE_SEGMENT}/docker/images/load$"),
+    ),
+    "docker_image_delete": (
+        "DELETE",
+        re.compile(
+            rf"^/v3/computes/{_RESOURCE_COMPUTE_SEGMENT}/docker/images/"
+            rf"{_RESOURCE_ENCODED_SEGMENT}$"
+        ),
+    ),
+    "qemu_image_create": (
+        "POST",
+        re.compile(rf"^/v3/images/qemu/{_RESOURCE_QEMU_FILENAME}$"),
+    ),
+    "qemu_node_disk_create": (
+        "POST",
+        re.compile(
+            rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/nodes/{_RESOURCE_UUID_SEGMENT}"
+            rf"/qemu/disk_image/{_RESOURCE_QEMU_FILENAME}$"
+        ),
+    ),
+    "qemu_node_disk_resize": (
+        "PUT",
+        re.compile(
+            rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/nodes/{_RESOURCE_UUID_SEGMENT}"
+            rf"/qemu/disk_image/{_RESOURCE_QEMU_FILENAME}$"
+        ),
+    ),
+    "qemu_node_disk_delete": (
+        "DELETE",
+        re.compile(
+            rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/nodes/{_RESOURCE_UUID_SEGMENT}"
+            rf"/qemu/disk_image/{_RESOURCE_QEMU_FILENAME}$"
+        ),
+    ),
+    "template_create": ("POST", re.compile(r"^/v3/templates$")),
+    "template_update": (
+        "PUT",
+        re.compile(rf"^/v3/templates/{_RESOURCE_UUID_SEGMENT}$"),
+    ),
+    "template_duplicate": (
+        "POST",
+        re.compile(rf"^/v3/templates/{_RESOURCE_UUID_SEGMENT}/duplicate$"),
+    ),
+    "template_delete": (
+        "DELETE",
+        re.compile(rf"^/v3/templates/{_RESOURCE_UUID_SEGMENT}$"),
+    ),
+    "template_base_config_update": (
+        "PUT",
+        re.compile(
+            rf"^/v3/templates/{_RESOURCE_UUID_SEGMENT}/base-config/"
+            rf"{_RESOURCE_ENCODED_SEGMENT}$"
+        ),
+    ),
+}
+
+
+def controller_resource_mutation_route_matches(
+    action: str | None, method: str, request_path: str
+) -> bool:
+    """Match one exact action/method/path in the image/QEMU/template mutation family."""
+    if (
+        not isinstance(action, str)
+        or not isinstance(method, str)
+        or not isinstance(request_path, str)
+    ):
+        return False
+    route = _CONTROLLER_RESOURCE_MUTATION_ROUTES.get(action)
+    if route is None or method.upper() != route[0]:
+        return False
+    path = request_path.split("?", 1)[0]
+    return route[1].fullmatch(path) is not None
+
+
 def mark_controller_mutation_dispatch(
-    method: str | None = None, request_path: str | None = None
+    method: str | None = None,
+    request_path: str | None = None,
+    *,
+    raw_path: str | None = None,
 ) -> None:
     """Mark controller writes only inside a confirmed mutation call site."""
     if _CONTROLLER_MUTATION_DISPATCH_ENABLED.get():
         receipt = _ACTIVE_RECEIPT.get()
+        if receipt is not None and receipt.scope == "controller_resource_mutation":
+            path = raw_path if isinstance(raw_path, str) else request_path
+            if (
+                method is not None
+                and path is not None
+                and receipt.current_operation == "controller_resource_mutation"
+                and controller_resource_mutation_route_matches(
+                    receipt.current_action, method, path
+                )
+            ):
+                receipt.mark_controller_resource_dispatch()
+            return
         if receipt is not None and receipt.scope == "access_role":
             if (
                 method is not None
@@ -1863,6 +2119,29 @@ def mark_controller_mutation_dispatch(
                 receipt.mark_dispatch()
             return
         mark_operation_dispatch()
+
+
+def mark_controller_resource_mutation_response(
+    method: str,
+    request_path: str,
+    status_code: int,
+    *,
+    raw_path: str | None = None,
+) -> None:
+    """Record only status evidence for the exact confirmed resource mutation route."""
+    receipt = _ACTIVE_RECEIPT.get()
+    path = raw_path if isinstance(raw_path, str) else request_path
+    if (
+        not _CONTROLLER_MUTATION_DISPATCH_ENABLED.get()
+        or receipt is None
+        or receipt.scope != "controller_resource_mutation"
+        or receipt.current_operation != "controller_resource_mutation"
+        or not controller_resource_mutation_route_matches(
+            receipt.current_action, method, path
+        )
+    ):
+        return
+    receipt.mark_controller_resource_response(status_code)
 
 
 def set_controller_mutation_dispatch_enabled(
@@ -2422,6 +2701,10 @@ def _resume_instruction(scope: str) -> str:
         "image_delete": (
             "Inspect the exact controller image path and request a fresh image_delete preview "
             "before another deletion."
+        ),
+        "controller_resource_mutation": (
+            "Inspect the exact GNS3 controller resource state and request a fresh preview; "
+            "never retry an uncertain image, appliance, Docker, QEMU, or template mutation blindly."
         ),
         "dynamips_idlepc": (
             "Inspect the exact Dynamips node and request a fresh dynamips_idlepc_calibrate preview; "

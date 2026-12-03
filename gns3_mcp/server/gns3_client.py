@@ -65,6 +65,7 @@ from operation_receipts import (
     mark_access_role_controller_mutation_response,
     mark_access_user_controller_mutation_response,
     mark_controller_mutation_dispatch,
+    mark_controller_resource_mutation_response,
     mark_controller_settings_mutation_response,
     mark_controller_reload_mutation_response,
     mark_controller_shutdown_mutation_response,
@@ -145,6 +146,15 @@ _SERVER_SYMBOL_THEMES = frozenset(
 )
 
 
+def _raw_url_path(url: httpx.URL) -> str | None:
+    """Return the percent-encoded path for exact route matching, without query data."""
+    raw_path = url.raw_path.partition(b"?")[0]
+    try:
+        return raw_path.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
 def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
     """Mark controller writes inside an explicitly confirmed mutation call."""
     method = request.method.upper()
@@ -153,13 +163,24 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
         method not in {"GET", "HEAD", "OPTIONS"}
         and not request_path.endswith("/access/users/authenticate")
     ) or dynamips_idlepc_route_matches(method, request_path):
-        mark_controller_mutation_dispatch(request.method, request.url.path)
+        mark_controller_mutation_dispatch(
+            request.method,
+            request.url.path,
+            raw_path=_raw_url_path(request.url),
+        )
 
 
 def _track_confirmed_controller_response(response: httpx.Response) -> None:
     """Record a response only for a confirmed mutation receipt context."""
     method = response.request.method
     request_path = response.request.url.path
+    raw_path = _raw_url_path(response.request.url)
+    mark_controller_resource_mutation_response(
+        method,
+        request_path,
+        response.status_code,
+        raw_path=raw_path,
+    )
     mark_node_controller_mutation_response(
         method,
         request_path,
