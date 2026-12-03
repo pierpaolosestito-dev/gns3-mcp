@@ -124,6 +124,86 @@ _DOCKER_LOAD_NO_TAGS_NOTE = (
     "The archive contains no RepoTags; only the post-load inventory snapshot is available."
 )
 _DOCKER_LOAD_UNVERIFIED_NEXT = "Check docker_image_inventory before repeating the archive load."
+_DOCKER_DELETE_PREVIEW_OPERATION = "docker_image_delete"
+_DOCKER_DELETE_NOT_FOUND_MESSAGE = (
+    "The exact image reference was not found in the selected compute inventory."
+)
+_DOCKER_DELETE_BLOCK_WARNING = (
+    "force=true bypasses only this template guard and can leave those templates unable to start nodes."
+)
+_DOCKER_DELETE_BLOCK_CONTAINER_NOTE = (
+    "GNS3 still rejects deletion if any Docker container, including stopped nodes, uses the image."
+)
+_DOCKER_DELETE_PREVIEW_CONTAINER_NOTE = (
+    "GNS3 may reject deletion if a Docker container, including a stopped node, uses the image; "
+    "force does not bypass this compute-side guard."
+)
+_DOCKER_DELETE_PREVIEW_FORCE_WARNING = (
+    "This deletion can leave the listed Docker templates unable to start nodes."
+)
+_DOCKER_DELETE_PREVIEW_NEXT_ACTION = (
+    "Repeat with confirm=true and this plan_sha256 to delete the image."
+)
+_DOCKER_DELETE_RECONCILED_MESSAGE = (
+    "DELETE returned an error or timed out, but the exact image reference is absent from the compute inventory."
+)
+_DOCKER_DELETE_FAILURE_CONTAINER_NOTE = (
+    "GNS3 may reject images used by a container, including a stopped Docker node."
+)
+_DOCKER_DELETE_FAILURE_NEXT_ACTION = (
+    "Resolve the reported template/container dependency, then request a new preview; do not retry blindly."
+)
+_DOCKER_DELETE_UNKNOWN_NEXT_ACTION = (
+    "Check docker_image_inventory before retrying; the DELETE may have completed."
+)
+_DOCKER_DELETE_ABSENT_MESSAGE = (
+    "The exact image reference is absent from the selected compute inventory."
+)
+_DOCKER_DELETE_REMAINS_MESSAGE = (
+    "GNS3 returned success but the image reference remains in the compute inventory."
+)
+_DOCKER_DELETE_ACCEPTED_NEXT_ACTION = (
+    "Check docker_image_inventory before attempting another delete."
+)
+
+
+def _canonical_docker_delete_reference(image: str) -> str:
+    """Keep template-reference comparison aligned with the Docker delete runner."""
+    reference = image.strip()
+    if "/" in reference:
+        registry, _, remainder = reference.partition("/")
+        if registry == "localhost" or "." in registry or ":" in registry:
+            reference = remainder
+    if "@" in reference:
+        repository, _, digest = reference.rpartition("@")
+        if not repository:
+            return reference
+        repository = repository.partition(":")[0]
+        canonical_repository = f"library/{repository}" if "/" not in repository else repository
+        return f"{canonical_repository}@{digest}"
+    repository, separator, tag = reference.rpartition(":")
+    if not separator or not repository:
+        repository, tag = reference, "latest"
+    canonical_repository = f"library/{repository}" if "/" not in repository else repository
+    return f"{canonical_repository}:{tag or 'latest'}"
+
+
+def _docker_delete_plan_sha256(
+    compute_id: str,
+    image: str,
+    image_info: list[ComputeDockerImageInfo],
+    referenced_templates: list[dict[str, object]],
+    force: bool,
+) -> str:
+    payload = {
+        "compute_id": compute_id,
+        "image": image,
+        "image_info": [item.model_dump(mode="json", exclude_none=False) for item in image_info],
+        "referenced_templates": referenced_templates,
+        "force": force,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class _DockerImageOutputModel(BaseModel):
@@ -580,6 +660,198 @@ class DockerLoadAcceptedUnverifiedOutput(_DockerComputeOutput):
         return value
 
 
+class DockerDeleteTemplateReferenceOutput(_DockerImageOutputModel):
+    template_id: StrictStr | None
+    name: StrictStr | None
+    image: Annotated[StrictStr, Field(min_length=1, max_length=_MAX_DOCKER_TEXT_BYTES)]
+
+    @field_validator("template_id", "name", "image")
+    @classmethod
+    def validate_template_text(cls, value: str | None) -> str | None:
+        if value is not None and any(ord(char) < 32 for char in value):
+            raise ValueError("Docker template reference contains a control character")
+        return value
+
+
+class _DockerDeleteTargetOutput(_DockerImageTargetOutput):
+    @field_validator("image")
+    @classmethod
+    def validate_delete_image_reference(cls, value: str) -> str:
+        if ".." in value or re.fullmatch(_DOCKER_IMAGE_NAME_PATTERN, value) is None:
+            raise ValueError("Docker delete image reference is not safe")
+        return value
+
+
+class DockerDeleteNotFoundOutput(_DockerDeleteTargetOutput):
+    status: Literal["not_found"]
+    message: Literal[_DOCKER_DELETE_NOT_FOUND_MESSAGE]
+
+
+class DockerDeleteTemplateBlockedOutput(_DockerDeleteTargetOutput):
+    status: Literal["blocked_by_template_references"]
+    image_info: list[ComputeDockerImageInfo] = Field(min_length=1, max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    referenced_by_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        min_length=1, max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    force_required: Literal[True]
+    force_warning: Literal[_DOCKER_DELETE_BLOCK_WARNING]
+    container_guard_note: Literal[_DOCKER_DELETE_BLOCK_CONTAINER_NOTE]
+    delete_started: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_template_block(self) -> "DockerDeleteTemplateBlockedOutput":
+        _validate_docker_delete_images(self.image, self.image_info)
+        _validate_docker_delete_templates(self.image, self.referenced_by_templates)
+        return self
+
+
+class DockerDeletePreviewOutput(_DockerDeleteTargetOutput):
+    status: Literal["preview"]
+    operation: Literal[_DOCKER_DELETE_PREVIEW_OPERATION]
+    image_info: list[ComputeDockerImageInfo] = Field(min_length=1, max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    referenced_by_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    force: StrictBool
+    plan_sha256: DockerPlanSha256
+    confirmation_required: Literal[True]
+    container_guard_note: Literal[_DOCKER_DELETE_PREVIEW_CONTAINER_NOTE]
+    force_warning: Literal[_DOCKER_DELETE_PREVIEW_FORCE_WARNING] | None
+    next_action: Literal[_DOCKER_DELETE_PREVIEW_NEXT_ACTION]
+
+    @model_validator(mode="after")
+    def validate_delete_preview(self) -> "DockerDeletePreviewOutput":
+        _validate_docker_delete_images(self.image, self.image_info)
+        _validate_docker_delete_templates(self.image, self.referenced_by_templates)
+        if self.force is not bool(self.referenced_by_templates):
+            raise ValueError("Docker delete preview force must match the template-reference guard")
+        expected_warning = _DOCKER_DELETE_PREVIEW_FORCE_WARNING if self.force else None
+        if self.force_warning != expected_warning:
+            raise ValueError("Docker delete preview warning does not match force")
+        expected_plan = _docker_delete_plan_sha256(
+            self.compute_id,
+            self.image,
+            self.image_info,
+            [
+                item.model_dump(mode="json", exclude_none=False)
+                for item in self.referenced_by_templates
+            ],
+            self.force,
+        )
+        if self.plan_sha256 != expected_plan:
+            raise ValueError("Docker delete preview digest does not match the output plan")
+        return self
+
+
+class DockerDeleteReconciledOutput(_DockerDeleteTargetOutput):
+    status: Literal["deleted_reconciled"]
+    delete_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    inventory_verified_absent: Literal[True]
+    message: Literal[_DOCKER_DELETE_RECONCILED_MESSAGE]
+
+
+class DockerDeleteFailedOutput(_DockerDeleteTargetOutput):
+    status: Literal["delete_failed_or_conflicted"]
+    delete_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    inventory_verified_present: Literal[True]
+    referenced_by_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    container_guard_note: Literal[_DOCKER_DELETE_FAILURE_CONTAINER_NOTE]
+    next_action: Literal[_DOCKER_DELETE_FAILURE_NEXT_ACTION]
+
+    @model_validator(mode="after")
+    def validate_delete_failure(self) -> "DockerDeleteFailedOutput":
+        _validate_docker_delete_templates(self.image, self.referenced_by_templates)
+        return self
+
+
+class DockerDeleteOutcomeUnknownOutput(_DockerDeleteTargetOutput):
+    status: Literal["delete_outcome_unknown"]
+    delete_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    reconcile_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    next_action: Literal[_DOCKER_DELETE_UNKNOWN_NEXT_ACTION]
+
+
+class DockerDeleteDeletedOutput(_DockerDeleteTargetOutput):
+    status: Literal["deleted"]
+    inventory_verified_absent: Literal[True]
+    remaining_images: list[ComputeDockerImageInfo] = Field(max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    referenced_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    force: StrictBool
+    message: Literal[_DOCKER_DELETE_ABSENT_MESSAGE]
+
+    @model_validator(mode="after")
+    def validate_deleted_output(self) -> "DockerDeleteDeletedOutput":
+        _validate_docker_delete_images(self.image, self.remaining_images, require_present=False)
+        _validate_docker_delete_templates(self.image, self.referenced_templates)
+        if self.remaining_images or self.force is not bool(self.referenced_templates):
+            raise ValueError("Docker deleted output conflicts with its inventory or template references")
+        return self
+
+
+class DockerDeleteAcceptedPresentOutput(_DockerDeleteTargetOutput):
+    status: Literal["delete_accepted_unverified"]
+    inventory_verified_absent: Literal[False]
+    remaining_images: list[ComputeDockerImageInfo] = Field(
+        min_length=1, max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    referenced_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    force: StrictBool
+    message: Literal[_DOCKER_DELETE_REMAINS_MESSAGE]
+
+    @model_validator(mode="after")
+    def validate_remaining_images(self) -> "DockerDeleteAcceptedPresentOutput":
+        _validate_docker_delete_images(self.image, self.remaining_images)
+        _validate_docker_delete_templates(self.image, self.referenced_templates)
+        if self.force is not bool(self.referenced_templates):
+            raise ValueError("Docker delete force does not match the observed template references")
+        return self
+
+
+class DockerDeleteAcceptedReadErrorOutput(_DockerDeleteTargetOutput):
+    status: Literal["delete_accepted_unverified"]
+    inventory_verified_absent: Literal[False]
+    verification_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    referenced_templates: list[DockerDeleteTemplateReferenceOutput] = Field(
+        max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    force: StrictBool
+    next_action: Literal[_DOCKER_DELETE_ACCEPTED_NEXT_ACTION]
+
+    @model_validator(mode="after")
+    def validate_unverified_delete(self) -> "DockerDeleteAcceptedReadErrorOutput":
+        _validate_docker_delete_templates(self.image, self.referenced_templates)
+        if self.force is not bool(self.referenced_templates):
+            raise ValueError("Docker delete force does not match the observed template references")
+        return self
+
+
+def _validate_docker_delete_images(
+    image: str, images: list[ComputeDockerImageInfo], *, require_present: bool = True
+) -> None:
+    if (require_present and not images) or any(item.image != image for item in images):
+        raise ValueError("Docker delete image records do not match the exact target reference")
+
+
+def _validate_docker_delete_templates(
+    image: str, templates: list[DockerDeleteTemplateReferenceOutput]
+) -> None:
+    expected_order = sorted(
+        templates,
+        key=lambda item: (str(item.name or ""), str(item.template_id or "")),
+    )
+    if templates != expected_order or any(
+        _canonical_docker_delete_reference(item.image) != _canonical_docker_delete_reference(image)
+        for item in templates
+    ):
+        raise ValueError("Docker template references do not match the target or source order")
+
+
 def _validate_docker_load_tag_conflicts(
     archive_tags: list[str], conflicts: list[DockerImageTagConflictOutput]
 ) -> None:
@@ -612,6 +884,18 @@ DockerImageLoadOutput = Union[
     DockerLoadLoadedOutput,
     DockerLoadAcceptedUnverifiedOutput,
 ]
+DockerImageDeleteOutput = Union[
+    ApplianceReadErrorOutput,
+    DockerDeleteNotFoundOutput,
+    DockerDeleteTemplateBlockedOutput,
+    DockerDeletePreviewOutput,
+    DockerDeleteReconciledOutput,
+    DockerDeleteFailedOutput,
+    DockerDeleteOutcomeUnknownOutput,
+    DockerDeleteDeletedOutput,
+    DockerDeleteAcceptedPresentOutput,
+    DockerDeleteAcceptedReadErrorOutput,
+]
 
 
 class DockerImageInvalidResponseOutput(_DockerImageOutputModel):
@@ -642,6 +926,18 @@ _DOCKER_LOAD_ADAPTERS = {
     "loaded_source_changed_during_stream": TypeAdapter(DockerLoadSourceChangedOutput),
     "loaded": TypeAdapter(DockerLoadLoadedOutput),
     "load_accepted_unverified": TypeAdapter(DockerLoadAcceptedUnverifiedOutput),
+}
+_DOCKER_DELETE_ADAPTERS = {
+    "error": TypeAdapter(ApplianceReadErrorOutput),
+    "not_found": TypeAdapter(DockerDeleteNotFoundOutput),
+    "blocked_by_template_references": TypeAdapter(DockerDeleteTemplateBlockedOutput),
+    "preview": TypeAdapter(DockerDeletePreviewOutput),
+    "deleted_reconciled": TypeAdapter(DockerDeleteReconciledOutput),
+    "delete_failed_or_conflicted": TypeAdapter(DockerDeleteFailedOutput),
+    "delete_outcome_unknown": TypeAdapter(DockerDeleteOutcomeUnknownOutput),
+    "deleted": TypeAdapter(DockerDeleteDeletedOutput),
+    "delete_accepted_unverified:present": TypeAdapter(DockerDeleteAcceptedPresentOutput),
+    "delete_accepted_unverified:read_error": TypeAdapter(DockerDeleteAcceptedReadErrorOutput),
 }
 _INVALID_DOCKER_IMAGE_OUTPUT = DockerImageInvalidResponseOutput(
     status="invalid_response", failure_category="docker_image_output_invalid"
@@ -738,6 +1034,14 @@ def _validate_docker_image_tag_conflicts(value: object) -> None:
         ):
             raise ValueError("Docker tag conflict contains an invalid archive tag")
         _validate_docker_image_record(item.get("installed_image"))
+
+
+def _validate_docker_delete_template_records(value: object) -> None:
+    if not isinstance(value, list) or len(value) > _MAX_DOCKER_OUTPUT_ARRAY_ITEMS:
+        raise ValueError("Docker template references must be a bounded array")
+    for item in value:
+        if type(item) is not dict or set(item) != {"template_id", "name", "image"}:
+            raise ValueError("Docker template reference contains an invalid record shape")
 
 
 def structure_docker_image_pull_output(
@@ -901,6 +1205,109 @@ def structure_docker_image_load_output(
                 raise ValueError("Docker image load used an invalid confirmation digest")
             if confirm is True and expected_plan_sha256 is None:
                 raise ValueError("Docker image load outcome is missing its confirmation digest")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_DOCKER_IMAGE_OUTPUT
+
+
+def structure_docker_image_delete_output(
+    value: str,
+    *,
+    compute_id: str | None = None,
+    image: str | None = None,
+    confirm: bool | None = None,
+    force: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> DockerImageDeleteOutput | DockerImageInvalidResponseOutput:
+    """Validate Docker image deletion metadata, force semantics, and reconciliation outcomes."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("Docker image output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_docker_image_keys,
+            parse_constant=_reject_docker_image_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Docker image output must be a JSON object")
+        _validate_docker_image_json_tree(payload)
+        status = payload.get("status")
+        if status in {"blocked_by_template_references", "preview"}:
+            _validate_docker_image_records(
+                payload.get("image_info"), maximum=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+            )
+        if status == "deleted" or (
+            status == "delete_accepted_unverified" and "remaining_images" in payload
+        ):
+            _validate_docker_image_records(
+                payload.get("remaining_images"), maximum=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+            )
+        if status in {
+            "blocked_by_template_references",
+            "preview",
+            "delete_failed_or_conflicted",
+            "deleted",
+            "delete_accepted_unverified",
+        }:
+            reference_key = (
+                "referenced_by_templates"
+                if status in {"blocked_by_template_references", "preview", "delete_failed_or_conflicted"}
+                else "referenced_templates"
+            )
+            _validate_docker_delete_template_records(payload.get(reference_key))
+
+        adapter_name = "error" if "error" in payload else status
+        if status == "delete_accepted_unverified" and "error" not in payload:
+            if "remaining_images" in payload:
+                adapter_name = "delete_accepted_unverified:present"
+            elif "verification_error" in payload:
+                adapter_name = "delete_accepted_unverified:read_error"
+        if not isinstance(adapter_name, str) or adapter_name not in _DOCKER_DELETE_ADAPTERS:
+            raise ValueError("Docker image delete output status is not supported")
+        result = _DOCKER_DELETE_ADAPTERS[adapter_name].validate_python(payload, strict=True)
+        if isinstance(result, ApplianceReadErrorOutput):
+            return result
+        if compute_id is not None and result.compute_id != compute_id.strip():
+            raise ValueError("Docker image delete compute does not match the request")
+        if image is not None and result.image != image.strip():
+            raise ValueError("Docker image delete target does not match the request")
+        if type(confirm) is not bool and confirm is not None:
+            raise ValueError("Docker image delete confirm input must be boolean")
+        if type(force) is not bool and force is not None:
+            raise ValueError("Docker image delete force input must be boolean")
+
+        if isinstance(result, DockerDeletePreviewOutput):
+            if confirm is True or (force is not None and result.force is not force):
+                raise ValueError("Docker delete preview does not match the request")
+        elif isinstance(result, DockerDeleteTemplateBlockedOutput):
+            if force is True:
+                raise ValueError("Docker template block does not match force=true")
+        else:
+            if isinstance(result, DockerDeleteFailedOutput) and force is not None and (
+                force is not bool(result.referenced_by_templates)
+            ):
+                raise ValueError("Docker delete failure force does not match the request")
+        if isinstance(
+            result,
+            (
+                DockerDeleteReconciledOutput,
+                DockerDeleteFailedOutput,
+                DockerDeleteOutcomeUnknownOutput,
+                DockerDeleteDeletedOutput,
+                DockerDeleteAcceptedPresentOutput,
+                DockerDeleteAcceptedReadErrorOutput,
+            ),
+        ):
+            if confirm is False:
+                raise ValueError("Docker delete mutation output requires confirm=true")
+            if expected_plan_sha256 is not None and (
+                re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+            ):
+                raise ValueError("Docker delete used an invalid confirmation digest")
+            if confirm is True and expected_plan_sha256 is None:
+                raise ValueError("Docker delete outcome is missing its confirmation digest")
+            if hasattr(result, "force") and force is not None and result.force is not force:
+                raise ValueError("Docker delete force does not match the request")
         return result
     except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
         return _INVALID_DOCKER_IMAGE_OUTPUT
