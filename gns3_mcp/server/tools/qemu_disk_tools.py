@@ -37,6 +37,7 @@ _MAX_SIZE_MB = 1_048_576
 _MAX_NODE_FILES = 10_000
 _MAX_REFERENCE_PROJECTS = 1_000
 _MAX_REFERENCE_NODES = 20_000
+_MAX_REFERENCE_RESPONSE_BYTES = 8 * 1024 * 1024
 _QEMU_IMAGE_FIELDS = (
     "hda_disk_image",
     "hda_disk_image_backing_file",
@@ -173,7 +174,9 @@ def _safe_node_file(record: Any) -> dict[str, Any]:
 async def _read_node_disk_state(
     gns3: "IGns3Client", project_id: str, node_name: str, disk_name: str, payload: dict[str, Any]
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
-    raw_nodes: Any = await gns3.get_nodes(project_id)
+    raw_nodes: Any = await gns3.get_nodes(
+        project_id, max_response_bytes=_MAX_REFERENCE_RESPONSE_BYTES
+    )
     if not isinstance(raw_nodes, list) or any(not isinstance(node, dict) for node in raw_nodes):
         raise ValueError("GNS3 node inventory response must be a JSON array of objects")
     matching_nodes = [node for node in raw_nodes if node.get("name") == node_name]
@@ -311,7 +314,9 @@ async def _read_node_disk_reference_state(
             "the project inventory may be filtered for other API users"
         )
 
-    projects: Any = await gns3.get_projects()
+    projects: Any = await gns3.get_projects(
+        max_response_bytes=_MAX_REFERENCE_RESPONSE_BYTES
+    )
     if not isinstance(projects, list) or any(not isinstance(project, dict) for project in projects):
         raise ValueError("GNS3 project inventory response must be a JSON array of objects")
     if len(projects) > _MAX_REFERENCE_PROJECTS:
@@ -340,7 +345,14 @@ async def _read_node_disk_reference_state(
     listed_project_ids = list(project_by_id)
     for offset in range(0, len(listed_project_ids), 8):
         project_batch = listed_project_ids[offset : offset + 8]
-        node_batch = await asyncio.gather(*(gns3.get_nodes(item) for item in project_batch))
+        node_batch = await asyncio.gather(
+            *(
+                gns3.get_nodes(
+                    item, max_response_bytes=_MAX_REFERENCE_RESPONSE_BYTES
+                )
+                for item in project_batch
+            )
+        )
         for listed_project_id, raw_nodes in zip(project_batch, node_batch):
             if not isinstance(raw_nodes, list) or any(not isinstance(node, dict) for node in raw_nodes):
                 raise ValueError("GNS3 node inventory must be a JSON array of objects for every visible project")

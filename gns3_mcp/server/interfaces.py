@@ -947,12 +947,16 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
-    async def get_template_base_configs(self, template_id: str) -> List[Dict[str, Any]]:
+    async def get_template_base_configs(
+        self, template_id: str, *, max_response_bytes: int | None = None
+    ) -> List[Dict[str, Any]]:
         """GET /v3/templates/{template_id}/base-configs - list template base configs"""
         pass
 
     @abstractmethod
-    async def get_template_base_config(self, template_id: str, filename: str) -> Dict[str, Any]:
+    async def get_template_base_config(
+        self, template_id: str, filename: str, *, max_response_bytes: int | None = None
+    ) -> Dict[str, Any]:
         """GET /v3/templates/{template_id}/base-config/{filename} - read base config"""
         pass
 
