@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from error_utils import create_error_response
 from models import ErrorCode
+from tools.image_inventory_output_models import MAX_IMAGE_INVENTORY_RECORDS
 from tools.lab_inventory_tools import _safe_image
 
 if TYPE_CHECKING:
@@ -13,7 +14,6 @@ if TYPE_CHECKING:
 
 
 _MAX_IMAGE_RESPONSE_BYTES = 8 * 1024 * 1024
-_MAX_IMAGE_RECORDS = 20_000
 _MAX_IMAGE_OUTPUT_BYTES = 4 * 1024 * 1024
 _IMAGE_INVENTORY_DEADLINE_SECONDS = 45.0
 _MAX_IMAGE_FILENAME_FILTER_LENGTH = 1_024
@@ -80,7 +80,9 @@ async def list_images_impl(
             raise ValueError("GNS3 image inventory response must be an array of objects")
 
         total_count = len(images)
-        image_items = [_safe_image(item) for item in images[:_MAX_IMAGE_RECORDS]]
+        image_items = [
+            _safe_image(item) for item in images[:MAX_IMAGE_INVENTORY_RECORDS]
+        ]
 
         def payload_for(returned_count: int) -> dict[str, Any]:
             omitted_count = total_count - returned_count
@@ -94,9 +96,9 @@ async def list_images_impl(
                 "returned_count": returned_count,
                 "omitted_count": omitted_count,
                 "truncated": omitted_count > 0,
-                "record_limit_reached": total_count > _MAX_IMAGE_RECORDS,
+                "record_limit_reached": total_count > MAX_IMAGE_INVENTORY_RECORDS,
                 "output_limit_reached": returned_count < len(image_items),
-                "record_limit": _MAX_IMAGE_RECORDS,
+                "record_limit": MAX_IMAGE_INVENTORY_RECORDS,
                 "output_byte_limit": _MAX_IMAGE_OUTPUT_BYTES,
                 "images": image_items[:returned_count],
             }

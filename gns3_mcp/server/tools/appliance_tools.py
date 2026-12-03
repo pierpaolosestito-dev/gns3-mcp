@@ -12,6 +12,10 @@ from models import (
     ImageCompatibilityResult,
     ImageInstallResult,
 )
+from tools.appliance_install_output_models import (
+    APPLIANCE_INSTALL_VERSION_MAX_LENGTH,
+)
+from tools.image_inventory_output_models import MAX_IMAGE_INVENTORY_RECORDS
 from tools.lab_inventory_tools import _safe_appliance
 
 if TYPE_CHECKING:
@@ -46,6 +50,16 @@ _APPLIANCE_DETAIL_FIELDS = frozenset(
         "process_priority",
     }
 )
+
+
+def _canonical_appliance_uuid(value: str | None) -> str | None:
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        canonical = str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return canonical if canonical.casefold() == value.casefold() else None
 
 
 def _bounded_appliance_json(payload: dict[str, Any]) -> str | None:
@@ -444,21 +458,8 @@ async def appliance_impl(
         )
 
     if action == "get":
-        if not isinstance(appliance_id, str) or len(appliance_id) != 36:
-            return _error(
-                "Invalid appliance ID",
-                "appliance_id must be a canonical UUID returned by the appliance catalog.",
-                ErrorCode.INVALID_PARAMETER,
-            )
-        try:
-            canonical_id = str(UUID(appliance_id))
-        except (ValueError, TypeError, AttributeError):
-            return _error(
-                "Invalid appliance ID",
-                "appliance_id must be a canonical UUID returned by the appliance catalog.",
-                ErrorCode.INVALID_PARAMETER,
-            )
-        if canonical_id.casefold() != appliance_id.casefold():
+        canonical_id = _canonical_appliance_uuid(appliance_id)
+        if canonical_id is None:
             return _error(
                 "Invalid appliance ID",
                 "appliance_id must be a canonical UUID returned by the appliance catalog.",
@@ -494,8 +495,30 @@ async def appliance_impl(
                 redacted_exception_summary(exc, label="GNS3 appliance detail"),
             )
 
+    canonical_id = _canonical_appliance_uuid(appliance_id)
+    if canonical_id is None:
+        return _error(
+            "Invalid appliance ID",
+            "appliance_id must be a canonical UUID returned by the appliance catalog.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if version is not None and (
+        not isinstance(version, str)
+        or len(version) > APPLIANCE_INSTALL_VERSION_MAX_LENGTH
+    ):
+        return _error(
+            "Invalid appliance version",
+            (
+                "version must be at most "
+                f"{APPLIANCE_INSTALL_VERSION_MAX_LENGTH} characters."
+            ),
+            ErrorCode.INVALID_PARAMETER,
+        )
+
     try:
-        appliance: Any = await gns3.get_appliance(appliance_id)
+        appliance: Any = await gns3.get_appliance(
+            canonical_id, max_response_bytes=_MAX_APPLIANCE_RESPONSE_BYTES
+        )
         if not isinstance(appliance, dict):
             raise ValueError("GNS3 appliance detail response must be a JSON object")
     except Exception as exc:
@@ -539,13 +562,13 @@ async def appliance_impl(
 
     try:
         template = await gns3.install_appliance(
-            appliance_id=appliance_id,
+            appliance_id=canonical_id,
             version=str(selected["name"]) if selected and selected.get("name") else version,
         )
         return json.dumps(
             {
                 "status": "installed",
-                "appliance_id": appliance_id,
+                "appliance_id": canonical_id,
                 "selected_version": selected.get("name") if selected else version,
                 "image_transfer_requested": False,
                 "template": _without_download_urls(template),
@@ -581,6 +604,11 @@ async def _image_install_preview(
     images: Any = await gns3.get_images()
     if not isinstance(images, list) or any(not isinstance(item, dict) for item in images):
         raise ValueError("GNS3 image inventory response must be an array of objects")
+    if len(images) > MAX_IMAGE_INVENTORY_RECORDS:
+        raise ValueError(
+            "GNS3 image inventory exceeds the supported "
+            f"{MAX_IMAGE_INVENTORY_RECORDS}-record limit"
+        )
     checksums, names_by_checksum = _md5_checksums(images)
     if not checksums:
         return (
@@ -643,6 +671,18 @@ async def install_image_templates_impl(
     expected_checksums: list[str] | None = None,
 ) -> str:
     """Preview or install templates matching images already present in GNS3."""
+    if expected_checksums is not None and (
+        not isinstance(expected_checksums, list)
+        or len(expected_checksums) > MAX_IMAGE_INVENTORY_RECORDS
+    ):
+        return _error(
+            "Invalid checksum confirmation",
+            (
+                "expected_checksums must be a list with no more than "
+                f"{MAX_IMAGE_INVENTORY_RECORDS} entries."
+            ),
+            ErrorCode.INVALID_PARAMETER,
+        )
     try:
         preview, candidate_checksums = await _image_install_preview(gns3)
     except Exception as exc:
@@ -670,7 +710,11 @@ async def install_image_templates_impl(
     normalized_expected = {
         checksum.lower()
         for checksum in expected_checksums
-        if isinstance(checksum, str) and re.fullmatch(r"[a-fA-F0-9]{32}", checksum)
+        if (
+            isinstance(checksum, str)
+            and len(checksum) == 32
+            and re.fullmatch(r"[a-fA-F0-9]{32}", checksum)
+        )
     }
     if len(normalized_expected) != len(expected_checksums) or normalized_expected != set(
         candidate_checksums

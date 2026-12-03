@@ -21,10 +21,11 @@ from pydantic import (
 
 from tools.appliance_read_output_models import ApplianceReadErrorOutput
 from tools.image_compatibility_output_models import ImageCompatibilityMatchOutput
+from tools.image_inventory_output_models import MAX_IMAGE_INVENTORY_RECORDS
 
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
-_MAX_CANDIDATE_CHECKSUMS = 100_000
+_MAX_CANDIDATE_CHECKSUMS = MAX_IMAGE_INVENTORY_RECORDS
 _MAX_CANDIDATE_ROWS = 100
 _MAX_FILENAMES = 100_000
 _MAX_TEMPLATE_RESULTS = 20_000
@@ -203,7 +204,11 @@ def _normalize_expected_checksums(value: list[str] | None) -> set[str] | None:
         return None
     normalized: set[str] = set()
     for checksum in value:
-        if not isinstance(checksum, str) or re.fullmatch(r"[a-fA-F0-9]{32}", checksum) is None:
+        if (
+            not isinstance(checksum, str)
+            or len(checksum) != 32
+            or re.fullmatch(r"[a-fA-F0-9]{32}", checksum) is None
+        ):
             return None
         normalized.add(checksum.lower())
     if len(normalized) != len(value):

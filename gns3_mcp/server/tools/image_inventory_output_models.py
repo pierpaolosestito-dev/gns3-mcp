@@ -20,7 +20,7 @@ from pydantic import (
 
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
-_MAX_IMAGE_RECORDS = 20_000
+MAX_IMAGE_INVENTORY_RECORDS = 20_000
 
 
 class _ImageInventoryOutputModel(BaseModel):
@@ -69,23 +69,30 @@ class ImageInventoryAvailableOutput(_ImageInventoryOutputModel):
     compute_scope: Literal["not_provided_by_controller_api"]
     filters: ImageInventoryFiltersOutput
     count: Annotated[StrictInt, Field(ge=0)]
-    returned_count: Annotated[StrictInt, Field(ge=0, le=_MAX_IMAGE_RECORDS)]
+    returned_count: Annotated[
+        StrictInt, Field(ge=0, le=MAX_IMAGE_INVENTORY_RECORDS)
+    ]
     omitted_count: Annotated[StrictInt, Field(ge=0)]
     truncated: StrictBool
     record_limit_reached: StrictBool
     output_limit_reached: StrictBool
-    record_limit: Literal[_MAX_IMAGE_RECORDS]
+    record_limit: Literal[MAX_IMAGE_INVENTORY_RECORDS]
     output_byte_limit: Literal[_MAX_OUTPUT_BYTES]
-    images: list[ImageInventoryRecordOutput] = Field(max_length=_MAX_IMAGE_RECORDS)
+    images: list[ImageInventoryRecordOutput] = Field(
+        max_length=MAX_IMAGE_INVENTORY_RECORDS
+    )
 
     @model_validator(mode="after")
     def validate_inventory_counts(self) -> "ImageInventoryAvailableOutput":
-        expected_output_limit = self.returned_count < min(self.count, _MAX_IMAGE_RECORDS)
+        expected_output_limit = self.returned_count < min(
+            self.count, MAX_IMAGE_INVENTORY_RECORDS
+        )
         if (
             self.count != self.returned_count + self.omitted_count
             or self.returned_count != len(self.images)
             or self.truncated != (self.omitted_count > 0)
-            or self.record_limit_reached != (self.count > _MAX_IMAGE_RECORDS)
+            or self.record_limit_reached
+            != (self.count > MAX_IMAGE_INVENTORY_RECORDS)
             or self.output_limit_reached != expected_output_limit
             or self.status != ("partial" if self.omitted_count else "available")
         ):

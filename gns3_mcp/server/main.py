@@ -202,6 +202,7 @@ from tools.image_compatibility_output_models import (
 )
 from tools.image_inventory_output_models import (
     ImageInventoryOutput,
+    MAX_IMAGE_INVENTORY_RECORDS,
     structure_image_inventory_output,
 )
 from tools.image_upload_output_models import (
@@ -218,6 +219,10 @@ from tools.image_template_install_output_models import (
     ImageTemplateInstallInvalidResponseOutput,
     ImageTemplateInstallOutput,
     structure_image_template_install_output,
+)
+from tools.appliance_install_output_models import (
+    APPLIANCE_INSTALL_VERSION_MAX_LENGTH,
+    APPLIANCE_UUID_PATTERN,
 )
 from tools.image_tools import list_images_impl
 from tools.image_delete_tools import image_delete_impl
@@ -565,6 +570,10 @@ _ImageCompatibilityChecksum = Annotated[
 ]
 _ImageCompatibilityChecksums = Annotated[
     List[_ImageCompatibilityChecksum], Field(min_length=1, max_length=1_000)
+]
+_ImageTemplateChecksums = Annotated[
+    List[_ImageCompatibilityChecksum],
+    Field(max_length=MAX_IMAGE_INVENTORY_RECORDS),
 ]
 from tools.workflow_runner_tools import workflow_run_impl
 from tools.ios_ospf_adjacency_tools import (
@@ -5890,12 +5899,19 @@ async def appliance(
         StrictStr | None,
         Field(
             max_length=36,
+            pattern=APPLIANCE_UUID_PATTERN,
             description="Appliance UUID (required for 'get' and 'install')",
         ),
     ] = None,
     version: Annotated[
-        str | None,
-        "Exact appliance version to install; required when multiple versions exist",
+        StrictStr | None,
+        Field(
+            max_length=APPLIANCE_INSTALL_VERSION_MAX_LENGTH,
+            description=(
+                "Exact appliance version to install; required when multiple versions "
+                "exist (maximum 16 KiB)"
+            ),
+        ),
     ] = None,
     search: Annotated[
         StrictStr | None,
@@ -5953,8 +5969,11 @@ async def image_template_install(
         "False previews matching images; True creates templates for the confirmed checksum set",
     ] = False,
     expected_checksums: Annotated[
-        List[str] | None,
-        "On confirmation, repeat the candidate_checksums returned by the preview unchanged",
+        _ImageTemplateChecksums | None,
+        (
+            "On confirmation, repeat the candidate_checksums returned by the preview "
+            "unchanged; at most 20,000 strict 32-character MD5 values"
+        ),
     ] = None,
 ) -> ImageTemplateInstallOutput | ImageTemplateInstallInvalidResponseOutput:
     """Preview or create templates from appliance definitions matching existing images."""

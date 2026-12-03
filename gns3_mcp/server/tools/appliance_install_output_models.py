@@ -29,7 +29,8 @@ from tools.appliance_read_output_models import (
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_VERSIONS = 10_000
 _MAX_IMAGE_REFERENCES = 20_000
-_UUID_PATTERN = (
+APPLIANCE_INSTALL_VERSION_MAX_LENGTH = 16 * 1024
+APPLIANCE_UUID_PATTERN = (
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -48,7 +49,9 @@ class _ApplianceInstallOutputModel(BaseModel):
         return {key: value for key, value in serialized.items() if key in self.model_fields_set}
 
 
-ApplianceInstallVersionName = Annotated[StrictStr, Field(max_length=16 * 1024)]
+ApplianceInstallVersionName = Annotated[
+    StrictStr, Field(max_length=APPLIANCE_INSTALL_VERSION_MAX_LENGTH)
+]
 ApplianceImageReference = Annotated[StrictStr, Field(max_length=8_192)]
 
 
@@ -80,7 +83,7 @@ class ApplianceInstallPreviewOutput(_ApplianceInstallOutputModel):
 
 class ApplianceInstallCreatedOutput(_ApplianceInstallOutputModel):
     status: Literal["installed"]
-    appliance_id: Annotated[StrictStr, Field(pattern=_UUID_PATTERN)]
+    appliance_id: Annotated[StrictStr, Field(pattern=APPLIANCE_UUID_PATTERN)]
     selected_version: ApplianceScalar
     image_transfer_requested: Literal[False]
     template: dict[str, Any]
@@ -173,8 +176,10 @@ def _validate_appliance_request_correlation(
                 raise ValueError("appliance summary ID does not match the request")
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("appliance summary ID does not match the request") from exc
-    if isinstance(result, ApplianceInstallCreatedOutput) and result.appliance_id != appliance_id:
-        raise ValueError("installed appliance ID does not match the request")
+    if isinstance(result, ApplianceInstallCreatedOutput):
+        installed_id = _canonical_appliance_request_id(result.appliance_id)
+        if installed_id != canonical_request_id:
+            raise ValueError("installed appliance ID does not match the request")
 
     if isinstance(result, ApplianceVersionRequiredOutput):
         if version is not None:
