@@ -596,6 +596,10 @@ async def manage_template_impl(
         template: Any = await gns3.get_template(normalized_id)
         if not isinstance(template, dict):
             raise ValueError("GNS3 template response must be a JSON object")
+        if template.get("template_id") != normalized_id:
+            raise ValueError("GNS3 template detail does not match the requested template ID")
+        if type(template.get("builtin")) is not bool:
+            raise ValueError("GNS3 template builtin flag must be boolean")
         if template.get("builtin"):
             return _error(
                 "Built-in templates cannot be changed",
@@ -651,6 +655,16 @@ async def manage_template_impl(
         current: Any = await gns3.get_template(normalized_id)
         if not isinstance(current, dict):
             raise ValueError("GNS3 template response must be a JSON object")
+        if current.get("template_id") != normalized_id:
+            raise ValueError("GNS3 template detail does not match the requested template ID")
+        if type(current.get("builtin")) is not bool:
+            raise ValueError("GNS3 template builtin flag must be boolean")
+        if current.get("builtin"):
+            return _error(
+                "Built-in templates cannot be changed",
+                "The template became built-in or changed type after the preview.",
+                ErrorCode.INVALID_PARAMETER,
+            )
         current_conflicts: list[dict[str, Any]] | None = None
         if action == "update" and ("name" in changes or "version" in changes):
             target_name = changes.get("name", current.get("name"))
@@ -661,12 +675,6 @@ async def manage_template_impl(
         current_preview, current_hash = _mutation_preview(
             action, normalized_id, current, changes, current_conflicts
         )
-        if current.get("builtin"):
-            return _error(
-                "Built-in templates cannot be changed",
-                "The template became built-in or changed type after the preview.",
-                ErrorCode.INVALID_PARAMETER,
-            )
         if expected_plan_sha256.lower() != current_hash:
             current_preview["status"] = "changed_since_preview"
             current_preview["next_action"] = (
