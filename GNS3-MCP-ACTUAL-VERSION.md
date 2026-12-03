@@ -4155,3 +4155,8 @@ L OpenAPI ufficiale della release 3.1.0a7 definisce il modello `Template` con `a
 Cap client verificati nei metodi `gns3_client.py`: inventory immagini/template/compute fino a 8 MiB; JSON di mutation template fino a 1 MiB; acknowledgement senza JSON fino a 64 KiB; base-config list/get/update JSON fino a 1 MiB. Il limite base-config di 256 KiB e applicato al testo UTF-8 dopo la lettura; il parser GET dovra conservare esattamente il testo, inclusi newline, senza normalizzarlo.
 
 Follow-up preregistrati nel backlog prima dell implementazione: reconciliation osservativa post-dispatch per create/manage/base-config update, senza claim causale o retry; correzione della read-back network che confonde un errore inventory con zero match; redazione Docker `start_command`. L audit non modifica runner o wrapper.
+
+
+### Discovery H2f6i4k - I digest non legano tutti gli snapshot di collisione
+
+`qemu_template_create` e il helper shared Dynamips/IOU calcolano l hash da payload e immagine, ma tengono la lista `name_version_collisions` fuori dall identita canonica. `manage_template` costruisce il digest update prima di leggere e aggiungere i record `conflicts`. Se il preview e `name_conflict` e poi la collisione scompare, il digest puo rimanere uguale e il runner accettare quella conferma sul nuovo stato. H2f6i4k e preregistrata nel backlog per legare le collisioni ai piani e aggiornare i parser; nessuna modifica runner e stata fatta durante l audit.
