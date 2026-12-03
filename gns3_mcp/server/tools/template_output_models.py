@@ -144,6 +144,16 @@ _TEMPLATE_SETTING_FIELDS = {
         "console_type",
         "console_auto_start",
     },
+    "vpcs": {"base_script_file", "console_type", "console_auto_start"},
+    "ethernet_hub": {"ports_mapping"},
+    "ethernet_switch": {"ports_mapping", "console_type"},
+    "cloud": {
+        "ports_mapping",
+        "remote_console_host",
+        "remote_console_port",
+        "remote_console_type",
+        "remote_console_http_path",
+    },
 }
 _TEMPLATE_STRING_SETTINGS = {
     "qemu": {
@@ -193,6 +203,10 @@ _TEMPLATE_STRING_SETTINGS = {
         *(f"wic{i}" for i in range(3)),
     },
     "iou": {"path", "startup_config", "private_config", "console_type"},
+    "vpcs": {"base_script_file", "console_type"},
+    "ethernet_hub": set(),
+    "ethernet_switch": {"console_type"},
+    "cloud": {"remote_console_host", "remote_console_type", "remote_console_http_path"},
 }
 _TEMPLATE_BOOL_SETTINGS = {
     "qemu": {
@@ -206,11 +220,19 @@ _TEMPLATE_BOOL_SETTINGS = {
     },
     "dynamips": {"mmap", "auto_delete_disks", "console_auto_start", "sparsemem"},
     "iou": {"use_default_iou_values", "l1_keepalives", "console_auto_start"},
+    "vpcs": {"console_auto_start"},
+    "ethernet_hub": set(),
+    "ethernet_switch": set(),
+    "cloud": set(),
 }
 _TEMPLATE_INT_SETTINGS = {
     "qemu": {"ram", "cpus", "maxcpus", "adapters", "port_segment_size", "cpu_throttling"},
     "dynamips": {"exec_area", "idlemax", "idlesleep", "disk0", "disk1", "ram", "nvram", "iomem"},
     "iou": {"ethernet_adapters", "serial_adapters", "ram", "nvram"},
+    "vpcs": set(),
+    "ethernet_hub": set(),
+    "ethernet_switch": set(),
+    "cloud": {"remote_console_port"},
 }
 
 _IMAGE_COMPUTE_SCOPE = "controller_inventory_only; per-compute image presence is not verified"
