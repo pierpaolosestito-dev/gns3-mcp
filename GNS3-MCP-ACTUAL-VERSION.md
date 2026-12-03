@@ -4039,3 +4039,14 @@ Il `submission_status` riflette il tracker process-local e ammette il transitori
 L inventario upstream e capped a 8 MiB ma la query pull legge il conteggio delle exact-reference senza limite record separato; il parser ammette un conteggio massimo di 600.000, derivato dal minimo JSON per record entro quel byte cap. Questo bound dei contatori non amplia il massimo di 20.000 elementi degli array di output. La response parse resta bounded a 4 MiB con rifiuto di chiavi duplicate, costanti JSON non standard, valori non finiti e tree fuori limite; gli errori riusano `ApplianceReadErrorOutput`. Il parser non e ancora collegato ai wrapper MCP; H2f6i5 fara il wiring.
 
 Verifica statica: AST field-set/status/message parity con `docker_image_pull_status_impl`, `_docker_pull_event_advisory` e `DockerPullTracker`, controlli di bounds/state correlation, `python -m compileall -q gns3_mcp/server`, righe Python <=120 e `git diff --check`. Nessun test automatico, import runtime, controller, compute o guest live.
+
+
+## H2f6i2c - Output strict bounded per `docker_image_load` (2026-12-03)
+
+`tools/docker_image_output_models.py` aggiunge i modelli strict/extra-forbid/frozen e il parser per `preview`, `conflict`, `loaded_source_changed_during_stream`, `loaded` e `load_accepted_unverified`. L'input JSON e capped a 4 MiB UTF-8; il parser rifiuta chiavi duplicate, costanti JSON non standard, valori non finiti e tree/array/stringhe oltre i limiti, e restituisce un fallback `invalid_response` senza riecheggiare il payload.
+
+Le shape correlano compute, basename, dimensione e hash dell'archive, numero di immagini/tag, collisioni e opzione `allow_replace`. Il risultato `loaded` lega i RepoTag all'inventario osservato, mantenendo distinti i tag verificati e mancanti, e valida senza coercizione i record `ComputeDockerImageInfo` annidati. I record espongono solo il basename; non contengono path assoluti o byte dell'archive. `load_accepted_unverified` resta separato dall'esito con read-back; `loaded_source_changed_during_stream` richiede hash preview e stream diversi e non nasconde che il POST era stato accettato.
+
+Il plan digest del runner include l'inventario completo pre-load, che il preview non restituisce; il parser non puo ricalcolarlo dal solo output. La conferma esatta resta quindi verificata dal runner prima del POST, mentre il parser controlla forma e presenza dell'hash. In questa tranche il wrapper MCP e runner non sono stati modificati: l'integrazione dei parser e il return type strutturato restano in H2f6i5.
+
+Verifica statica: AST/source parity per i cinque output e relativi field-set annidati, messaggi, effetti, hash e adapter; `python -m compileall -q gns3_mcp/server`, righe Python <=120 e `git diff --check` passano. Nessun test automatico, import runtime, controller, compute o guest live.

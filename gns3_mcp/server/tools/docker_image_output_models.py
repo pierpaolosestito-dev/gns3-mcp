@@ -7,6 +7,7 @@ import json
 import math
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Literal, Union
 
 from pydantic import (
@@ -32,8 +33,15 @@ _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_DOCKER_IMAGES = 20_000
 # The upstream 8 MiB inventory cap permits fewer than 600,000 minimal Docker image records.
 _MAX_DOCKER_IMAGE_COUNT = 600_000
+_MAX_DOCKER_OUTPUT_ARRAY_ITEMS = 200_000
+_MAX_DOCKER_OUTPUT_JSON_VALUES = 500_000
+_MAX_DOCKER_ARCHIVE_TAGS = 200_000
+_MAX_DOCKER_ARCHIVE_IMAGES = 10_000
+_MAX_DOCKER_TEXT_BYTES = 16 * 1024
+_MAX_DOCKER_ARCHIVE_SIZE = 9_223_372_036_854_775_807
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 _OPERATION_ID_PATTERN = r"^[0-9a-f]{32}$"
+_DOCKER_IMAGE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$"
 _PULL_PREVIEW_OPERATION = "docker_image_pull_or_update"
 _PULL_MUTABLE_TAG_NOTE = (
     "Tags can point to changed content; use a digest reference when reproducibility matters."
@@ -89,6 +97,33 @@ _DOCKER_PULL_OBSERVATION_STATUSES = (
     "pending_or_unobserved",
     "read_error",
 )
+_DOCKER_LOAD_PREVIEW_OPERATION = "docker_image_load"
+_DOCKER_LOAD_EFFECT_NOTE = (
+    "The archive may add or replace Docker image tags; inspect the post-load inventory before "
+    "creating templates or nodes."
+)
+_DOCKER_LOAD_PREVIEW_NEXT_ACTION = (
+    "Review archive tags and conflicts, then repeat with confirm=true and this plan_sha256. "
+    "If a tag collision is shown, set allow_replace=true and request a new preview to authorize it."
+)
+_DOCKER_LOAD_CONFLICT_MESSAGE = (
+    "No archive was sent. Set allow_replace=true and request a fresh preview to explicitly authorize "
+    "these tag replacements."
+)
+_DOCKER_LOAD_SOURCE_CHANGED_MESSAGE = (
+    "GNS3 accepted the archive, but the streamed bytes no longer match the preview hash."
+)
+_DOCKER_LOAD_SOURCE_CHANGED_NEXT = (
+    "Inspect docker_image_inventory and the Docker daemon before retrying."
+)
+_DOCKER_LOAD_VERIFIED_NOTE = "Every manifest RepoTag is present on the selected compute."
+_DOCKER_LOAD_PARTIAL_NOTE = (
+    "The archive loaded, but not every manifest RepoTag could be verified in the compute inventory."
+)
+_DOCKER_LOAD_NO_TAGS_NOTE = (
+    "The archive contains no RepoTags; only the post-load inventory snapshot is available."
+)
+_DOCKER_LOAD_UNVERIFIED_NEXT = "Check docker_image_inventory before repeating the archive load."
 
 
 class _DockerImageOutputModel(BaseModel):
@@ -104,8 +139,11 @@ class _DockerImageOutputModel(BaseModel):
         return {key: value for key, value in serialized.items() if key in self.model_fields_set}
 
 
-class _DockerImageTargetOutput(_DockerImageOutputModel):
+class _DockerComputeOutput(_DockerImageOutputModel):
     compute_id: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+
+
+class _DockerImageTargetOutput(_DockerComputeOutput):
     image: Annotated[StrictStr, Field(min_length=1, max_length=512)]
 
     @field_validator("image")
@@ -360,6 +398,200 @@ class DockerPullObservationOutput(_DockerImageTargetOutput):
         return self
 
 
+DockerArchiveTag = Annotated[
+    StrictStr,
+    Field(min_length=1, max_length=_MAX_DOCKER_TEXT_BYTES, pattern=_DOCKER_IMAGE_NAME_PATTERN),
+]
+
+
+def _validate_docker_archive_tags(tags: list[str]) -> None:
+    if tags != sorted(set(tags)) or any(".." in tag for tag in tags):
+        raise ValueError("Docker archive tags must be normalized, unique, and sorted")
+
+
+class DockerImageTagConflictOutput(_DockerImageOutputModel):
+    archive_tag: DockerArchiveTag
+    installed_image: ComputeDockerImageInfo
+
+    @field_validator("archive_tag")
+    @classmethod
+    def validate_archive_tag(cls, value: str) -> str:
+        if value != value.strip() or ".." in value:
+            raise ValueError("Docker archive tag is not normalized")
+        return value
+
+
+class DockerLoadPreviewOutput(_DockerComputeOutput):
+    status: Literal["preview"]
+    operation: Literal[_DOCKER_LOAD_PREVIEW_OPERATION]
+    filename: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    size_bytes: Annotated[StrictInt, Field(ge=1, le=_MAX_DOCKER_ARCHIVE_SIZE)]
+    archive_sha256: DockerPlanSha256
+    archive_image_count: Annotated[StrictInt, Field(ge=1, le=_MAX_DOCKER_ARCHIVE_IMAGES)]
+    archive_tags: list[DockerArchiveTag] = Field(max_length=_MAX_DOCKER_ARCHIVE_TAGS)
+    tag_conflicts: list[DockerImageTagConflictOutput] = Field(max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    allow_replace: StrictBool
+    existing_image_count: Annotated[StrictInt, Field(ge=0, le=_MAX_DOCKER_IMAGE_COUNT)]
+    max_allowed_bytes: StrictInt = Field(ge=1)
+    timeout_seconds: StrictFloat = Field(gt=0)
+    plan_sha256: DockerPlanSha256
+    confirmation_required: Literal[True]
+    archive_effect_note: Literal[_DOCKER_LOAD_EFFECT_NOTE]
+    next_action: Literal[_DOCKER_LOAD_PREVIEW_NEXT_ACTION]
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        if value in {".", ".."} or Path(value).name != value:
+            raise ValueError("Docker archive output must contain only a basename")
+        return value
+
+    @model_validator(mode="after")
+    def validate_load_preview(self) -> "DockerLoadPreviewOutput":
+        _validate_docker_archive_tags(self.archive_tags)
+        _validate_docker_load_tag_conflicts(self.archive_tags, self.tag_conflicts)
+        if self.size_bytes > self.max_allowed_bytes:
+            raise ValueError("Docker archive size exceeds its reported maximum")
+        if self.tag_conflicts and self.existing_image_count == 0:
+            raise ValueError("Docker tag conflicts require a non-empty pre-load inventory")
+        if self.allow_replace and not self.tag_conflicts:
+            raise ValueError("Docker allow_replace preview requires a tag collision")
+        return self
+
+
+class DockerLoadConflictOutput(_DockerComputeOutput):
+    status: Literal["conflict"]
+    filename: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    tag_conflicts: list[DockerImageTagConflictOutput] = Field(
+        min_length=1, max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+    )
+    message: Literal[_DOCKER_LOAD_CONFLICT_MESSAGE]
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        if value in {".", ".."} or Path(value).name != value:
+            raise ValueError("Docker archive output must contain only a basename")
+        return value
+
+    @model_validator(mode="after")
+    def validate_conflict_output(self) -> "DockerLoadConflictOutput":
+        _validate_docker_load_tag_conflicts(
+            [item.archive_tag for item in self.tag_conflicts], self.tag_conflicts
+        )
+        return self
+
+
+class DockerLoadSourceChangedOutput(_DockerComputeOutput):
+    status: Literal["loaded_source_changed_during_stream"]
+    filename: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    archive_sha256_preview: DockerPlanSha256
+    archive_sha256_streamed: DockerPlanSha256
+    load_completed: Literal[True]
+    message: Literal[_DOCKER_LOAD_SOURCE_CHANGED_MESSAGE]
+    next_action: Literal[_DOCKER_LOAD_SOURCE_CHANGED_NEXT]
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        if value in {".", ".."} or Path(value).name != value:
+            raise ValueError("Docker archive output must contain only a basename")
+        return value
+
+    @model_validator(mode="after")
+    def validate_streamed_hash(self) -> "DockerLoadSourceChangedOutput":
+        if self.archive_sha256_preview == self.archive_sha256_streamed:
+            raise ValueError("Docker streamed archive hash must differ from its preview hash")
+        return self
+
+
+class DockerLoadLoadedOutput(_DockerComputeOutput):
+    status: Literal["loaded"]
+    filename: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    size_bytes: Annotated[StrictInt, Field(ge=1, le=_MAX_DOCKER_ARCHIVE_SIZE)]
+    archive_sha256: DockerPlanSha256
+    archive_tags: list[DockerArchiveTag] = Field(max_length=_MAX_DOCKER_ARCHIVE_TAGS)
+    tag_conflicts: list[DockerImageTagConflictOutput] = Field(max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    archive_image_count: Annotated[StrictInt, Field(ge=1, le=_MAX_DOCKER_ARCHIVE_IMAGES)]
+    load_completed: Literal[True]
+    inventory_verified: StrictBool
+    verified_archive_tags: list[DockerArchiveTag] = Field(max_length=_MAX_DOCKER_ARCHIVE_TAGS)
+    missing_archive_tags: list[DockerArchiveTag] = Field(max_length=_MAX_DOCKER_ARCHIVE_TAGS)
+    verification_note: Literal[
+        _DOCKER_LOAD_VERIFIED_NOTE,
+        _DOCKER_LOAD_PARTIAL_NOTE,
+        _DOCKER_LOAD_NO_TAGS_NOTE,
+    ]
+    new_references: list[ComputeDockerImageInfo] = Field(max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    changed_image_ids: list[ComputeDockerImageInfo] = Field(max_length=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS)
+    inventory_count: Annotated[StrictInt, Field(ge=0, le=_MAX_DOCKER_IMAGE_COUNT)]
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        if value in {".", ".."} or Path(value).name != value:
+            raise ValueError("Docker archive output must contain only a basename")
+        return value
+
+    @model_validator(mode="after")
+    def validate_loaded_inventory(self) -> "DockerLoadLoadedOutput":
+        _validate_docker_archive_tags(self.archive_tags)
+        _validate_docker_archive_tags(self.verified_archive_tags)
+        _validate_docker_archive_tags(self.missing_archive_tags)
+        _validate_docker_load_tag_conflicts(self.archive_tags, self.tag_conflicts)
+        verified = set(self.verified_archive_tags)
+        missing = set(self.missing_archive_tags)
+        if verified & missing or verified | missing != set(self.archive_tags):
+            raise ValueError("Docker load read-back tags must partition the archive manifest tags")
+        if self.verified_archive_tags != [tag for tag in self.archive_tags if tag in verified]:
+            raise ValueError("verified Docker archive tags must preserve manifest order")
+        if self.missing_archive_tags != [tag for tag in self.archive_tags if tag in missing]:
+            raise ValueError("missing Docker archive tags must preserve manifest order")
+        expected_verified = bool(self.archive_tags) and not missing
+        if self.inventory_verified is not expected_verified:
+            raise ValueError("Docker load inventory verification flag does not match manifest tags")
+        expected_note = (
+            _DOCKER_LOAD_VERIFIED_NOTE
+            if expected_verified
+            else _DOCKER_LOAD_PARTIAL_NOTE
+            if self.archive_tags
+            else _DOCKER_LOAD_NO_TAGS_NOTE
+        )
+        if self.verification_note != expected_note:
+            raise ValueError("Docker load verification note does not match observed tags")
+        return self
+
+
+class DockerLoadAcceptedUnverifiedOutput(_DockerComputeOutput):
+    status: Literal["load_accepted_unverified"]
+    filename: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    size_bytes: Annotated[StrictInt, Field(ge=1, le=_MAX_DOCKER_ARCHIVE_SIZE)]
+    archive_sha256: DockerPlanSha256
+    load_completed: Literal[True]
+    inventory_verified: Literal[False]
+    verification_error: Annotated[StrictStr, Field(min_length=1, max_length=2_048)]
+    next_action: Literal[_DOCKER_LOAD_UNVERIFIED_NEXT]
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        if value in {".", ".."} or Path(value).name != value:
+            raise ValueError("Docker archive output must contain only a basename")
+        return value
+
+
+def _validate_docker_load_tag_conflicts(
+    archive_tags: list[str], conflicts: list[DockerImageTagConflictOutput]
+) -> None:
+    tag_order = {tag: index for index, tag in enumerate(archive_tags)}
+    last_index = -1
+    for conflict in conflicts:
+        index = tag_order.get(conflict.archive_tag)
+        if index is None or index < last_index:
+            raise ValueError("Docker tag conflicts must refer to manifest tags in their source order")
+        last_index = index
+
+
 DockerPullOutput = Union[
     ApplianceReadErrorOutput,
     DockerPullConflictOutput,
@@ -371,6 +603,14 @@ DockerPullStatusOutput = Union[
     ApplianceReadErrorOutput,
     DockerPullStatusNotFoundOutput,
     DockerPullObservationOutput,
+]
+DockerImageLoadOutput = Union[
+    ApplianceReadErrorOutput,
+    DockerLoadPreviewOutput,
+    DockerLoadConflictOutput,
+    DockerLoadSourceChangedOutput,
+    DockerLoadLoadedOutput,
+    DockerLoadAcceptedUnverifiedOutput,
 ]
 
 
@@ -394,6 +634,14 @@ _DOCKER_PULL_STATUS_ADAPTERS = {
         status: TypeAdapter(DockerPullObservationOutput)
         for status in _DOCKER_PULL_OBSERVATION_STATUSES
     },
+}
+_DOCKER_LOAD_ADAPTERS = {
+    "error": TypeAdapter(ApplianceReadErrorOutput),
+    "preview": TypeAdapter(DockerLoadPreviewOutput),
+    "conflict": TypeAdapter(DockerLoadConflictOutput),
+    "loaded_source_changed_during_stream": TypeAdapter(DockerLoadSourceChangedOutput),
+    "loaded": TypeAdapter(DockerLoadLoadedOutput),
+    "load_accepted_unverified": TypeAdapter(DockerLoadAcceptedUnverifiedOutput),
 }
 _INVALID_DOCKER_IMAGE_OUTPUT = DockerImageInvalidResponseOutput(
     status="invalid_response", failure_category="docker_image_output_invalid"
@@ -421,7 +669,7 @@ def _validate_docker_image_json_tree(root: dict[str, object]) -> None:
     while stack:
         value, depth = stack.pop()
         values += 1
-        if depth > 16 or values > 100_000:
+        if depth > 16 or values > _MAX_DOCKER_OUTPUT_JSON_VALUES:
             raise ValueError("Docker image output exceeds its JSON tree bounds")
         if type(value) is dict:
             for key, child in value.items():
@@ -430,11 +678,11 @@ def _validate_docker_image_json_tree(root: dict[str, object]) -> None:
                 key.encode("utf-8", errors="strict")
                 stack.append((child, depth + 1))
         elif type(value) is list:
-            if len(value) > _MAX_DOCKER_IMAGES:
+            if len(value) > _MAX_DOCKER_OUTPUT_ARRAY_ITEMS:
                 raise ValueError("Docker image output contains too many array items")
             stack.extend((child, depth + 1) for child in value)
         elif isinstance(value, str):
-            if len(value.encode("utf-8", errors="strict")) > 16 * 1024:
+            if len(value.encode("utf-8", errors="strict")) > _MAX_DOCKER_TEXT_BYTES:
                 raise ValueError("Docker image output contains an oversized string")
         elif value is None or type(value) in {bool, int}:
             continue
@@ -444,27 +692,52 @@ def _validate_docker_image_json_tree(root: dict[str, object]) -> None:
             raise ValueError("Docker image output contains a non-JSON value")
 
 
-def _validate_docker_image_records(payload: dict[str, object]) -> None:
-    records = payload.get("existing_images")
+def _validate_docker_image_record(record: object) -> None:
+    if type(record) is not dict or set(record) != {"image", "id", "size", "created"}:
+        raise ValueError("Docker image output contains an invalid record shape")
+    image = record.get("image")
+    if not isinstance(image, str) or not 1 <= len(image) <= 1024:
+        raise ValueError("Docker image output contains an invalid image reference")
+    image_id = record.get("id")
+    if image_id is not None and (not isinstance(image_id, str) or len(image_id) > 256):
+        raise ValueError("Docker image output contains an invalid image ID")
+    size = record.get("size")
+    if size is not None and (type(size) is not int or size < 0):
+        raise ValueError("Docker image output contains an invalid image size")
+    created = record.get("created")
+    if created is not None and not (
+        type(created) is int or (isinstance(created, str) and len(created) <= 128)
+    ):
+        raise ValueError("Docker image output contains an invalid creation timestamp")
+
+
+def _validate_docker_image_records(
+    records: object, *, maximum: int = _MAX_DOCKER_IMAGES
+) -> None:
     if not isinstance(records, list):
         raise ValueError("Docker pull inventory must be an array")
+    if len(records) > maximum:
+        raise ValueError("Docker image output contains too many image records")
     for record in records:
-        if type(record) is not dict or set(record) - {"image", "id", "size", "created"}:
-            raise ValueError("Docker pull inventory contains an invalid record shape")
-        image = record.get("image")
-        if not isinstance(image, str) or not 1 <= len(image) <= 1024:
-            raise ValueError("Docker pull inventory contains an invalid image reference")
-        image_id = record.get("id")
-        if image_id is not None and (not isinstance(image_id, str) or len(image_id) > 256):
-            raise ValueError("Docker pull inventory contains an invalid image ID")
-        size = record.get("size")
-        if size is not None and (type(size) is not int or size < 0):
-            raise ValueError("Docker pull inventory contains an invalid image size")
-        created = record.get("created")
-        if created is not None and not (
-            type(created) is int or (isinstance(created, str) and len(created) <= 128)
+        _validate_docker_image_record(record)
+
+
+def _validate_docker_image_tag_conflicts(value: object) -> None:
+    if not isinstance(value, list) or len(value) > _MAX_DOCKER_OUTPUT_ARRAY_ITEMS:
+        raise ValueError("Docker tag conflicts must be a bounded array")
+    for item in value:
+        if type(item) is not dict or set(item) != {"archive_tag", "installed_image"}:
+            raise ValueError("Docker tag conflict contains an invalid record shape")
+        tag = item.get("archive_tag")
+        if (
+            not isinstance(tag, str)
+            or len(tag) > _MAX_DOCKER_TEXT_BYTES
+            or tag != tag.strip()
+            or ".." in tag
+            or re.fullmatch(_DOCKER_IMAGE_NAME_PATTERN, tag) is None
         ):
-            raise ValueError("Docker pull inventory contains an invalid creation timestamp")
+            raise ValueError("Docker tag conflict contains an invalid archive tag")
+        _validate_docker_image_record(item.get("installed_image"))
 
 
 def structure_docker_image_pull_output(
@@ -490,7 +763,7 @@ def structure_docker_image_pull_output(
         _validate_docker_image_json_tree(payload)
         status = payload.get("status")
         if status in {"conflict", "preview"}:
-            _validate_docker_image_records(payload)
+            _validate_docker_image_records(payload.get("existing_images"))
         adapter_name = "error" if "error" in payload else status
         if not isinstance(adapter_name, str) or adapter_name not in _DOCKER_PULL_ADAPTERS:
             raise ValueError("Docker pull output status is not supported")
@@ -567,6 +840,67 @@ def structure_docker_image_pull_status_output(
                 or result.wait_seconds != float(wait_seconds)
             ):
                 raise ValueError("Docker pull status wait duration does not match the request")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_DOCKER_IMAGE_OUTPUT
+
+
+def structure_docker_image_load_output(
+    value: str,
+    *,
+    compute_id: str | None = None,
+    confirm: bool | None = None,
+    allow_replace: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> DockerImageLoadOutput | DockerImageInvalidResponseOutput:
+    """Validate Docker archive load metadata without returning its path or contents."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("Docker image output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_docker_image_keys,
+            parse_constant=_reject_docker_image_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Docker image output must be a JSON object")
+        _validate_docker_image_json_tree(payload)
+        status = payload.get("status")
+        if status in {"preview", "conflict"}:
+            _validate_docker_image_tag_conflicts(payload.get("tag_conflicts"))
+        if status == "loaded":
+            _validate_docker_image_tag_conflicts(payload.get("tag_conflicts"))
+            _validate_docker_image_records(
+                payload.get("new_references"), maximum=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+            )
+            _validate_docker_image_records(
+                payload.get("changed_image_ids"), maximum=_MAX_DOCKER_OUTPUT_ARRAY_ITEMS
+            )
+        adapter_name = "error" if "error" in payload else status
+        if not isinstance(adapter_name, str) or adapter_name not in _DOCKER_LOAD_ADAPTERS:
+            raise ValueError("Docker image load output status is not supported")
+        result = _DOCKER_LOAD_ADAPTERS[adapter_name].validate_python(payload, strict=True)
+        if isinstance(result, ApplianceReadErrorOutput):
+            return result
+        if compute_id is not None and result.compute_id != compute_id.strip():
+            raise ValueError("Docker image load compute does not match the request")
+        if isinstance(result, DockerLoadPreviewOutput):
+            if confirm is True or (
+                allow_replace is not None and result.allow_replace is not allow_replace
+            ):
+                raise ValueError("Docker image load preview does not match the request")
+        elif isinstance(result, DockerLoadConflictOutput):
+            if confirm is False or allow_replace is True:
+                raise ValueError("Docker image load conflict does not match the request")
+        else:
+            if confirm is False:
+                raise ValueError("Docker image load outcome requires confirm=true")
+            if expected_plan_sha256 is not None and (
+                re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+            ):
+                raise ValueError("Docker image load used an invalid confirmation digest")
+            if confirm is True and expected_plan_sha256 is None:
+                raise ValueError("Docker image load outcome is missing its confirmation digest")
         return result
     except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
         return _INVALID_DOCKER_IMAGE_OUTPUT
