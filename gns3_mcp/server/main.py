@@ -2442,7 +2442,7 @@ async def project(
 
 @mcp.tool(
     name="project_stats",
-    tags={"project", "statistics", "read-only"},
+    tags={"project", "statistics", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def project_stats(
@@ -2468,7 +2468,7 @@ async def project_stats(
 
 @mcp.tool(
     name="server_statistics",
-    tags={"controller", "statistics", "read-only", "admin"},
+    tags={"controller", "statistics", "read-only", "admin", "strict-output"},
     annotations={"read_only": True},
 )
 async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
@@ -2483,7 +2483,7 @@ async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
 
 @mcp.tool(
     name="access_whoami",
-    tags={"access", "identity", "read-only", "bounded"},
+    tags={"access", "identity", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def access_whoami(ctx: Context) -> AccessWhoAmIOutput:
@@ -2495,7 +2495,7 @@ async def access_whoami(ctx: Context) -> AccessWhoAmIOutput:
 
 @mcp.tool(
     name="access_user",
-    tags={"access", "users", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+    tags={"access", "users", "bounded", "plan", "requires-confirmation", "mutating", "admin", "strict-output"},
 )
 async def access_user(
     ctx: Context,
@@ -2546,7 +2546,7 @@ async def access_user(
 
 @mcp.tool(
     name="access_group",
-    tags={"access", "groups", "bounded", "plan", "requires-confirmation", "mutating", "admin"},
+    tags={"access", "groups", "bounded", "plan", "requires-confirmation", "mutating", "admin", "strict-output"},
 )
 async def access_group(
     ctx: Context,
@@ -2617,6 +2617,7 @@ async def access_group(
         "admin",
         "redacted",
         "cancellation-receipt",
+        "strict-output",
     },
 )
 async def access_acl(
@@ -2678,6 +2679,7 @@ async def access_acl(
         "admin",
         "redacted",
         "cancellation-receipt",
+        "strict-output",
     },
 )
 async def access_role(
@@ -2747,7 +2749,7 @@ async def access_role(
 
 @mcp.tool(
     name="access_privilege_catalog",
-    tags={"access", "privileges", "read-only", "bounded"},
+    tags={"access", "privileges", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput:
@@ -2759,7 +2761,7 @@ async def access_privilege_catalog(ctx: Context) -> AccessPrivilegeCatalogOutput
 
 @mcp.tool(
     name="access_api_key",
-    tags={"access", "api-key", "bounded", "plan", "requires-confirmation", "mutating"},
+    tags={"access", "api-key", "bounded", "plan", "requires-confirmation", "mutating", "strict-output"},
 )
 async def access_api_key(
     ctx: Context,
@@ -2802,7 +2804,7 @@ async def access_api_key(
 
 @mcp.tool(
     name="server_settings",
-    tags={"controller", "settings", "read-only", "admin"},
+    tags={"controller", "settings", "read-only", "admin", "strict-output"},
     annotations={"read_only": True},
 )
 async def server_settings(ctx: Context) -> ServerSettingsOutput:
@@ -2817,7 +2819,7 @@ async def server_settings(ctx: Context) -> ServerSettingsOutput:
 
 @mcp.tool(
     name="iou_license_status",
-    tags={"controller", "iou-license", "read-only", "admin"},
+    tags={"controller", "iou-license", "read-only", "admin", "strict-output"},
     annotations={"read_only": True},
 )
 async def iou_license_status(ctx: Context) -> IOULicenseStatusOutput:
@@ -2832,7 +2834,7 @@ async def iou_license_status(ctx: Context) -> IOULicenseStatusOutput:
 
 @mcp.tool(
     name="iou_license_update",
-    tags={"controller", "iou-license", "admin", "plan", "mutating", "requires-confirmation"},
+    tags={"controller", "iou-license", "admin", "plan", "mutating", "requires-confirmation", "strict-output"},
 )
 async def iou_license_update(
     ctx: Context,
@@ -2869,7 +2871,7 @@ async def iou_license_update(
 
 @mcp.tool(
     name="controller_reload",
-    tags={"controller", "admin", "reload", "plan", "mutating", "requires-confirmation"},
+    tags={"controller", "admin", "reload", "plan", "mutating", "requires-confirmation", "strict-output"},
 )
 async def controller_reload(
     ctx: Context,
@@ -2896,7 +2898,7 @@ async def controller_reload(
 
 @mcp.tool(
     name="controller_shutdown",
-    tags={"controller", "admin", "shutdown", "plan", "mutating", "requires-confirmation"},
+    tags={"controller", "admin", "shutdown", "plan", "mutating", "requires-confirmation", "strict-output"},
 )
 async def controller_shutdown(
     ctx: Context,
@@ -2923,7 +2925,7 @@ async def controller_shutdown(
 
 @mcp.tool(
     name="server_settings_update",
-    tags={"controller", "settings", "admin", "plan", "mutating", "requires-confirmation"},
+    tags={"controller", "settings", "admin", "plan", "mutating", "requires-confirmation", "strict-output"},
 )
 async def server_settings_update(
     ctx: Context,
@@ -4468,7 +4470,7 @@ async def pcap_frame_search(
 
 @mcp.tool(
     name="compute_inventory",
-    tags={"compute", "inventory", "read-only"},
+    tags={"compute", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def compute_inventory(
@@ -4496,7 +4498,7 @@ async def compute_inventory(
 
 @mcp.tool(
     name="resource_pool_inventory",
-    tags={"resource-pool", "project", "inventory", "read-only"},
+    tags={"resource-pool", "project", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def resource_pool_inventory(
@@ -4562,7 +4564,7 @@ async def resource_pool_manage(
 
 @mcp.tool(
     name="compute_vm_inventory",
-    tags={"compute", "virtualbox", "vmware", "inventory", "read-only"},
+    tags={"compute", "virtualbox", "vmware", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def compute_vm_inventory(
@@ -4578,7 +4580,7 @@ async def compute_vm_inventory(
 
 @mcp.tool(
     name="gns3vm_inventory",
-    tags={"gns3vm", "virtualization", "inventory", "read-only"},
+    tags={"gns3vm", "virtualization", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def gns3vm_inventory(ctx: Context) -> GNS3VMInventoryResult:
@@ -4617,7 +4619,7 @@ async def gns3vm_settings_update(
 
 @mcp.tool(
     name="compute_network_interface_inventory",
-    tags={"compute", "network", "inventory", "read-only"},
+    tags={"compute", "network", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def compute_network_interface_inventory(
@@ -4632,7 +4634,7 @@ async def compute_network_interface_inventory(
 
 @mcp.tool(
     name="lab_inventory",
-    tags={"lab", "project", "compute", "image", "template", "inventory", "read-only"},
+    tags={"lab", "project", "compute", "image", "template", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def lab_inventory(
@@ -4654,7 +4656,7 @@ async def lab_inventory(
 
 @mcp.tool(
     name="project_manifest",
-    tags={"project", "lab", "dependency", "manifest", "inventory", "read-only"},
+    tags={"project", "lab", "dependency", "manifest", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def project_manifest(
@@ -4675,7 +4677,7 @@ async def project_manifest(
 
 @mcp.tool(
     name="lab_report",
-    tags={"lab", "project", "report", "audit", "read-only", "bounded"},
+    tags={"lab", "project", "report", "audit", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def lab_report(
@@ -4844,7 +4846,7 @@ async def lab_plan(
 
 @mcp.tool(
     name="operation_receipt",
-    tags={"operation", "receipt", "cancellation", "read-only", "process-local"},
+    tags={"operation", "receipt", "cancellation", "read-only", "process-local", "strict-output"},
     annotations={"read_only": True},
 )
 def operation_receipt(
@@ -4884,7 +4886,7 @@ def operation_receipt(
 
 @mcp.tool(
     name="lab_preflight",
-    tags={"lab", "project", "compute", "image", "template", "preflight", "read-only"},
+    tags={"lab", "project", "compute", "image", "template", "preflight", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def lab_preflight(
@@ -4906,7 +4908,7 @@ async def lab_preflight(
 
 @mcp.tool(
     name="workflow_catalog",
-    tags={"workflow", "setup", "catalog", "read-only"},
+    tags={"workflow", "setup", "catalog", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 def workflow_catalog(
@@ -4952,7 +4954,7 @@ def workflow_catalog(
 
 @mcp.tool(
     name="workflow_run",
-    tags={"workflow", "setup", "guest", "plan", "mutating", "requires-confirmation"},
+    tags={"workflow", "setup", "guest", "plan", "mutating", "requires-confirmation", "strict-output"},
 )
 async def workflow_run(
     ctx: Context,
@@ -5018,7 +5020,7 @@ async def workflow_run(
 
 @mcp.tool(
     name="ios_ospf_adjacency_wait",
-    tags={"routing", "ospf", "readiness", "read-only", "bounded"},
+    tags={"routing", "ospf", "readiness", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def ios_ospf_adjacency_wait(
@@ -5055,7 +5057,7 @@ async def ios_ospf_adjacency_wait(
 
 @mcp.tool(
     name="ios_bgp_neighbor_wait",
-    tags={"routing", "bgp", "readiness", "read-only", "bounded"},
+    tags={"routing", "bgp", "readiness", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def ios_bgp_neighbor_wait(
@@ -5091,7 +5093,7 @@ async def ios_bgp_neighbor_wait(
 
 @mcp.tool(
     name="lab_link_preflight",
-    tags={"lab", "project", "link", "network", "preflight", "read-only"},
+    tags={"lab", "project", "link", "network", "preflight", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def lab_link_preflight(
@@ -5118,7 +5120,7 @@ async def lab_link_preflight(
 
 @mcp.tool(
     name="docker_image_inventory",
-    tags={"docker", "image", "compute", "inventory", "read-only"},
+    tags={"docker", "image", "compute", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def docker_image_inventory(
@@ -5289,7 +5291,7 @@ async def docker_image_delete(
 
 @mcp.tool(
     name="image_inventory",
-    tags={"image", "inventory", "read-only"},
+    tags={"image", "inventory", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def image_inventory(
@@ -5325,7 +5327,15 @@ async def image_inventory(
 
 @mcp.tool(
     name="image_delete",
-    tags={"image", "delete", "destructive", "requires-confirmation", "bounded", "cancellation-receipt"},
+    tags={
+        "image",
+        "delete",
+        "destructive",
+        "requires-confirmation",
+        "bounded",
+        "cancellation-receipt",
+        "strict-output",
+    },
     annotations={"read_only": False},
 )
 async def image_delete(
@@ -5367,7 +5377,15 @@ async def image_delete(
 
 @mcp.tool(
     name="dynamips_idlepc_calibrate",
-    tags={"dynamips", "idlepc", "mutating", "requires-confirmation", "bounded", "cancellation-receipt"},
+    tags={
+        "dynamips",
+        "idlepc",
+        "mutating",
+        "requires-confirmation",
+        "bounded",
+        "cancellation-receipt",
+        "strict-output",
+    },
     annotations={"read_only": False},
 )
 async def dynamips_idlepc_calibrate(
@@ -5458,7 +5476,7 @@ async def image_catalog_sync(
 
 @mcp.tool(
     name="symbol_inventory",
-    tags={"symbol", "image", "inventory", "read-only", "bounded"},
+    tags={"symbol", "image", "inventory", "read-only", "bounded", "strict-output"},
     annotations={"read_only": True},
 )
 async def symbol_inventory(
@@ -5789,7 +5807,7 @@ async def qemu_node_disk_delete(
 
 @mcp.tool(
     name="image_compatibility",
-    tags={"image", "compatibility", "read-only"},
+    tags={"image", "compatibility", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def image_compatibility(
@@ -7360,7 +7378,7 @@ async def node_file(
 
 @mcp.tool(
     name="node_file_inventory",
-    tags={"node", "file", "read-only"},
+    tags={"node", "file", "read-only", "strict-output"},
 )
 async def node_file_inventory(
     ctx: Context,
@@ -8107,7 +8125,7 @@ TOOL_REGISTRY = {
     },
     "project_stats": {
         "categories": ["project", "statistics", "inventory"],
-        "capabilities": ["read-only", "bounded", "project-state-aware"],
+        "capabilities": ["read-only", "bounded", "project-state-aware", "strict-output"],
         "resources": ["projects://{project_id}/stats"],
         "description": "Read native project object counts for an exact open project; closed projects return unavailable rather than misleading zero counts",
         "actions": ["get"],
@@ -8489,7 +8507,7 @@ TOOL_REGISTRY = {
     },
     "node_file_inventory": {
         "categories": ["file", "node", "inventory"],
-        "capabilities": ["read-only", "bounded"],
+        "capabilities": ["read-only", "bounded", "strict-output"],
         "resources": [],
         "description": "List bounded top-level metadata from an exact supported node's GNS3 working directory",
         "actions": ["list"],
@@ -8509,14 +8527,14 @@ TOOL_REGISTRY = {
     },
     "docker_image_inventory": {
         "categories": ["docker", "image", "compute", "inventory"],
-        "capabilities": ["read-only", "bounded", "partial-results"],
+        "capabilities": ["read-only", "bounded", "partial-results", "strict-output"],
         "resources": ["computes://{compute_id}/docker/images"],
         "description": "List Docker images installed on one explicit GNS3 compute",
         "actions": ["list"],
     },
     "image_inventory": {
         "categories": ["image", "inventory"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": ["images://"],
         "description": "List controller-indexed images with optional type, availability, or exact filename filters",
         "actions": ["list"],
@@ -8533,7 +8551,7 @@ TOOL_REGISTRY = {
     },
     "image_compatibility": {
         "categories": ["image", "compatibility"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": [],
         "description": "Read the appliance image-size catalog or match exact MD5 checksums to appliance definitions",
         "actions": ["catalog", "check"],
@@ -8600,7 +8618,7 @@ TOOL_REGISTRY = {
     },
     "symbol_inventory": {
         "categories": ["symbol", "image", "inventory"],
-        "capabilities": ["read-only", "bounded"],
+        "capabilities": ["read-only", "bounded", "strict-output"],
         "resources": [],
         "description": "List complete bounded built-in/custom symbol metadata from the controller; the GNS3 endpoint is unpaginated",
         "actions": ["list"],
@@ -8656,7 +8674,7 @@ TOOL_REGISTRY = {
     },
     "compute_vm_inventory": {
         "categories": ["compute", "virtualbox", "vmware", "inventory"],
-        "capabilities": ["read-only", "bounded", "partial-results"],
+        "capabilities": ["read-only", "bounded", "partial-results", "strict-output"],
         "resources": [
             "computes://{compute_id}/virtualbox/vms",
             "computes://{compute_id}/vmware/vms",
@@ -8666,14 +8684,14 @@ TOOL_REGISTRY = {
     },
     "compute_inventory": {
         "categories": ["compute", "inventory"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": ["computes://", "computes://{compute_id}"],
         "description": "List controller-known computes or read one compute's runtime state and reported capabilities",
         "actions": ["list", "get"],
     },
     "gns3vm_inventory": {
         "categories": ["gns3vm", "virtualization", "inventory"],
-        "capabilities": ["read-only", "bounded", "partial-results"],
+        "capabilities": ["read-only", "bounded", "partial-results", "strict-output"],
         "resources": ["gns3vm://"],
         "description": "Read GNS3 VM settings, supported engines, and per-engine VM inventories",
         "actions": ["list"],
@@ -8687,7 +8705,7 @@ TOOL_REGISTRY = {
     },
     "resource_pool_inventory": {
         "categories": ["resource-pool", "project", "inventory"],
-        "capabilities": ["read-only", "bounded"],
+        "capabilities": ["read-only", "bounded", "strict-output"],
         "resources": ["pools://", "pools://{pool_id}"],
         "description": "List controller resource pools or read exact project memberships for one pool",
         "actions": ["list", "get"],
@@ -8701,21 +8719,21 @@ TOOL_REGISTRY = {
     },
     "compute_network_interface_inventory": {
         "categories": ["compute", "network", "inventory"],
-        "capabilities": ["read-only", "bounded", "partial-results", "redacted"],
+        "capabilities": ["read-only", "bounded", "partial-results", "redacted", "strict-output"],
         "resources": ["computes://{compute_id}/network/interfaces"],
         "description": "List safe host-interface properties from one explicit GNS3 compute",
         "actions": ["list"],
     },
     "lab_inventory": {
         "categories": ["lab", "project", "compute", "image", "template", "inventory"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Aggregate project topology and controller/explicit-compute inventories with evidence scope",
         "actions": ["snapshot"],
     },
     "project_manifest": {
         "categories": ["project", "lab", "dependency", "manifest", "inventory"],
-        "capabilities": ["read-only", "evidence", "partial-coverage"],
+        "capabilities": ["read-only", "evidence", "partial-coverage", "strict-output"],
         "resources": [
             "projects://{project_id}/manifest",
             "projects://{project_id}",
@@ -8727,7 +8745,7 @@ TOOL_REGISTRY = {
     },
     "lab_report": {
         "categories": ["lab", "project", "report", "audit"],
-        "capabilities": ["read-only", "bounded", "redacted", "partial-coverage"],
+        "capabilities": ["read-only", "bounded", "redacted", "partial-coverage", "strict-output"],
         "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Build a bounded operational JSON report from the project manifest, with topology, snapshot references, prerequisite evidence, and explicit coverage limits",
         "actions": ["report"],
@@ -8775,7 +8793,7 @@ TOOL_REGISTRY = {
     },
     "operation_receipt": {
         "categories": ["operation", "receipt", "cancellation"],
-        "capabilities": ["read-only", "query", "process-local", "bounded", "redacted"],
+        "capabilities": ["read-only", "query", "process-local", "bounded", "redacted", "strict-output"],
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
@@ -8788,14 +8806,22 @@ TOOL_REGISTRY = {
     },
     "workflow_catalog": {
         "categories": ["workflow", "setup", "catalog", "guest"],
-        "capabilities": ["read-only", "list", "detail", "validate", "versioned-catalog"],
+        "capabilities": ["read-only", "list", "detail", "validate", "versioned-catalog", "strict-output"],
         "resources": [],
         "description": "List or inspect versioned server-owned workflows and validate strict parameters; execution eligibility is reported per workflow",
         "actions": ["list", "detail", "validate"],
     },
     "workflow_run": {
         "categories": ["workflow", "setup", "guest", "configuration"],
-        "capabilities": ["plan", "execute", "mutating", "requires-confirmation", "evidence", "versioned-workflow"],
+        "capabilities": [
+            "plan",
+            "execute",
+            "mutating",
+            "requires-confirmation",
+            "evidence",
+            "versioned-workflow",
+            "strict-output",
+        ],
         "resources": [],
         "description": (
             "Preview and apply mapped IOS data-interface/admin-state/static-route/management IPv4 and OSPF, "
@@ -8807,7 +8833,7 @@ TOOL_REGISTRY = {
     },
     "ios_ospf_adjacency_wait": {
         "categories": ["workflow", "guest", "routing", "ospf", "readiness"],
-        "capabilities": ["read-only", "bounded", "evidence", "readiness"],
+        "capabilities": ["read-only", "bounded", "evidence", "readiness", "strict-output"],
         "resources": [],
         "description": (
             "Observe one exact IOS 15.x OSPF peer/interface until FULL or a bounded deadline; "
@@ -8817,7 +8843,7 @@ TOOL_REGISTRY = {
     },
     "ios_bgp_neighbor_wait": {
         "categories": ["workflow", "guest", "routing", "bgp", "readiness"],
-        "capabilities": ["read-only", "bounded", "evidence", "readiness"],
+        "capabilities": ["read-only", "bounded", "evidence", "readiness", "strict-output"],
         "resources": [],
         "description": (
             "Observe one exact IOS 15.x BGP peer and local/remote AS until Established or a bounded "
@@ -8827,7 +8853,7 @@ TOOL_REGISTRY = {
     },
     "lab_preflight": {
         "categories": ["lab", "project", "compute", "image", "template", "preflight"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": [],
         "description": (
             "Check exact template, compute, capability, and effective asset prerequisites without creating nodes; "
@@ -8837,7 +8863,7 @@ TOOL_REGISTRY = {
     },
     "lab_link_preflight": {
         "categories": ["lab", "project", "link", "network", "preflight"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Resolve explicit link endpoint ports and simulate existing/requested occupancy without modifying the project",
         "actions": ["check"],
