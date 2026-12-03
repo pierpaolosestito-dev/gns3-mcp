@@ -33,6 +33,8 @@ from tools.template_output_models import (
 
 
 _MAX_TEMPLATE_MANAGE_CONFLICTS = 200_000
+_MAX_TEMPLATE_MANAGE_RECONCILIATION_MATCHES = 100
+_MAX_TEMPLATE_MANAGE_RECONCILIATION_COUNT = 1_000_000
 _TEMPLATE_MANAGE_CONCURRENCY_NOTE = (
     "The template is re-read before the mutation, but the GNS3 API exposes no conditional "
     "write precondition; a narrow race remains between that read and the request."
@@ -50,6 +52,21 @@ _TEMPLATE_MANAGE_DUPLICATE_NOTE = (
 _TEMPLATE_MANAGE_DELETE_USAGE_GUARD = (
     "No separate read-only usage endpoint is exposed. The GNS3 3.1 controller delete service "
     "checks project references and can reject deletion if a project uses this template."
+)
+_UNKNOWN_UPDATE_OUTCOME_MESSAGE = (
+    "The update request may have reached GNS3. The current read-back is an observation only "
+    "and does not establish which actor made the change."
+)
+_UNKNOWN_DELETE_OUTCOME_MESSAGE = (
+    "The delete request may have reached GNS3. The current read-back is an observation only "
+    "and does not establish which actor removed the template."
+)
+_UNKNOWN_DUPLICATE_OUTCOME_MESSAGE = (
+    "The duplicate request may have reached GNS3. New matching IDs are observations only; "
+    "they do not establish which actor created them. Inspect the inventory before retrying."
+)
+_DUPLICATE_INVENTORY_UNREADABLE_MESSAGE = (
+    "The bounded template inventory could not be read or validated for duplicate reconciliation."
 )
 _TEMPLATE_MANAGE_UPDATE_FIELDS = {
     "name",
@@ -173,11 +190,203 @@ class TemplateManageDeletedOutput(_TemplateManageOutputModel):
     template_usage_guard: Literal[_TEMPLATE_MANAGE_DELETE_USAGE_GUARD]
 
 
+class TemplateManageUpdateOutcomeUnknownOutput(_TemplateManageOutputModel):
+    status: Literal["update_outcome_unknown"]
+    operation: Literal["update"]
+    template_id: Annotated[StrictStr, Field(min_length=36, max_length=36)]
+    changes: dict[str, Any]
+    reconciliation_state: Literal[
+        "desired_state_observed",
+        "desired_state_not_observed",
+        "target_missing",
+        "read_back_unavailable",
+    ]
+    observed_template: TemplateManageSummaryOutput | None
+    causality_established: Literal[False]
+    error: Annotated[StrictStr, Field(min_length=1, max_length=512)]
+    message: Literal[_UNKNOWN_UPDATE_OUTCOME_MESSAGE]
+
+    @field_validator("template_id")
+    @classmethod
+    def require_canonical_uuid(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("template ID must be a UUID") from exc
+        if canonical != value:
+            raise ValueError("template ID must be canonical")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reconciliation_state(self) -> "TemplateManageUpdateOutcomeUnknownOutput":
+        fields = {
+            "status",
+            "operation",
+            "template_id",
+            "changes",
+            "reconciliation_state",
+            "observed_template",
+            "causality_established",
+            "error",
+            "message",
+        }
+        if set(self.model_fields_set) != fields:
+            raise ValueError("unknown template update field-set is invalid")
+        observed_state = self.reconciliation_state in {
+            "desired_state_observed",
+            "desired_state_not_observed",
+        }
+        if observed_state != (self.observed_template is not None):
+            raise ValueError("unknown template update summary does not match its read-back state")
+        return self
+
+
+class TemplateManageDuplicateOutcomeUnknownOutput(_TemplateManageOutputModel):
+    status: Literal["duplicate_outcome_unknown"]
+    operation: Literal["duplicate"]
+    template_id: Annotated[StrictStr, Field(min_length=36, max_length=36)]
+    source: TemplateManageSummaryOutput
+    reconciliation_state: Literal[
+        "zero_matches", "one_match", "multiple_matches", "inventory_unreadable"
+    ]
+    matching_template_count: StrictInt | None = Field(
+        ge=0, le=_MAX_TEMPLATE_MANAGE_RECONCILIATION_COUNT
+    )
+    matching_templates_observed: list[TemplateManageSummaryOutput] = Field(
+        max_length=_MAX_TEMPLATE_MANAGE_RECONCILIATION_MATCHES
+    )
+    matches_truncated: StrictBool
+    causality_established: Literal[False]
+    error: Annotated[StrictStr, Field(min_length=1, max_length=512)]
+    message: Literal[_UNKNOWN_DUPLICATE_OUTCOME_MESSAGE]
+    inventory_note: Literal[_DUPLICATE_INVENTORY_UNREADABLE_MESSAGE] | None = None
+
+    @field_validator("template_id")
+    @classmethod
+    def require_canonical_uuid(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("template ID must be a UUID") from exc
+        if canonical != value:
+            raise ValueError("template ID must be canonical")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reconciliation_state(self) -> "TemplateManageDuplicateOutcomeUnknownOutput":
+        fields = {
+            "status",
+            "operation",
+            "template_id",
+            "source",
+            "reconciliation_state",
+            "matching_template_count",
+            "matching_templates_observed",
+            "matches_truncated",
+            "causality_established",
+            "error",
+            "message",
+        }
+        includes_note = "inventory_note" in self.model_fields_set
+        if includes_note:
+            fields.add("inventory_note")
+        if set(self.model_fields_set) != fields:
+            raise ValueError("unknown template duplicate field-set is invalid")
+        if self.reconciliation_state == "inventory_unreadable":
+            if (
+                self.matching_template_count is not None
+                or self.matching_templates_observed
+                or self.matches_truncated
+                or self.inventory_note != _DUPLICATE_INVENTORY_UNREADABLE_MESSAGE
+                or not includes_note
+            ):
+                raise ValueError("unreadable duplicate inventory fields are inconsistent")
+            return self
+        if includes_note or self.inventory_note is not None:
+            raise ValueError("duplicate inventory note is only valid for an unreadable snapshot")
+        count = self.matching_template_count
+        sample = self.matching_templates_observed
+        if count is None:
+            raise ValueError("readable duplicate inventory requires a match count")
+        if count == 0:
+            if self.reconciliation_state != "zero_matches" or sample or self.matches_truncated:
+                raise ValueError("zero-match duplicate inventory fields are inconsistent")
+        elif count == 1:
+            if self.reconciliation_state != "one_match" or len(sample) != 1 or self.matches_truncated:
+                raise ValueError("one-match duplicate inventory fields are inconsistent")
+        elif (
+            self.reconciliation_state != "multiple_matches"
+            or len(sample) != min(count, _MAX_TEMPLATE_MANAGE_RECONCILIATION_MATCHES)
+            or self.matches_truncated != (count > _MAX_TEMPLATE_MANAGE_RECONCILIATION_MATCHES)
+        ):
+            raise ValueError("multiple-match duplicate inventory fields are inconsistent")
+        ids = [item.template_id for item in sample]
+        if ids != sorted(ids) or len(ids) != len(set(ids)):
+            raise ValueError("duplicate candidate summaries must be uniquely sorted by UUID")
+        for item in sample:
+            if (
+                item.template_id == self.template_id
+                or item.builtin is not False
+                or item.name != self.source.name
+                or item.version != self.source.version
+                or item.template_type != self.source.template_type
+                or item.compute_id != self.source.compute_id
+            ):
+                raise ValueError("duplicate candidate does not match the source template")
+        return self
+
+
+class TemplateManageDeleteOutcomeUnknownOutput(_TemplateManageOutputModel):
+    status: Literal["delete_outcome_unknown"]
+    operation: Literal["delete"]
+    template_id: Annotated[StrictStr, Field(min_length=36, max_length=36)]
+    reconciliation_state: Literal["target_absent", "target_present", "read_back_unavailable"]
+    observed_template: TemplateManageSummaryOutput | None
+    image_files_pruned: Literal[False]
+    causality_established: Literal[False]
+    error: Annotated[StrictStr, Field(min_length=1, max_length=512)]
+    message: Literal[_UNKNOWN_DELETE_OUTCOME_MESSAGE]
+
+    @field_validator("template_id")
+    @classmethod
+    def require_canonical_uuid(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("template ID must be a UUID") from exc
+        if canonical != value:
+            raise ValueError("template ID must be canonical")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reconciliation_state(self) -> "TemplateManageDeleteOutcomeUnknownOutput":
+        fields = {
+            "status",
+            "operation",
+            "template_id",
+            "reconciliation_state",
+            "observed_template",
+            "image_files_pruned",
+            "causality_established",
+            "error",
+            "message",
+        }
+        if set(self.model_fields_set) != fields:
+            raise ValueError("unknown template delete field-set is invalid")
+        observed = self.reconciliation_state == "target_present"
+        if observed != (self.observed_template is not None):
+            raise ValueError("unknown template delete summary does not match its read-back state")
+        return self
+
+
 TemplateManageOutput = Union[
     TemplateManagePlanOutput,
     TemplateManageUpdatedOutput,
     TemplateManageDuplicatedOutput,
     TemplateManageDeletedOutput,
+    TemplateManageUpdateOutcomeUnknownOutput,
+    TemplateManageDuplicateOutcomeUnknownOutput,
+    TemplateManageDeleteOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
@@ -189,6 +398,9 @@ _TEMPLATE_MANAGE_OUTPUT_ADAPTERS = {
     "updated": TypeAdapter(TemplateManageUpdatedOutput),
     "duplicated": TypeAdapter(TemplateManageDuplicatedOutput),
     "deleted": TypeAdapter(TemplateManageDeletedOutput),
+    "update_outcome_unknown": TypeAdapter(TemplateManageUpdateOutcomeUnknownOutput),
+    "duplicate_outcome_unknown": TypeAdapter(TemplateManageDuplicateOutcomeUnknownOutput),
+    "delete_outcome_unknown": TypeAdapter(TemplateManageDeleteOutcomeUnknownOutput),
 }
 
 
@@ -251,6 +463,57 @@ def _validate_target_summary(
     if summary.builtin is not False:
         raise ValueError("template summary must identify a non-built-in template")
     return summary.model_dump(mode="json", exclude_none=False)
+
+
+def _validate_update_outcome_unknown(
+    result: TemplateManageUpdateOutcomeUnknownOutput,
+    *,
+    template_id: str,
+    changes: dict[str, Any],
+    action: str,
+) -> TemplateManageUpdateOutcomeUnknownOutput:
+    if action != "update" or result.template_id != template_id:
+        raise ValueError("unknown template update does not match the requested target")
+    if not _strict_json_equal(result.changes, changes):
+        raise ValueError("unknown template update changes do not match the request")
+    if result.observed_template is not None:
+        if result.observed_template.template_id != template_id:
+            raise ValueError("unknown template update read-back has the wrong target ID")
+        if result.reconciliation_state == "desired_state_observed":
+            for field in ("name", "version"):
+                if field in changes and not _strict_json_equal(
+                    getattr(result.observed_template, field), changes[field]
+                ):
+                    raise ValueError("observed template name/version does not match the request")
+    return result
+
+
+def _validate_duplicate_outcome_unknown(
+    result: TemplateManageDuplicateOutcomeUnknownOutput,
+    *,
+    template_id: str,
+    changes: dict[str, Any],
+    action: str,
+) -> TemplateManageDuplicateOutcomeUnknownOutput:
+    if action != "duplicate" or changes or result.template_id != template_id:
+        raise ValueError("unknown template duplicate does not match the requested action")
+    _validate_target_summary(result.source, template_id=template_id)
+    return result
+
+
+def _validate_delete_outcome_unknown(
+    result: TemplateManageDeleteOutcomeUnknownOutput,
+    *,
+    template_id: str,
+    changes: dict[str, Any],
+    action: str,
+) -> TemplateManageDeleteOutcomeUnknownOutput:
+    if action != "delete" or changes or result.template_id != template_id:
+        raise ValueError("unknown template delete does not match the requested action")
+    if result.observed_template is not None:
+        if result.observed_template.template_id != template_id:
+            raise ValueError("unknown template delete read-back has the wrong target ID")
+    return result
 
 
 def _validate_conflicts(
@@ -383,6 +646,27 @@ def structure_template_manage_output(
         _require_confirmed_mutation(
             confirm=confirm, expected_plan_sha256=expected_plan_sha256
         )
+        if isinstance(result, TemplateManageUpdateOutcomeUnknownOutput):
+            return _validate_update_outcome_unknown(
+                result,
+                template_id=normalized_id,
+                changes=changes,
+                action=action,
+            )
+        if isinstance(result, TemplateManageDuplicateOutcomeUnknownOutput):
+            return _validate_duplicate_outcome_unknown(
+                result,
+                template_id=normalized_id,
+                changes=changes,
+                action=action,
+            )
+        if isinstance(result, TemplateManageDeleteOutcomeUnknownOutput):
+            return _validate_delete_outcome_unknown(
+                result,
+                template_id=normalized_id,
+                changes=changes,
+                action=action,
+            )
         if isinstance(result, TemplateManageUpdatedOutput):
             if action != "update" or not _strict_json_equal(result.changes, changes):
                 raise ValueError("template update result does not match the requested changes")

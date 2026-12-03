@@ -6,16 +6,37 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+import httpx
+
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
+from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from template_creation_reconciliation import create_template_with_reconciliation
-from tools.template_output_models import _validate_template_record
+from tools.template_manage_output_models import TemplateManageSummaryOutput
+from tools.template_output_models import _strict_json_equal, _validate_template_record
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
 
 
 _CATEGORIES = {"router", "switch", "guest", "firewall"}
+_TEMPLATE_MANAGE_READBACK_BYTES = 1024 * 1024
+_MAX_TEMPLATE_DUPLICATE_MATCHES = 100
+_UNKNOWN_UPDATE_OUTCOME_MESSAGE = (
+    "The update request may have reached GNS3. The current read-back is an observation only "
+    "and does not establish which actor made the change."
+)
+_UNKNOWN_DELETE_OUTCOME_MESSAGE = (
+    "The delete request may have reached GNS3. The current read-back is an observation only "
+    "and does not establish which actor removed the template."
+)
+_UNKNOWN_DUPLICATE_OUTCOME_MESSAGE = (
+    "The duplicate request may have reached GNS3. New matching IDs are observations only; "
+    "they do not establish which actor created them. Inspect the inventory before retrying."
+)
+_DUPLICATE_INVENTORY_UNREADABLE_MESSAGE = (
+    "The bounded template inventory could not be read or validated for duplicate reconciliation."
+)
 _QEMU_PLATFORMS = {
     "aarch64",
     "alpha",
@@ -473,6 +494,233 @@ def _template_summary(template: dict[str, Any]) -> dict[str, Any]:
     return {field: template.get(field) for field in fields}
 
 
+def _validated_manage_summary(template: Any, *, template_id: str) -> dict[str, Any]:
+    if type(template) is not dict:
+        raise ValueError("GNS3 template response must be a JSON object")
+    if template.get("template_id") != template_id:
+        raise ValueError("GNS3 template response does not match the requested template ID")
+    if type(template.get("builtin")) is not bool:
+        raise ValueError("GNS3 template builtin flag must be boolean")
+    summary = TemplateManageSummaryOutput.model_validate(
+        _template_summary(template), strict=True
+    )
+    return summary.model_dump(mode="json", exclude_none=False)
+
+
+def _validate_update_acknowledgement(
+    template: Any, *, template_id: str, changes: dict[str, Any]
+) -> dict[str, Any]:
+    summary = _validated_manage_summary(template, template_id=template_id)
+    if summary["builtin"] is not False:
+        raise ValueError("GNS3 update acknowledgement identifies a built-in template")
+    for field, expected in changes.items():
+        if field not in template or not _strict_json_equal(template[field], expected):
+            raise ValueError("GNS3 update acknowledgement does not preserve the requested changes")
+    return summary
+
+
+async def _read_template_after_manage_error(
+    gns3: "IGns3Client", template_id: str
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    try:
+        template: Any = await gns3.get_template(
+            template_id, max_response_bytes=_TEMPLATE_MANAGE_READBACK_BYTES
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return "target_missing", None, None
+        return "read_back_unavailable", None, None
+    except Exception:
+        return "read_back_unavailable", None, None
+    try:
+        summary = _validated_manage_summary(template, template_id=template_id)
+    except Exception:
+        return "read_back_unavailable", None, None
+    return "target_present", summary, template
+
+
+async def _unknown_update_outcome(
+    gns3: "IGns3Client",
+    template_id: str,
+    changes: dict[str, Any],
+    error: Exception,
+) -> str:
+    state, summary, template = await _read_template_after_manage_error(gns3, template_id)
+    if state == "target_missing":
+        reconciliation_state = "target_missing"
+    elif state == "read_back_unavailable":
+        reconciliation_state = "read_back_unavailable"
+    else:
+        try:
+            desired_state_observed = template is not None and all(
+                field in template and _strict_json_equal(template[field], expected)
+                for field, expected in changes.items()
+            )
+        except Exception:
+            desired_state_observed = False
+            state = "read_back_unavailable"
+            summary = None
+        if desired_state_observed:
+            reconciliation_state = "desired_state_observed"
+        elif state == "target_present":
+            reconciliation_state = "desired_state_not_observed"
+        else:
+            reconciliation_state = "read_back_unavailable"
+    return json.dumps(
+        {
+            "status": "update_outcome_unknown",
+            "operation": "update",
+            "template_id": template_id,
+            "changes": changes,
+            "reconciliation_state": reconciliation_state,
+            "observed_template": summary,
+            "causality_established": False,
+            "error": redacted_exception_summary(error, label="GNS3 template update"),
+            "message": _UNKNOWN_UPDATE_OUTCOME_MESSAGE,
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+async def _unknown_delete_outcome(
+    gns3: "IGns3Client", template_id: str, error: Exception
+) -> str:
+    state, summary, _ = await _read_template_after_manage_error(gns3, template_id)
+    reconciliation_state = {
+        "target_missing": "target_absent",
+        "target_present": "target_present",
+        "read_back_unavailable": "read_back_unavailable",
+    }[state]
+    return json.dumps(
+        {
+            "status": "delete_outcome_unknown",
+            "operation": "delete",
+            "template_id": template_id,
+            "reconciliation_state": reconciliation_state,
+            "observed_template": summary,
+            "image_files_pruned": False,
+            "causality_established": False,
+            "error": redacted_exception_summary(error, label="GNS3 template deletion"),
+            "message": _UNKNOWN_DELETE_OUTCOME_MESSAGE,
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+async def _read_template_inventory_snapshot(
+    gns3: "IGns3Client",
+) -> dict[str, dict[str, Any]]:
+    raw_templates: Any = await gns3.get_templates(
+        max_response_bytes=_TEMPLATE_MANAGE_READBACK_BYTES
+    )
+    if type(raw_templates) is not list:
+        raise ValueError("GNS3 template inventory must be an array")
+    snapshot: dict[str, dict[str, Any]] = {}
+    for template in raw_templates:
+        if type(template) is not dict:
+            raise ValueError("GNS3 template inventory record must be an object")
+        raw_template_id = template.get("template_id")
+        if not isinstance(raw_template_id, str):
+            raise ValueError("GNS3 template inventory ID must be a UUID")
+        try:
+            template_id = str(UUID(raw_template_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("GNS3 template inventory ID must be a UUID") from exc
+        if template_id != raw_template_id:
+            raise ValueError("GNS3 template inventory ID must be canonical")
+        if template_id in snapshot:
+            raise ValueError("GNS3 template inventory contains duplicate IDs")
+        snapshot[template_id] = _validated_manage_summary(
+            template, template_id=template_id
+        )
+    return snapshot
+
+
+def _validate_duplicate_acknowledgement(
+    template: Any,
+    *,
+    source_id: str,
+    source_summary: dict[str, Any],
+) -> dict[str, Any]:
+    if type(template) is not dict:
+        raise ValueError("GNS3 template duplicate response must be an object")
+    raw_template_id = template.get("template_id")
+    if not isinstance(raw_template_id, str):
+        raise ValueError("GNS3 duplicate response is missing its template UUID")
+    try:
+        template_id = str(UUID(raw_template_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("GNS3 duplicate response has an invalid template UUID") from exc
+    if template_id != raw_template_id or template_id == source_id:
+        raise ValueError("GNS3 duplicate response must have a distinct canonical UUID")
+    summary = _validated_manage_summary(template, template_id=template_id)
+    if summary["builtin"] is not False:
+        raise ValueError("GNS3 duplicate response must identify a non-built-in template")
+    for field in ("name", "version", "template_type", "compute_id"):
+        if not _strict_json_equal(summary[field], source_summary[field]):
+            raise ValueError("GNS3 duplicate response does not match the source template")
+    return summary
+
+
+def _duplicate_identity_matches(
+    candidate: dict[str, Any], source_summary: dict[str, Any]
+) -> bool:
+    return all(
+        _strict_json_equal(candidate[field], source_summary[field])
+        for field in ("name", "version", "template_type", "compute_id")
+    ) and candidate["builtin"] is False
+
+
+async def _unknown_duplicate_outcome(
+    gns3: "IGns3Client",
+    source_id: str,
+    source_summary: dict[str, Any],
+    before_ids: set[str],
+    error: Exception,
+) -> str:
+    try:
+        after = await _read_template_inventory_snapshot(gns3)
+        matches = [
+            summary
+            for template_id, summary in after.items()
+            if template_id not in before_ids
+            and _duplicate_identity_matches(summary, source_summary)
+        ]
+        matches.sort(key=lambda summary: summary["template_id"])
+        match_count: int | None = len(matches)
+        if match_count == 0:
+            state = "zero_matches"
+        elif match_count == 1:
+            state = "one_match"
+        else:
+            state = "multiple_matches"
+        observed = matches[:_MAX_TEMPLATE_DUPLICATE_MATCHES]
+        matches_truncated = match_count > _MAX_TEMPLATE_DUPLICATE_MATCHES
+    except Exception:
+        state = "inventory_unreadable"
+        match_count = None
+        observed = []
+        matches_truncated = False
+    result: dict[str, Any] = {
+        "status": "duplicate_outcome_unknown",
+        "operation": "duplicate",
+        "template_id": source_id,
+        "source": source_summary,
+        "reconciliation_state": state,
+        "matching_template_count": match_count,
+        "matching_templates_observed": observed,
+        "matches_truncated": matches_truncated,
+        "causality_established": False,
+        "error": redacted_exception_summary(error, label="GNS3 template duplication"),
+        "message": _UNKNOWN_DUPLICATE_OUTCOME_MESSAGE,
+    }
+    if state == "inventory_unreadable":
+        result["inventory_note"] = _DUPLICATE_INVENTORY_UNREADABLE_MESSAGE
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
 def _validate_update(changes: dict[str, Any]) -> str | None:
     if not changes:
         return "Provide at least one supported metadata field to update"
@@ -700,29 +948,81 @@ async def manage_template_impl(
             return json.dumps(current_preview, indent=2, ensure_ascii=False)
 
         if action == "update":
-            result = await gns3.update_template(normalized_id, changes)
-            if not isinstance(result, dict):
-                raise ValueError("GNS3 template update response must be a JSON object")
+            ensure_mutations_allowed("GNS3 operation 'update_template'")
+            try:
+                result = await gns3.update_template(normalized_id, changes)
+                summary = _validate_update_acknowledgement(
+                    result, template_id=normalized_id, changes=changes
+                )
+            except MutationPolicyError:
+                raise
+            except Exception as exc:
+                return await _unknown_update_outcome(
+                    gns3, normalized_id, changes, exc
+                )
             return json.dumps(
-                {"status": "updated", "template": _template_summary(result), "changes": changes},
+                {"status": "updated", "template": summary, "changes": changes},
                 indent=2,
                 ensure_ascii=False,
             )
         if action == "duplicate":
-            result = await gns3.duplicate_template(normalized_id)
-            if not isinstance(result, dict):
-                raise ValueError("GNS3 template duplication response must be a JSON object")
+            source_summary = _validated_manage_summary(
+                current, template_id=normalized_id
+            )
+            try:
+                before_snapshot = await _read_template_inventory_snapshot(gns3)
+            except Exception as exc:
+                return _error(
+                    "Template duplication was not dispatched",
+                    "The bounded template inventory could not be validated before the duplicate request. "
+                    "No duplicate request was sent. "
+                    + redacted_exception_summary(
+                        exc, label="GNS3 template inventory before duplication"
+                    ),
+                )
+            before_source = before_snapshot.get(normalized_id)
+            if before_source is None or not _strict_json_equal(
+                before_source, source_summary
+            ):
+                return _error(
+                    "Template duplication was not dispatched",
+                    "The bounded template inventory did not contain the confirmed source summary. "
+                    "The source may have changed or disappeared, so no duplicate request was sent.",
+                )
+            before_ids = set(before_snapshot)
+            ensure_mutations_allowed("GNS3 operation 'duplicate_template'")
+            try:
+                result = await gns3.duplicate_template(normalized_id)
+                duplicate_summary = _validate_duplicate_acknowledgement(
+                    result,
+                    source_id=normalized_id,
+                    source_summary=source_summary,
+                )
+            except MutationPolicyError:
+                raise
+            except Exception as exc:
+                return await _unknown_duplicate_outcome(
+                    gns3, normalized_id, source_summary, before_ids, exc
+                )
             return json.dumps(
                 {
                     "status": "duplicated",
-                    "source": _template_summary(current),
-                    "template": _template_summary(result),
+                    "source": source_summary,
+                    "template": duplicate_summary,
                 },
                 indent=2,
                 ensure_ascii=False,
             )
 
-        await gns3.delete_template(normalized_id, prune_images=False)
+        ensure_mutations_allowed("GNS3 operation 'delete_template'")
+        try:
+            delete_result = await gns3.delete_template(normalized_id, prune_images=False)
+            if delete_result is not None:
+                raise ValueError("GNS3 template delete acknowledgement must be empty")
+        except MutationPolicyError:
+            raise
+        except Exception as exc:
+            return await _unknown_delete_outcome(gns3, normalized_id, exc)
         return json.dumps(
             {
                 "status": "deleted",

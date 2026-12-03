@@ -1,4 +1,4 @@
-# Analisi completa della versione corrente di GNS3 MCP
+﻿# Analisi completa della versione corrente di GNS3 MCP
 
 ## Identità dell’analisi
 
@@ -4253,3 +4253,31 @@ Il controller restituisce il template aggiornato dopo PUT. Per duplicate, `Templ
 Gap registrati: le eccezioni/ack malformate post-dispatch tornano ErrorResponse senza read-back; update/delete possono usare GET target per classificare lo stato corrente; duplicate necessita snapshot id prima/dopo. La validazione success attuale non verifica pienamente UUID e tutti i cambi richiesti per update n? l intera identit? clone. I modelli strict non hanno gli esiti unknown per queste mutation. Discovery e criteri h1a-h1c sono preregistrati in backlog; nessun codice modificato nell audit.
 
 Fonti primarie: [GNS3 TemplatesService v3.1.0a7](https://raw.githubusercontent.com/GNS3/gns3-server/v3.1.0a7/gns3server/services/templates.py), [TemplatesRepository v3.1.0a7](https://raw.githubusercontent.com/GNS3/gns3-server/v3.1.0a7/gns3server/db/repositories/templates.py), [OpenAPI v3.1.0a7](https://apiv3.gns3.net/openapi.json).
+
+### H2f6i4h1a - Read-back bounded di update/delete in template_manage (2026-12-03)
+
+`manage_template_impl` ora valida l acknowledgement di `update_template` prima di restituire `updated`: il record deve avere UUID canonico identico al target, `builtin` booleano esatto e `false`, summary strict a sette campi e tutti i valori di metadata richiesti devono coincidere in JSON strict. Per DELETE il client continua a rappresentare il successo con acknowledgement vuoto; un valore inatteso viene trattato come acknowledgement malformato.
+
+Dopo eccezione o acknowledgement malformato, update/delete rileggono soltanto il target con `get_template(..., max_response_bytes=1 MiB)`. Il parser bounded del client applica il cap durante lo streaming. HTTP 404 viene distinto dagli altri errori: update pu? segnalare `target_missing`, DELETE `target_absent`; body non oggetto, UUID diverso, summary malformata, overflow o altri errori danno `read_back_unavailable`. Per update, il read-back confronta tutti i campi richiesti e riporta `desired_state_observed` oppure `desired_state_not_observed`. DELETE presente resta `target_present`. Gli esiti espongono solo summary minimali, errore redatto, nessun retry e `causality_established=false`: il read-back descrive lo stato osservato, non chi l ha causato.
+
+Il guard `MutationPolicyError` e la policy esplicita sono gestiti prima dell invio e propagati al percorso ErrorResponse; un rifiuto certo in modalit? read-only non avvia il read-back. Reconciliation duplicate resta nella tranche H2f6i4h1b insieme alla validazione dell acknowledgement clone e agli snapshot ID.
+
+Verifica statica: AST parse e compilazione in-memory di 204 moduli Python; source assertions su cap 1 MiB, separazione 404, stati/action unknown, strict summary/cambi, guard pre-dispatch e wiring dei read-back; righe di `template_management_tools.py` entro 120 colonne e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
+
+### H2f6i4h1b - Snapshot e reconciliation per duplicate template (2026-12-03)
+
+Prima di inviare il duplicate confermato, `manage_template_impl` legge l inventory completo con cap 1 MiB, richiede array di oggetti, UUID canonici unici e summary valida. La source deve essere presente e i suoi sette campi summary devono coincidere con la GET target usata per il digest; se l inventory non e leggibile o la source e cambiata/sparita, restituisce ErrorResponse e non invia il POST. La policy mutation viene verificata prima dell invio; un rifiuto `MutationPolicyError` resta errore certo senza reconciliation.
+
+L acknowledgement duplicato e accettato solo con UUID nuovo e canonico, `builtin=false` esatto e name/version/type/compute ID uguali alla source. Dopo eccezione o acknowledgement malformato, una sola GET inventory da 1 MiB confronta gli ID con lo snapshot precedente. Sono candidati solo i nuovi ID con name/version/type/compute uguali alla source e `builtin=false`; il risultato distingue `zero_matches`, `one_match`, `multiple_matches` e `inventory_unreadable`, conta tutte le corrispondenze e ordina un campione massimo di 100 summary minimali. Non ritenta e `causality_established=false`, perch? un clone concorrente pu? avere identit? indistinguibile. I template raw, config e appliance metadata non vengono emessi.
+
+Il server v3.1.0a7 duplica i dati esistenti con un ID nuovo e non impedisce copie omonime; la riconciliazione per differenza ID ? quindi osservativa, come documentato da [TemplatesService](https://raw.githubusercontent.com/GNS3/gns3-server/v3.1.0a7/gns3server/services/templates.py) e [TemplatesRepository](https://raw.githubusercontent.com/GNS3/gns3-server/v3.1.0a7/gns3server/db/repositories/templates.py).
+
+Verifica statica: AST parse e compilazione in-memory di 204 moduli Python; source assertions su snapshot prima/dopo, cap 1 MiB, UUID unici, equality source, validazione ack, confronto ID, campione 100 e guard policy; `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
+
+### H2f6i4h1c - Parser strict degli unknown outcome template_manage (2026-12-03)
+
+Esteso `template_manage_output_models.py` con modelli strict/extra-forbid action-specifici per `update_outcome_unknown`, `duplicate_outcome_unknown` e `delete_outcome_unknown`. Ogni field-set ammette solo i campi del proprio status; i parser correlano `operation`, target UUID canonico, cambi richiesti, azione, `confirm=true` e SHA-256 sintatticamente valido ricevuti dal wrapper. Il digest resta opaco perch? il runner lo calcola sul template completo non restituito.
+
+Gli stati unknown devono concordare con summary e dati: update distingue desired state osservato/non osservato, target mancante e read-back indisponibile; delete distingue target assente/presente/read-back indisponibile; duplicate distingue zero/una/molte corrispondenze e inventario illeggibile. La duplicate response valida count totale, sample massimo 100, truncation, UUID distinti ordinati, summary clone coerenti con source e `inventory_note` solo quando l inventario ? unreadable. `causality_established` ? sempre false. Update/delete e duplicate non emettono contenuti template, configurazioni o base-config; la summary resta limitata a sette campi. I parser diventano collegati ai wrapper pubblici in H2f6i5.
+
+Verifica statica: AST parse e compilazione in-memory di tutti i 204 moduli Python; source assertions su status/adapters, messaggi runner-parser, correlazione action/target/changes/confirmation, stati e coerenza count/sample/truncation; righe parser/runner entro 120 colonne e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
