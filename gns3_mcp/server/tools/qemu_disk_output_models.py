@@ -643,6 +643,29 @@ class QemuNodeDiskFileOutput(_QemuDiskOutputModel):
         return self
 
 
+class QemuNodeDiskSidecarOutput(_QemuDiskOutputModel):
+    filename: Annotated[StrictStr, Field(min_length=8, max_length=134)]
+    size_bytes: Annotated[StrictInt, Field(ge=0)]
+    file_type: QemuMetadataText
+    created_at: QemuMetadataText | None = None
+    modified_at: QemuMetadataText | None = None
+
+    @model_validator(mode="after")
+    def validate_sidecar_filename(self) -> "QemuNodeDiskSidecarOutput":
+        optional = {"created_at", "modified_at"}
+        if any(key in self.model_fields_set and getattr(self, key) is None for key in optional):
+            raise ValueError("QEMU node disk sidecar metadata must omit null timestamps")
+        if (
+            not self.filename.casefold().endswith(".md5sum")
+            or re.fullmatch(_IMAGE_NAME_PATTERN, self.filename[:-7]) is None
+        ):
+            raise ValueError("QEMU node disk sidecar filename must be a valid basename plus .md5sum")
+        return self
+
+
+QemuNodeDiskDeleteFileOutput = QemuNodeDiskFileOutput | QemuNodeDiskSidecarOutput
+
+
 class QemuNodeDiskCreatePreviewOutput(_QemuDiskOutputModel):
     status: Literal["preview", "name_conflict"]
     operation: Literal[_NODE_DISK_OPERATION]
@@ -1418,6 +1441,13 @@ def _validate_qemu_node_disk_target(
         raise ValueError("QEMU node disk target filename does not match the request")
     if not require_disk_name and target.disk_name is not None:
         raise ValueError("QEMU node-not-stopped target must omit the requested disk filename")
+
+
+def _validate_qemu_node_disk_sidecar(
+    sidecar: QemuNodeDiskSidecarOutput | None, *, disk_name: str
+) -> None:
+    if sidecar is not None and sidecar.filename.casefold() != f"{disk_name}.md5sum".casefold():
+        raise ValueError("QEMU node disk sidecar does not match the requested basename")
 
 
 def structure_qemu_node_disk_create_output(

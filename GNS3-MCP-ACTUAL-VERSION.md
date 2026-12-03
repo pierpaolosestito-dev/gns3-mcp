@@ -4112,3 +4112,12 @@ Il resize e il delete cercavano il nodo di nuovo tramite nome nei read-back dopo
 La modifica chiude solo l'attribuzione del read-back: GNS3 non espone un conditional mutation token, quindi resta una finestra TOCTOU tra preflight finale e dispatch.
 
 Verifica statica: AST/source assertions sui due guard per runner e il loro ordine nei quattro rami; compilazione in-memory dei 196 file Python, 12 righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o chiamata live a controller/compute/guest.
+
+
+## H2f6i3d2 - Modello sidecar QEMU node-local fino a 134 caratteri (2026-12-03)
+
+Il disk basename consentito dal runner arriva a 127 caratteri e il sidecar aggiunge `.md5sum`, quindi il suo filename puo arrivare a 134. Il modello generico `QemuNodeDiskFileOutput` limita il basename disk a 127 e non puo rappresentare quel sidecar.
+
+Introdotto `QemuNodeDiskSidecarOutput` con filename tra 8 e 134 caratteri, stem validato dallo stesso pattern ASCII dei dischi (1-127 caratteri), suffisso `.md5sum` case-insensitive, size stretta e soli file type/timestamp emessi dal runner. I timestamp null espliciti e i path sono esclusi. `_validate_qemu_node_disk_sidecar` correlera il filename al disk name richiesto; l'alias dei residui delete include file disk o sidecar.
+
+Verifica statica: AST/source assertions sui campi e validator, compilazione in-memory dei 196 file Python, 30 righe aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller/compute/guest.
