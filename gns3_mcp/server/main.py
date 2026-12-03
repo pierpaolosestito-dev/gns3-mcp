@@ -123,6 +123,11 @@ from tools.appliance_read_output_models import (
     ApplianceReadOutput,
     structure_appliance_read_output,
 )
+from tools.appliance_install_output_models import (
+    ApplianceInstallInvalidResponseOutput,
+    ApplianceInstallOutput,
+    structure_appliance_install_output,
+)
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_inventory_output_models import (
@@ -163,6 +168,17 @@ from tools.docker_image_tools import (
     docker_image_pull_impl,
     docker_image_pull_status_impl,
 )
+from tools.docker_image_output_models import (
+    DockerImageDeleteOutput,
+    DockerImageInvalidResponseOutput,
+    DockerImageLoadOutput,
+    DockerPullOutput,
+    DockerPullStatusOutput,
+    structure_docker_image_delete_output,
+    structure_docker_image_load_output,
+    structure_docker_image_pull_output,
+    structure_docker_image_pull_status_output,
+)
 from tools.docker_template_tools import create_docker_template_impl
 from tools.drawing_plan_tools import drawing_plan_impl
 from tools.drawing_output_models import DrawingOutput, structure_drawing_output
@@ -180,6 +196,21 @@ from tools.image_compatibility_output_models import (
 from tools.image_inventory_output_models import (
     ImageInventoryOutput,
     structure_image_inventory_output,
+)
+from tools.image_upload_output_models import (
+    ImageUploadInvalidResponseOutput,
+    ImageUploadResult,
+    structure_image_upload_output,
+)
+from tools.image_sync_output_models import (
+    ImageSyncCatalogOutput,
+    ImageSyncInvalidResponseOutput,
+    structure_image_catalog_sync_output,
+)
+from tools.image_template_install_output_models import (
+    ImageTemplateInstallInvalidResponseOutput,
+    ImageTemplateInstallOutput,
+    structure_image_template_install_output,
 )
 from tools.image_tools import list_images_impl
 from tools.image_delete_tools import image_delete_impl
@@ -448,6 +479,16 @@ from tools.qemu_disk_tools import (
     qemu_node_disk_create_impl,
     qemu_node_disk_delete_impl,
     qemu_node_disk_resize_impl,
+)
+from tools.qemu_disk_output_models import (
+    QemuImageCreateOutput,
+    QemuNodeDiskCreateOutput,
+    QemuNodeDiskDeleteOutput,
+    QemuNodeDiskResizeOutput,
+    structure_qemu_image_create_output,
+    structure_qemu_node_disk_create_output,
+    structure_qemu_node_disk_delete_output,
+    structure_qemu_node_disk_resize_output,
 )
 from tools.resource_tools import (
     list_nodes as list_nodes_impl,
@@ -5071,12 +5112,20 @@ async def docker_image_pull(
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
-) -> str:
+) -> DockerPullOutput | DockerImageInvalidResponseOutput:
     """Preview and submit a Docker image pull; later inventory observations are not causal proof."""
     app: AppContext = ctx.request_context.lifespan_context
-    return await docker_image_pull_impl(
+    result_text = await docker_image_pull_impl(
         app.gns3,
         app.docker_pull_tracker,
+        compute_id=compute_id,
+        image=image,
+        confirm=confirm,
+        update_existing=update_existing,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_docker_image_pull_output(
+        result_text,
         compute_id=compute_id,
         image=image,
         confirm=confirm,
@@ -5096,13 +5145,20 @@ async def docker_image_pull_status(
     image: Annotated[str, "Exact Docker image reference supplied to docker_image_pull"],
     operation_id: Annotated[str, "Local operation ID returned by docker_image_pull"],
     wait_seconds: Annotated[MCPFloat, "Optional bounded wait while polling inventory, from 0 to 30 seconds"] = 0,
-) -> str:
+) -> DockerPullStatusOutput | DockerImageInvalidResponseOutput:
     """Compare compute inventory with the pre-pull snapshot; no causal completion claim is made."""
     app: AppContext = ctx.request_context.lifespan_context
-    return await docker_image_pull_status_impl(
+    result_text = await docker_image_pull_status_impl(
         app.gns3,
         app.docker_pull_tracker,
         app.notification_manager,
+        compute_id=compute_id,
+        image=image,
+        operation_id=operation_id,
+        wait_seconds=wait_seconds,
+    )
+    return structure_docker_image_pull_status_output(
+        result_text,
         compute_id=compute_id,
         image=image,
         operation_id=operation_id,
@@ -5133,13 +5189,20 @@ async def docker_image_load(
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
-) -> str:
+) -> DockerImageLoadOutput | DockerImageInvalidResponseOutput:
     """Preview and stream an allowlisted Docker save archive to a selected compute."""
     app: AppContext = ctx.request_context.lifespan_context
-    return await docker_image_load_impl(
+    result_text = await docker_image_load_impl(
         app.gns3,
         compute_id=compute_id,
         file_path=file_path,
+        confirm=confirm,
+        allow_replace=allow_replace,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_docker_image_load_output(
+        result_text,
+        compute_id=compute_id,
         confirm=confirm,
         allow_replace=allow_replace,
         expected_plan_sha256=expected_plan_sha256,
@@ -5164,11 +5227,19 @@ async def docker_image_delete(
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
-) -> str:
+) -> DockerImageDeleteOutput | DockerImageInvalidResponseOutput:
     """Preview and delete one Docker image reference from an explicit compute."""
     app: AppContext = ctx.request_context.lifespan_context
-    return await docker_image_delete_impl(
+    result_text = await docker_image_delete_impl(
         app.gns3,
+        compute_id=compute_id,
+        image=image,
+        confirm=confirm,
+        force=force,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_docker_image_delete_output(
+        result_text,
         compute_id=compute_id,
         image=image,
         confirm=confirm,
@@ -5321,11 +5392,21 @@ async def image_catalog_sync(
         str | None,
         "Exact plan_sha256 returned by status for the completed, error-free dry-run",
     ] = None,
-) -> str:
+) -> ImageSyncCatalogOutput | ImageSyncInvalidResponseOutput:
     """Reconcile all configured controller image roots with dry-run and exact confirmation."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await image_catalog_sync_impl(
+    result_text = await image_catalog_sync_impl(
         app.gns3,
+        action=action,
+        force_checksum=force_checksum,
+        job_id=job_id,
+        offset=offset,
+        limit=limit,
+        preview_job_id=preview_job_id,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_image_catalog_sync_output(
+        result_text,
         action=action,
         force_checksum=force_checksum,
         job_id=job_id,
@@ -5466,11 +5547,26 @@ async def qemu_image_create(
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
-) -> str:
+) -> QemuImageCreateOutput:
     """Preview and create a blank QEMU image in the controller image catalog."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await qemu_image_create_impl(
+    result_text = await qemu_image_create_impl(
         app.gns3,
+        image_name=image_name,
+        image_format=image_format,
+        size_mb=size_mb,
+        preallocation=preallocation,
+        cluster_size=cluster_size,
+        refcount_bits=refcount_bits,
+        lazy_refcounts=lazy_refcounts,
+        subformat=subformat,
+        static=static,
+        zeroed_grain=zeroed_grain,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_qemu_image_create_output(
+        result_text,
         image_name=image_name,
         image_format=image_format,
         size_mb=size_mb,
@@ -5534,12 +5630,29 @@ async def qemu_node_disk_create(
         str | None,
         "Exact plan_sha256 from the latest preview, required with confirm=true",
     ] = None,
-) -> str:
+) -> QemuNodeDiskCreateOutput:
     """Preview and create a blank QEMU disk inside one node's working directory."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await qemu_node_disk_create_impl(
+    result_text = await qemu_node_disk_create_impl(
         app.gns3,
         app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        image_format=image_format,
+        size_mb=size_mb,
+        preallocation=preallocation,
+        cluster_size=cluster_size,
+        refcount_bits=refcount_bits,
+        lazy_refcounts=lazy_refcounts,
+        subformat=subformat,
+        static=static,
+        zeroed_grain=zeroed_grain,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_qemu_node_disk_create_output(
+        result_text,
+        current_project_id=app.current_project_id,
         node_name=node_name,
         disk_name=disk_name,
         image_format=image_format,
@@ -5574,12 +5687,21 @@ async def qemu_node_disk_resize(
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=true",
     ] = None,
-) -> str:
+) -> QemuNodeDiskResizeOutput:
     """Superadmin-only preview and extension of a QEMU node-local disk after controller-wide reference and stopped-node checks."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await qemu_node_disk_resize_impl(
+    result_text = await qemu_node_disk_resize_impl(
         app.gns3,
         app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        extend_mb=extend_mb,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_qemu_node_disk_resize_output(
+        result_text,
+        current_project_id=app.current_project_id,
         node_name=node_name,
         disk_name=disk_name,
         extend_mb=extend_mb,
@@ -5605,12 +5727,20 @@ async def qemu_node_disk_delete(
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=true",
     ] = None,
-) -> str:
+) -> QemuNodeDiskDeleteOutput:
     """Superadmin-only preview and deletion of a QEMU node-local disk after a controller-wide reference scan."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await qemu_node_disk_delete_impl(
+    result_text = await qemu_node_disk_delete_impl(
         app.gns3,
         app.current_project_id,
+        node_name=node_name,
+        disk_name=disk_name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_qemu_node_disk_delete_output(
+        result_text,
+        current_project_id=app.current_project_id,
         node_name=node_name,
         disk_name=disk_name,
         confirm=confirm,
@@ -5673,10 +5803,10 @@ async def image_upload(
         str | None,
         "Exact file_sha256 returned by the preview; required with confirm=True",
     ] = None,
-) -> str:
+) -> ImageUploadResult | ImageUploadInvalidResponseOutput:
     """Preview or upload one allowlisted local image file to the configured GNS3 controller."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await upload_image_impl(
+    result_text = await upload_image_impl(
         app.gns3,
         file_path=file_path,
         confirm=confirm,
@@ -5685,6 +5815,7 @@ async def image_upload(
         expected_plan_sha256=expected_plan_sha256,
         expected_file_sha256=expected_file_sha256,
     )
+    return structure_image_upload_output(result_text)
 
 
 @mcp.tool(
@@ -5725,7 +5856,7 @@ async def appliance(
         StrictBool,
         "False previews template creation; True creates the appliance template",
     ] = False,
-) -> ApplianceReadOutput | str:
+) -> ApplianceReadOutput | ApplianceInstallOutput | ApplianceInstallInvalidResponseOutput:
     """Inspect locally known appliance definitions or create their GNS3 template."""
     app: IAppContext = ctx.request_context.lifespan_context
     result_text = await appliance_impl(
@@ -5745,7 +5876,12 @@ async def appliance(
             limit=limit,
             search=search,
         )
-    return result_text
+    return structure_appliance_install_output(
+        result_text,
+        appliance_id=appliance_id,
+        version=version,
+        confirm=confirm,
+    )
 
 
 @mcp.tool(
@@ -5763,11 +5899,16 @@ async def image_template_install(
         List[str] | None,
         "On confirmation, repeat the candidate_checksums returned by the preview unchanged",
     ] = None,
-) -> str:
+) -> ImageTemplateInstallOutput | ImageTemplateInstallInvalidResponseOutput:
     """Preview or create templates from appliance definitions matching existing images."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await install_image_templates_impl(
+    result_text = await install_image_templates_impl(
         app.gns3,
+        confirm=confirm,
+        expected_checksums=expected_checksums,
+    )
+    return structure_image_template_install_output(
+        result_text,
         confirm=confirm,
         expected_checksums=expected_checksums,
     )
