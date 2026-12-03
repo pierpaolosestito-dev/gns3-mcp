@@ -256,10 +256,11 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
         "template_base_config_update",
     ]
     status: Literal["not_attempted", "uncertain"]
-    phase: Literal["preflight", "dispatch", "response"]
+    phase: Literal["preflight", "dispatch", "response", "readback"]
     controller_request_dispatched: bool
     controller_response_received: bool
     controller_status_code: int | None = Field(default=None, ge=100, le=599)
+    controller_acknowledgement_validated: bool = False
     controller_job_id: str | None = Field(
         default=None,
         pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -271,10 +272,22 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
     def validate_controller_evidence(self):
         if self.controller_response_received != (self.controller_status_code is not None):
             raise ValueError("controller response status must match response evidence")
-        if self.controller_response_received != (self.phase == "response"):
+        if self.controller_response_received and self.phase not in {"response", "readback"}:
             raise ValueError("controller response evidence must match the receipt phase")
+        if self.phase == "response" and not self.controller_response_received:
+            raise ValueError("response phase requires a controller response")
+        if self.phase == "readback" and not self.controller_request_dispatched:
+            raise ValueError("read-back phase requires a possible controller dispatch")
         if self.controller_response_received and not self.controller_request_dispatched:
             raise ValueError("a controller response requires a dispatched request")
+        if self.controller_acknowledgement_validated and (
+            self.action != "template_base_config_update"
+            or not self.controller_response_received
+            or self.controller_status_code is None
+            or not 200 <= self.controller_status_code < 300
+            or self.phase != "readback"
+        ):
+            raise ValueError("validated base-config acknowledgement requires its response and read-back phase")
         if self.controller_job_id is not None and (
             self.action != "image_catalog_sync_start"
             or not self.controller_response_received
@@ -610,7 +623,9 @@ class ActiveOperationReceipt:
     ] = "preflight"
     current_capture_export_staging_name: str | None = None
     current_capture_export_staging_removed: bool | None = None
-    current_controller_resource_phase: Literal["preflight", "dispatch", "response"] = "preflight"
+    current_controller_resource_phase: Literal[
+        "preflight", "dispatch", "response", "readback"
+    ] = "preflight"
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
     expected_node_target_count: int | None = None
     _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
@@ -859,6 +874,7 @@ class ActiveOperationReceipt:
         self.current_controller_status_code = None
         self.current_controller_job_id = None
         self.current_local_operation_id = None
+        self.current_controller_acknowledged = False
         self.current_controller_resource_phase = "preflight"
 
     def set_controller_resource_job_id(self, job_id: str) -> None:
@@ -909,6 +925,37 @@ class ActiveOperationReceipt:
             return
         self.mark_dispatch()
         self.current_controller_resource_phase = "dispatch"
+
+    def mark_controller_resource_readback(self, action: str) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+            or self.current_action != action
+            or action
+            not in {
+                "template_create",
+                "template_update",
+                "template_duplicate",
+                "template_delete",
+                "template_base_config_update",
+            }
+        ):
+            return
+        self.current_controller_resource_phase = "readback"
+
+    def mark_controller_resource_acknowledgement_validated(self, action: str) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+            or self.current_action != action
+            or action != "template_base_config_update"
+            or not self.current_controller_response_received
+            or self.current_controller_status_code is None
+            or self.current_controller_resource_phase != "response"
+            or not 200 <= self.current_controller_status_code < 300
+        ):
+            return
+        self.current_controller_acknowledged = True
 
     @staticmethod
     def _canonical_target_id(target_id: str | None) -> str | None:
@@ -1369,6 +1416,8 @@ class ActiveOperationReceipt:
             "controller_status_code": self.current_controller_status_code,
             "causality_established": False,
         }
+        if action == "template_base_config_update" and self.current_controller_acknowledged:
+            operation["controller_acknowledgement_validated"] = True
         if dispatched and action == "image_catalog_sync_start":
             if self.current_controller_job_id is not None:
                 operation["controller_job_id"] = self.current_controller_job_id
@@ -2198,6 +2247,20 @@ def mark_controller_resource_mutation_response(
     ):
         return
     receipt.mark_controller_resource_response(status_code)
+
+
+def mark_controller_resource_mutation_readback(action: str) -> None:
+    """Record entry into an existing template reconciliation read-back only."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.mark_controller_resource_readback(action)
+
+
+def mark_controller_resource_acknowledgement_validated(action: str) -> None:
+    """Record a strict acknowledgement without retaining its body or values."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.mark_controller_resource_acknowledgement_validated(action)
 
 
 def set_controller_mutation_dispatch_enabled(

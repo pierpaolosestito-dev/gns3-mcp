@@ -6182,7 +6182,7 @@ async def qemu_template_create(
 ) -> QemuTemplateCreateOutput:
     """Preview or create a QEMU template from images already in GNS3."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await create_qemu_template_impl(
+    template_receipt_operation = create_qemu_template_impl(
         app.gns3,
         name=name,
         hda_disk_image_path=hda_disk_image_path,
@@ -6217,6 +6217,12 @@ async def qemu_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     image_paths = {
         "hda_disk_image": hda_disk_image_path,
@@ -6375,7 +6381,7 @@ async def dynamips_template_create(
         "startup_config": startup_config,
         "private_config": private_config,
     }
-    result_text = await create_dynamips_template_impl(
+    template_receipt_operation = create_dynamips_template_impl(
         app.gns3,
         name=name,
         image_path=image_path,
@@ -6412,6 +6418,12 @@ async def dynamips_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     expected_payload = _build_dynamips_template_payload(
         name=name,
@@ -6475,7 +6487,7 @@ async def iou_template_create(
 ) -> SingleImageTemplateCreateOutput:
     """Preview or create an IOU template from an indexed IOL image."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await create_iou_template_impl(
+    template_receipt_operation = create_iou_template_impl(
         app.gns3,
         name=name,
         image_path=image_path,
@@ -6497,6 +6509,12 @@ async def iou_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     expected_payload = _build_iou_template_payload(
         name=name,
@@ -6558,7 +6576,7 @@ async def vpcs_template_create(
 ) -> NetworkTemplateCreateOutput:
     """Preview or create a typed VPCS template with an optional base startup script."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await create_vpcs_template_impl(
+    template_receipt_operation = create_vpcs_template_impl(
         app.gns3,
         name=name,
         version=version,
@@ -6572,6 +6590,12 @@ async def vpcs_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_vpcs_template_payload(
@@ -6634,7 +6658,7 @@ async def ethernet_hub_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_ethernet_hub_template_impl(
+    template_receipt_operation = create_ethernet_hub_template_impl(
         app.gns3,
         name=name,
         ports_mapping=validated_ports,
@@ -6646,6 +6670,12 @@ async def ethernet_hub_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_hub_template_payload(
@@ -6713,7 +6743,7 @@ async def ethernet_switch_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_ethernet_switch_template_impl(
+    template_receipt_operation = create_ethernet_switch_template_impl(
         app.gns3,
         name=name,
         ports_mapping=validated_ports,
@@ -6726,6 +6756,12 @@ async def ethernet_switch_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_switch_template_payload(
@@ -6797,7 +6833,7 @@ async def cloud_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_cloud_template_impl(
+    template_receipt_operation = create_cloud_template_impl(
         app.gns3,
         name=name,
         compute_id=compute_id,
@@ -6813,6 +6849,12 @@ async def cloud_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_cloud_template_payload(
@@ -6924,7 +6966,7 @@ async def docker_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_docker_template_impl(
+    template_receipt_operation = create_docker_template_impl(
         app.gns3,
         name=name,
         image=image,
@@ -6952,6 +6994,12 @@ async def docker_template_create(
         custom_adapters=validated_custom_adapters,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     expected_payload = _build_docker_template_payload(
         name=name,
@@ -7064,7 +7112,7 @@ async def virtualbox_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_virtualbox_template_impl(
+    template_receipt_operation = create_virtualbox_template_impl(
         app.gns3,
         name=name,
         vmname=vmname,
@@ -7089,6 +7137,12 @@ async def virtualbox_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_vm_template_payload(
@@ -7192,7 +7246,7 @@ async def vmware_template_create(
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
-    result_text = await create_vmware_template_impl(
+    template_receipt_operation = create_vmware_template_impl(
         app.gns3,
         name=name,
         vmx_path=vmx_path,
@@ -7216,6 +7270,12 @@ async def vmware_template_create(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_create",
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     try:
         expected_payload = _build_vm_template_payload(
@@ -7288,7 +7348,7 @@ async def template_manage(
 ) -> TemplateManageOutput:
     """Preview or manage a template; image files are preserved on deletion."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await manage_template_impl(
+    template_receipt_operation = manage_template_impl(
         app.gns3,
         action=action,
         template_id=template_id,
@@ -7300,6 +7360,17 @@ async def template_manage(
         tags=tags,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    template_resource_action = {
+        "update": "template_update",
+        "duplicate": "template_duplicate",
+        "delete": "template_delete",
+    }.get(action)
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        template_resource_action,
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     expected_changes = _build_template_manage_changes(
         name=name,
@@ -7347,7 +7418,7 @@ async def template_base_config(
 ) -> TemplateBaseConfigOutput:
     """List, read, or preview/update a template's base configuration files."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await template_base_config_impl(
+    template_receipt_operation = template_base_config_impl(
         app.gns3,
         action=action,
         template_id=template_id,
@@ -7355,6 +7426,12 @@ async def template_base_config(
         content=content,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
+    )
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "template_base_config_update" if action == "update" else None,
+        confirm,
+        expected_plan_sha256,
+        template_receipt_operation,
     )
     return structure_template_base_config_output(
         result_text,

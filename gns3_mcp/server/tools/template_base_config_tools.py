@@ -11,6 +11,10 @@ import httpx
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import (
+    mark_controller_resource_acknowledgement_validated,
+    mark_controller_resource_mutation_readback,
+)
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -166,6 +170,7 @@ async def _unknown_base_config_update_outcome(
     observation: tuple[str, str | None, int | None, str | None] | None = None,
 ) -> str:
     if observation is None:
+        mark_controller_resource_mutation_readback("template_base_config_update")
         observation = await _read_base_config_after_update(gns3, template_id, filename)
     state, observed_hash, observed_size, observed_content = observation
     if state == "target_absent":
@@ -466,6 +471,10 @@ async def template_base_config_impl(
                 current_hash,
                 exc,
             )
+        mark_controller_resource_acknowledgement_validated(
+            "template_base_config_update"
+        )
+        mark_controller_resource_mutation_readback("template_base_config_update")
         observation = await _read_base_config_after_update(gns3, normalized_id, filename)
         readback_state, observed_hash, observed_size, observed_content = observation
         if (

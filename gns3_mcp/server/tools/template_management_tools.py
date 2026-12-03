@@ -11,6 +11,7 @@ import httpx
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_controller_resource_mutation_readback
 from template_creation_reconciliation import create_template_with_reconciliation
 from tools.template_manage_output_models import TemplateManageSummaryOutput
 from tools.template_output_models import _strict_json_equal, _validate_template_record
@@ -588,6 +589,7 @@ async def _unknown_update_outcome(
     changes: dict[str, Any],
     error: Exception,
 ) -> str:
+    mark_controller_resource_mutation_readback("template_update")
     state, summary, template = await _read_template_after_manage_error(gns3, template_id)
     if state == "target_missing":
         reconciliation_state = "target_missing"
@@ -629,6 +631,7 @@ async def _unknown_update_outcome(
 async def _unknown_delete_outcome(
     gns3: "IGns3Client", template_id: str, error: Exception
 ) -> str:
+    mark_controller_resource_mutation_readback("template_delete")
     state, summary, _ = await _read_template_after_manage_error(gns3, template_id)
     reconciliation_state = {
         "target_missing": "target_absent",
@@ -723,6 +726,7 @@ async def _unknown_duplicate_outcome(
     before_ids: set[str],
     error: Exception,
 ) -> str:
+    mark_controller_resource_mutation_readback("template_duplicate")
     try:
         after = await _read_template_inventory_snapshot(gns3)
         matches = [

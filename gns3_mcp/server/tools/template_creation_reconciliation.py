@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from error_utils import redacted_exception_summary
+from operation_receipts import mark_controller_resource_mutation_readback
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -154,6 +155,7 @@ async def create_template_with_reconciliation(
             error = "The template request included sensitive configuration; exception details were redacted."
         else:
             error = redacted_exception_summary(exc, label=error_label)
+        mark_controller_resource_mutation_readback("template_create")
         reconciliation = await _observe_matching_templates(gns3, payload)
         result = {
             "status": "creation_outcome_unknown",
