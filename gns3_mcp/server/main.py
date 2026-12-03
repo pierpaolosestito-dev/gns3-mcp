@@ -182,7 +182,10 @@ from tools.docker_image_output_models import (
 from tools.docker_template_tools import create_docker_template_impl
 from tools.drawing_plan_tools import drawing_plan_impl
 from tools.drawing_output_models import DrawingOutput, structure_drawing_output
-from tools.dynamips_template_tools import create_dynamips_template_impl
+from tools.dynamips_template_tools import (
+    _build_dynamips_template_payload,
+    create_dynamips_template_impl,
+)
 from tools.http_client_tools import (
     HTTPClientHeaders,
     http_client_impl,
@@ -225,7 +228,7 @@ from tools.dynamips_idlepc_output_models import (
 )
 from tools.image_sync_tools import image_catalog_sync_impl
 from tools.image_upload_tools import upload_image_impl
-from tools.iou_template_tools import create_iou_template_impl
+from tools.iou_template_tools import _build_iou_template_payload, create_iou_template_impl
 from tools.lab_inventory_tools import lab_inventory_impl
 from tools.lab_inventory_output_models import (
     LabInventoryOutput,
@@ -508,7 +511,17 @@ from tools.symbol_inventory_output_models import (
 from tools.symbol_export_tools import symbol_export_impl
 from tools.symbol_delete_tools import symbol_delete_impl
 from tools.template_base_config_tools import template_base_config_impl
-from tools.template_management_tools import create_qemu_template_impl, manage_template_impl
+from tools.template_management_tools import (
+    _build_qemu_template_payload,
+    create_qemu_template_impl,
+    manage_template_impl,
+)
+from tools.template_output_models import (
+    QemuTemplateCreateOutput,
+    SingleImageTemplateCreateOutput,
+    structure_qemu_template_create_output,
+    structure_single_image_template_create_output,
+)
 from tools.tftp_tools import (
     tftp_impl,
 )
@@ -5999,10 +6012,10 @@ async def qemu_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> QemuTemplateCreateOutput:
     """Preview or create a QEMU template from images already in GNS3."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await create_qemu_template_impl(
+    result_text = await create_qemu_template_impl(
         app.gns3,
         name=name,
         hda_disk_image_path=hda_disk_image_path,
@@ -6035,6 +6048,54 @@ async def qemu_template_create(
         category=category,
         usage=usage,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    image_paths = {
+        "hda_disk_image": hda_disk_image_path,
+        "hdb_disk_image": hdb_disk_image_path,
+        "hdc_disk_image": hdc_disk_image_path,
+        "hdd_disk_image": hdd_disk_image_path,
+        "cdrom_image": cdrom_image_path,
+        "cdrom2_image": cdrom2_image_path,
+        "kernel_image": kernel_image_path,
+        "initrd": initrd_path,
+        "bios_image": bios_image_path,
+    }
+    disk_interfaces = {
+        "hda_disk_interface": hda_disk_interface,
+        "hdb_disk_interface": hdb_disk_interface,
+        "hdc_disk_interface": hdc_disk_interface,
+        "hdd_disk_interface": hdd_disk_interface,
+    }
+    cdrom_interfaces = {
+        "cdrom_interface": cdrom_interface,
+        "cdrom2_interface": cdrom2_interface,
+    }
+    expected_payload = _build_qemu_template_payload(
+        name=name,
+        image_paths=image_paths,
+        version=version,
+        ram=ram,
+        cpus=cpus,
+        adapters=adapters,
+        adapter_type=adapter_type,
+        platform=platform,
+        console_type=console_type,
+        disk_interfaces=disk_interfaces,
+        cdrom_interfaces=cdrom_interfaces,
+        boot_priority=boot_priority,
+        kernel_command_line=kernel_command_line,
+        uefi=uefi,
+        tpm=tpm,
+        linked_clone=linked_clone,
+        category=category,
+        usage=usage,
+        tags=tags,
+    )
+    return structure_qemu_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6103,17 +6164,51 @@ async def dynamips_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> SingleImageTemplateCreateOutput:
     """Preview or create a Dynamips template from an IOS image in GNS3."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_slot_modules = normalize_dynamips_slot_modules(slot_modules)
         validated_wics = normalize_dynamips_wics(wics)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Dynamips slot mappings do not match the supported schema."}
+        return structure_single_image_template_create_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Dynamips slot mappings do not match the supported schema.",
+                }
+            ),
+            template_type="dynamips",
+            expected_payload={},
+            image_path=image_path,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_dynamips_template_impl(
+    settings = {
+        "ram": ram,
+        "nvram": nvram,
+        "iomem": iomem,
+        "chassis": chassis,
+        "npe": npe,
+        "midplane": midplane,
+        "console_type": console_type,
+        "aux_type": aux_type,
+        "mmap": mmap,
+        "sparsemem": sparsemem,
+        "exec_area": exec_area,
+        "idlepc": idlepc,
+        "idlemax": idlemax,
+        "idlesleep": idlesleep,
+        "disk0": disk0,
+        "disk1": disk1,
+        "auto_delete_disks": auto_delete_disks,
+        "mac_addr": mac_addr,
+        "system_id": system_id,
+        "console_auto_start": console_auto_start,
+        "startup_config": startup_config,
+        "private_config": private_config,
+    }
+    result_text = await create_dynamips_template_impl(
         app.gns3,
         name=name,
         image_path=image_path,
@@ -6148,6 +6243,28 @@ async def dynamips_template_create(
         category=category,
         usage=usage,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    expected_payload = _build_dynamips_template_payload(
+        name=name,
+        image_path=image_path,
+        platform=platform,
+        version=version,
+        compute_id=compute_id,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        settings=settings,
+        slot_modules=validated_slot_modules,
+        wics=validated_wics,
+    )
+    return structure_single_image_template_create_output(
+        result_text,
+        template_type="dynamips",
+        expected_payload=expected_payload,
+        image_path=image_path,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6188,10 +6305,10 @@ async def iou_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> SingleImageTemplateCreateOutput:
     """Preview or create an IOU template from an indexed IOL image."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await create_iou_template_impl(
+    result_text = await create_iou_template_impl(
         app.gns3,
         name=name,
         image_path=image_path,
@@ -6211,6 +6328,36 @@ async def iou_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    expected_payload = _build_iou_template_payload(
+        name=name,
+        image_path=image_path,
+        version=version,
+        compute_id=compute_id,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        settings={
+            "ram": ram,
+            "nvram": nvram,
+            "ethernet_adapters": ethernet_adapters,
+            "serial_adapters": serial_adapters,
+            "use_default_iou_values": use_default_iou_values,
+            "startup_config": startup_config,
+            "private_config": private_config,
+            "l1_keepalives": l1_keepalives,
+            "console_type": console_type,
+            "console_auto_start": console_auto_start,
+        },
+    )
+    return structure_single_image_template_create_output(
+        result_text,
+        template_type="iou",
+        expected_payload=expected_payload,
+        image_path=image_path,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )

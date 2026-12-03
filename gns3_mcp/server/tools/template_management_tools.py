@@ -246,39 +246,27 @@ async def _prepare_plan(
         if item.get("name") == normalized_name and item.get("version") == normalized_version
     ]
 
-    payload: dict[str, Any] = {
-        "name": normalized_name,
-        "version": normalized_version,
-        "template_type": "qemu",
-        "category": category,
-        "ram": ram,
-        "cpus": cpus,
-        "maxcpus": cpus,
-        "adapters": adapters,
-        "adapter_type": adapter_type,
-        "platform": platform,
-        "console_type": console_type,
-        "boot_priority": boot_priority,
-        "linked_clone": linked_clone,
-        "usage": usage,
-    }
-    payload.update(
-        {slot: image["path"] for slot, image in image_paths.items() if image is not None}
+    payload = _build_qemu_template_payload(
+        name=name,
+        image_paths=image_paths,
+        version=version,
+        ram=ram,
+        cpus=cpus,
+        adapters=adapters,
+        adapter_type=adapter_type,
+        platform=platform,
+        console_type=console_type,
+        disk_interfaces=disk_interfaces,
+        cdrom_interfaces=cdrom_interfaces,
+        boot_priority=boot_priority,
+        kernel_command_line=kernel_command_line,
+        uefi=uefi,
+        tpm=tpm,
+        linked_clone=linked_clone,
+        category=category,
+        usage=usage,
+        tags=tags,
     )
-    payload.update(
-        {field: value for field, value in disk_interfaces.items() if value is not None}
-    )
-    payload.update(
-        {field: value for field, value in cdrom_interfaces.items() if value is not None}
-    )
-    if kernel_command_line:
-        payload["kernel_command_line"] = kernel_command_line
-    if uefi is not None:
-        payload["uefi"] = uefi
-    if tpm is not None:
-        payload["tpm"] = tpm
-    if tags is not None:
-        payload["tags"] = tags
 
     identity = {
         "payload": payload,
@@ -299,6 +287,61 @@ async def _prepare_plan(
         "confirmation_required": True,
     }
     return payload, preview, plan_hash
+
+
+def _build_qemu_template_payload(
+    *,
+    name: str,
+    image_paths: dict[str, str | None],
+    version: str | None,
+    ram: int,
+    cpus: int,
+    adapters: int,
+    adapter_type: str,
+    platform: str,
+    console_type: str,
+    disk_interfaces: dict[str, str | None],
+    cdrom_interfaces: dict[str, str | None],
+    boot_priority: str,
+    kernel_command_line: str,
+    uefi: bool | None,
+    tpm: bool | None,
+    linked_clone: bool,
+    category: str,
+    usage: str,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    """Build the exact normalized QEMU payload used by planning and output validation."""
+    normalized_name = name.strip()
+    normalized_version = version.strip() if version and version.strip() else None
+    payload: dict[str, Any] = {
+        "name": normalized_name,
+        "version": normalized_version,
+        "template_type": "qemu",
+        "category": category,
+        "ram": ram,
+        "cpus": cpus,
+        "maxcpus": cpus,
+        "adapters": adapters,
+        "adapter_type": adapter_type,
+        "platform": platform,
+        "console_type": console_type,
+        "boot_priority": boot_priority,
+        "linked_clone": linked_clone,
+        "usage": usage,
+    }
+    payload.update({slot: value for slot, value in image_paths.items() if value is not None})
+    payload.update({field: value for field, value in disk_interfaces.items() if value is not None})
+    payload.update({field: value for field, value in cdrom_interfaces.items() if value is not None})
+    if kernel_command_line:
+        payload["kernel_command_line"] = kernel_command_line
+    if uefi is not None:
+        payload["uefi"] = uefi
+    if tpm is not None:
+        payload["tpm"] = tpm
+    if tags is not None:
+        payload["tags"] = tags
+    return payload
 
 
 async def create_qemu_template_impl(

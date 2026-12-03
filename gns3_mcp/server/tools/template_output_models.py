@@ -342,6 +342,11 @@ class TemplateInvalidResponseOutput(_TemplateOutputModel):
     failure_category: Literal["template_output_invalid"]
 
 
+class TemplateInvalidRequestOutput(_TemplateOutputModel):
+    status: Literal["invalid_request"]
+    message: Annotated[StrictStr, Field(min_length=1, max_length=2048)]
+
+
 class TemplateCollisionOutput(_TemplateOutputModel):
     template_id: Annotated[StrictStr, Field(max_length=128)] | None
     name: Annotated[StrictStr, Field(max_length=255)] | None
@@ -607,6 +612,7 @@ SingleImageTemplateCreateOutput = Union[
     SingleImageTemplateCreatedOutput,
     TemplateCreationOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
+    TemplateInvalidRequestOutput,
     TemplateInvalidResponseOutput,
 ]
 
@@ -619,6 +625,7 @@ _QEMU_TEMPLATE_ADAPTERS = {
     "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 _SINGLE_IMAGE_TEMPLATE_ADAPTERS = {
+    "invalid_request": TypeAdapter(TemplateInvalidRequestOutput),
     "preview": TypeAdapter(SingleImageTemplatePlanOutput),
     "name_conflict": TypeAdapter(SingleImageTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(SingleImageTemplatePlanOutput),
@@ -789,9 +796,6 @@ def structure_qemu_template_create_output(
 ) -> QemuTemplateCreateOutput:
     """Validate QEMU template create output and bind it to its normalized request."""
     try:
-        if type(confirm) is not bool:
-            raise ValueError("confirm must be a boolean")
-        _validate_expected_payload(expected_payload, "qemu")
         payload = _parse_template_json(value)
         status = payload.get("status")
         if status is None:
@@ -801,6 +805,9 @@ def structure_qemu_template_create_output(
         result = _QEMU_TEMPLATE_ADAPTERS[status].validate_python(payload, strict=True)
         if isinstance(result, TemplateInvalidResponseOutput):
             return result
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+        _validate_expected_payload(expected_payload, "qemu")
         if isinstance(result, TemplateCreationOutcomeUnknownOutput):
             return validate_creation_outcome_unknown(
                 result,
@@ -860,9 +867,6 @@ def structure_single_image_template_create_output(
 ) -> SingleImageTemplateCreateOutput:
     """Validate Dynamips/IOU create output from their shared single-image planner."""
     try:
-        if type(confirm) is not bool:
-            raise ValueError("confirm must be a boolean")
-        _validate_expected_payload(expected_payload, template_type)
         payload = _parse_template_json(value)
         status = payload.get("status")
         if status is None:
@@ -870,6 +874,11 @@ def structure_single_image_template_create_output(
         if status not in _SINGLE_IMAGE_TEMPLATE_ADAPTERS:
             raise ValueError("single-image template output status is unsupported")
         result = _SINGLE_IMAGE_TEMPLATE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, (TemplateInvalidRequestOutput, TemplateInvalidResponseOutput)):
+            return result
+        if type(confirm) is not bool:
+            raise ValueError("confirm must be a boolean")
+        _validate_expected_payload(expected_payload, template_type)
         if isinstance(result, TemplateCreationOutcomeUnknownOutput):
             return validate_creation_outcome_unknown(
                 result,

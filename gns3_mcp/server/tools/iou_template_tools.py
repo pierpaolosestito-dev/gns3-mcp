@@ -80,6 +80,38 @@ def _validate_inputs(
     return None
 
 
+def _build_iou_template_payload(
+    *,
+    name: str,
+    image_path: str,
+    version: str | None,
+    compute_id: str | None,
+    category: str,
+    usage: str,
+    default_name_format: str | None,
+    tags: list[str] | None,
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the exact normalized IOU payload shared by the runner and MCP wrapper."""
+    normalized_version = version.strip() if version and version.strip() else None
+    payload: dict[str, Any] = {
+        "name": name.strip(),
+        "version": normalized_version,
+        "template_type": "iou",
+        "path": image_path,
+        "category": category,
+        "usage": usage,
+    }
+    if compute_id is not None:
+        payload["compute_id"] = compute_id.strip()
+    if default_name_format is not None:
+        payload["default_name_format"] = default_name_format
+    if tags is not None:
+        payload["tags"] = tags
+    payload.update({field: value for field, value in settings.items() if value is not None})
+    return payload
+
+
 async def create_iou_template_impl(
     gns3: "IGns3Client",
     name: str,
@@ -130,23 +162,17 @@ async def create_iou_template_impl(
     if validation_error:
         return _error("Invalid IOU template settings", validation_error, ErrorCode.INVALID_PARAMETER)
 
-    normalized_name = name.strip()
-    normalized_version = version.strip() if version and version.strip() else None
-    payload: dict[str, Any] = {
-        "name": normalized_name,
-        "version": normalized_version,
-        "template_type": "iou",
-        "path": image_path,
-        "category": category,
-        "usage": usage,
-    }
-    if compute_id is not None:
-        payload["compute_id"] = compute_id.strip()
-    if default_name_format is not None:
-        payload["default_name_format"] = default_name_format
-    if tags is not None:
-        payload["tags"] = tags
-    payload.update({field: value for field, value in settings.items() if value is not None})
+    payload = _build_iou_template_payload(
+        name=name,
+        image_path=image_path,
+        version=version,
+        compute_id=compute_id,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        settings=settings,
+    )
 
     try:
         payload, preview, plan_hash = await prepare_single_image_template_plan(
