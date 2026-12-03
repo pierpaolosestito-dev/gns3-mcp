@@ -34,6 +34,7 @@ APPLIANCE_UUID_PATTERN = (
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+APPLIANCE_INSTALL_PLAN_SHA256_PATTERN = r"^[a-fA-F0-9]{64}$"
 
 
 class _ApplianceInstallOutputModel(BaseModel):
@@ -53,6 +54,9 @@ ApplianceInstallVersionName = Annotated[
     StrictStr, Field(max_length=APPLIANCE_INSTALL_VERSION_MAX_LENGTH)
 ]
 ApplianceImageReference = Annotated[StrictStr, Field(max_length=8_192)]
+ApplianceInstallPlanSha256 = Annotated[
+    StrictStr, Field(pattern=APPLIANCE_INSTALL_PLAN_SHA256_PATTERN)
+]
 
 
 class ApplianceVersionRequiredOutput(_ApplianceInstallOutputModel):
@@ -75,16 +79,21 @@ class ApplianceInstallPreviewOutput(_ApplianceInstallOutputModel):
     required_image_references: list[ApplianceImageReference] = Field(
         max_length=_MAX_IMAGE_REFERENCES
     )
+    plan_sha256: ApplianceInstallPlanSha256
     image_transfer_requested: Literal[False]
     template_created: Literal[False]
     confirmation_required: Literal[True]
-    next_action: Literal["Repeat with confirm=true to create the GNS3 template."]
+    next_action: Literal[
+        "Repeat with confirm=true and expected_plan_sha256 copied from this preview "
+        "to create the GNS3 template."
+    ]
 
 
 class ApplianceInstallCreatedOutput(_ApplianceInstallOutputModel):
     status: Literal["installed"]
     appliance_id: Annotated[StrictStr, Field(pattern=APPLIANCE_UUID_PATTERN)]
     selected_version: ApplianceScalar
+    plan_sha256: ApplianceInstallPlanSha256
     image_transfer_requested: Literal[False]
     template: dict[str, Any]
 
@@ -162,6 +171,7 @@ def _validate_appliance_request_correlation(
     appliance_id: str | None,
     version: str | None,
     confirm: bool | None,
+    expected_plan_sha256: str | None,
 ) -> None:
     if isinstance(result, ApplianceReadErrorOutput):
         return
@@ -180,6 +190,12 @@ def _validate_appliance_request_correlation(
         installed_id = _canonical_appliance_request_id(result.appliance_id)
         if installed_id != canonical_request_id:
             raise ValueError("installed appliance ID does not match the request")
+        if (
+            confirm is not True
+            or not isinstance(expected_plan_sha256, str)
+            or result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+        ):
+            raise ValueError("installed appliance plan does not match the confirmed plan")
 
     if isinstance(result, ApplianceVersionRequiredOutput):
         if version is not None:
@@ -198,6 +214,7 @@ def structure_appliance_install_output(
     appliance_id: str | None = None,
     version: str | None = None,
     confirm: bool | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> ApplianceInstallOutput | ApplianceInstallInvalidResponseOutput:
     """Validate the appliance install result while preserving read-model reuse."""
     try:
@@ -220,6 +237,7 @@ def structure_appliance_install_output(
             appliance_id=appliance_id,
             version=version,
             confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
         return result
     except (TypeError, ValueError, ValidationError, RecursionError):

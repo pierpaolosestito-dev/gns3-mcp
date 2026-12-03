@@ -1,6 +1,7 @@
 """Read local GNS3 appliance definitions and install them as templates."""
 
 import asyncio
+import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Any, Literal
@@ -366,6 +367,37 @@ def _required_image_names(version: dict[str, Any] | None) -> list[str]:
     return sorted(names)
 
 
+def _appliance_install_plan_sha256(
+    gns3: "IGns3Client",
+    *,
+    appliance_id: str,
+    requested_version: str | None,
+    selected_version: dict[str, Any] | None,
+    registry_version: Any,
+    required_image_references: list[str],
+) -> str:
+    controller = getattr(gns3, "base_url", None)
+    if not isinstance(controller, str) or not controller or len(controller) > 4_096:
+        raise ValueError("a bounded configured controller URL is required")
+    selected_name = selected_version.get("name") if selected_version is not None else None
+    payload = {
+        "controller": controller.rstrip("/"),
+        "appliance_id": appliance_id,
+        "requested_version": requested_version,
+        "selected_version": selected_name,
+        "registry_version": registry_version,
+        "required_image_references": required_image_references,
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def appliance_impl(
     gns3: "IGns3Client",
     action: Literal["list", "get", "install"],
@@ -374,6 +406,7 @@ async def appliance_impl(
     search: str | None = None,
     limit: int = 50,
     confirm: bool = False,
+    expected_plan_sha256: str | None = None,
 ) -> str:
     """List/get locally known appliance definitions or preview/install a template."""
     if type(limit) is not int or not 1 <= limit <= 200:
@@ -382,6 +415,34 @@ async def appliance_impl(
             "limit must be between 1 and 200",
             ErrorCode.INVALID_PARAMETER,
         )
+    if action != "install" and expected_plan_sha256 is not None:
+        return _error(
+            "Unexpected appliance plan fingerprint",
+            "expected_plan_sha256 is accepted only for action 'install'.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if action == "install":
+        if expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None
+        ):
+            return _error(
+                "Invalid appliance plan fingerprint",
+                "expected_plan_sha256 must be the 64-character hexadecimal hash from the current preview.",
+                ErrorCode.INVALID_PARAMETER,
+            )
+        if confirm and expected_plan_sha256 is None:
+            return _error(
+                "Appliance plan fingerprint required",
+                "Review the install preview and pass its plan_sha256 as expected_plan_sha256.",
+                ErrorCode.MISSING_PARAMETER,
+            )
+        if not confirm and expected_plan_sha256 is not None:
+            return _error(
+                "Unexpected appliance plan fingerprint",
+                "Preview with confirm=false without expected_plan_sha256; use it only on confirmation.",
+                ErrorCode.INVALID_PARAMETER,
+            )
 
     if action == "list":
         if search is not None and (
@@ -521,6 +582,9 @@ async def appliance_impl(
         )
         if not isinstance(appliance, dict):
             raise ValueError("GNS3 appliance detail response must be a JSON object")
+        response_id = _canonical_appliance_uuid(appliance.get("appliance_id"))
+        if response_id != canonical_id:
+            raise ValueError("GNS3 appliance detail ID did not match the requested UUID")
     except Exception as exc:
         return _error(
             "Failed to read GNS3 appliance",
@@ -547,18 +611,44 @@ async def appliance_impl(
         )
 
     required_images = _required_image_names(selected)
+    try:
+        plan_sha256 = _appliance_install_plan_sha256(
+            gns3,
+            appliance_id=canonical_id,
+            requested_version=version,
+            selected_version=selected,
+            registry_version=appliance.get("registry_version"),
+            required_image_references=required_images,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return _error(
+            "Failed to fingerprint GNS3 appliance installation",
+            "A bounded, serializable controller and appliance plan is required; no template was created.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     preview = {
         "status": "preview",
         "appliance": _summarize(appliance),
         "selected_version": selected.get("name") if selected else version,
         "required_image_references": required_images,
+        "plan_sha256": plan_sha256,
         "image_transfer_requested": False,
         "template_created": False,
         "confirmation_required": True,
     }
     if not confirm:
-        preview["next_action"] = "Repeat with confirm=true to create the GNS3 template."
+        preview["next_action"] = (
+            "Repeat with confirm=true and expected_plan_sha256 copied from this preview "
+            "to create the GNS3 template."
+        )
         return json.dumps(preview, indent=2, ensure_ascii=False)
+
+    if expected_plan_sha256 is None or expected_plan_sha256.casefold() != plan_sha256:
+        return _error(
+            "Appliance install plan changed",
+            "No install request was sent. Review the current preview and confirm its exact plan_sha256.",
+            ErrorCode.INVALID_PARAMETER,
+        )
 
     try:
         template = await gns3.install_appliance(
@@ -570,6 +660,7 @@ async def appliance_impl(
                 "status": "installed",
                 "appliance_id": canonical_id,
                 "selected_version": selected.get("name") if selected else version,
+                "plan_sha256": plan_sha256,
                 "image_transfer_requested": False,
                 "template": _without_download_urls(template),
             },
@@ -596,6 +687,27 @@ def _md5_checksums(images: list[dict[str, Any]]) -> tuple[list[str], dict[str, l
             continue
         names_by_checksum.setdefault(checksum.lower(), []).append(str(image.get("filename", "")))
     return sorted(names_by_checksum), names_by_checksum
+
+
+def _image_template_install_plan_sha256(
+    gns3: "IGns3Client", candidate_checksums: list[str]
+) -> str:
+    controller = getattr(gns3, "base_url", None)
+    if not isinstance(controller, str) or not controller or len(controller) > 4_096:
+        raise ValueError("a bounded configured controller URL is required")
+    payload = {
+        "controller": controller.rstrip("/"),
+        "operation": "install_matching_image_templates",
+        "candidate_checksums": sorted(set(candidate_checksums)),
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 async def _image_install_preview(
@@ -647,21 +759,27 @@ async def _image_install_preview(
                 ],
             }
         )
+    normalized_candidates = sorted(set(candidate_checksums))
+    try:
+        plan_sha256 = _image_template_install_plan_sha256(gns3, normalized_candidates)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("GNS3 image-template plan could not be fingerprinted") from exc
     return (
         {
             "status": "preview",
             "scope": "all_currently_available_controller_images",
-            "candidate_checksums": sorted(set(candidate_checksums)),
+            "candidate_checksums": normalized_candidates,
             "candidate_count": len(candidates),
             "candidates": candidates[:100],
             "truncated": len(candidates) > 100,
+            "plan_sha256": plan_sha256,
             "templates_created": False,
             "note": (
                 "Confirmation will call GNS3's global image installer, which creates templates "
                 "for all matching available images and reports skipped candidates."
             ),
         },
-        sorted(set(candidate_checksums)),
+        normalized_candidates,
     )
 
 
@@ -669,8 +787,30 @@ async def install_image_templates_impl(
     gns3: "IGns3Client",
     confirm: bool = False,
     expected_checksums: list[str] | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> str:
     """Preview or install templates matching images already present in GNS3."""
+    if expected_plan_sha256 is not None and (
+        not isinstance(expected_plan_sha256, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None
+    ):
+        return _error(
+            "Invalid plan fingerprint",
+            "expected_plan_sha256 must be the 64-character hexadecimal hash from the current preview.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if confirm and expected_plan_sha256 is None:
+        return _error(
+            "Plan fingerprint required",
+            "Review the current candidate preview and pass its plan_sha256 as expected_plan_sha256.",
+            ErrorCode.MISSING_PARAMETER,
+        )
+    if not confirm and expected_plan_sha256 is not None:
+        return _error(
+            "Unexpected plan fingerprint",
+            "Preview with confirm=false without expected_plan_sha256; use it only on confirmation.",
+            ErrorCode.INVALID_PARAMETER,
+        )
     if expected_checksums is not None and (
         not isinstance(expected_checksums, list)
         or len(expected_checksums) > MAX_IMAGE_INVENTORY_RECORDS
@@ -696,8 +836,8 @@ async def install_image_templates_impl(
     if not confirm:
         preview["confirmation_required"] = True
         preview["next_action"] = (
-            "Review candidate_checksums and repeat with confirm=true and the same "
-            "expected_checksums to install matching templates."
+            "Review candidate_checksums and plan_sha256; repeat with confirm=true, "
+            "the same expected_checksums, and expected_plan_sha256 to install matching templates."
         )
         return json.dumps(preview, indent=2, ensure_ascii=False)
 
@@ -716,12 +856,19 @@ async def install_image_templates_impl(
             and re.fullmatch(r"[a-fA-F0-9]{32}", checksum)
         )
     }
-    if len(normalized_expected) != len(expected_checksums) or normalized_expected != set(
+    checksums_changed = len(normalized_expected) != len(expected_checksums) or normalized_expected != set(
         candidate_checksums
-    ):
+    )
+    plan_changed = (
+        expected_plan_sha256 is None
+        or expected_plan_sha256.casefold() != preview["plan_sha256"]
+    )
+    if checksums_changed or plan_changed:
         preview["status"] = "changed_since_preview"
         preview["confirmation_required"] = True
-        preview["next_action"] = "Review the current candidates and confirm this new checksum set."
+        preview["next_action"] = (
+            "Review the current candidates and plan_sha256 and confirm the new checksum set."
+        )
         return json.dumps(preview, indent=2, ensure_ascii=False)
 
     try:
@@ -730,6 +877,7 @@ async def install_image_templates_impl(
         return json.dumps(
             {
                 "status": "completed",
+                "plan_sha256": preview["plan_sha256"],
                 "created": [item.model_dump(mode="json") for item in installed.created],
                 "skipped": [item.model_dump(mode="json") for item in installed.skipped],
             },

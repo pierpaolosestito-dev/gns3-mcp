@@ -222,8 +222,8 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `qemu_node_disk_delete` | Superadmin-only preview and deletion of an unreferenced node-local QEMU disk with file/sidecar reconciliation |
 | `image_compatibility` | Strict structured read-only size catalog and MD5 matching; 8 MiB response, 4 MiB output, 1,000 checksums and bounded request/deadline |
 | `image_upload` | Hash and preview an allowed image, then stream once after exact confirmation; cancellation returns a queryable bounded receipt; GNS3 overwrite is unsupported |
-| `appliance` | Strict structured local list/get; UUID-validated install with a 16,384-character version cap; preview or confirm template creation |
-| `image_template_install` | Preview and confirm template creation from matching images already in GNS3; up to 20,000 exact MD5 checksums |
+| `appliance` | Strict structured local list/get; install preview includes a controller/appliance/version/image-bound `plan_sha256`, required again to confirm template creation; version names capped at 16,384 characters |
+| `image_template_install` | Preview matching available images with a controller-bound `plan_sha256`; confirm with that hash and the same set of up to 20,000 exact MD5 checksums |
 | `qemu_template_create` | Preview and create a QEMU template using available controller images |
 | `dynamips_template_create` | Preview and create a Dynamips template from an available controller IOS image |
 | `dynamips_idlepc_calibrate` | Preview and confirm runtime Idle-PC calibration for one existing Dynamips node; may start/stop it |

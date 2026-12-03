@@ -216,11 +216,13 @@ from tools.image_sync_output_models import (
     structure_image_catalog_sync_output,
 )
 from tools.image_template_install_output_models import (
+    IMAGE_TEMPLATE_INSTALL_PLAN_SHA256_PATTERN,
     ImageTemplateInstallInvalidResponseOutput,
     ImageTemplateInstallOutput,
     structure_image_template_install_output,
 )
 from tools.appliance_install_output_models import (
+    APPLIANCE_INSTALL_PLAN_SHA256_PATTERN,
     APPLIANCE_INSTALL_VERSION_MAX_LENGTH,
     APPLIANCE_UUID_PATTERN,
 )
@@ -5927,8 +5929,16 @@ async def appliance(
     ] = 50,
     confirm: Annotated[
         StrictBool,
-        "False previews template creation; True creates the appliance template",
+        "False previews template creation; True creates it after matching plan confirmation",
     ] = False,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        Field(
+            max_length=64,
+            pattern=APPLIANCE_INSTALL_PLAN_SHA256_PATTERN,
+            description="Exact plan_sha256 returned by the current install preview",
+        ),
+    ] = None,
 ) -> ApplianceReadOutput | ApplianceInstallOutput | ApplianceInstallInvalidResponseOutput:
     """Inspect locally known appliance definitions or create their GNS3 template."""
     app: IAppContext = ctx.request_context.lifespan_context
@@ -5940,6 +5950,7 @@ async def appliance(
         search=search,
         limit=limit,
         confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
     )
     if action in {"list", "get"}:
         return structure_appliance_read_output(
@@ -5954,6 +5965,7 @@ async def appliance(
         appliance_id=appliance_id,
         version=version,
         confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
     )
 
 
@@ -5966,13 +5978,21 @@ async def image_template_install(
     ctx: Context,
     confirm: Annotated[
         StrictBool,
-        "False previews matching images; True creates templates for the confirmed checksum set",
+        "False previews matching images; True creates templates for the confirmed checksum set and plan",
     ] = False,
     expected_checksums: Annotated[
         _ImageTemplateChecksums | None,
         (
             "On confirmation, repeat the candidate_checksums returned by the preview "
             "unchanged; at most 20,000 strict 32-character MD5 values"
+        ),
+    ] = None,
+    expected_plan_sha256: Annotated[
+        StrictStr | None,
+        Field(
+            max_length=64,
+            pattern=IMAGE_TEMPLATE_INSTALL_PLAN_SHA256_PATTERN,
+            description="Exact plan_sha256 returned by the current candidate preview",
         ),
     ] = None,
 ) -> ImageTemplateInstallOutput | ImageTemplateInstallInvalidResponseOutput:
@@ -5982,11 +6002,13 @@ async def image_template_install(
         app.gns3,
         confirm=confirm,
         expected_checksums=expected_checksums,
+        expected_plan_sha256=expected_plan_sha256,
     )
     return structure_image_template_install_output(
         result_text,
         confirm=confirm,
         expected_checksums=expected_checksums,
+        expected_plan_sha256=expected_plan_sha256,
     )
 
 
@@ -8632,7 +8654,10 @@ TOOL_REGISTRY = {
         "categories": ["image", "template", "install"],
         "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
-        "description": "Preview matching existing images and confirm template creation for the exact checksum set",
+        "description": (
+            "Preview matching existing images and confirm template creation for the exact "
+            "controller-bound plan and checksum set"
+        ),
         "actions": ["preview", "create"],
     },
     "symbol_inventory": {

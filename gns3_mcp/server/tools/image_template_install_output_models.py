@@ -30,15 +30,18 @@ _MAX_CANDIDATE_ROWS = 100
 _MAX_FILENAMES = 100_000
 _MAX_TEMPLATE_RESULTS = 20_000
 _MD5_PATTERN = r"^[a-f0-9]{32}$"
+IMAGE_TEMPLATE_INSTALL_PLAN_SHA256_PATTERN = r"^[a-fA-F0-9]{64}$"
 _PREVIEW_NOTE = (
     "Confirmation will call GNS3's global image installer, which creates templates "
     "for all matching available images and reports skipped candidates."
 )
 _PREVIEW_NEXT_ACTION = (
-    "Review candidate_checksums and repeat with confirm=true and the same "
-    "expected_checksums to install matching templates."
+    "Review candidate_checksums and plan_sha256; repeat with confirm=true, "
+    "the same expected_checksums, and expected_plan_sha256 to install matching templates."
 )
-_CHANGED_NEXT_ACTION = "Review the current candidates and confirm this new checksum set."
+_CHANGED_NEXT_ACTION = (
+    "Review the current candidates and plan_sha256 and confirm the new checksum set."
+)
 
 
 class _ImageTemplateInstallOutputModel(BaseModel):
@@ -56,6 +59,9 @@ class _ImageTemplateInstallOutputModel(BaseModel):
 
 ImageTemplateChecksum = Annotated[
     StrictStr, Field(pattern=_MD5_PATTERN, min_length=32, max_length=32)
+]
+ImageTemplateInstallPlanSha256 = Annotated[
+    StrictStr, Field(pattern=IMAGE_TEMPLATE_INSTALL_PLAN_SHA256_PATTERN)
 ]
 ImageTemplateFilename = Annotated[StrictStr, Field(max_length=8_192)]
 
@@ -86,6 +92,7 @@ class ImageTemplateCandidatesPreviewOutput(_ImageTemplateInstallOutputModel):
     candidate_checksums: list[ImageTemplateChecksum] = Field(
         min_length=1, max_length=_MAX_CANDIDATE_CHECKSUMS
     )
+    plan_sha256: ImageTemplateInstallPlanSha256
     candidate_count: Annotated[StrictInt, Field(ge=1, le=_MAX_CANDIDATE_CHECKSUMS)]
     candidates: list[ImageTemplateCandidateOutput] = Field(max_length=_MAX_CANDIDATE_ROWS)
     truncated: StrictBool
@@ -125,6 +132,7 @@ class ImageTemplateSkippedResultOutput(_ImageTemplateInstallOutputModel):
 
 class ImageTemplateCompletedOutput(_ImageTemplateInstallOutputModel):
     status: Literal["completed"]
+    plan_sha256: ImageTemplateInstallPlanSha256
     created: list[ImageTemplateCreatedResultOutput] = Field(max_length=_MAX_TEMPLATE_RESULTS)
     skipped: list[ImageTemplateSkippedResultOutput] = Field(max_length=_MAX_TEMPLATE_RESULTS)
 
@@ -221,6 +229,7 @@ def structure_image_template_install_output(
     *,
     confirm: bool | None = None,
     expected_checksums: list[str] | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> ImageTemplateInstallOutput | ImageTemplateInstallInvalidResponseOutput:
     """Strictly validate the existing image-template installation response."""
     try:
@@ -249,19 +258,33 @@ def structure_image_template_install_output(
             payload, strict=True
         )
         if isinstance(result, ImageTemplateCandidatesPreviewOutput):
+            if not confirm and expected_plan_sha256 is not None:
+                raise ValueError("preview request must not include a plan confirmation")
             if result.status == "preview" and confirm is True:
                 raise ValueError("candidate preview does not match a confirmed request")
             if result.status == "changed_since_preview" and confirm is not None:
                 if not confirm or expected_checksums is None:
                     raise ValueError("changed candidate set does not match a confirmed request")
                 expected = _normalize_expected_checksums(expected_checksums)
-                if expected is not None and expected == set(result.candidate_checksums):
+                checksum_set_changed = (
+                    expected is None or expected != set(result.candidate_checksums)
+                )
+                plan_changed = (
+                    not isinstance(expected_plan_sha256, str)
+                    or result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                )
+                if not checksum_set_changed and not plan_changed:
                     raise ValueError("changed candidate set matches the confirmed request")
         elif isinstance(result, ImageTemplateCompletedOutput):
             if confirm is not None:
                 expected = _normalize_expected_checksums(expected_checksums)
                 if not confirm or expected is None or not expected:
                     raise ValueError("completed image templates do not match the confirmation input")
+                if (
+                    not isinstance(expected_plan_sha256, str)
+                    or result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("completed image templates do not match the confirmed plan")
         return result
     except (TypeError, ValueError, ValidationError, RecursionError):
         return _INVALID_IMAGE_TEMPLATE_INSTALL_OUTPUT
