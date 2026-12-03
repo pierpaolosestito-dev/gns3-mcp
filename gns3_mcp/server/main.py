@@ -6304,7 +6304,10 @@ async def docker_template_create(
     memory: Annotated[StrictInt | None, "Optional Docker memory limit in MB (0 means unlimited)"] = None,
     cpus: Annotated[MCPFloat | None, "Optional Docker CPU limit (0 means unlimited)"] = None,
     mac_address: Annotated[str | None, "Optional base MAC address, colon-separated"] = None,
-    start_command: Annotated[str | None, "Optional Docker CMD override"] = None,
+    start_command: Annotated[
+        str | None,
+        "Optional Docker CMD override; included in the plan digest and stored, but redacted from results",
+    ] = None,
     environment: Annotated[
         str | None,
         "Optional Docker environment lines; values are included in the plan hash and stored, but redacted from output",

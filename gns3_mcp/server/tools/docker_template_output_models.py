@@ -60,10 +60,11 @@ _DOCKER_IMAGE_NOT_INSTALLED_MESSAGE = (
 )
 _DOCKER_IMAGE_VERIFICATION = "exact reference observed in the selected compute inventory"
 _DOCKER_ENVIRONMENT_NOTE = (
-    "Environment values are included in the plan hash and stored on the template, but redacted from tool output."
+    "Environment values, Docker start_command and injected config contents are included in the plan "
+    "hash and stored on the template, but redacted from tool output."
 )
 _DOCKER_CONFIGURATION_NOTE = (
-    "Environment values and injected config contents were redacted from this response."
+    "Environment values, Docker start_command and injected config contents were redacted from this response."
 )
 _DOCKER_COMPUTE_UNKNOWN_NOTE = (
     "A missing Docker capability report is unknown; exact image inventory on the selected compute was still queried."
@@ -82,7 +83,6 @@ _DOCKER_SETTING_FIELDS = {
     "image",
     "adapters",
     "mac_address",
-    "start_command",
     "console_type",
     "aux_type",
     "console_auto_start",
@@ -95,8 +95,12 @@ _DOCKER_SETTING_FIELDS = {
     "cpus",
     "custom_adapters",
 }
-_DOCKER_SAFE_SUMMARY_FIELDS = {"environment_summary", "extra_configs_summary"}
-_DOCKER_SECRET_TEMPLATE_FIELDS = {"environment", "extra_configs"}
+_DOCKER_SAFE_SUMMARY_FIELDS = {
+    "environment_summary",
+    "extra_configs_summary",
+    "start_command_summary",
+}
+_DOCKER_SECRET_TEMPLATE_FIELDS = {"environment", "extra_configs", "start_command"}
 _DOCKER_EXPECTED_PAYLOAD_FIELDS = _DOCKER_SETTING_FIELDS | _DOCKER_SECRET_TEMPLATE_FIELDS | {
     "name",
     "version",
@@ -173,6 +177,17 @@ class DockerTemplateEnvironmentSummaryOutput(_DockerTemplateOutputModel):
             raise ValueError("Docker environment summary fields do not match configured state")
         if self.variable_names is not None and self.variable_names != sorted(set(self.variable_names)):
             raise ValueError("Docker environment variable names must be sorted and unique")
+        return self
+
+
+class DockerTemplateStartCommandSummaryOutput(_DockerTemplateOutputModel):
+    provided: StrictBool
+    length_chars: Annotated[StrictInt, Field(ge=0, le=4096)]
+
+    @model_validator(mode="after")
+    def validate_summary_fields(self) -> "DockerTemplateStartCommandSummaryOutput":
+        if self.provided != (self.length_chars > 0):
+            raise ValueError("Docker start command summary fields are inconsistent")
         return self
 
 
@@ -296,12 +311,22 @@ def _extra_configs_summary(value: list[dict[str, Any]] | None) -> list[dict[str,
     return summaries
 
 
+def _start_command_summary(value: str | None) -> dict[str, Any]:
+    if value is None:
+        return {"provided": False, "length_chars": 0}
+    if not isinstance(value, str) or len(value) > 4096 or "\x00" in value:
+        raise ValueError("expected Docker template start command is invalid")
+    return {"provided": bool(value), "length_chars": len(value)}
+
+
 def _safe_expected_settings(payload: dict[str, Any]) -> dict[str, Any]:
     safe = dict(payload)
     environment = safe.pop("environment", None)
     extra_configs = safe.pop("extra_configs", None)
+    start_command = safe.pop("start_command", None)
     safe["environment_summary"] = _environment_summary(environment)
     safe["extra_configs_summary"] = _extra_configs_summary(extra_configs)
+    safe["start_command_summary"] = _start_command_summary(start_command)
     return safe
 
 
@@ -603,8 +628,7 @@ def _validate_created_docker_template(
         not isinstance(mac_address, str) or _DOCKER_MAC_PATTERN.fullmatch(mac_address) is None
     ):
         raise ValueError("created Docker template MAC address is invalid")
-    for field, maximum in (("start_command", 4096), ("extra_hosts", _MAX_DOCKER_TEMPLATE_TEXT_BYTES),
-                           ("console_http_path", 2048)):
+    for field, maximum in (("extra_hosts", _MAX_DOCKER_TEMPLATE_TEXT_BYTES), ("console_http_path", 2048)):
         value = template.get(field)
         if value is not None and (not isinstance(value, str) or len(value.encode("utf-8")) > maximum):
             raise ValueError(f"created Docker template {field} is invalid")
@@ -665,6 +689,10 @@ def _validate_created_docker_template(
     TypeAdapter(DockerTemplateEnvironmentSummaryOutput).validate_python(
         environment_summary, strict=True
     )
+    start_command_summary = template.get("start_command_summary")
+    TypeAdapter(DockerTemplateStartCommandSummaryOutput).validate_python(
+        start_command_summary, strict=True
+    )
     extra_configs_summary = template.get("extra_configs_summary")
     TypeAdapter(
         list[DockerTemplateExtraConfigSummaryOutput]
@@ -673,6 +701,8 @@ def _validate_created_docker_template(
         raise ValueError("created Docker environment summary does not match the request")
     if not _strict_json_equal(extra_configs_summary, expected_safe["extra_configs_summary"]):
         raise ValueError("created Docker config summary does not match the request")
+    if not _strict_json_equal(start_command_summary, expected_safe["start_command_summary"]):
+        raise ValueError("created Docker start command summary does not match the request")
 
 
 def _custom_adapters_match(actual: object, expected: object) -> bool:

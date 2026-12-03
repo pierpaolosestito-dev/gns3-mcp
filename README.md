@@ -205,7 +205,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `docker_image_pull_status` | Compare inventory with a local pre-pull snapshot; notifications are advisory and completion is not causally verified |
 | `docker_image_load` | Preview Docker archive tags/collisions, then stream with explicit replace consent |
 | `docker_image_delete` | Preview and remove an exact per-compute image reference; `force` only bypasses template reference checks |
-| `docker_template_create` | Preview and create a Docker template after checking that its exact image is installed on the selected compute |
+| `docker_template_create` | Preview and create a Docker template after checking its exact compute image; redacts the start command from results |
 | `virtualbox_template_create` | Preview and create a VirtualBox template from an exact VM name on a selected compute |
 | `vmware_template_create` | Preview and create a VMware template from an exact compute-side VMX path |
 | `image_inventory` | Strict structured controller image inventory at `images://`; 8 MiB body, 20,000 records, 4 MiB JSON output, 45-second deadline and explicit partial/truncation counts |

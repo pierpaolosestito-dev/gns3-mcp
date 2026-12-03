@@ -71,14 +71,24 @@ def _extra_config_summary(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _start_command_summary(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {"provided": False, "length_chars": 0}
+    if not isinstance(value, str) or len(value) > 4096 or "\x00" in value:
+        raise ValueError("Docker template start command is invalid")
+    return {"provided": bool(value), "length_chars": len(value)}
+
+
 def _safe_template_settings(payload: dict[str, Any]) -> dict[str, Any]:
     safe = dict(payload)
     environment = safe.pop("environment", None)
     extra_configs = safe.pop("extra_configs", None)
+    start_command = safe.pop("start_command", None)
     safe["environment_summary"] = _environment_summary(environment)
     safe["extra_configs_summary"] = [
         _extra_config_summary(item) for item in (extra_configs or [])
     ]
+    safe["start_command_summary"] = _start_command_summary(start_command)
     return safe
 
 
@@ -431,7 +441,10 @@ async def create_docker_template_impl(
         "name_version_collisions": collisions,
         "plan_sha256": plan_sha256,
         "confirmation_required": True,
-        "environment_note": "Environment values are included in the plan hash and stored on the template, but redacted from tool output.",
+        "environment_note": (
+            "Environment values, Docker start_command and injected config contents are included in the plan "
+            "hash and stored on the template, but redacted from tool output."
+        ),
         "compute_note": (
             "A missing Docker capability report is unknown; exact image inventory on the selected compute was still queried."
             if compute["docker_capability"] == "unknown"
@@ -477,6 +490,13 @@ async def create_docker_template_impl(
         )
 
     def validate_create_acknowledgement(created: dict[str, Any]) -> None:
+        acknowledged_start_command = created.get("start_command")
+        requested_start_command = payload.get("start_command")
+        if requested_start_command is None:
+            if acknowledged_start_command is not None and acknowledged_start_command != "":
+                raise ValueError("GNS3 created Docker start command does not match the request")
+        elif acknowledged_start_command != requested_start_command:
+            raise ValueError("GNS3 created Docker start command does not match the request")
         safe_created = _safe_template_settings(created)
         _validate_created_docker_template(safe_created, expected_payload=payload)
 
@@ -485,7 +505,7 @@ async def create_docker_template_impl(
         payload,
         operation="create_docker_template",
         error_label="GNS3 Docker template creation",
-        redact_error=bool(environment or extra_configs),
+        redact_error=bool(start_command or environment or extra_configs),
         acknowledgement_validator=validate_create_acknowledgement,
     )
     if unknown_outcome is not None:
@@ -502,7 +522,10 @@ async def create_docker_template_impl(
                 "image": image,
                 "image_transfer_requested": False,
                 "plan_sha256": current_hash,
-                "configuration_note": "Environment values and injected config contents were redacted from this response.",
+                "configuration_note": (
+                    "Environment values, Docker start_command and injected config contents were redacted "
+                    "from this response."
+                ),
             },
             indent=2,
             ensure_ascii=False,
