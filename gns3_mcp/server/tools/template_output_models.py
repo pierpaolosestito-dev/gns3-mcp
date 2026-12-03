@@ -154,6 +154,37 @@ _TEMPLATE_SETTING_FIELDS = {
         "remote_console_type",
         "remote_console_http_path",
     },
+    "virtualbox": {
+        "vmname",
+        "ram",
+        "linked_clone",
+        "adapters",
+        "use_any_adapter",
+        "adapter_type",
+        "first_port_name",
+        "port_name_format",
+        "port_segment_size",
+        "headless",
+        "on_close",
+        "console_type",
+        "console_auto_start",
+        "custom_adapters",
+    },
+    "vmware": {
+        "vmx_path",
+        "linked_clone",
+        "first_port_name",
+        "port_name_format",
+        "port_segment_size",
+        "adapters",
+        "adapter_type",
+        "use_any_adapter",
+        "headless",
+        "on_close",
+        "console_type",
+        "console_auto_start",
+        "custom_adapters",
+    },
 }
 _TEMPLATE_STRING_SETTINGS = {
     "qemu": {
@@ -207,6 +238,22 @@ _TEMPLATE_STRING_SETTINGS = {
     "ethernet_hub": set(),
     "ethernet_switch": {"console_type"},
     "cloud": {"remote_console_host", "remote_console_type", "remote_console_http_path"},
+    "virtualbox": {
+        "vmname",
+        "adapter_type",
+        "first_port_name",
+        "port_name_format",
+        "on_close",
+        "console_type",
+    },
+    "vmware": {
+        "vmx_path",
+        "adapter_type",
+        "first_port_name",
+        "port_name_format",
+        "on_close",
+        "console_type",
+    },
 }
 _TEMPLATE_BOOL_SETTINGS = {
     "qemu": {
@@ -224,6 +271,8 @@ _TEMPLATE_BOOL_SETTINGS = {
     "ethernet_hub": set(),
     "ethernet_switch": set(),
     "cloud": set(),
+    "virtualbox": {"linked_clone", "use_any_adapter", "headless", "console_auto_start"},
+    "vmware": {"linked_clone", "use_any_adapter", "headless", "console_auto_start"},
 }
 _TEMPLATE_INT_SETTINGS = {
     "qemu": {"ram", "cpus", "maxcpus", "adapters", "port_segment_size", "cpu_throttling"},
@@ -233,6 +282,8 @@ _TEMPLATE_INT_SETTINGS = {
     "ethernet_hub": set(),
     "ethernet_switch": set(),
     "cloud": {"remote_console_port"},
+    "virtualbox": {"ram", "adapters", "port_segment_size"},
+    "vmware": {"adapters", "port_segment_size"},
 }
 
 _IMAGE_COMPUTE_SCOPE = "controller_inventory_only; per-compute image presence is not verified"

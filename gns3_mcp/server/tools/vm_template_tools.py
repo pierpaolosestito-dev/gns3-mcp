@@ -94,7 +94,7 @@ def _compute_summary(raw: Any, compute_id: str, vm_type: str) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("compute_id") != compute_id:
         raise ValueError("GNS3 compute detail does not match the selected compute ID")
     connected = raw.get("connected")
-    if connected not in (True, False, None):
+    if connected is not None and type(connected) is not bool:
         raise ValueError("GNS3 compute connected status must be boolean or null")
     capabilities = raw.get("capabilities")
     node_types = capabilities.get("node_types") if isinstance(capabilities, dict) else None
@@ -107,6 +107,32 @@ def _compute_summary(raw: Any, compute_id: str, vm_type: str) -> dict[str, Any]:
         "connected": connected,
         "vm_type_capability": capability,
     }
+
+
+def _validate_vm_inventory_record(raw: object, vm_type: str) -> None:
+    if type(raw) is not dict:
+        raise ValueError(f"GNS3 {vm_type} VM inventory record must be an object")
+    if vm_type == "virtualbox":
+        if set(raw) != {"vmname", "ram"}:
+            raise ValueError("GNS3 VirtualBox VM inventory record has an invalid field set")
+        vmname = raw.get("vmname")
+        ram = raw.get("ram")
+        if not isinstance(vmname, str) or not 1 <= len(vmname) <= 512:
+            raise ValueError("GNS3 VirtualBox VM inventory name is invalid")
+        if type(ram) is not int or ram < 0:
+            raise ValueError("GNS3 VirtualBox VM inventory RAM must be a non-negative integer")
+        return
+    if vm_type == "vmware":
+        if set(raw) != {"vmname", "vmx_path"}:
+            raise ValueError("GNS3 VMware VM inventory record has an invalid field set")
+        vmname = raw.get("vmname")
+        vmx_path = raw.get("vmx_path")
+        if not isinstance(vmname, str) or not 1 <= len(vmname) <= 512:
+            raise ValueError("GNS3 VMware VM inventory name is invalid")
+        if not isinstance(vmx_path, str) or not 1 <= len(vmx_path) <= 4096:
+            raise ValueError("GNS3 VMware VM inventory path is invalid")
+        return
+    raise ValueError("GNS3 VM inventory type is unsupported")
 
 
 async def _read_vm_template_plan(
@@ -131,6 +157,8 @@ async def _read_vm_template_plan(
         reference_field = "vmx_path"
     if not isinstance(raw_vms, list):
         raise ValueError(f"GNS3 {vm_type} VM inventory response must be a JSON array")
+    for raw_vm in raw_vms:
+        _validate_vm_inventory_record(raw_vm, vm_type)
     vms = [model.model_validate(item).model_dump(mode="json", exclude_none=False) for item in raw_vms]
     matches = [item for item in vms if item.get(reference_field) == vm_reference]
     if len(matches) != 1:
@@ -261,6 +289,7 @@ async def _preview_or_create_vm_template(
                 "template": created,
                 "compute": current_compute,
                 "verified_vm": current_vm,
+                "plan_sha256": current_hash,
                 "vm_existence_note": "The VM was present immediately before template creation; later removal or runtime failure remains possible.",
             },
             indent=2,
