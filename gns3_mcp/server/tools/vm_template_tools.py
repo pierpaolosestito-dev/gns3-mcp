@@ -92,6 +92,40 @@ def _validated_custom_adapters(value: Any, maximum: int) -> list[dict[str, Any]]
     return result
 
 
+def _build_vm_template_payload(
+    *,
+    vm_type: str,
+    name: str,
+    vm_reference: str,
+    compute_id: str,
+    version: str | None,
+    category: str,
+    usage: str,
+    settings: dict[str, Any],
+    custom_adapters: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Build the exact normalized VM-template payload shared by runner and wrapper."""
+    if vm_type not in {"virtualbox", "vmware"}:
+        raise ValueError("unsupported VM template type")
+    reference_field = "vmname" if vm_type == "virtualbox" else "vmx_path"
+    maximum = MAX_VIRTUALBOX_CUSTOM_ADAPTERS if vm_type == "virtualbox" else MAX_VMWARE_CUSTOM_ADAPTERS
+    validated_adapters = _validated_custom_adapters(custom_adapters, maximum)
+    normalized_version = version.strip() if version else None
+    payload: dict[str, Any] = {
+        "name": name.strip(),
+        "version": normalized_version,
+        "template_type": vm_type,
+        "compute_id": compute_id.strip(),
+        reference_field: vm_reference,
+        "category": category,
+        "usage": usage,
+    }
+    optional_fields = dict(settings)
+    optional_fields["custom_adapters"] = validated_adapters
+    payload.update({field: value for field, value in optional_fields.items() if value is not None})
+    return payload
+
+
 def _compute_summary(raw: Any, compute_id: str, vm_type: str) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("compute_id") != compute_id:
         raise ValueError("GNS3 compute detail does not match the selected compute ID")
@@ -380,42 +414,38 @@ async def create_virtualbox_template_impl(
     if tags is not None and (not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 200 for tag in tags)):
         return _error("Invalid template tags", "tags must contain at most 50 non-empty strings of at most 200 characters.", ErrorCode.INVALID_PARAMETER)
     try:
-        validated_adapters = _validated_custom_adapters(custom_adapters, MAX_VIRTUALBOX_CUSTOM_ADAPTERS)
-    except ValueError as exc:
+        payload = _build_vm_template_payload(
+            vm_type="virtualbox",
+            name=name,
+            vm_reference=vmname,
+            compute_id=compute_id,
+            version=version,
+            category=category,
+            usage=usage,
+            custom_adapters=custom_adapters,
+            settings={
+                "ram": ram,
+                "linked_clone": linked_clone,
+                "adapters": adapters,
+                "use_any_adapter": use_any_adapter,
+                "adapter_type": adapter_type,
+                "first_port_name": first_port_name,
+                "port_name_format": port_name_format,
+                "port_segment_size": port_segment_size,
+                "headless": headless,
+                "on_close": on_close,
+                "console_type": console_type,
+                "console_auto_start": console_auto_start,
+                "default_name_format": default_name_format,
+                "tags": tags,
+            },
+        )
+    except ValueError:
         return _error(
             "Invalid custom adapters",
             "Custom adapters must match the supported format and adapter limit.",
             ErrorCode.INVALID_PARAMETER,
         )
-    normalized_compute_id = compute_id.strip()
-    normalized_version = version.strip() if version else None
-    payload: dict[str, Any] = {
-        "name": name.strip(),
-        "version": normalized_version,
-        "template_type": "virtualbox",
-        "compute_id": normalized_compute_id,
-        "vmname": vmname,
-        "category": category,
-        "usage": usage,
-    }
-    optional_fields = {
-        "ram": ram,
-        "linked_clone": linked_clone,
-        "adapters": adapters,
-        "use_any_adapter": use_any_adapter,
-        "adapter_type": adapter_type,
-        "first_port_name": first_port_name,
-        "port_name_format": port_name_format,
-        "port_segment_size": port_segment_size,
-        "headless": headless,
-        "on_close": on_close,
-        "console_type": console_type,
-        "console_auto_start": console_auto_start,
-        "custom_adapters": validated_adapters,
-        "default_name_format": default_name_format,
-        "tags": tags,
-    }
-    payload.update({field: value for field, value in optional_fields.items() if value is not None})
     return await _preview_or_create_vm_template(
         gns3,
         vm_type="virtualbox",
@@ -491,41 +521,37 @@ async def create_vmware_template_impl(
     if tags is not None and (not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 200 for tag in tags)):
         return _error("Invalid template tags", "tags must contain at most 50 non-empty strings of at most 200 characters.", ErrorCode.INVALID_PARAMETER)
     try:
-        validated_adapters = _validated_custom_adapters(custom_adapters, MAX_VMWARE_CUSTOM_ADAPTERS)
-    except ValueError as exc:
+        payload = _build_vm_template_payload(
+            vm_type="vmware",
+            name=name,
+            vm_reference=vmx_path,
+            compute_id=compute_id,
+            version=version,
+            category=category,
+            usage=usage,
+            custom_adapters=custom_adapters,
+            settings={
+                "linked_clone": linked_clone,
+                "adapters": adapters,
+                "adapter_type": adapter_type,
+                "use_any_adapter": use_any_adapter,
+                "first_port_name": first_port_name,
+                "port_name_format": port_name_format,
+                "port_segment_size": port_segment_size,
+                "headless": headless,
+                "on_close": on_close,
+                "console_type": console_type,
+                "console_auto_start": console_auto_start,
+                "default_name_format": default_name_format,
+                "tags": tags,
+            },
+        )
+    except ValueError:
         return _error(
             "Invalid custom adapters",
             "Custom adapters must match the supported format and adapter limit.",
             ErrorCode.INVALID_PARAMETER,
         )
-    normalized_compute_id = compute_id.strip()
-    normalized_version = version.strip() if version else None
-    payload: dict[str, Any] = {
-        "name": name.strip(),
-        "version": normalized_version,
-        "template_type": "vmware",
-        "compute_id": normalized_compute_id,
-        "vmx_path": vmx_path,
-        "category": category,
-        "usage": usage,
-    }
-    optional_fields = {
-        "linked_clone": linked_clone,
-        "adapters": adapters,
-        "adapter_type": adapter_type,
-        "use_any_adapter": use_any_adapter,
-        "first_port_name": first_port_name,
-        "port_name_format": port_name_format,
-        "port_segment_size": port_segment_size,
-        "headless": headless,
-        "on_close": on_close,
-        "console_type": console_type,
-        "console_auto_start": console_auto_start,
-        "custom_adapters": validated_adapters,
-        "default_name_format": default_name_format,
-        "tags": tags,
-    }
-    payload.update({field: value for field, value in optional_fields.items() if value is not None})
     return await _preview_or_create_vm_template(
         gns3,
         vm_type="vmware",

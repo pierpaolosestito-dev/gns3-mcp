@@ -179,7 +179,11 @@ from tools.docker_image_output_models import (
     structure_docker_image_pull_output,
     structure_docker_image_pull_status_output,
 )
-from tools.docker_template_tools import create_docker_template_impl
+from tools.docker_template_tools import _build_docker_template_payload, create_docker_template_impl
+from tools.docker_template_output_models import (
+    DockerTemplateCreateOutput,
+    structure_docker_template_create_output,
+)
 from tools.drawing_plan_tools import drawing_plan_impl
 from tools.drawing_output_models import DrawingOutput, structure_drawing_output
 from tools.dynamips_template_tools import (
@@ -533,7 +537,12 @@ from tools.template_output_models import (
 from tools.tftp_tools import (
     tftp_impl,
 )
-from tools.vm_template_tools import create_virtualbox_template_impl, create_vmware_template_impl
+from tools.vm_template_tools import (
+    _build_vm_template_payload,
+    create_virtualbox_template_impl,
+    create_vmware_template_impl,
+)
+from tools.vm_template_output_models import VMTemplateCreateOutput, structure_vm_template_create_output
 from tools.workflow_catalog_tools import (
     WorkflowCatalogOutput,
     structure_workflow_catalog_output,
@@ -6747,17 +6756,25 @@ async def docker_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> DockerTemplateCreateOutput:
     """Preview or create a Docker template from an image present on its selected compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_extra_configs = normalize_docker_extra_configs(extra_configs)
         validated_custom_adapters = normalize_docker_custom_adapters(custom_adapters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Docker nested settings do not match the supported schema."}
+        return structure_docker_template_create_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Docker nested settings do not match the supported schema.",
+                }
+            ),
+            expected_payload=None,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_docker_template_impl(
+    result_text = await create_docker_template_impl(
         app.gns3,
         name=name,
         image=image,
@@ -6783,6 +6800,40 @@ async def docker_template_create(
         extra_volumes=extra_volumes,
         extra_configs=validated_extra_configs,
         custom_adapters=validated_custom_adapters,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    expected_payload = _build_docker_template_payload(
+        name=name,
+        image=image,
+        compute_id=compute_id,
+        version=version,
+        category=category,
+        usage=usage,
+        settings={
+            "default_name_format": default_name_format,
+            "tags": tags,
+            "adapters": adapters,
+            "memory": memory,
+            "cpus": cpus,
+            "mac_address": mac_address,
+            "start_command": start_command,
+            "environment": environment,
+            "console_type": console_type,
+            "console_auto_start": console_auto_start,
+            "console_http_port": console_http_port,
+            "console_http_path": console_http_path,
+            "console_resolution": console_resolution,
+            "aux_type": aux_type,
+            "extra_hosts": extra_hosts,
+            "extra_volumes": extra_volumes,
+            "extra_configs": validated_extra_configs,
+            "custom_adapters": validated_custom_adapters,
+        },
+    )
+    return structure_docker_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6845,16 +6896,25 @@ async def virtualbox_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> VMTemplateCreateOutput:
     """Preview or create a VirtualBox template from a VM verified on its compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_custom_adapters = normalize_virtualbox_custom_adapters(custom_adapters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "VirtualBox adapters do not match the supported schema."}
+        return structure_vm_template_create_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "VirtualBox adapters do not match the supported schema.",
+                }
+            ),
+            vm_type="virtualbox",
+            expected_payload={},
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_virtualbox_template_impl(
+    result_text = await create_virtualbox_template_impl(
         app.gns3,
         name=name,
         vmname=vmname,
@@ -6877,6 +6937,42 @@ async def virtualbox_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_vm_template_payload(
+            vm_type="virtualbox",
+            name=name,
+            vm_reference=vmname,
+            compute_id=compute_id,
+            version=version,
+            category=category,
+            usage=usage,
+            custom_adapters=validated_custom_adapters,
+            settings={
+                "ram": ram,
+                "linked_clone": linked_clone,
+                "adapters": adapters,
+                "use_any_adapter": use_any_adapter,
+                "adapter_type": adapter_type,
+                "first_port_name": first_port_name,
+                "port_name_format": port_name_format,
+                "port_segment_size": port_segment_size,
+                "headless": headless,
+                "on_close": on_close,
+                "console_type": console_type,
+                "console_auto_start": console_auto_start,
+                "default_name_format": default_name_format,
+                "tags": tags,
+            },
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_vm_template_create_output(
+        result_text,
+        vm_type="virtualbox",
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6931,16 +7027,22 @@ async def vmware_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> VMTemplateCreateOutput:
     """Preview or create a VMware template from a VMX file verified on its compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_custom_adapters = normalize_vmware_custom_adapters(custom_adapters)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "VMware adapters do not match the supported schema."}
+        return structure_vm_template_create_output(
+            json.dumps(
+                {"status": "invalid_request", "message": "VMware adapters do not match the supported schema."}
+            ),
+            vm_type="vmware",
+            expected_payload={},
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_vmware_template_impl(
+    result_text = await create_vmware_template_impl(
         app.gns3,
         name=name,
         vmx_path=vmx_path,
@@ -6962,6 +7064,41 @@ async def vmware_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_vm_template_payload(
+            vm_type="vmware",
+            name=name,
+            vm_reference=vmx_path,
+            compute_id=compute_id,
+            version=version,
+            category=category,
+            usage=usage,
+            custom_adapters=validated_custom_adapters,
+            settings={
+                "linked_clone": linked_clone,
+                "adapters": adapters,
+                "adapter_type": adapter_type,
+                "use_any_adapter": use_any_adapter,
+                "first_port_name": first_port_name,
+                "port_name_format": port_name_format,
+                "port_segment_size": port_segment_size,
+                "headless": headless,
+                "on_close": on_close,
+                "console_type": console_type,
+                "console_auto_start": console_auto_start,
+                "default_name_format": default_name_format,
+                "tags": tags,
+            },
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_vm_template_create_output(
+        result_text,
+        vm_type="vmware",
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )

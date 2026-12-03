@@ -4377,3 +4377,11 @@ I wrapper `vpcs_template_create`, `ethernet_hub_template_create`, `ethernet_swit
 Il modello strict condiviso `TemplateInvalidRequestOutput` preserva lo status `{status,message}` già restituito prima del runner da hub/switch/Cloud quando il mapping non è valido; l'output type lo include solo per famiglie che possono emetterlo. Il parser network classifica prima ErrorResponse e `invalid_request`, poi valida e correla `expected_payload`, così gli errori originali restano leggibili anche con dati input non normalizzabili.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions sui quattro wrapper, parser e builder condivisi; ordine parser prima di expected-payload validation; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. Capability/tag e descrizioni pubbliche restano nella tranche H2f6i5f.
+
+### H2f6i5d3 - Wiring output template Docker/VirtualBox/VMware (2026-12-03)
+
+I wrapper `docker_template_create`, `virtualbox_template_create` e `vmware_template_create` ora restituiscono i parser strict e dichiarano i rispettivi union output. `_build_docker_template_payload` è condiviso col runner: normalizza nome, versione e compute ID e omette solo optional field assenti. Il wrapper usa gli extra config e custom adapter già normalizzati. Il payload atteso include `start_command` raw solo per correlare il summary; il parser verifica il valore senza serializzarlo, mantenendo quindi la redazione introdotta in H2f6i4j.
+
+`_build_vm_template_payload` viene usato sia dai runner VirtualBox/VMware sia dai wrapper; tiene distinto `vmname` da `vmx_path`, conserva la versione normalizzata e omette impostazioni opzionali assenti. I custom adapter passano dal medesimo validatore/canonicalizzatore nel builder. I parser Docker/VM già classificano `invalid_request` ed ErrorResponse prima della correlazione payload, perciò quegli errori restano leggibili anche se il payload atteso non si costruisce.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions sui tre wrapper, parser e builder condivisi; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. Capability/tag e descrizioni pubbliche restano nella tranche H2f6i5f.

@@ -92,6 +92,31 @@ def _safe_template_settings(payload: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
+def _build_docker_template_payload(
+    *,
+    name: str,
+    image: str,
+    compute_id: str,
+    version: str | None,
+    category: str,
+    usage: str,
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the exact normalized Docker payload shared by the runner and MCP wrapper."""
+    normalized_version = version.strip() if version and version.strip() else None
+    payload: dict[str, Any] = {
+        "name": name.strip(),
+        "version": normalized_version,
+        "template_type": "docker",
+        "compute_id": compute_id.strip(),
+        "image": image,
+        "category": category,
+        "usage": usage,
+    }
+    payload.update({field: value for field, value in settings.items() if value is not None})
+    return payload
+
+
 def _safe_compute_summary(raw: Any, compute_id: str) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("compute_id") != compute_id:
         raise ValueError("GNS3 compute detail does not match the selected compute ID")
@@ -375,18 +400,7 @@ async def create_docker_template_impl(
     ):
         return _error("Invalid confirmation", "confirm must be boolean and expected_plan_sha256 must be a 64-character SHA-256 hex value.", ErrorCode.INVALID_PARAMETER)
 
-    normalized_name = name.strip()
     normalized_compute_id = compute_id.strip()
-    normalized_version = version.strip() if version and version.strip() else None
-    payload: dict[str, Any] = {
-        "name": normalized_name,
-        "version": normalized_version,
-        "template_type": "docker",
-        "compute_id": normalized_compute_id,
-        "image": image,
-        "category": category,
-        "usage": usage,
-    }
     optional_fields = {
         "default_name_format": default_name_format,
         "tags": tags,
@@ -407,7 +421,15 @@ async def create_docker_template_impl(
         "extra_configs": extra_configs,
         "custom_adapters": custom_adapters,
     }
-    payload.update({field: value for field, value in optional_fields.items() if value is not None})
+    payload = _build_docker_template_payload(
+        name=name,
+        image=image,
+        compute_id=compute_id,
+        version=version,
+        category=category,
+        usage=usage,
+        settings=optional_fields,
+    )
 
     try:
         compute, image_matches, collisions, plan_sha256 = await _read_docker_template_plan(
