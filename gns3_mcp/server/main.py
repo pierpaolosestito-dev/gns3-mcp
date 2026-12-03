@@ -94,7 +94,7 @@ from models import (
     TrafficMarkerUpdateRequest,
 )
 from mcp_input_types import MCPFloat
-from error_utils import redacted_exception_summary
+from error_utils import redacted_exception_summary, validation_error
 from mutation_policy import policy_status
 from notification_manager import NotificationManager
 from resources.resource_boundary import (
@@ -151,6 +151,10 @@ from tools.resource_pool_inventory_output_models import (
 )
 from tools.console_tools import (
     console_batch_impl,
+)
+from tools.console_batch_output_models import (
+    ConsoleBatchOutput,
+    structure_console_batch_output,
 )
 from tools.docker_image_tools import (
     docker_image_delete_impl,
@@ -242,6 +246,12 @@ from tools.link_capture_output_models import (
     structure_capture_stream_output,
     structure_capture_viewer_restart_output,
 )
+from tools.pcap_analysis_output_models import (
+    PcapFrameSearchOutput,
+    PcapTimelineOutput,
+    structure_pcap_frame_search_output,
+    structure_pcap_timeline_output,
+)
 from tools.pcap_analysis_tools import pcap_frame_search_impl, pcap_timeline_impl
 from tools.link_reset_tools import link_reset_plan_impl
 from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
@@ -265,6 +275,8 @@ from tools.network_template_tools import (
     create_vpcs_template_impl,
 )
 from tools.node_tools import (
+    MAX_NODE_FILE_CONTENT_BYTES,
+    MAX_NODE_FILE_PROJECT_LIST_BYTES,
     configure_node_network_impl,
     delete_node_plan_impl,
     get_node_file_impl,
@@ -275,12 +287,25 @@ from tools.node_tools import (
     set_node_plan_impl,
     write_node_file_impl,
 )
+from tools.node_file_output_models import (
+    NodeFileOutput,
+    structure_node_file_output,
+)
 from tools.node_file_tools import node_file_inventory_impl
 from tools.node_file_inventory_output_models import (
     NodeFileInventoryOutput,
     structure_node_file_inventory_output,
 )
 from tools.ssh_file_upload_tools import ssh_file_upload_impl
+from tools.ssh_file_upload_output_models import (
+    SshFileUploadOutput,
+    structure_ssh_file_upload_output,
+)
+from tools.ssh_batch_output_models import (
+    SSHBatchInvalidResponseOutput,
+    SSHBatchOutput,
+    structure_ssh_batch_output,
+)
 from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_import_tools import project_archive_import_impl
@@ -601,6 +626,31 @@ async def _run_dynamips_idlepc_with_receipt(
         raise
     finally:
         reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
+async def _run_ssh_file_upload_with_receipt(
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain a target-bound receipt when a confirmed SFTP upload is cancelled."""
+    if (
+        confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("ssh_file_upload", fingerprint.casefold())
+    receipt.begin("ssh_file_upload")
+    receipt_token = set_active_operation_receipt(receipt)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
         reset_active_operation_receipt(receipt_token)
 
 
@@ -3371,7 +3421,12 @@ async def node_wait(
     )
 
 
-@mcp.tool(name="console", tags={"console", "device-access", "bulk", "automation", "mutating"})
+@mcp.tool(
+    name="console",
+    tags={
+        "console", "device-access", "bulk", "automation", "mutating", "bounded", "strict-output",
+    },
+)
 async def console(
     ctx: Context,
     operations: Annotated[
@@ -3384,7 +3439,7 @@ async def console(
             max_length=32,
         ),
     ],
-) -> str:
+) -> ConsoleBatchOutput:
     """Execute console operations (BATCH-ONLY)
 
     v0.47.0: Batch-only console tool. Individual console tools removed (aggressive consolidation).
@@ -3510,15 +3565,18 @@ async def console(
     try:
         validated_operations = normalize_console_operations(operations)
     except ValueError as exc:
-        return json.dumps(
-            {
-                "status": "invalid_request",
-                "error": "invalid_console_batch",
-                "message": str(exc),
-            },
-            indent=2,
+        return structure_console_batch_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "error": "invalid_console_batch",
+                    "message": str(exc),
+                },
+                indent=2,
+            )
         )
-    return await console_batch_impl(app, validated_operations)
+    result_text = await console_batch_impl(app, validated_operations)
+    return structure_console_batch_output(result_text)
 
 
 @mcp.tool(
@@ -4257,7 +4315,7 @@ async def link_capture(
 
 @mcp.tool(
     name="pcap_timeline",
-    tags={"packet-capture", "local-file", "read-only", "bounded"},
+    tags={"packet-capture", "local-file", "read-only", "bounded", "metadata-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def pcap_timeline(
@@ -4269,7 +4327,7 @@ async def pcap_timeline(
         StrictInt,
         "Timeline bucket width in whole seconds, from 1 to 3600",
     ] = 1,
-) -> str:
+) -> PcapTimelineOutput:
     """Summarize packet counts and captured/original bytes from an allowlisted local PCAP.
 
     The parser accepts classic PCAP 2.4 only, streams without retaining frame
@@ -4277,12 +4335,15 @@ async def pcap_timeline(
     scan time. PCAPNG and packet/protocol decoding are not supported. Results
     contain no local full path, packet bytes, addresses, or protocol contents.
     """
-    return await pcap_timeline_impl(file_path, bucket_seconds)
+    result = await pcap_timeline_impl(file_path, bucket_seconds)
+    return structure_pcap_timeline_output(result)
 
 
 @mcp.tool(
     name="pcap_frame_search",
-    tags={"packet-capture", "local-file", "read-only", "bounded", "metadata-only"},
+    tags={
+        "packet-capture", "local-file", "read-only", "bounded", "metadata-only", "strict-output",
+    },
     annotations={"read_only": True},
 )
 async def pcap_frame_search(
@@ -4307,14 +4368,14 @@ async def pcap_frame_search(
         "Inclusive maximum captured frame length in bytes",
     ] = None,
     result_limit: Annotated[StrictInt, "Maximum metadata rows to return, from 1 to 100"] = 50,
-) -> str:
+) -> PcapFrameSearchOutput:
     """Search classic PCAP frame metadata by timestamp and captured length.
 
     At least one filter bound is required. The entire scan remains subject to
     the same local allowlist, byte/frame/deadline limits as pcap_timeline; the
     response never includes frame bytes, addresses, or protocol contents.
     """
-    return await pcap_frame_search_impl(
+    result = await pcap_frame_search_impl(
         file_path,
         start_timestamp_unix_ns=start_timestamp_unix_ns,
         end_timestamp_unix_ns=end_timestamp_unix_ns,
@@ -4322,6 +4383,7 @@ async def pcap_frame_search(
         max_captured_bytes=max_captured_bytes,
         result_limit=result_limit,
     )
+    return structure_pcap_frame_search_output(result)
 
 
 @mcp.tool(
@@ -4711,6 +4773,7 @@ def operation_receipt(
             "lab_plan",
             "workflow_run",
             "image_upload",
+            "ssh_file_upload",
             "image_delete",
             "dynamips_idlepc",
             "node_mutation",
@@ -6594,7 +6657,7 @@ async def template_base_config(
 
 @mcp.tool(
     name="node_file",
-    tags={"node", "docker", "modifies-state"},
+    tags={"node", "docker", "modifies-state", "bounded", "strict-output"},
 )
 async def node_file(
     ctx: Context,
@@ -6602,16 +6665,21 @@ async def node_file(
         Literal["read", "write", "configure_network"],
         "Action: 'read' (get file), 'write' (update file), or 'configure_network' (network config workflow)",
     ],
-    node_name: Annotated[str, "Name of the Docker node"],
+    node_name: Annotated[str, Field(max_length=128, description="Name of the Docker node")],
     file_path: Annotated[
-        str | None, "Path relative to container root (required for 'read' and 'write')"
+        str | None,
+        Field(max_length=4_096, description="Path relative to container root (read/write)"),
     ] = None,
-    content: Annotated[str | None, "File contents (required for 'write')"] = None,
+    content: Annotated[
+        str | None,
+        Field(max_length=MAX_NODE_FILE_CONTENT_BYTES, description="File contents for write"),
+    ] = None,
     interfaces: Annotated[
-        list | None, "List of interface configs (required for 'configure_network')"
+        list | None,
+        Field(max_length=64, description="Up to 64 interface configs for configure_network"),
     ] = None,
-) -> str:
-    """Manage Docker node files (CRUD operations)
+) -> NodeFileOutput:
+    """Manage bounded Docker/VPCS node file and network configuration workflows.
 
     v0.47.0: CRUD-style consolidation of get_node_file, write_node_file, and configure_node_network.
 
@@ -6623,8 +6691,9 @@ async def node_file(
     IMPORTANT: Use 'configure_network' for network configuration as it handles the complete
     workflow (write config → restart node → apply changes).
 
-    Returns:
-        JSON with file contents, confirmation message, or configured interfaces
+    Output is structured by action. Project/node inventories are capped at 4 MiB,
+    file reads and writes at 1 MiB UTF-8 bytes, and file paths at 4,096 characters.
+    The GNS3 file route is not guaranteed to confine symlinks to the node directory.
 
     Examples:
         # Read file
@@ -6646,36 +6715,76 @@ async def node_file(
     """
     app: IAppContext = ctx.request_context.lifespan_context
 
-    error = await validate_current_project(app)
+    error = await validate_current_project(
+        app, max_response_bytes=MAX_NODE_FILE_PROJECT_LIST_BYTES
+    )
     if error:
-        return error
+        return structure_node_file_output(action, error)
 
     if action == "read":
         # Read file from Docker node
         if not file_path:
-            raise ValueError("file_path is required for 'read' action")
+            return structure_node_file_output(
+                action,
+                validation_error(
+                    message="file_path is required for 'read' action",
+                    parameter="file_path",
+                ),
+            )
 
-        return await get_node_file_impl(app.gns3, app.current_project_id, node_name, file_path)
+        return structure_node_file_output(
+            action,
+            await get_node_file_impl(app.gns3, app.current_project_id, node_name, file_path),
+        )
 
     elif action == "write":
         # Write file to Docker node
         if not file_path:
-            raise ValueError("file_path is required for 'write' action")
+            return structure_node_file_output(
+                action,
+                validation_error(
+                    message="file_path is required for 'write' action",
+                    parameter="file_path",
+                ),
+            )
         if not content:
-            raise ValueError("content is required for 'write' action")
+            return structure_node_file_output(
+                action,
+                validation_error(
+                    message="non-empty content is required for 'write' action",
+                    parameter="content",
+                ),
+            )
 
-        return await write_node_file_impl(
-            app.gns3, app.current_project_id, node_name, file_path, content
+        return structure_node_file_output(
+            action,
+            await write_node_file_impl(
+                app.gns3, app.current_project_id, node_name, file_path, content
+            ),
         )
 
     elif action == "configure_network":
         # Configure network interfaces (full workflow)
         if not interfaces:
-            raise ValueError("interfaces list is required for 'configure_network' action")
+            return structure_node_file_output(
+                action,
+                validation_error(
+                    message="interfaces list is required for 'configure_network' action",
+                    parameter="interfaces",
+                ),
+            )
 
-        return await configure_node_network_impl(
-            app.gns3, app.current_project_id, node_name, interfaces
+        return structure_node_file_output(
+            action,
+            await configure_node_network_impl(
+                app.gns3, app.current_project_id, node_name, interfaces
+            ),
         )
+
+    return structure_node_file_output(
+        action,
+        validation_error(message="Unsupported node_file action", parameter="action"),
+    )
 
 
 @mcp.tool(
@@ -6704,7 +6813,10 @@ async def node_file_inventory(
 
 @mcp.tool(
     name="ssh_file_upload",
-    tags={"ssh", "file", "mutating", "requires-confirmation", "bounded"},
+    tags={
+        "ssh", "file", "plan", "mutating", "requires-confirmation", "bounded",
+        "metadata-only", "strict-output", "cancellation-receipt",
+    },
 )
 async def ssh_file_upload(
     ctx: Context,
@@ -6716,24 +6828,31 @@ async def ssh_file_upload(
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 returned by the latest preview"
     ] = None,
-) -> str:
+) -> SshFileUploadOutput:
     """Upload a file over SFTP into a confirmed Linux guest SSH session directory.
 
     Requires an existing connected SSH session whose Netmiko device_type is exactly
     'linux' and whose guest offers the SFTP subsystem. This label does not independently
     verify the guest OS. The proxy writes only a new basename in the server-normalized
     initial SFTP directory; use TFTP staging for guest-initiated pulls when SFTP is absent.
+    After cancellation, query operation_receipt with scope ssh_file_upload and the exact
+    confirmed plan_sha256; uncertain outcomes require guest inspection before retrying.
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await ssh_file_upload_impl(
-        app,
-        project_id,
-        node_id,
-        filename,
-        content_base64,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_ssh_file_upload_with_receipt(
+        confirm,
+        expected_plan_sha256,
+        ssh_file_upload_impl(
+            app,
+            project_id,
+            node_id,
+            filename,
+            content_base64,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
+    return structure_ssh_file_upload_output(result_text)
 
 
 @mcp.tool(
@@ -7064,7 +7183,12 @@ async def proxy_ping(
     return await proxy_ping_impl(target, count, timeout_seconds, proxy)
 
 
-@mcp.tool(name="ssh", tags={"ssh", "device-access", "bulk", "automation", "mutating"})
+@mcp.tool(
+    name="ssh",
+    tags={
+        "ssh", "device-access", "bulk", "automation", "mutating", "bounded", "strict-output",
+    },
+)
 async def ssh(
     ctx: Context,
     operations: Annotated[
@@ -7080,7 +7204,7 @@ async def ssh(
             max_length=MAX_SSH_BATCH_OPERATIONS,
         ),
     ],
-) -> str:
+) -> SSHBatchOutput | SSHBatchInvalidResponseOutput:
     """Execute SSH operations (BATCH-ONLY)
 
     v0.47.0: Batch-only SSH tool. Individual SSH tools removed (aggressive consolidation).
@@ -7166,15 +7290,18 @@ async def ssh(
     try:
         validated_operations = normalize_ssh_operations(operations)
     except ValueError as exc:
-        return json.dumps(
-            {
-                "status": "invalid_request",
-                "error": "invalid_ssh_batch",
-                "message": str(exc),
-            },
-            indent=2,
+        return structure_ssh_batch_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "error": "invalid_ssh_batch",
+                    "message": str(exc),
+                },
+                indent=2,
+            )
         )
-    return await ssh_batch_impl(app, validated_operations)
+    result_text = await ssh_batch_impl(app, validated_operations)
+    return structure_ssh_batch_output(result_text)
 
 
 # ============================================================================
@@ -7757,16 +7884,22 @@ TOOL_REGISTRY = {
     },
     "pcap_timeline": {
         "categories": ["packet-capture", "analysis", "local-file"],
-        "capabilities": ["read-only", "bounded", "metadata-only"],
+        "capabilities": ["read-only", "bounded", "metadata-only", "strict-output"],
         "resources": [],
-        "description": "Summarize a classic PCAP file from the configured local export directories without exposing packet payloads or full paths",
+        "description": (
+            "Return strict structured timeline metadata from an allowlisted classic PCAP "
+            "without exposing packet payloads or full paths"
+        ),
         "actions": ["timeline"],
     },
     "pcap_frame_search": {
         "categories": ["packet-capture", "analysis", "local-file"],
-        "capabilities": ["read-only", "bounded", "metadata-only"],
+        "capabilities": ["read-only", "bounded", "metadata-only", "strict-output"],
         "resources": [],
-        "description": "Search bounded classic PCAP frame metadata by timestamp or captured length without returning packet bytes",
+        "description": (
+            "Return strict structured, bounded frame metadata matches by timestamp or length "
+            "without packet bytes"
+        ),
         "actions": ["search"],
     },
     "drawing": {
@@ -7778,9 +7911,9 @@ TOOL_REGISTRY = {
     },
     "node_file": {
         "categories": ["docker", "node"],
-        "capabilities": ["CRUD", "mutating"],
+        "capabilities": ["CRUD", "mutating", "bounded", "strict-output"],
         "resources": [],
-        "description": "Manage Docker node files (read, write, configure network)",
+        "description": "Manage bounded node files and configure network with action-specific structured output",
         "actions": ["read", "write", "configure_network"],
     },
     "node_file_inventory": {
@@ -7792,9 +7925,15 @@ TOOL_REGISTRY = {
     },
     "ssh_file_upload": {
         "categories": ["ssh", "file", "guest"],
-        "capabilities": ["bounded", "plan", "mutating", "requires-confirmation"],
+        "capabilities": [
+            "bounded", "plan", "mutating", "requires-confirmation", "metadata-only",
+            "strict-output", "cancellation-receipt",
+        ],
         "resources": [],
-        "description": "Preview and confirm a bounded no-overwrite SFTP upload to an exact Linux-labeled guest session",
+        "description": (
+            "Preview and confirm a bounded no-overwrite SFTP upload; strict metadata-only output and "
+            "a process-local cancellation receipt keyed by the confirmed plan hash"
+        ),
         "actions": ["preview", "upload"],
     },
     "docker_image_inventory": {
@@ -8071,7 +8210,7 @@ TOOL_REGISTRY = {
             "Read a bounded redacted cancellation receipt by the already-confirmed fingerprint, "
             "including link capture lifecycle and local export cleanup, image deletion, "
             "Dynamips Idle-PC calibration, and "
-            "API-key, user, group, role, and ACL actions; "
+            "guest SFTP uploads, API-key, user, group, role, and ACL actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
@@ -8253,16 +8392,22 @@ TOOL_REGISTRY = {
     },
     "console": {
         "categories": ["console", "device-access", "automation"],
-        "capabilities": ["batch", "bulk", "mutating"],
+        "capabilities": ["batch", "bulk", "mutating", "bounded", "strict-output"],
         "resources": ["sessions://console/"],
-        "description": "Execute console operations in batch (send, read, keystroke, send_and_wait)",
+        "description": "Execute bounded console operations in batch with strict action-specific output",
         "actions": ["batch"],
     },
     "ssh": {
         "categories": ["ssh", "device-access", "automation"],
-        "capabilities": ["batch", "bulk", "mutating"],
+        "capabilities": ["batch", "bulk", "mutating", "bounded", "strict-output"],
         "resources": ["sessions://ssh/"],
-        "description": "Execute serialized SSH operations (configure, command, read, job_status, job_wait, disconnect); job_wait polls an exact project/node/job scope for up to 120 seconds plus one bounded final read, with output omitted; configure resolves server-mounted password_secret_ref values, rejects raw credentials, and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; stops on failure, pending, or uncertain jobs without rollback",
+        "description": (
+            "Run SSH operations (configure, command, read, job_status, job_wait, disconnect); strict bounded output; "
+            "job_wait polls exact project/node/job scope for 120 seconds plus one bounded final read and omits output; "
+            "configure resolves server-mounted secret references, rejects raw credentials, "
+            "and requires protected proxy/registry transport; busy or mismatched sessions return conflicts; "
+            "pending/failed/uncertain outcomes stop later operations without rollback"
+        ),
         "actions": ["batch"],
     },
     "proxy_ping": {

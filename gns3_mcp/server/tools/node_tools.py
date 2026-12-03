@@ -21,6 +21,7 @@ from exceptions import (
     GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
 )
+from gns3_client import GNS3NodeFileLimitError
 from error_utils import (
     create_error_response,
     node_not_found_error,
@@ -51,6 +52,27 @@ if TYPE_CHECKING:
     from interfaces import IAppContext, IGns3Client
 
 logger = logging.getLogger(__name__)
+
+MAX_NODE_FILE_PROJECT_LIST_BYTES = 4 * 1024 * 1024
+MAX_NODE_FILE_NODE_LIST_BYTES = 4 * 1024 * 1024
+MAX_NODE_FILE_CONTENT_BYTES = 1024 * 1024
+
+
+def _node_file_limit_error(node_name: str, limit_kind: str) -> str:
+    return create_error_response(
+        error="Node file payload exceeds its configured byte limit",
+        error_code=ErrorCode.INVALID_PARAMETER.value,
+        details=(
+            f"{limit_kind} is limited to {MAX_NODE_FILE_CONTENT_BYTES} bytes. "
+            "Use a smaller file or an appropriate guest transfer workflow."
+        ),
+        suggested_action="Reduce the file to the documented byte limit, then retry.",
+        context={
+            "node_name": node_name,
+            "limit_bytes": MAX_NODE_FILE_CONTENT_BYTES,
+            "limit_kind": limit_kind,
+        },
+    )
 
 # SSH Proxy API URL (defaults to GNS3 host IP)
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
@@ -4789,7 +4811,9 @@ async def get_node_file_impl(
         return project_not_found_error()
 
     try:
-        nodes = await gns3.get_nodes(current_project_id)
+        nodes = await gns3.get_nodes(
+            current_project_id, max_response_bytes=MAX_NODE_FILE_NODE_LIST_BYTES
+        )
         node = next((n for n in nodes if n["name"] == node_name), None)
 
         if not node:
@@ -4814,12 +4838,19 @@ async def get_node_file_impl(
                 },
             )
 
-        content = await gns3.get_node_file(current_project_id, node["node_id"], file_path)
+        content = await gns3.get_node_file(
+            current_project_id,
+            node["node_id"],
+            file_path,
+            max_response_bytes=MAX_NODE_FILE_CONTENT_BYTES,
+        )
 
         return json.dumps(
             {"node_name": node_name, "file_path": file_path, "content": content}, indent=2
         )
 
+    except GNS3NodeFileLimitError:
+        return _node_file_limit_error(node_name, "read_response_bytes")
     except Exception as e:
         return create_error_response(
             error=f"Failed to read a file from node '{node_name}'",
@@ -4854,7 +4885,19 @@ async def write_node_file_impl(
         return project_not_found_error()
 
     try:
-        nodes = await gns3.get_nodes(current_project_id)
+        content_size = len(content.encode("utf-8", errors="strict"))
+    except (AttributeError, UnicodeEncodeError):
+        return validation_error(
+            message="File content must be valid UTF-8 text",
+            parameter="content",
+        )
+    if content_size > MAX_NODE_FILE_CONTENT_BYTES:
+        return _node_file_limit_error(node_name, "write_content_bytes")
+
+    try:
+        nodes = await gns3.get_nodes(
+            current_project_id, max_response_bytes=MAX_NODE_FILE_NODE_LIST_BYTES
+        )
         node = next((n for n in nodes if n["name"] == node_name), None)
 
         if not node:
@@ -4879,7 +4922,13 @@ async def write_node_file_impl(
                 },
             )
 
-        await gns3.write_node_file(current_project_id, node["node_id"], file_path, content)
+        await gns3.write_node_file(
+            current_project_id,
+            node["node_id"],
+            file_path,
+            content,
+            max_content_bytes=MAX_NODE_FILE_CONTENT_BYTES,
+        )
 
         return json.dumps(
             {
@@ -4891,6 +4940,8 @@ async def write_node_file_impl(
             indent=2,
         )
 
+    except GNS3NodeFileLimitError:
+        return _node_file_limit_error(node_name, "write_content_bytes")
     except Exception as e:
         return create_error_response(
             error=f"Failed to write a file to node '{node_name}'",
@@ -4940,8 +4991,9 @@ async def configure_node_network_impl(
                 parsed_interfaces.append(NetworkInterfaceDHCP(**iface_dict))
             else:
                 return validation_error(
-                    field="interfaces[].mode",
                     message="Invalid interface mode; use 'static' or 'dhcp'",
+                    parameter="interfaces[].mode",
+                    valid_values=["static", "dhcp"],
                 )
 
         config = NetworkConfig(interfaces=parsed_interfaces)
@@ -4950,7 +5002,9 @@ async def configure_node_network_impl(
         interfaces_content = config.to_debian_interfaces()
 
         # Get node
-        nodes = await gns3.get_nodes(current_project_id)
+        nodes = await gns3.get_nodes(
+            current_project_id, max_response_bytes=MAX_NODE_FILE_NODE_LIST_BYTES
+        )
         node = next((n for n in nodes if n["name"] == node_name), None)
 
         if not node:
@@ -4977,7 +5031,11 @@ async def configure_node_network_impl(
 
         # Write interfaces file
         await gns3.write_node_file(
-            current_project_id, node["node_id"], "etc/network/interfaces", interfaces_content
+            current_project_id,
+            node["node_id"],
+            "etc/network/interfaces",
+            interfaces_content,
+            max_content_bytes=MAX_NODE_FILE_CONTENT_BYTES,
         )
 
         # Restart node to apply configuration
@@ -5039,6 +5097,8 @@ async def configure_node_network_impl(
             indent=2,
         )
 
+    except GNS3NodeFileLimitError:
+        return _node_file_limit_error(node_name, "write_content_bytes")
     except Exception as e:
         return create_error_response(
             error=f"Failed to configure network on node '{node_name}'",

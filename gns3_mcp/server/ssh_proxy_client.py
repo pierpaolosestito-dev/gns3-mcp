@@ -9,6 +9,14 @@ from urllib.parse import urlsplit
 import httpx
 
 _MAX_BOUNDED_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024
+SSH_PROXY_CONFIGURE_RESPONSE_MAX_BYTES = 64 * 1024
+SSH_PROXY_COMMAND_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+SSH_PROXY_BUFFER_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+SSH_PROXY_JOB_STATUS_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+SSH_PROXY_DISCONNECT_RESPONSE_MAX_BYTES = 64 * 1024
+SSH_PROXY_PING_RESPONSE_MAX_BYTES = 64 * 1024
+SSH_PROXY_HISTORY_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
+SSH_PROXY_SESSION_STATUS_RESPONSE_MAX_BYTES = 64 * 1024
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -76,6 +84,69 @@ async def request_bounded_json(
         parse_constant=_reject_nonstandard_json_constant,
     )
     return 200, payload
+
+
+async def request_bounded_response_json(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int,
+    params: dict[str, Any] | None = None,
+    json_body: Any = None,
+    timeout: float | httpx.Timeout | None = None,
+) -> tuple[int, Any | None]:
+    """Stream one proxy JSON response, including bounded HTTP error bodies."""
+    if (
+        method not in {"GET", "POST", "DELETE"}
+        or type(max_bytes) is not int
+        or not 1 <= max_bytes <= _MAX_BOUNDED_PROXY_RESPONSE_BYTES
+    ):
+        raise ValueError("Invalid bounded SSH proxy request settings")
+    request_headers = {"Accept-Encoding": "identity"}
+    stream_options: dict[str, Any] = {
+        "params": params,
+        "json": json_body,
+        "headers": request_headers,
+    }
+    if timeout is not None:
+        stream_options["timeout"] = timeout
+    async with client.stream(
+        method,
+        url,
+        **stream_options,
+    ) as response:
+        status_code = response.status_code
+        encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+        if encoding not in {"", "identity"}:
+            return status_code, None
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                return status_code, None
+            if declared_length < 0 or declared_length > max_bytes:
+                return status_code, None
+
+        body = bytearray()
+        async for chunk in response.aiter_bytes(
+            chunk_size=min(64 * 1024, max_bytes - len(body) + 1)
+        ):
+            if len(body) + len(chunk) > max_bytes:
+                return status_code, None
+            body.extend(chunk)
+
+    try:
+        text = bytes(body).decode("utf-8", errors="strict")
+        payload = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError, OverflowError):
+        return status_code, None
+    return status_code, payload
 
 
 def _configured_proxy_url() -> str:

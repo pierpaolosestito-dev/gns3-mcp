@@ -43,7 +43,17 @@ from guest_secrets import (
 )
 from models import ErrorCode
 from mutation_policy import ensure_mutations_allowed, get_mutation_policy
-from ssh_proxy_client import create_ssh_proxy_client
+from ssh_proxy_client import (
+    SSH_PROXY_BUFFER_RESPONSE_MAX_BYTES,
+    SSH_PROXY_COMMAND_RESPONSE_MAX_BYTES,
+    SSH_PROXY_CONFIGURE_RESPONSE_MAX_BYTES,
+    SSH_PROXY_HISTORY_RESPONSE_MAX_BYTES,
+    SSH_PROXY_JOB_STATUS_RESPONSE_MAX_BYTES,
+    SSH_PROXY_PING_RESPONSE_MAX_BYTES,
+    SSH_PROXY_SESSION_STATUS_RESPONSE_MAX_BYTES,
+    create_ssh_proxy_client,
+    request_bounded_response_json,
+)
 from ssh_proxy_state import (
     cleanup_ssh_sessions_for_project,
     disconnect_ssh_proxy_session,
@@ -81,13 +91,9 @@ def _guest_secret_transport_is_protected(proxy_url: str) -> bool:
         return False
 
 
-def _known_session_conflict(response: httpx.Response) -> dict | None:
-    """Translate allowlisted proxy admission/conflict errors without raw diagnostics."""
-    if response.status_code not in {409, 429, 503}:
-        return None
-    try:
-        payload = response.json()
-    except Exception:
+def _known_session_conflict_payload(status_code: int, payload: Any) -> dict | None:
+    """Map only fixed admission codes from an already bounded proxy response."""
+    if status_code not in {409, 429, 503}:
         return None
     detail = payload.get("detail") if isinstance(payload, dict) else None
     error_code = detail.get("error_code") if isinstance(detail, dict) else None
@@ -103,19 +109,19 @@ def _known_session_conflict(response: httpx.Response) -> dict | None:
             "error_code": error_code,
             "details": "This node name is already bound to different SSH settings. Set force=true to replace it.",
         }
-    if response.status_code == 429 and error_code == "SSH_SESSION_LIMIT":
+    if status_code == 429 and error_code == "SSH_SESSION_LIMIT":
         return {
             "error": "SSH session quota reached",
             "error_code": error_code,
             "details": "The proxy has reached its configured SSH session limit.",
         }
-    if response.status_code == 429 and error_code == "SSH_ACTIVE_JOB_LIMIT":
+    if status_code == 429 and error_code == "SSH_ACTIVE_JOB_LIMIT":
         return {
             "error": "SSH active-job quota reached",
             "error_code": error_code,
             "details": "The proxy has reached its configured active-job limit.",
         }
-    if response.status_code == 503 and error_code == "SSH_PROXY_SHUTTING_DOWN":
+    if status_code == 503 and error_code == "SSH_PROXY_SHUTTING_DOWN":
         return {
             "error": "SSH proxy is shutting down",
             "error_code": error_code,
@@ -297,23 +303,24 @@ async def proxy_ping_impl(
     request_timeout = count * (timeout_seconds + 1) + 10
     async with create_ssh_proxy_client(timeout=request_timeout) as client:
         try:
-            response = await client.post(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "POST",
                 f"{proxy_url}/local/ping",
-                json={"target": target, "count": count, "timeout_seconds": timeout_seconds},
+                max_bytes=SSH_PROXY_PING_RESPONSE_MAX_BYTES,
+                json_body={"target": target, "count": count, "timeout_seconds": timeout_seconds},
             )
-            if response.status_code == 200:
-                return json.dumps(response.json(), indent=2)
-            try:
-                response_payload = response.json()
-                details = (
-                    "The SSH proxy rejected the ping request."
-                    if isinstance(response_payload, dict)
-                    else "The SSH proxy returned an unexpected response."
-                )
-            except ValueError:
+            if response_status == 200 and response_payload is not None:
+                return json.dumps(response_payload, indent=2)
+            details = (
+                "The SSH proxy rejected the ping request."
+                if isinstance(response_payload, dict)
+                else "The SSH proxy returned an unexpected response."
+            )
+            if response_payload is None:
                 details = "Proxy returned an unexpected response"
             return json.dumps(
-                {"error": "Proxy ping failed", "http_status": response.status_code, "details": details},
+                {"error": "Proxy ping failed", "http_status": response_status, "details": details},
                 indent=2,
             )
         except httpx.RequestError:
@@ -474,10 +481,13 @@ async def configure_ssh_impl(
                     )
                 previous_session_removed = True
 
-            response = await client.post(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "POST",
                 f"{proxy_url}/ssh/configure",
+                max_bytes=SSH_PROXY_CONFIGURE_RESPONSE_MAX_BYTES,
                 params={"project_id": project_id},
-                json={
+                json_body={
                     "node_name": node_name,
                     "device": device_dict,
                     "persist": persist,
@@ -487,11 +497,10 @@ async def configure_ssh_impl(
             )
 
             # Success - SSH connection established
-            if response.status_code == 200:
+            if response_status == 200:
                 # Store proxy URL mapping for ssh_command routing (v0.26.0)
-                try:
-                    response_data = response.json()
-                except Exception:
+                response_data = response_payload
+                if response_data is None:
                     return json.dumps(
                         with_rebind_context(
                             {
@@ -553,7 +562,7 @@ async def configure_ssh_impl(
                     indent=2,
                 )
 
-            session_conflict = _known_session_conflict(response)
+            session_conflict = _known_session_conflict_payload(response_status, response_payload)
             if session_conflict is not None:
                 return json.dumps(
                     with_rebind_context(
@@ -565,9 +574,7 @@ async def configure_ssh_impl(
                 )
 
             # SSH connection error (400) or server error (500)
-            try:
-                error_data = response.json()
-            except Exception:
+            if not isinstance(response_payload, dict):
                 return json.dumps(
                     with_rebind_context(
                         {
@@ -580,7 +587,7 @@ async def configure_ssh_impl(
                     indent=2,
                 )
 
-            detail = error_data.get("detail", {}) if isinstance(error_data, dict) else {}
+            detail = response_payload.get("detail", {})
             connection_error = detail.get("ssh_connection_error") if isinstance(detail, dict) else None
             error_type = (
                 connection_error.get("error_type")
@@ -739,10 +746,13 @@ async def ssh_send_command_impl(
 
     async with create_ssh_proxy_client(timeout=read_timeout + wait_timeout + 10) as client:
         try:
-            response = await client.post(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "POST",
                 f"{proxy_url}/ssh/send_command",
+                max_bytes=SSH_PROXY_COMMAND_RESPONSE_MAX_BYTES,
                 params={"project_id": project_id},
-                json={
+                json_body={
                     "node_name": node_name,
                     "command": command,
                     "expect_string": expect_string,
@@ -753,8 +763,8 @@ async def ssh_send_command_impl(
                 },
             )
 
-            if response.status_code == 200:
-                result = response.json()
+            if response_status == 200:
+                result = response_payload
                 if (
                     not isinstance(result, dict)
                     or result.get("node_name") != node_name
@@ -768,14 +778,23 @@ async def ssh_send_command_impl(
                     )
                 return json.dumps(result, indent=2)
             else:
-                session_conflict = _known_session_conflict(response)
+                session_conflict = _known_session_conflict_payload(
+                    response_status, response_payload
+                )
                 if session_conflict is not None:
                     return json.dumps(session_conflict, indent=2)
-                error_data = response.json()
                 # Progress notification for error (v0.39.0)
                 if ctx and wait_timeout > 10:
                     await ctx.report_progress(
                         progress=wait_timeout, total=wait_timeout, message="SSH command failed"
+                    )
+                if response_payload is None:
+                    return json.dumps(
+                        {
+                            "error": "SSH command failed",
+                            "details": "The proxy returned an unreadable or oversized command response.",
+                        },
+                        indent=2,
                     )
                 return json.dumps(
                     {
@@ -866,10 +885,13 @@ async def ssh_send_config_set_impl(
 
     async with create_ssh_proxy_client(timeout=wait_timeout + 60) as client:
         try:
-            response = await client.post(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "POST",
                 f"{proxy_url}/ssh/send_config_set",
+                max_bytes=SSH_PROXY_COMMAND_RESPONSE_MAX_BYTES,
                 params={"project_id": project_id},
-                json={
+                json_body={
                     "node_name": node_name,
                     "config_commands": config_commands,
                     "wait_timeout": wait_timeout,
@@ -877,8 +899,8 @@ async def ssh_send_config_set_impl(
                 },
             )
 
-            if response.status_code == 200:
-                result = response.json()
+            if response_status == 200:
+                result = response_payload
                 if (
                     not isinstance(result, dict)
                     or result.get("node_name") != node_name
@@ -894,10 +916,11 @@ async def ssh_send_config_set_impl(
                     )
                 return json.dumps(result, indent=2)
             else:
-                session_conflict = _known_session_conflict(response)
+                session_conflict = _known_session_conflict_payload(
+                    response_status, response_payload
+                )
                 if session_conflict is not None:
                     return json.dumps(session_conflict, indent=2)
-                error_data = response.json()
                 # Progress notification for error (v0.39.0)
                 if ctx and wait_timeout > 10:
                     await ctx.report_progress(
@@ -998,10 +1021,13 @@ async def ssh_read_buffer_impl(
 
     async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            response = await client.post(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "POST",
                 f"{proxy_url}/ssh/read_buffer",
+                max_bytes=SSH_PROXY_BUFFER_RESPONSE_MAX_BYTES,
                 params={"project_id": project_id},
-                json={
+                json_body={
                     "node_name": node_name,
                     "mode": mode,
                     "pages": pages,
@@ -1014,8 +1040,8 @@ async def ssh_read_buffer_impl(
                 },
             )
 
-            if response.status_code == 200:
-                result = response.json()
+            if response_status == 200:
+                result = response_payload
                 output = result.get("output") if isinstance(result, dict) else None
                 if isinstance(output, str) and output.startswith("Error: Invalid regex pattern"):
                     return json.dumps(
@@ -1033,11 +1059,7 @@ async def ssh_read_buffer_impl(
                     )
                 return json.dumps(result, indent=2)
 
-            try:
-                error_data = response.json()
-            except Exception:
-                error_data = {}
-            detail = error_data.get("detail") if isinstance(error_data, dict) else None
+            detail = response_payload.get("detail") if isinstance(response_payload, dict) else None
             if isinstance(detail, dict):
                 error = "Buffer read failed"
                 details = "The proxy could not read the requested buffer; raw diagnostics are omitted."
@@ -1111,12 +1133,16 @@ async def ssh_get_history_impl(
             if search:
                 params["search"] = search
 
-            response = await client.get(
-                f"{proxy_url}/ssh/history/{quote(node_name, safe='')}", params=params
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "GET",
+                f"{proxy_url}/ssh/history/{quote(node_name, safe='')}",
+                max_bytes=SSH_PROXY_HISTORY_RESPONSE_MAX_BYTES,
+                params=params,
             )
 
-            if response.status_code == 200:
-                result = response.json()
+            if response_status == 200:
+                result = response_payload
                 if (
                     not isinstance(result, dict)
                     or result.get("node_name") != node_name
@@ -1126,7 +1152,6 @@ async def ssh_get_history_impl(
                     return json.dumps({"error": "Invalid SSH history response"}, indent=2)
                 return json.dumps(result, indent=2)
             else:
-                error_data = response.json()
                 return json.dumps(
                     {
                         "error": "History retrieval failed",
@@ -1184,13 +1209,16 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
 
     async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            response = await client.get(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "GET",
                 f"{proxy_url}/ssh/history/{quote(node_name, safe='')}/{job_id}",
+                max_bytes=SSH_PROXY_JOB_STATUS_RESPONSE_MAX_BYTES,
                 params={"include_output": True, "project_id": project_id},
             )
 
-            if response.status_code == 200:
-                job = response.json()
+            if response_status == 200:
+                job = response_payload
                 if (
                     not isinstance(job, dict)
                     or job.get("job_id") != job_id
@@ -1213,7 +1241,6 @@ async def ssh_get_command_output_impl(app: "IAppContext", node_name: str, job_id
                     return json.dumps({"error": "Invalid job output response"}, indent=2)
                 return json.dumps(job, indent=2)
             else:
-                error_data = response.json()
                 return json.dumps(
                     {
                         "error": "Job output unavailable",
@@ -1277,13 +1304,16 @@ async def ssh_get_status_impl(app: "IAppContext", node_name: str) -> str:
 
     async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            response = await client.get(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "GET",
                 f"{proxy_url}/ssh/status/{quote(node_name, safe='')}",
+                max_bytes=SSH_PROXY_SESSION_STATUS_RESPONSE_MAX_BYTES,
                 params={"project_id": project_id},
             )
 
-            if response.status_code == 200:
-                result = response.json()
+            if response_status == 200:
+                result = response_payload
                 if (
                     not isinstance(result, dict)
                     or result.get("node_name") != node_name
@@ -1536,13 +1566,16 @@ async def ssh_get_job_status_impl(
         )
     async with create_ssh_proxy_client(timeout=30.0) as client:
         try:
-            response = await client.get(
+            response_status, response_payload = await request_bounded_response_json(
+                client,
+                "GET",
                 f"{proxy_url}/ssh/job/{quote(node_name, safe='')}/{job_id}",
+                max_bytes=SSH_PROXY_JOB_STATUS_RESPONSE_MAX_BYTES,
                 params={"include_output": include_output, "project_id": project_id},
             )
 
-            if response.status_code == 200:
-                job = response.json()
+            if response_status == 200:
+                job = response_payload
                 if not isinstance(job, dict) or job.get("job_id") != job_id:
                     return json.dumps({"error": "Invalid job status response"}, indent=2)
                 if job.get("node_name") != node_name:
@@ -1596,11 +1629,7 @@ async def ssh_get_job_status_impl(
                         result["error"] = job["error"]
                 return json.dumps(result, indent=2)
 
-            try:
-                error_data = response.json()
-            except Exception:
-                error_data = {}
-            detail = error_data.get("detail") if isinstance(error_data, dict) else None
+            detail = response_payload.get("detail") if isinstance(response_payload, dict) else None
             if isinstance(detail, dict):
                 error = "Job status unavailable"
                 details = "The proxy could not read the requested job; raw diagnostics are omitted."
@@ -1610,8 +1639,8 @@ async def ssh_get_job_status_impl(
             return json.dumps(
                 {
                     "error": error,
-                    "error_code": "job_not_found" if response.status_code == 404 else "proxy_error",
-                    "status": "not_found" if response.status_code == 404 else "unknown",
+                    "error_code": "job_not_found" if response_status == 404 else "proxy_error",
+                    "status": "not_found" if response_status == 404 else "unknown",
                     "project_id": project_id,
                     "job_id": job_id,
                     "node_name": node_name,

@@ -50,6 +50,16 @@ _READONLY_IOS_SHOW_MAX_BYTES = 256 * 1024
 _CONSOLE_REGEX_MATCH_TIMEOUT_SECONDS = 0.05
 _CONSOLE_READ_REGEX_BUDGET_SECONDS = 0.25
 _CONSOLE_WAIT_REGEX_BUDGET_SECONDS = 1.0
+_CONSOLE_BATCH_OUTPUT_BYTES = 512 * 1024
+
+
+def _truncate_console_output(text: str, byte_limit: int) -> tuple[str, bool, int]:
+    """Return a UTF-8-safe prefix, whether it was truncated, and bytes retained."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= byte_limit:
+        return text, False, len(encoded)
+    truncated = encoded[:byte_limit].decode("utf-8", errors="ignore")
+    return truncated, True, len(truncated.encode("utf-8"))
 
 
 class _RegexSearchBudget:
@@ -1388,6 +1398,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
     import time
 
     start_time = time.time()
+    output_bytes_used = 0
 
     # Validation: Check all operations first
     VALID_TYPES = {"send", "send_and_wait", "read", "keystroke"}
@@ -1541,6 +1552,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             )
             continue
 
+        operation_output_truncated = False
         try:
             # Execute operation based on type
             if op_type == "send":
@@ -1576,9 +1588,33 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
             elif op_type == "keystroke":
                 result = await send_keystroke_impl(app, node_name, op["key"])
 
+            if op_type == "read" and isinstance(result, str):
+                result, operation_output_truncated, retained_bytes = _truncate_console_output(
+                    result,
+                    _CONSOLE_BATCH_OUTPUT_BYTES - output_bytes_used,
+                )
+                output_bytes_used += retained_bytes
+            output_metadata = (
+                {"output_truncated": True} if operation_output_truncated else {}
+            )
+
             # Check if result is an error (error responses are JSON strings with "error" field)
             try:
                 result_dict = json.loads(result) if isinstance(result, str) else result
+                if op_type == "send_and_wait" and isinstance(result_dict, dict):
+                    helper_output = result_dict.get("output")
+                    if isinstance(helper_output, str):
+                        (
+                            result_dict["output"],
+                            helper_output_truncated,
+                            retained_bytes,
+                        ) = _truncate_console_output(
+                            helper_output,
+                            _CONSOLE_BATCH_OUTPUT_BYTES - output_bytes_used,
+                        )
+                        output_bytes_used += retained_bytes
+                        if helper_output_truncated:
+                            result_dict["output_truncated"] = True
                 if isinstance(result_dict, dict) and result_dict.get("status") == "uncertain":
                     uncertain_indices.append(idx)
                     results.append(
@@ -1589,6 +1625,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                             "operation_type": op_type,
                             "node_name": node_name,
                             "result": result_dict,
+                            **output_metadata,
                         }
                     )
                     stop_after_uncertain = True
@@ -1602,6 +1639,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                             "operation_type": op_type,
                             "node_name": node_name,
                             "error": result_dict,
+                            **output_metadata,
                         }
                     )
                 else:
@@ -1614,6 +1652,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                             "operation_type": op_type,
                             "node_name": node_name,
                             "result": result_dict if isinstance(result_dict, dict) else result,
+                            **output_metadata,
                         }
                     )
             except (json.JSONDecodeError, TypeError):
@@ -1626,6 +1665,7 @@ async def console_batch_impl(app: "IAppContext", operations: list[dict]) -> str:
                         "operation_type": op_type,
                         "node_name": node_name,
                         "result": result,
+                        **output_metadata,
                     }
                 )
 

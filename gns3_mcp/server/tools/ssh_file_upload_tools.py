@@ -17,6 +17,11 @@ from uuid import UUID
 import httpx
 
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import (
+    mark_ssh_file_upload_dispatch,
+    mark_ssh_file_upload_proxy_acknowledged,
+    mark_ssh_file_upload_proxy_response,
+)
 from ssh_proxy_client import create_ssh_proxy_client
 from ssh_proxy_state import recover_ssh_proxy_mapping, ssh_proxy_node_lock
 
@@ -31,6 +36,7 @@ _PROJECT_LIST_MAX_BYTES = 2 * 1024 * 1024
 _PROXY_RESPONSE_MAX_BYTES = 16 * 1024
 _READ_DEADLINE_SECONDS = 15.0
 _UPLOAD_DEADLINE_SECONDS = 120.0
+_PROXY_POST_DRAIN_TIMEOUT_SECONDS = 60.0
 _MAX_NODE_NAME_CHARS = 128
 _FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SCOPE = "sftp_session_directory"
@@ -85,6 +91,26 @@ def _error(status: str, error_code: str, details: str, **context: Any) -> str:
         {"status": status, "error_code": error_code, "details": details, **context},
         indent=2,
         ensure_ascii=False,
+    )
+
+
+def _consume_upload_task_result(task: asyncio.Task[Any]) -> None:
+    try:
+        task.exception()
+    except asyncio.CancelledError:
+        pass
+
+
+def _proxy_upload_response_matches(
+    payload: Any,
+    status_code: int,
+    expected_result: dict[str, Any],
+) -> bool:
+    if status_code != 200 or not isinstance(payload, dict):
+        return False
+    proxy_result = {key: value for key, value in expected_result.items() if key != "node_id"}
+    return set(payload) == set(proxy_result) and all(
+        payload.get(key) == value for key, value in proxy_result.items()
     )
 
 
@@ -380,14 +406,80 @@ async def ssh_file_upload_impl(
                 "X-SSH-Session-ID": plan["session_id"],
                 "X-SSH-File-Name": filename,
             }
+
+            expected_result = {
+                "status": "uploaded",
+                "project_id": exact_project_id,
+                "node_id": exact_node_id,
+                "node_name": plan["node_name"],
+                "session_id": plan["session_id"],
+                "filename": filename,
+                "size_bytes": len(content),
+                "sha256": content_sha256,
+                "remote_scope": _SCOPE,
+            }
+
+            async def dispatch_upload(client: httpx.AsyncClient) -> tuple[Any, int]:
+                async with client.stream(
+                    "POST", f"{proxy_url}/ssh/file-upload", headers=headers, content=content
+                ) as response:
+                    mark_ssh_file_upload_proxy_response(response.status_code)
+                    payload = await _read_response_json(response)
+                    if _proxy_upload_response_matches(
+                        payload, response.status_code, expected_result
+                    ):
+                        mark_ssh_file_upload_proxy_acknowledged()
+                    return payload, response.status_code
+
             try:
                 async with create_ssh_proxy_client(timeout=60.0) as client:
                     dispatched = True
-                    async with client.stream(
-                        "POST", f"{proxy_url}/ssh/file-upload", headers=headers, content=content
-                    ) as response:
-                        payload = await _read_response_json(response)
-                        status_code = response.status_code
+                    mark_ssh_file_upload_dispatch()
+                    request_task = asyncio.create_task(dispatch_upload(client))
+                    try:
+                        payload, status_code = await asyncio.shield(request_task)
+                    except asyncio.CancelledError:
+                        drain_deadline = (
+                            asyncio.get_running_loop().time()
+                            + _PROXY_POST_DRAIN_TIMEOUT_SECONDS
+                        )
+                        while not request_task.done():
+                            remaining = (
+                                drain_deadline - asyncio.get_running_loop().time()
+                            )
+                            if remaining <= 0:
+                                break
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.shield(request_task), timeout=remaining
+                                )
+                            except asyncio.TimeoutError:
+                                break
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not request_task.done():
+                            request_task.cancel()
+                            request_task.add_done_callback(_consume_upload_task_result)
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.gather(request_task, return_exceptions=True),
+                                    timeout=1.0,
+                                )
+                            except (asyncio.TimeoutError, asyncio.CancelledError):
+                                pass
+                        if request_task.done() and not request_task.cancelled():
+                            try:
+                                cancelled_payload, cancelled_status = request_task.result()
+                            except Exception:
+                                pass
+                            else:
+                                if _proxy_upload_response_matches(
+                                    cancelled_payload, cancelled_status, expected_result
+                                ):
+                                    mark_ssh_file_upload_proxy_acknowledged()
+                        raise
             except (httpx.TimeoutException, httpx.TransportError, TimeoutError):
                 return _error(
                     "uncertain",
@@ -434,21 +526,7 @@ async def ssh_file_upload_impl(
                     session_id=plan["session_id"],
                 )
 
-            expected_result = {
-                "status": "uploaded",
-                "project_id": exact_project_id,
-                "node_id": exact_node_id,
-                "node_name": plan["node_name"],
-                "session_id": plan["session_id"],
-                "filename": filename,
-                "size_bytes": len(content),
-                "sha256": content_sha256,
-                "remote_scope": _SCOPE,
-            }
-            proxy_result = {key: value for key, value in expected_result.items() if key != "node_id"}
-            if not isinstance(payload, dict) or any(
-                payload.get(key) != value for key, value in proxy_result.items()
-            ):
+            if not _proxy_upload_response_matches(payload, status_code, expected_result):
                 return _error(
                     "uncertain",
                     "upload_response_mismatch",

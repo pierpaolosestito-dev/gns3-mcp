@@ -1187,7 +1187,14 @@ class IGns3Client(ABC):
 
     # File operations
     @abstractmethod
-    async def get_node_file(self, project_id: str, node_id: str, file_path: str) -> str:
+    async def get_node_file(
+        self,
+        project_id: str,
+        node_id: str,
+        file_path: str,
+        *,
+        max_response_bytes: int,
+    ) -> str:
         """GET /v3/projects/{id}/nodes/{node_id}/files/{path} - read file from node filesystem
 
         Args:
@@ -1202,7 +1209,13 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def write_node_file(
-        self, project_id: str, node_id: str, file_path: str, content: str
+        self,
+        project_id: str,
+        node_id: str,
+        file_path: str,
+        content: str,
+        *,
+        max_content_bytes: int,
     ) -> None:
         """POST /v3/projects/{id}/nodes/{node_id}/files/{path} - write file to node filesystem
 

@@ -20,6 +20,7 @@ ReceiptScope = Literal[
     "lab_plan",
     "workflow_run",
     "image_upload",
+    "ssh_file_upload",
     "image_delete",
     "dynamips_idlepc",
     "node_mutation",
@@ -52,6 +53,7 @@ _SCOPES = frozenset(
         "lab_plan",
         "workflow_run",
         "image_upload",
+        "ssh_file_upload",
         "image_delete",
         "dynamips_idlepc",
         "node_mutation",
@@ -104,6 +106,7 @@ _OPERATION_NAMES = frozenset(
         "controller_shutdown",
         "guest_command",
         "image_upload",
+        "ssh_file_upload",
         "image_delete",
         "dynamips_idlepc",
         "access_api_key",
@@ -165,6 +168,43 @@ class _ImageUploadReceiptOperation(_ReceiptOutputModel):
     readback_status: Literal["observed", "not_observed", "unknown"]
     desired_state_observed: bool | None
     causality_established: Literal[False]
+
+
+class _SshFileUploadReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["ssh_file_upload"]
+    status: Literal["partial", "uncertain", "not_attempted"]
+    phase: Literal["preflight", "dispatch", "readback"]
+    proxy_response_received: bool
+    proxy_status_code: int | None = Field(default=None, ge=100, le=599)
+    proxy_acknowledged: bool
+    readback_status: Literal["observed", "unknown"]
+    desired_state_observed: bool | None
+    causality_established: Literal[False]
+
+    @model_validator(mode="after")
+    def _validate_upload_evidence(self) -> _SshFileUploadReceiptOperation:
+        if self.proxy_response_received != (self.proxy_status_code is not None):
+            raise ValueError("a proxy status requires a received response")
+        if self.proxy_acknowledged:
+            if (
+                self.status != "partial"
+                or self.phase != "readback"
+                or self.proxy_status_code != 200
+                or self.readback_status != "observed"
+                or self.desired_state_observed is not True
+            ):
+                raise ValueError("verified upload evidence is inconsistent")
+        elif self.readback_status != "unknown" or self.desired_state_observed is not None:
+            raise ValueError("unverified upload cannot claim a read-back")
+        if self.status == "not_attempted":
+            if self.phase != "preflight" or self.proxy_response_received or self.proxy_acknowledged:
+                raise ValueError("not_attempted upload cannot include dispatch evidence")
+        elif self.status == "uncertain":
+            if self.phase != "dispatch" or self.proxy_acknowledged:
+                raise ValueError("uncertain upload must remain in dispatch")
+        elif not self.proxy_acknowledged:
+            raise ValueError("partial upload requires an exact proxy acknowledgement")
+        return self
 
 
 class _ImageDeleteReceiptOperation(_ReceiptOutputModel):
@@ -407,6 +447,7 @@ ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
         _ImageUploadReceiptOperation,
+        _SshFileUploadReceiptOperation,
         _ImageDeleteReceiptOperation,
         _NodeMutationReceiptOperation,
         _LinkMutationReceiptOperation,
@@ -470,6 +511,9 @@ class ActiveOperationReceipt:
     current_controller_response_received: bool = False
     current_controller_acknowledged: bool = False
     current_desired_state_observed: bool | None = None
+    current_ssh_file_upload_response_received: bool = False
+    current_ssh_file_upload_status_code: int | None = None
+    current_ssh_file_upload_acknowledged: bool = False
     current_capture_export_phase: Literal[
         "preflight", "staging", "transfer", "post_transfer_readback", "publish"
     ] = "preflight"
@@ -490,6 +534,9 @@ class ActiveOperationReceipt:
         self.current_action = None
         self.current_target_id = None
         self.current_target_index = None
+        self.current_ssh_file_upload_response_received = False
+        self.current_ssh_file_upload_status_code = None
+        self.current_ssh_file_upload_acknowledged = False
 
     def begin_node_target(
         self,
@@ -818,6 +865,27 @@ class ActiveOperationReceipt:
             else:
                 self.current_readback = "observed" if observed else "not_observed"
 
+    def mark_ssh_file_upload_response(self, status_code: int) -> None:
+        if self.scope != "ssh_file_upload" or self.current_operation != "ssh_file_upload":
+            return
+        self.current_dispatched = True
+        self.current_ssh_file_upload_response_received = True
+        self.current_ssh_file_upload_status_code = (
+            status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+        )
+
+    def mark_ssh_file_upload_acknowledged(self) -> None:
+        if (
+            self.scope != "ssh_file_upload"
+            or self.current_operation != "ssh_file_upload"
+            or not self.current_ssh_file_upload_response_received
+            or self.current_ssh_file_upload_status_code != 200
+        ):
+            return
+        self.current_ssh_file_upload_acknowledged = True
+        self.mark_dispatch_result("sent")
+        self.mark_readback(True)
+
     def set_phase(self, phase: Literal["preflight", "dispatch", "readback"]) -> None:
         if self.current_operation is not None:
             self.current_phase = phase
@@ -836,6 +904,9 @@ class ActiveOperationReceipt:
         self.current_controller_response_received = False
         self.current_controller_acknowledged = False
         self.current_desired_state_observed = None
+        self.current_ssh_file_upload_response_received = False
+        self.current_ssh_file_upload_status_code = None
+        self.current_ssh_file_upload_acknowledged = False
         self.current_readback = "unknown"
         self.current_phase = "preflight"
         self.current_action = None
@@ -847,6 +918,27 @@ class ActiveOperationReceipt:
         self.current_capture_export_staging_removed = None
 
     def _append(self, operation: str, status: str) -> None:
+        if operation == "ssh_file_upload":
+            safe_status = (
+                status if status in {"partial", "uncertain", "not_attempted"} else "uncertain"
+            )
+            verified = self.current_ssh_file_upload_acknowledged
+            row: dict[str, object] = {
+                "operation": "ssh_file_upload",
+                "status": safe_status,
+                "phase": self.current_phase,
+                "proxy_response_received": self.current_ssh_file_upload_response_received,
+                "proxy_status_code": self.current_ssh_file_upload_status_code,
+                "proxy_acknowledged": verified,
+                "readback_status": "observed" if verified else "unknown",
+                "desired_state_observed": True if verified else None,
+                "causality_established": False,
+            }
+            if len(self.operations) < MAX_RECEIPT_OPERATIONS:
+                self.operations.append(row)
+            else:
+                self.operation_count_truncated = True
+            return
         if operation == "node_mutation" and self.current_action is not None:
             root = self._parent or self
             root._append_node_operation(
@@ -1635,6 +1727,24 @@ def mark_operation_dispatch() -> None:
         receipt.mark_dispatch()
 
 
+def mark_ssh_file_upload_dispatch() -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None and receipt.scope == "ssh_file_upload":
+        receipt.mark_dispatch()
+
+
+def mark_ssh_file_upload_proxy_response(status_code: int) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.mark_ssh_file_upload_response(status_code)
+
+
+def mark_ssh_file_upload_proxy_acknowledged() -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.mark_ssh_file_upload_acknowledged()
+
+
 def _image_delete_route_matches(method: str, request_path: str) -> bool:
     return (
         method.upper() == "DELETE"
@@ -2305,6 +2415,10 @@ def _resume_instruction(scope: str) -> str:
             "request a fresh access_acl preview and never retry an uncertain ACL mutation blindly."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
+        "ssh_file_upload": (
+            "Inspect the exact guest file and request a fresh ssh_file_upload preview before another upload; "
+            "never retry an uncertain SFTP operation blindly."
+        ),
         "image_delete": (
             "Inspect the exact controller image path and request a fresh image_delete preview "
             "before another deletion."

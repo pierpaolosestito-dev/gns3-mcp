@@ -13,7 +13,13 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from ssh_proxy_client import SSH_PROXY_AUTH, create_ssh_proxy_client, request_bounded_json
+from ssh_proxy_client import (
+    SSH_PROXY_AUTH,
+    SSH_PROXY_DISCONNECT_RESPONSE_MAX_BYTES,
+    create_ssh_proxy_client,
+    request_bounded_json,
+    request_bounded_response_json,
+)
 
 _gns3_host = os.getenv("GNS3_HOST", "localhost")
 SSH_PROXY_URL = os.getenv("SSH_PROXY_URL", f"http://{_gns3_host}:8022")
@@ -612,25 +618,20 @@ async def disconnect_ssh_proxy_session(
 ) -> tuple[bool, str]:
     """Delete one named session and validate the proxy's idempotent response."""
     path_node = quote(node_name, safe="")
-    response = await client.delete(
+    response_status, payload = await request_bounded_response_json(
+        client,
+        "DELETE",
         f"{proxy_url.rstrip('/')}/ssh/session/{path_node}",
+        max_bytes=SSH_PROXY_DISCONNECT_RESPONSE_MAX_BYTES,
         params={"project_id": project_id} if project_id else None,
         timeout=timeout,
     )
-    if response.status_code != 200:
-        if response.status_code == 409:
-            try:
-                detail = response.json().get("detail", {})
-                code = detail.get("error_code") if isinstance(detail, dict) else None
-                if code == "SSH_SESSION_BUSY":
-                    return False, code
-            except Exception:
-                pass
-        return False, f"http_{response.status_code}"
-    try:
-        payload = response.json()
-    except Exception:
-        return False, "invalid_response"
+    if response_status != 200:
+        detail = payload.get("detail", {}) if isinstance(payload, dict) else {}
+        code = detail.get("error_code") if isinstance(detail, dict) else None
+        if response_status == 409 and code == "SSH_SESSION_BUSY":
+            return False, code
+        return False, f"http_{response_status}"
     if not isinstance(payload, dict) or payload.get("node_name") != node_name:
         return False, "invalid_response"
     if payload.get("project_id") != project_id:

@@ -123,7 +123,9 @@ def get_dependencies() -> Dependencies:
     return app.dependencies
 
 
-async def validate_current_project(app: "IAppContext") -> str | None:
+async def validate_current_project(
+    app: "IAppContext", *, max_response_bytes: int | None = None
+) -> str | None:
     """Validate the selected project, selecting automatically only when unambiguous.
 
     If exactly one project is open in GNS3 and none is selected, connect to it. If several
@@ -137,7 +139,10 @@ async def validate_current_project(app: "IAppContext") -> str | None:
     """
     try:
         # Get project list directly from API
-        projects = await app.gns3.get_projects()
+        if max_response_bytes is None:
+            projects = await app.gns3.get_projects()
+        else:
+            projects = await app.gns3.get_projects(max_response_bytes=max_response_bytes)
 
         # If no project connected, try to auto-connect to opened project
         if not app.current_project_id:

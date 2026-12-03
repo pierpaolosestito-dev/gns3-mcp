@@ -839,12 +839,12 @@ class TemplateInfo(BaseModel):
 class NetworkInterfaceStatic(BaseModel):
     """Static IP network interface configuration"""
 
-    name: str = Field(description="Interface name (eth0, eth1, etc.)")
+    name: str = Field(min_length=1, max_length=64, description="Interface name (eth0, eth1, etc.)")
     mode: Literal["static"] = "static"
-    address: str = Field(description="IP address")
-    netmask: str = Field(description="Network mask")
-    gateway: str | None = Field(default=None, description="Default gateway IP")
-    dns: str | None = Field(default="8.8.8.8", description="DNS server IP")
+    address: str = Field(min_length=1, max_length=64, description="IP address")
+    netmask: str = Field(min_length=1, max_length=64, description="Network mask")
+    gateway: str | None = Field(default=None, max_length=64, description="Default gateway IP")
+    dns: str | None = Field(default="8.8.8.8", max_length=64, description="DNS server IP")
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -863,9 +863,9 @@ class NetworkInterfaceStatic(BaseModel):
 class NetworkInterfaceDHCP(BaseModel):
     """DHCP network interface configuration"""
 
-    name: str = Field(description="Interface name (eth0, eth1, etc.)")
+    name: str = Field(min_length=1, max_length=64, description="Interface name (eth0, eth1, etc.)")
     mode: Literal["dhcp"] = "dhcp"
-    dns: str | None = Field(default="8.8.8.8", description="DNS server IP")
+    dns: str | None = Field(default="8.8.8.8", max_length=64, description="DNS server IP")
 
     model_config = ConfigDict(
         json_schema_extra={"example": {"name": "eth0", "mode": "dhcp", "dns": "8.8.8.8"}}
@@ -879,7 +879,9 @@ class NetworkConfig(BaseModel):
     """Multi-interface network configuration for Docker nodes"""
 
     interfaces: List[NetworkInterface] = Field(
-        description="List of network interfaces to configure"
+        min_length=1,
+        max_length=64,
+        description="List of network interfaces to configure",
     )
 
     def to_debian_interfaces(self) -> str:

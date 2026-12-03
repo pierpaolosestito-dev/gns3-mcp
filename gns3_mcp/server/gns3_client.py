@@ -40,6 +40,7 @@ from exceptions import (
     GNS3NodeUpdateResponseError,
     GNS3ProjectCreateResponseError,
     GNS3ProjectOpenResponseError,
+    GNS3NodeFileLimitError,
 )
 from interfaces import IGns3Client
 from iou_license_secrets import MAX_IOU_LICENSE_SECRET_BYTES
@@ -221,6 +222,10 @@ def _track_confirmed_controller_response(response: httpx.Response) -> None:
 
 class GNS3ResponseTooLargeError(ValueError):
     """Raised when an opt-in bounded JSON read exceeds its byte budget."""
+
+
+class GNS3NodeFileLimitError(ValueError):
+    """Raised before returning or dispatching a node-file body over its byte budget."""
 
 
 class GNS3ProjectReadmeTooLargeError(ValueError):
@@ -4831,7 +4836,14 @@ class GNS3Client(IGns3Client):
         ) as response:
             response.raise_for_status()
 
-    async def get_node_file(self, project_id: str, node_id: str, file_path: str) -> str:
+    async def get_node_file(
+        self,
+        project_id: str,
+        node_id: str,
+        file_path: str,
+        *,
+        max_response_bytes: int,
+    ) -> str:
         """GET /v3/projects/{id}/nodes/{node_id}/files/{path} - read file from node filesystem
 
         Args:
@@ -4842,16 +4854,58 @@ class GNS3Client(IGns3Client):
         Returns:
             File contents as string
         """
-        response = await self.client.get(
-            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/files/{file_path}",
-            headers=self._headers(),
+        if (
+            type(max_response_bytes) is not int
+            or not 1 <= max_response_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES
+        ):
+            raise ValueError("node file response limit is outside the supported range")
+        if (
+            not isinstance(file_path, str)
+            or not file_path
+            or len(file_path) > 4_096
+            or any(ord(char) < 32 or ord(char) == 127 for char in file_path)
+        ):
+            raise ValueError("node file path is invalid or exceeds its character limit")
+
+        headers = self._headers()
+        headers["Accept-Encoding"] = "identity"
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/"
+            f"{quote(node_id, safe='')}/files/{quote(file_path, safe='/')}"
         )
-        response.raise_for_status()
-        return response.text
+        body = bytearray()
+        async with self.client.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
+            content_encoding = response.headers.get("Content-Encoding", "identity").strip().casefold()
+            if content_encoding not in {"", "identity"}:
+                raise ValueError("GNS3 returned a compressed node file to a bounded identity request")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except ValueError:
+                    declared_length = -1
+                if declared_length > max_response_bytes:
+                    raise GNS3NodeFileLimitError("node file response exceeded its byte limit")
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > max_response_bytes:
+                    raise GNS3NodeFileLimitError("node file response exceeded its byte limit")
+                body.extend(chunk)
+            encoding = response.encoding or "utf-8"
+        content = bytes(body).decode(encoding, errors="replace")
+        if len(content.encode("utf-8", errors="replace")) > max_response_bytes:
+            raise GNS3NodeFileLimitError("decoded node file exceeded its UTF-8 byte limit")
+        return content
 
     @guard_controller_mutation
     async def write_node_file(
-        self, project_id: str, node_id: str, file_path: str, content: str
+        self,
+        project_id: str,
+        node_id: str,
+        file_path: str,
+        content: str,
+        *,
+        max_content_bytes: int,
     ) -> None:
         """POST /v3/projects/{id}/nodes/{node_id}/files/{path} - write file to node filesystem
 
@@ -4861,10 +4915,32 @@ class GNS3Client(IGns3Client):
             file_path: Path relative to container root (e.g., 'etc/network/interfaces')
             content: File contents to write
         """
+        if (
+            type(max_content_bytes) is not int
+            or not 1 <= max_content_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES
+        ):
+            raise ValueError("node file content limit is outside the supported range")
+        if (
+            not isinstance(file_path, str)
+            or not file_path
+            or len(file_path) > 4_096
+            or any(ord(char) < 32 or ord(char) == 127 for char in file_path)
+        ):
+            raise ValueError("node file path is invalid or exceeds its character limit")
+        try:
+            content_bytes = content.encode("utf-8", errors="strict")
+        except (AttributeError, UnicodeEncodeError) as exc:
+            raise ValueError("node file content is not valid UTF-8 text") from exc
+        if len(content_bytes) > max_content_bytes:
+            raise GNS3NodeFileLimitError("node file content exceeded its byte limit")
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/nodes/"
+            f"{quote(node_id, safe='')}/files/{quote(file_path, safe='/')}"
+        )
         response = await self.client.post(
-            f"{self.base_url}/v3/projects/{project_id}/nodes/{node_id}/files/{file_path}",
+            url,
             headers={**self._headers(), "Content-Type": "text/plain"},
-            content=content,
+            content=content_bytes,
         )
         response.raise_for_status()
 
