@@ -143,8 +143,7 @@ def _safe_image(image: ImageInfo) -> dict[str, Any]:
     data = {key: raw[key] for key in allowed if key in raw}
     reference = data.get("reference")
     if isinstance(reference, str) and (
-        reference.startswith(("/", "\\\\", "//"))
-        or re.match(r"^[A-Za-z]:[\\/]", reference)
+        ntpath.isabs(reference) or posixpath.isabs(reference.replace("\\", "/"))
     ):
         data.pop("reference", None)
     return data

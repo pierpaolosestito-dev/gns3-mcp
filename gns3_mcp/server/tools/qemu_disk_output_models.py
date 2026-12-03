@@ -1,0 +1,641 @@
+"""Strict structured outputs for QEMU catalog and node-local disk tools."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import ntpath
+import posixpath
+import re
+from typing import Annotated, Literal, Union
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+
+
+_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_MAX_OUTPUT_ARRAY_ITEMS = 200_000
+_MAX_OUTPUT_JSON_VALUES = 500_000
+_MAX_OUTPUT_TEXT_BYTES = 16 * 1024
+_MAX_IMAGE_NAME_LENGTH = 127
+_MAX_SIZE_MB = 1_048_576
+_IMAGE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,126}$"
+_SHA256_PATTERN = r"^[a-fA-F0-9]{64}$"
+_EXCEPTION_TYPE_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,127}$"
+_IMAGE_OPERATION = "create_blank_qemu_catalog_image"
+_IMAGE_SCOPE = "controller_qemu_image_catalog"
+_IMAGE_CONFLICT_MESSAGE = (
+    "An image with this filename already exists in the QEMU image inventory. No request was sent."
+)
+_IMAGE_STALE_MESSAGE = (
+    "The QEMU image inventory changed after preview. Review the refreshed plan before confirming."
+)
+_IMAGE_RAW_WARNING = "The controller may reject raw images when allow_raw_images is disabled."
+_IMAGE_FULL_PREALLOCATION_WARNING = (
+    "Full preallocation can consume approximately the full virtual disk size; free space is not checked by this API."
+)
+_IMAGE_SCOPE_WARNING = (
+    "This creates an image in the controller's default QEMU image directory; "
+    "it does not prove availability on a specific compute."
+)
+_IMAGE_CREATE_MESSAGES = {
+    "invalid_parameters": {
+        "One or more QEMU disk settings are invalid or outside the supported limits.",
+        "confirm must be boolean",
+        "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value",
+    },
+    "preflight_failed": {"Unable to read the controller QEMU image inventory"},
+    "confirmation_required": {
+        "Repeat with confirm=true and the plan_sha256 returned by the preview."
+    },
+    "creation_outcome_unknown": {
+        "The create request failed and the image inventory could not be reread. "
+        "Inspect GNS3 before retrying."
+    },
+    "image_present_after_request_error": {
+        "The create request failed. The image was observed after the request; "
+        "its origin is uncertain. Do not retry blindly."
+    },
+    "creation_not_observed": {
+        "The create request failed and no image with this filename was observed. "
+        "Inspect GNS3 before retrying."
+    },
+    "creation_accepted_unverified": {
+        "GNS3 accepted the create request, but the image inventory could not verify the result. "
+        "Inspect GNS3 before retrying.",
+        "GNS3 accepted the create request, but the image is not visible in the reread inventory. "
+        "Inspect GNS3 before retrying.",
+    },
+    "creation_ambiguous": {
+        "GNS3 accepted the create request, but multiple matching QEMU catalog entries were observed. "
+        "Inspect GNS3 before retrying."
+    },
+}
+_IMAGE_ERROR_FIELDS = {
+    "invalid_parameters": (
+        {"status", "error", "code"},
+    ),
+    "preflight_failed": ({"status", "error", "error_type", "image_name"},),
+    "confirmation_required": ({"status", "error", "preview"},),
+    "creation_outcome_unknown": (
+        {"status", "error", "image_name", "request_error_type", "reconcile_error_type", "plan_sha256"},
+    ),
+    "image_present_after_request_error": (
+        {"status", "error", "image_name", "existing_images", "request_error_type", "plan_sha256"},
+    ),
+    "creation_not_observed": (
+        {"status", "error", "image_name", "existing_images", "request_error_type", "plan_sha256"},
+    ),
+    "creation_accepted_unverified": (
+        {"status", "error", "image_name", "plan_sha256"},
+        {"status", "error", "image_name", "verification_error_type", "plan_sha256"},
+    ),
+    "creation_ambiguous": (
+        {"status", "error", "image_name", "observed_images", "plan_sha256"},
+    ),
+}
+
+QemuImageName = Annotated[
+    StrictStr,
+    Field(min_length=1, max_length=_MAX_IMAGE_NAME_LENGTH, pattern=_IMAGE_NAME_PATTERN),
+]
+QemuSha256 = Annotated[StrictStr, Field(pattern=_SHA256_PATTERN, min_length=64, max_length=64)]
+QemuExceptionType = Annotated[StrictStr, Field(pattern=_EXCEPTION_TYPE_PATTERN, max_length=128)]
+QemuText = Annotated[StrictStr, Field(min_length=1, max_length=_MAX_OUTPUT_TEXT_BYTES)]
+QemuMetadataText = Annotated[StrictStr, Field(max_length=_MAX_OUTPUT_TEXT_BYTES)]
+
+
+class _QemuDiskOutputModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
+    )
+
+    @model_serializer(mode="wrap")
+    def serialize_set_fields_only(self, handler):
+        serialized = handler(self)
+        if not isinstance(serialized, dict):
+            return serialized
+        return {key: value for key, value in serialized.items() if key in self.model_fields_set}
+
+
+class QemuCatalogImageOutput(_QemuDiskOutputModel):
+    filename: QemuMetadataText
+    reference: QemuMetadataText | None = None
+    image_type: QemuMetadataText
+    image_size: StrictInt
+    checksum: QemuMetadataText
+    checksum_algorithm: QemuMetadataText
+    availability: QemuMetadataText
+    last_seen_at: QemuText | None = None
+    last_verified_at: QemuText | None = None
+    created_at: QemuText | None = None
+    updated_at: QemuText | None = None
+
+    @model_validator(mode="after")
+    def validate_catalog_image(self) -> "QemuCatalogImageOutput":
+        optional = {"reference", "last_seen_at", "last_verified_at", "created_at", "updated_at"}
+        if any(key in self.model_fields_set and getattr(self, key) is None for key in optional):
+            raise ValueError("QEMU image catalog output must omit null metadata fields")
+        if self.reference is not None and (
+            ntpath.isabs(self.reference)
+            or posixpath.isabs(self.reference.replace("\\", "/"))
+        ):
+            raise ValueError("QEMU image catalog output cannot contain an absolute reference path")
+        return self
+
+
+class QemuImageParametersOutput(_QemuDiskOutputModel):
+    format: Literal["qcow2", "qcow", "vpc", "vdi", "raw"]
+    size: Annotated[StrictInt, Field(ge=1, le=_MAX_SIZE_MB)]
+    preallocation: Literal["off", "metadata", "falloc", "full"] | None = None
+    cluster_size: Annotated[StrictInt, Field(ge=512, le=2_097_152)] | None = None
+    refcount_bits: Annotated[StrictInt, Field(ge=1, le=64)] | None = None
+    lazy_refcounts: Literal["on", "off"] | None = None
+    subformat: Literal[
+        "dynamic",
+        "fixed",
+        "streamOptimized",
+        "twoGbMaxExtentSparse",
+        "twoGbMaxExtentFlat",
+        "monolithicSparse",
+        "monolithicFlat",
+    ] | None = None
+    static: Literal["on", "off"] | None = None
+    zeroed_grain: Literal["on", "off"] | None = None
+
+    @model_validator(mode="after")
+    def validate_optional_parameters(self) -> "QemuImageParametersOutput":
+        optional = {
+            "preallocation",
+            "cluster_size",
+            "refcount_bits",
+            "lazy_refcounts",
+            "subformat",
+            "static",
+            "zeroed_grain",
+        }
+        if any(key in self.model_fields_set and getattr(self, key) is None for key in optional):
+            raise ValueError("QEMU image parameters must omit unset optional fields")
+        if self.cluster_size is not None and self.cluster_size & (self.cluster_size - 1):
+            raise ValueError("QEMU image cluster size must be a power of two")
+        return self
+
+
+class QemuCatalogTargetOutput(_QemuDiskOutputModel):
+    scope: Literal[_IMAGE_SCOPE]
+    filename: QemuImageName
+
+
+class QemuImageCreatePreviewOutput(_QemuDiskOutputModel):
+    status: Literal["preview", "name_conflict", "stale_plan"]
+    operation: Literal[_IMAGE_OPERATION]
+    target: QemuCatalogTargetOutput
+    parameters: QemuImageParametersOutput
+    virtual_size_mb: Annotated[StrictInt, Field(ge=1, le=_MAX_SIZE_MB)]
+    max_size_mb: Literal[_MAX_SIZE_MB]
+    existing_images: list[QemuCatalogImageOutput] = Field(max_length=_MAX_OUTPUT_ARRAY_ITEMS)
+    warnings: list[QemuText] = Field(min_length=1, max_length=3)
+    plan_sha256: QemuSha256
+    message: Literal[_IMAGE_CONFLICT_MESSAGE, _IMAGE_STALE_MESSAGE] | None = None
+
+    @model_validator(mode="after")
+    def validate_catalog_preview(self) -> "QemuImageCreatePreviewOutput":
+        if self.virtual_size_mb != self.parameters.size:
+            raise ValueError("QEMU image virtual size does not match its format parameters")
+        expected_warnings = _qemu_image_warnings(self.parameters)
+        if self.warnings != expected_warnings:
+            raise ValueError("QEMU image warnings do not match the selected format settings")
+        if self.status == "preview":
+            if self.existing_images or "message" in self.model_fields_set:
+                raise ValueError("QEMU image preview cannot contain a conflict or stale-plan message")
+        elif self.status == "name_conflict":
+            if not self.existing_images or self.message != _IMAGE_CONFLICT_MESSAGE:
+                raise ValueError("QEMU image conflict requires matching inventory and its fixed message")
+            _validate_qemu_catalog_matches(self.target.filename, self.existing_images)
+        elif self.existing_images or self.message != _IMAGE_STALE_MESSAGE:
+            raise ValueError("QEMU stale plan must contain the refreshed empty inventory and message")
+        expected_plan = _qemu_image_create_plan_sha256(
+            self.target.filename, self.parameters, self.existing_images
+        )
+        if self.plan_sha256.casefold() != expected_plan:
+            raise ValueError("QEMU image preview digest does not match the allowlisted plan")
+        return self
+
+
+class QemuImageCreatedOutput(_QemuDiskOutputModel):
+    status: Literal["created_and_verified"]
+    operation: Literal[_IMAGE_OPERATION]
+    target: QemuCatalogTargetOutput
+    image: QemuCatalogImageOutput
+    warnings: list[QemuText] = Field(min_length=1, max_length=3)
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_created_image(self) -> "QemuImageCreatedOutput":
+        if self.image.image_type.casefold() != "qemu":
+            raise ValueError("Created catalog image is not a QEMU image")
+        if self.image.filename.casefold() != self.target.filename.casefold():
+            raise ValueError("Created catalog image filename does not match its target")
+        if self.warnings != _qemu_image_warnings_from_values(self.warnings):
+            raise ValueError("QEMU image warning list is malformed")
+        return self
+
+
+class QemuImageCreateErrorOutput(_QemuDiskOutputModel):
+    status: Literal[
+        "invalid_parameters",
+        "preflight_failed",
+        "confirmation_required",
+        "creation_outcome_unknown",
+        "image_present_after_request_error",
+        "creation_not_observed",
+        "creation_accepted_unverified",
+        "creation_ambiguous",
+    ]
+    error: QemuText
+    code: Literal["INVALID_PARAMETER"] | None = None
+    preview: QemuImageCreatePreviewOutput | None = None
+    image_name: QemuImageName | None = None
+    error_type: QemuExceptionType | None = None
+    request_error_type: QemuExceptionType | None = None
+    reconcile_error_type: QemuExceptionType | None = None
+    plan_sha256: QemuSha256 | None = None
+    existing_images: list[QemuCatalogImageOutput] | None = None
+    verification_error_type: QemuExceptionType | None = None
+    observed_images: list[QemuCatalogImageOutput] | None = None
+
+    @model_validator(mode="after")
+    def validate_error_shape(self) -> "QemuImageCreateErrorOutput":
+        actual = set(self.model_fields_set)
+        if not any(actual == allowed for allowed in _IMAGE_ERROR_FIELDS[self.status]):
+            raise ValueError("QEMU image error output field-set does not match its status")
+        if any(getattr(self, key) is None for key in actual - {"status", "error"}):
+            raise ValueError("QEMU image error output cannot emit explicit null metadata")
+        if self.error not in _IMAGE_CREATE_MESSAGES[self.status]:
+            raise ValueError("QEMU image error message does not match its status")
+        if self.status == "confirmation_required" and self.preview is not None:
+            if self.preview.status != "preview":
+                raise ValueError("QEMU image confirmation error must include a fresh preview")
+        if self.status == "image_present_after_request_error" and not self.existing_images:
+            raise ValueError("QEMU image-present error requires an observed catalog image")
+        if self.status == "image_present_after_request_error":
+            _validate_qemu_catalog_matches(self.image_name, self.existing_images or [])
+        if self.status == "creation_not_observed" and self.existing_images:
+            raise ValueError("QEMU creation-not-observed error requires an empty catalog match")
+        if self.status == "creation_ambiguous" and (
+            self.observed_images is None or len(self.observed_images) < 2
+        ):
+            raise ValueError("QEMU ambiguous creation requires multiple observed catalog images")
+        if self.status == "creation_ambiguous":
+            _validate_qemu_catalog_matches(self.image_name, self.observed_images or [])
+        if self.status == "creation_accepted_unverified" and "verification_error_type" in actual:
+            if (
+                not self.verification_error_type
+                or self.error
+                != (
+                    "GNS3 accepted the create request, but the image inventory could not verify the result. "
+                    "Inspect GNS3 before retrying."
+                )
+            ):
+                raise ValueError("QEMU accepted-unverified error requires its verification exception type")
+        elif self.status == "creation_accepted_unverified" and self.error != (
+            "GNS3 accepted the create request, but the image is not visible in the reread inventory. "
+            "Inspect GNS3 before retrying."
+        ):
+            raise ValueError("QEMU accepted-unverified error message does not match the read-back state")
+        return self
+
+
+class QemuDiskInvalidResponseOutput(_QemuDiskOutputModel):
+    status: Literal["invalid_response"]
+    failure_category: Literal["qemu_disk_output_invalid"]
+
+
+def _validate_qemu_catalog_matches(
+    image_name: str, images: list[QemuCatalogImageOutput]
+) -> None:
+    if any(
+        image.image_type.casefold() != "qemu"
+        or image.filename.casefold() != image_name.casefold()
+        for image in images
+    ):
+        raise ValueError("QEMU catalog observations do not match the requested image name")
+
+
+QemuImageCreateOutput = Union[
+    QemuImageCreatePreviewOutput,
+    QemuImageCreatedOutput,
+    QemuImageCreateErrorOutput,
+    QemuDiskInvalidResponseOutput,
+]
+
+
+def _qemu_image_warnings(parameters: QemuImageParametersOutput) -> list[str]:
+    warnings: list[str] = []
+    if parameters.format == "raw":
+        warnings.append(_IMAGE_RAW_WARNING)
+    if parameters.preallocation == "full":
+        warnings.append(_IMAGE_FULL_PREALLOCATION_WARNING)
+    warnings.append(_IMAGE_SCOPE_WARNING)
+    return warnings
+
+
+def _qemu_image_warnings_from_values(warnings: list[str]) -> list[str]:
+    allowed = {_IMAGE_RAW_WARNING, _IMAGE_FULL_PREALLOCATION_WARNING, _IMAGE_SCOPE_WARNING}
+    if not warnings or warnings[-1] != _IMAGE_SCOPE_WARNING or any(item not in allowed for item in warnings):
+        raise ValueError("QEMU image output contains an unknown warning")
+    return warnings
+
+
+def _qemu_image_create_plan_sha256(
+    image_name: str,
+    parameters: QemuImageParametersOutput,
+    existing_images: list[QemuCatalogImageOutput],
+) -> str:
+    plan_data = {
+        "image_name": image_name,
+        "parameters": parameters.model_dump(mode="json", exclude_unset=True),
+        "existing_image_matches": [
+            image.model_dump(mode="json", exclude_unset=True) for image in existing_images
+        ],
+    }
+    plan = json.dumps(plan_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(plan.encode("utf-8")).hexdigest()
+
+
+def _reject_duplicate_qemu_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("QEMU disk output contains a duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_qemu_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _validate_qemu_json_tree(root: dict[str, object]) -> None:
+    stack: list[tuple[object, int]] = [(root, 0)]
+    count = 0
+    while stack:
+        value, depth = stack.pop()
+        count += 1
+        if depth > 24 or count > _MAX_OUTPUT_JSON_VALUES:
+            raise ValueError("QEMU disk output exceeds its JSON tree bounds")
+        if type(value) is dict:
+            for key, child in value.items():
+                if not isinstance(key, str) or len(key) > 256:
+                    raise ValueError("QEMU disk output contains an invalid key")
+                key.encode("utf-8", errors="strict")
+                stack.append((child, depth + 1))
+        elif type(value) is list:
+            if len(value) > _MAX_OUTPUT_ARRAY_ITEMS:
+                raise ValueError("QEMU disk output array exceeds its item limit")
+            stack.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            if len(value.encode("utf-8", errors="strict")) > _MAX_OUTPUT_TEXT_BYTES:
+                raise ValueError("QEMU disk output contains an oversized string")
+        elif value is None or type(value) in {bool, int}:
+            continue
+        elif type(value) is float and math.isfinite(value):
+            continue
+        else:
+            raise ValueError("QEMU disk output contains a non-JSON value")
+
+
+_QEMU_IMAGE_CREATE_ADAPTERS = {
+    "preview": TypeAdapter(QemuImageCreatePreviewOutput),
+    "name_conflict": TypeAdapter(QemuImageCreatePreviewOutput),
+    "stale_plan": TypeAdapter(QemuImageCreatePreviewOutput),
+    "created_and_verified": TypeAdapter(QemuImageCreatedOutput),
+    "invalid_parameters": TypeAdapter(QemuImageCreateErrorOutput),
+    "preflight_failed": TypeAdapter(QemuImageCreateErrorOutput),
+    "confirmation_required": TypeAdapter(QemuImageCreateErrorOutput),
+    "creation_outcome_unknown": TypeAdapter(QemuImageCreateErrorOutput),
+    "image_present_after_request_error": TypeAdapter(QemuImageCreateErrorOutput),
+    "creation_not_observed": TypeAdapter(QemuImageCreateErrorOutput),
+    "creation_accepted_unverified": TypeAdapter(QemuImageCreateErrorOutput),
+    "creation_ambiguous": TypeAdapter(QemuImageCreateErrorOutput),
+}
+_INVALID_QEMU_DISK_OUTPUT = QemuDiskInvalidResponseOutput(
+    status="invalid_response", failure_category="qemu_disk_output_invalid"
+)
+
+
+def structure_qemu_image_create_output(
+    value: str,
+    *,
+    image_name: str,
+    image_format: str,
+    size_mb: int,
+    preallocation: str | None = None,
+    cluster_size: int | None = None,
+    refcount_bits: int | None = None,
+    lazy_refcounts: str | None = None,
+    subformat: str | None = None,
+    static: str | None = None,
+    zeroed_grain: str | None = None,
+    confirm: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> QemuImageCreateOutput:
+    """Strictly validate QEMU catalog image create output and the visible plan digest."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("QEMU disk output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_qemu_keys,
+            parse_constant=_reject_qemu_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("QEMU disk output must be a JSON object")
+        _validate_qemu_json_tree(payload)
+        status = payload.get("status")
+        if status not in _QEMU_IMAGE_CREATE_ADAPTERS:
+            raise ValueError("QEMU image create output status is not supported")
+        for key in ("existing_images", "observed_images"):
+            records = payload.get(key)
+            if records is not None:
+                if not isinstance(records, list):
+                    raise ValueError("QEMU image catalog observations must be arrays")
+                for record in records:
+                    if type(record) is not dict:
+                        raise ValueError("QEMU image catalog observation must be an object")
+        result = _QEMU_IMAGE_CREATE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, QemuDiskInvalidResponseOutput):
+            return result
+        if confirm is not None and type(confirm) is not bool and not (
+            isinstance(result, QemuImageCreateErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU image confirm input must be boolean")
+        if expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ) and not (
+            isinstance(result, QemuImageCreateErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU image confirmation digest input is invalid")
+        parameters = getattr(result, "parameters", None)
+        target = getattr(result, "target", None)
+        if target is not None and target.filename != image_name:
+            raise ValueError("QEMU image output filename does not match the request")
+        if parameters is not None:
+            _validate_qemu_image_request_parameters(
+                parameters,
+                image_format=image_format,
+                size_mb=size_mb,
+                preallocation=preallocation,
+                cluster_size=cluster_size,
+                refcount_bits=refcount_bits,
+                lazy_refcounts=lazy_refcounts,
+                subformat=subformat,
+                static=static,
+                zeroed_grain=zeroed_grain,
+            )
+        if isinstance(result, QemuImageCreatePreviewOutput):
+            if confirm is not None and type(confirm) is not bool:
+                raise ValueError("QEMU image confirm input must be boolean")
+            if type(size_mb) is not int:
+                raise ValueError("QEMU image size input must be an integer")
+            if any(
+                value_in is not None and type(value_in) is not int
+                for value_in in (cluster_size, refcount_bits)
+            ):
+                raise ValueError("QEMU image integer options must be integers")
+            if result.status == "preview" and confirm is not False:
+                raise ValueError("QEMU image preview requires confirm=false")
+            if result.status == "stale_plan":
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU stale plan requires a confirmed preview digest")
+                if re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None:
+                    raise ValueError("QEMU stale plan used an invalid confirmation digest")
+                if expected_plan_sha256.casefold() == result.plan_sha256.casefold():
+                    raise ValueError("QEMU stale plan digest must differ from the confirmed digest")
+        elif isinstance(result, QemuImageCreatedOutput):
+            if confirm is not True:
+                raise ValueError("QEMU image create output requires confirm=true")
+            if expected_plan_sha256 is not None and (
+                re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+            ):
+                raise ValueError("QEMU image create used an invalid confirmation digest")
+            if confirm is True and expected_plan_sha256 is None:
+                raise ValueError("QEMU image create is missing its confirmation digest")
+            if expected_plan_sha256 is not None and (
+                result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+            ):
+                raise ValueError("QEMU image create plan does not match the confirmed digest")
+            expected_warnings = _qemu_image_warnings_from_request(
+                image_format=image_format, preallocation=preallocation
+            )
+            if result.warnings != expected_warnings:
+                raise ValueError("QEMU image create warnings do not match the request")
+        elif isinstance(result, QemuImageCreateErrorOutput):
+            if result.image_name is not None and result.image_name != image_name:
+                raise ValueError("QEMU image error target does not match the request")
+            if result.status == "confirmation_required":
+                if confirm is not True or expected_plan_sha256 is not None:
+                    raise ValueError("QEMU confirmation-required output does not match the request")
+                if result.preview is None or result.preview.target.filename != image_name:
+                    raise ValueError("QEMU confirmation preview does not match the request")
+                _validate_qemu_image_request_parameters(
+                    result.preview.parameters,
+                    image_format=image_format,
+                    size_mb=size_mb,
+                    preallocation=preallocation,
+                    cluster_size=cluster_size,
+                    refcount_bits=refcount_bits,
+                    lazy_refcounts=lazy_refcounts,
+                    subformat=subformat,
+                    static=static,
+                    zeroed_grain=zeroed_grain,
+                )
+                if result.preview.warnings != _qemu_image_warnings_from_request(
+                    image_format=image_format, preallocation=preallocation
+                ):
+                    raise ValueError("QEMU confirmation preview warnings do not match the request")
+            elif result.status in {
+                "creation_outcome_unknown",
+                "image_present_after_request_error",
+                "creation_not_observed",
+                "creation_accepted_unverified",
+                "creation_ambiguous",
+            }:
+                if confirm is not True:
+                    raise ValueError("QEMU image mutation outcome requires confirm=true")
+                if expected_plan_sha256 is not None and (
+                    re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+                ):
+                    raise ValueError("QEMU image create used an invalid confirmation digest")
+                if confirm is True and expected_plan_sha256 is None:
+                    raise ValueError("QEMU image outcome is missing its confirmation digest")
+                if expected_plan_sha256 is not None and (
+                    result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                ):
+                    raise ValueError(
+                        "QEMU image outcome plan does not match the confirmed digest"
+                    )
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_QEMU_DISK_OUTPUT
+
+
+def _validate_qemu_image_request_parameters(
+    parameters: QemuImageParametersOutput,
+    *,
+    image_format: str,
+    size_mb: int,
+    preallocation: str | None,
+    cluster_size: int | None,
+    refcount_bits: int | None,
+    lazy_refcounts: str | None,
+    subformat: str | None,
+    static: str | None,
+    zeroed_grain: str | None,
+) -> None:
+    if type(size_mb) is not int or any(
+        value_in is not None and type(value_in) is not int
+        for value_in in (cluster_size, refcount_bits)
+    ):
+        raise ValueError("QEMU image integer settings must be integers")
+    expected_parameters = {"format": image_format, "size": size_mb}
+    for key, value_in in {
+        "preallocation": preallocation,
+        "cluster_size": cluster_size,
+        "refcount_bits": refcount_bits,
+        "lazy_refcounts": lazy_refcounts,
+        "subformat": subformat,
+        "static": static,
+        "zeroed_grain": zeroed_grain,
+    }.items():
+        if value_in is not None:
+            expected_parameters[key] = value_in
+    if parameters.model_dump(mode="json", exclude_unset=True) != expected_parameters:
+        raise ValueError("QEMU image parameters do not match the request")
+
+
+def _qemu_image_warnings_from_request(
+    *, image_format: str, preallocation: str | None
+) -> list[str]:
+    warnings: list[str] = []
+    if image_format == "raw":
+        warnings.append(_IMAGE_RAW_WARNING)
+    if preallocation == "full":
+        warnings.append(_IMAGE_FULL_PREALLOCATION_WARNING)
+    warnings.append(_IMAGE_SCOPE_WARNING)
+    return warnings
