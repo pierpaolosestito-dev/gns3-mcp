@@ -447,6 +447,7 @@ from tools.project_lifecycle_output_models import (
     ProjectLifecycleOutput,
     structure_project_lifecycle_output,
 )
+from tools.snapshot_output_models import SnapshotInvalidResponseOutput, SnapshotOutput, structure_snapshot_output
 from tools.project_metadata_tools import project_metadata_impl
 from tools.project_metadata_output_models import (
     ProjectMetadataUpdateOutput,
@@ -4826,7 +4827,7 @@ async def project_archive(
 
 @mcp.tool(
     name="snapshot",
-    tags={"project", "snapshot", "inventory", "mutating", "requires-confirmation"},
+    tags={"project", "snapshot", "inventory", "mutating", "requires-confirmation", "strict-output"},
 )
 async def snapshot(
     ctx: Context,
@@ -4841,10 +4842,10 @@ async def snapshot(
         "Explicitly accept restore without a checkpoint when running nodes prevent checkpoint creation",
     ] = False,
     checkpoint_name: Annotated[str | None, "Optional safe name for the automatic pre-restore checkpoint"] = None,
-) -> str:
+) -> SnapshotOutput | SnapshotInvalidResponseOutput:
     """List/read snapshot metadata, or preview and confirm snapshot create/delete/restore."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await snapshot_impl(
+    result = await snapshot_impl(
         app,
         action=action,
         project_id=project_id,
@@ -4854,6 +4855,17 @@ async def snapshot(
         expected_plan_sha256=expected_plan_sha256,
         allow_without_checkpoint=allow_without_checkpoint,
         checkpoint_name=checkpoint_name,
+    )
+    return structure_snapshot_output(
+        action,
+        result,
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+        name=name,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+        checkpoint_name=checkpoint_name,
+        allow_without_checkpoint=allow_without_checkpoint,
     )
 
 
@@ -9194,7 +9206,7 @@ TOOL_REGISTRY = {
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],
-        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [
             "projects://{project_id}/snapshots/",
             "projects://{project_id}/snapshots/{snapshot_id}",
