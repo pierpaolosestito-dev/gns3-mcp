@@ -693,6 +693,37 @@ async def _run_image_delete_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_controller_resource_mutation_with_receipt(
+    action: str | None,
+    confirmed: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Record one exact resource mutation only for an un-nested valid confirmation."""
+    if (
+        action is None
+        or confirmed is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("controller_resource_mutation", fingerprint.casefold())
+    receipt.begin_controller_resource_action(action)
+    if receipt.current_operation != "controller_resource_mutation":
+        return await operation
+    receipt_token = set_active_operation_receipt(receipt)
+    dispatch_token = set_controller_mutation_dispatch_enabled(True)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_controller_mutation_dispatch_enabled(dispatch_token)
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_dynamips_idlepc_with_receipt(
     confirm: bool,
     fingerprint: str | None,
@@ -5168,14 +5199,19 @@ async def docker_image_pull(
 ) -> DockerPullOutput | DockerImageInvalidResponseOutput:
     """Preview and submit a Docker image pull; later inventory observations are not causal proof."""
     app: AppContext = ctx.request_context.lifespan_context
-    result_text = await docker_image_pull_impl(
-        app.gns3,
-        app.docker_pull_tracker,
-        compute_id=compute_id,
-        image=image,
-        confirm=confirm,
-        update_existing=update_existing,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "docker_image_pull",
+        confirm,
+        expected_plan_sha256,
+        docker_image_pull_impl(
+            app.gns3,
+            app.docker_pull_tracker,
+            compute_id=compute_id,
+            image=image,
+            confirm=confirm,
+            update_existing=update_existing,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_docker_image_pull_output(
         result_text,
@@ -5245,13 +5281,18 @@ async def docker_image_load(
 ) -> DockerImageLoadOutput | DockerImageInvalidResponseOutput:
     """Preview and stream an allowlisted Docker save archive to a selected compute."""
     app: AppContext = ctx.request_context.lifespan_context
-    result_text = await docker_image_load_impl(
-        app.gns3,
-        compute_id=compute_id,
-        file_path=file_path,
-        confirm=confirm,
-        allow_replace=allow_replace,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "docker_image_load",
+        confirm,
+        expected_plan_sha256,
+        docker_image_load_impl(
+            app.gns3,
+            compute_id=compute_id,
+            file_path=file_path,
+            confirm=confirm,
+            allow_replace=allow_replace,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_docker_image_load_output(
         result_text,
@@ -5283,13 +5324,18 @@ async def docker_image_delete(
 ) -> DockerImageDeleteOutput | DockerImageInvalidResponseOutput:
     """Preview and delete one Docker image reference from an explicit compute."""
     app: AppContext = ctx.request_context.lifespan_context
-    result_text = await docker_image_delete_impl(
-        app.gns3,
-        compute_id=compute_id,
-        image=image,
-        confirm=confirm,
-        force=force,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "docker_image_delete",
+        confirm,
+        expected_plan_sha256,
+        docker_image_delete_impl(
+            app.gns3,
+            compute_id=compute_id,
+            image=image,
+            confirm=confirm,
+            force=force,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_docker_image_delete_output(
         result_text,
@@ -5464,15 +5510,20 @@ async def image_catalog_sync(
 ) -> ImageSyncCatalogOutput | ImageSyncInvalidResponseOutput:
     """Reconcile all configured controller image roots with dry-run and exact confirmation."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await image_catalog_sync_impl(
-        app.gns3,
-        action=action,
-        force_checksum=force_checksum,
-        job_id=job_id,
-        offset=offset,
-        limit=limit,
-        preview_job_id=preview_job_id,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "image_catalog_sync_start" if action == "start" else None,
+        action == "start",
+        expected_plan_sha256,
+        image_catalog_sync_impl(
+            app.gns3,
+            action=action,
+            force_checksum=force_checksum,
+            job_id=job_id,
+            offset=offset,
+            limit=limit,
+            preview_job_id=preview_job_id,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_image_catalog_sync_output(
         result_text,
@@ -5943,15 +5994,20 @@ async def appliance(
 ) -> ApplianceReadOutput | ApplianceInstallOutput | ApplianceInstallInvalidResponseOutput:
     """Inspect locally known appliance definitions or create their GNS3 template."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await appliance_impl(
-        app.gns3,
-        action=action,
-        appliance_id=appliance_id,
-        version=version,
-        search=search,
-        limit=limit,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "appliance_install" if action == "install" else None,
+        confirm,
+        expected_plan_sha256,
+        appliance_impl(
+            app.gns3,
+            action=action,
+            appliance_id=appliance_id,
+            version=version,
+            search=search,
+            limit=limit,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     if action in {"list", "get"}:
         return structure_appliance_read_output(
@@ -5999,11 +6055,16 @@ async def image_template_install(
 ) -> ImageTemplateInstallOutput | ImageTemplateInstallInvalidResponseOutput:
     """Preview or create templates from appliance definitions matching existing images."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await install_image_templates_impl(
-        app.gns3,
-        confirm=confirm,
-        expected_checksums=expected_checksums,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "image_template_install",
+        confirm,
+        expected_plan_sha256,
+        install_image_templates_impl(
+            app.gns3,
+            confirm=confirm,
+            expected_checksums=expected_checksums,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_image_template_install_output(
         result_text,

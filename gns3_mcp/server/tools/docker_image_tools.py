@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 from error_utils import create_error_response, redacted_exception_summary
 from image_upload_tools import resolve_allowed_upload_file
 from models import ComputeDockerImageInfo, ErrorCode
+from operation_receipts import active_operation_receipt
 from tools.compute_inventory_common import (
     COMPUTE_INVENTORY_DEADLINE_SECONDS,
     COMPUTE_INVENTORY_RECORD_LIMIT,
@@ -498,6 +499,10 @@ async def docker_image_pull_impl(
             "Unable to track Docker pull operation",
             "No pull was submitted because the local operation tracker could not record a bounded initial inventory snapshot.",
         )
+
+    receipt = active_operation_receipt()
+    if receipt is not None:
+        receipt.set_controller_resource_local_operation_id(operation_id)
 
     try:
         await gns3.pull_compute_docker_image(compute_id, image)

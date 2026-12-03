@@ -11,12 +11,14 @@ from uuid import UUID
 
 from models import ErrorCode, ImageSyncJobInfo
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import active_operation_receipt
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
 
 
 _DISPATCH_TIMEOUT_SECONDS = 35.0
+_DISPATCH_DRAIN_TIMEOUT_SECONDS = _DISPATCH_TIMEOUT_SECONDS + 3
 _READ_TIMEOUT_SECONDS = 20.0
 _STATUS_RESPONSE_BYTES = 768 * 1024
 _MAX_PAGE_SIZE = 100
@@ -107,6 +109,71 @@ def _parse_job(raw: Any, expected_job_id: str | None = None) -> ImageSyncJobInfo
     if expected_job_id is not None and normalized_job_id != expected_job_id:
         raise ValueError("GNS3 returned a different image sync job")
     return job
+
+
+def _record_live_sync_job_id(job: ImageSyncJobInfo, expected_force_checksum: bool) -> None:
+    if job.dry_run or job.force_checksum is not expected_force_checksum:
+        return
+    receipt = active_operation_receipt()
+    if receipt is not None:
+        receipt.set_controller_resource_job_id(job.job_id)
+
+
+async def _cancel_and_consume_dispatch_task(task: asyncio.Task[Any]) -> None:
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(_consume_dispatch_task_result)
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _consume_dispatch_task_result(task: asyncio.Task[Any]) -> None:
+    try:
+        task.exception()
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+async def _dispatch_live_sync_job(
+    gns3: "IGns3Client", force_checksum: bool
+) -> ImageSyncJobInfo:
+    task = asyncio.create_task(
+        gns3.start_image_sync_job(
+            dry_run=False,
+            force_checksum=force_checksum,
+            timeout=_DISPATCH_TIMEOUT_SECONDS,
+        )
+    )
+    try:
+        raw: Any = await asyncio.wait_for(
+            asyncio.shield(task), timeout=_DISPATCH_DRAIN_TIMEOUT_SECONDS
+        )
+    except asyncio.CancelledError as cancelled:
+        receipt = active_operation_receipt()
+        if (
+            receipt is None
+            or receipt.scope != "controller_resource_mutation"
+            or receipt.current_action != "image_catalog_sync_start"
+            or not receipt.current_dispatched
+        ):
+            await _cancel_and_consume_dispatch_task(task)
+            raise cancelled
+        try:
+            raw = await asyncio.wait_for(
+                asyncio.shield(task), timeout=_DISPATCH_DRAIN_TIMEOUT_SECONDS
+            )
+            _record_live_sync_job_id(_parse_job(raw), force_checksum)
+        except asyncio.CancelledError:
+            await _cancel_and_consume_dispatch_task(task)
+        except Exception:
+            await _cancel_and_consume_dispatch_task(task)
+        raise cancelled
+    except Exception:
+        await _cancel_and_consume_dispatch_task(task)
+        raise
+    return _parse_job(raw)
 
 
 def _counts(job: ImageSyncJobInfo) -> dict[str, int]:
@@ -466,15 +533,7 @@ async def image_catalog_sync_impl(
         )
 
     try:
-        raw_live: Any = await asyncio.wait_for(
-            gns3.start_image_sync_job(
-                dry_run=False,
-                force_checksum=latest.force_checksum,
-                timeout=_DISPATCH_TIMEOUT_SECONDS,
-            ),
-            timeout=_DISPATCH_TIMEOUT_SECONDS + 3,
-        )
-        live_job = _parse_job(raw_live)
+        live_job = await _dispatch_live_sync_job(gns3, latest.force_checksum)
     except Exception as exc:
         return _error(
             "live_dispatch_uncertain",
@@ -489,6 +548,7 @@ async def image_catalog_sync_impl(
             "controller before continuing.",
             dispatch_state="accepted",
         )
+    _record_live_sync_job_id(live_job, latest.force_checksum)
     return _json(
         {
             "status": "live_job_started",

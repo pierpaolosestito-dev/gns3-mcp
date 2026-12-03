@@ -260,6 +260,11 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
     controller_request_dispatched: bool
     controller_response_received: bool
     controller_status_code: int | None = Field(default=None, ge=100, le=599)
+    controller_job_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    local_operation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     causality_established: Literal[False]
 
     @model_validator(mode="after")
@@ -270,6 +275,21 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
             raise ValueError("controller response evidence must match the receipt phase")
         if self.controller_response_received and not self.controller_request_dispatched:
             raise ValueError("a controller response requires a dispatched request")
+        if self.controller_job_id is not None and (
+            self.action != "image_catalog_sync_start"
+            or not self.controller_response_received
+        ):
+            raise ValueError("a controller job ID requires a completed sync-start response")
+        if self.local_operation_id is not None and self.action != "docker_image_pull":
+            raise ValueError("a local operation ID is valid only for a Docker pull")
+        if self.controller_job_id is not None and self.local_operation_id is not None:
+            raise ValueError("a receipt cannot contain multiple operation handles")
+        if (
+            self.action == "docker_image_pull"
+            and self.controller_request_dispatched
+            and self.local_operation_id is None
+        ):
+            raise ValueError("a dispatched Docker pull requires its local operation ID")
         if self.status == "not_attempted":
             if (
                 self.phase != "preflight"
@@ -578,6 +598,8 @@ class ActiveOperationReceipt:
     current_project_id: str | None = None
     current_controller_response_received: bool = False
     current_controller_status_code: int | None = None
+    current_controller_job_id: str | None = None
+    current_local_operation_id: str | None = None
     current_controller_acknowledged: bool = False
     current_desired_state_observed: bool | None = None
     current_ssh_file_upload_response_received: bool = False
@@ -835,7 +857,36 @@ class ActiveOperationReceipt:
         self.current_dispatch_uncertain = False
         self.current_controller_response_received = False
         self.current_controller_status_code = None
+        self.current_controller_job_id = None
+        self.current_local_operation_id = None
         self.current_controller_resource_phase = "preflight"
+
+    def set_controller_resource_job_id(self, job_id: str) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+            or self.current_action != "image_catalog_sync_start"
+            or not self.current_controller_response_received
+            or not isinstance(job_id, str)
+            or re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                job_id,
+            )
+            is None
+        ):
+            return
+        self.current_controller_job_id = job_id
+
+    def set_controller_resource_local_operation_id(self, operation_id: str) -> None:
+        if (
+            self.scope != "controller_resource_mutation"
+            or self.current_operation != "controller_resource_mutation"
+            or self.current_action != "docker_image_pull"
+            or not isinstance(operation_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", operation_id) is None
+        ):
+            return
+        self.current_local_operation_id = operation_id
 
     def mark_controller_resource_response(self, status_code: int) -> None:
         if (
@@ -1308,20 +1359,25 @@ class ActiveOperationReceipt:
             if dispatched
             else "preflight"
         )
+        operation: dict[str, object] = {
+            "operation": "controller_resource_mutation",
+            "action": action,
+            "status": status,
+            "phase": phase,
+            "controller_request_dispatched": dispatched,
+            "controller_response_received": self.current_controller_response_received,
+            "controller_status_code": self.current_controller_status_code,
+            "causality_established": False,
+        }
+        if dispatched and action == "image_catalog_sync_start":
+            if self.current_controller_job_id is not None:
+                operation["controller_job_id"] = self.current_controller_job_id
+        if dispatched and action == "docker_image_pull":
+            if self.current_local_operation_id is not None:
+                operation["local_operation_id"] = self.current_local_operation_id
         return {
             "status": status,
-            "operations": [
-                {
-                    "operation": "controller_resource_mutation",
-                    "action": action,
-                    "status": status,
-                    "phase": phase,
-                    "controller_request_dispatched": dispatched,
-                    "controller_response_received": self.current_controller_response_received,
-                    "controller_status_code": self.current_controller_status_code,
-                    "causality_established": False,
-                }
-            ],
+            "operations": [operation],
             "later_steps_status": "not_attempted",
             "operation_count_truncated": False,
         }
@@ -2703,7 +2759,9 @@ def _resume_instruction(scope: str) -> str:
             "before another deletion."
         ),
         "controller_resource_mutation": (
-            "Inspect the exact GNS3 controller resource state and request a fresh preview; "
+            "For docker_image_pull, call docker_image_pull_status with the original compute/image "
+            "and the receipt local_operation_id. Otherwise inspect the exact GNS3 controller resource "
+            "state and request a fresh preview; "
             "never retry an uncertain image, appliance, Docker, QEMU, or template mutation blindly."
         ),
         "dynamips_idlepc": (
