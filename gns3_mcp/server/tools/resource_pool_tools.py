@@ -473,7 +473,8 @@ async def _read_project_snapshot(gns3: "IGns3Client", project_id: str) -> dict[s
 
 async def _require_superadmin(gns3: "IGns3Client", *, operation: str) -> None:
     current_user: Any = await asyncio.wait_for(
-        gns3.get_current_user(), timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS
+        gns3.get_current_user(max_response_bytes=64 * 1024),
+        timeout=MEMBERSHIP_READ_TIMEOUT_SECONDS,
     )
     if not isinstance(current_user, dict) or current_user.get("is_superadmin") is not True:
         raise ValueError(f"{operation} requires a verified GNS3 superadmin identity")

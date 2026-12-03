@@ -182,7 +182,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `ssh_file_upload` | Preview/confirm a 4 MiB no-overwrite SFTP upload; strict metadata-only `structuredContent`, no caller-selected remote directory, process-local cancellation receipt by plan hash |
 | `compute_inventory` | Read-only compute list/status and per-compute reported capabilities; 8 MiB response, 45 s deadline, 20,000-record and 4 MiB output caps; strict structured list/get output; bounded resource views at `computes://` and `computes://{compute_id}` |
 | `resource_pool_inventory` | Read-only bounded pool list or exact pool membership with strict structured list/get output; resource URIs at `pools://` and `pools://{pool_id}` |
-| `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes |
+| `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes; last-membership removal requires superadmin identity from a 64 KiB-capped read |
 | `compute_vm_inventory` | Read-only bounded VirtualBox or VMware VM inventory with strict structured output; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine with strict structured output; resource URI at `gns3vm://` |
 | gns3vm_settings_update | Preview and confirm a superadmin-only strict typed patch; vmname alone accepts null |
@@ -218,7 +218,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `symbol_delete` | Preview and confirm deletion of one exact custom controller symbol; warns that project references are not scanned |
 | `qemu_image_create` | Preview and create a blank QEMU image in the controller catalog with a safe filename and confirmed size/format |
 | `qemu_node_disk_create` | Preview and create a blank QEMU disk in a stopped node's working directory |
-| `qemu_node_disk_resize` | Superadmin-only preview and extension of an existing node-local QEMU disk after a controller-wide reference scan |
+| `qemu_node_disk_resize` | Superadmin-only preview and extension of an existing node-local QEMU disk after a controller-wide reference scan; identity response capped at 64 KiB |
 | `qemu_node_disk_delete` | Superadmin-only preview and deletion of an unreferenced node-local QEMU disk with file/sidecar reconciliation |
 | `image_compatibility` | Strict structured read-only size catalog and MD5 matching; 8 MiB response, 4 MiB output, 1,000 checksums and bounded request/deadline |
 | `image_upload` | Hash and preview an allowed image, then stream once after exact confirmation; cancellation returns a queryable bounded receipt; GNS3 overwrite is unsupported |

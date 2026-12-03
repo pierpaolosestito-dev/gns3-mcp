@@ -313,7 +313,7 @@ async def _read_node_disk_reference_state(
     list[str],
     str,
 ]:
-    current_user: Any = await gns3.get_current_user()
+    current_user: Any = await gns3.get_current_user(max_response_bytes=64 * 1024)
     if not isinstance(current_user, dict) or current_user.get("is_superadmin") is not True:
         raise ValueError(
             "A complete cross-project QEMU disk reference scan requires a verified superadmin identity; "

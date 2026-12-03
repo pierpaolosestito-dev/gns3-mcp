@@ -4429,3 +4429,9 @@ Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; asser
 `resolve_allowed_upload_file` valida ora che `GNS3_IMAGE_UPLOAD_TIMEOUT` sia strettamente positivo e finito dopo il parsing. Il default resta 1.800 secondi; valori positivi finiti restano accettati. `NaN`, `Infinity`, `-Infinity`, zero e valori negativi diventano errori di preflight prima che `image_upload` legga l'inventario o `docker_image_load` ispezioni il tar, interroghi il compute o invii il POST. La regola è condivisa da entrambi i tool e documentata in README, `.env.example` e instructions.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; source assertions su `math.isfinite`, default invariato, entrambi i consumer e ordine dei guard prima dei read/dispatch; guide con limite finito e positivo; linee Python aggiunte <=120 e `git diff --check`. Nessun test automatico/import runtime/controller/compute/guest live.
+
+### H2f6i8 - Cap alle letture di identità nei guard superadmin (2026-12-03)
+
+Le due letture residue di `/v3/access/users/me` per le quali il client accettava una risposta senza un cap esplicito ora passano `max_response_bytes=64 * 1024`: la scansione cross-project dei riferimenti QEMU e il guard superadmin per rimuovere una membership pool. Restano invariati l'obbligo `is_superadmin is True`, la deadline di 20 secondi del guard pool, la verifica delle scansioni successive e tutti gli altri call-site, già bounded. README e instructions documentano il limite.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; source assertions sui due soli call-site residui, cap 64 KiB e identity check/deadline invariati; linee Python aggiunte <=120 e `git diff --check`. Nessun test automatico/import runtime/controller/compute/guest live.
