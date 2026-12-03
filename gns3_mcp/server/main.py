@@ -5136,7 +5136,7 @@ async def docker_image_inventory(
 
 @mcp.tool(
     name="docker_image_pull",
-    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"read_only": False},
 )
 async def docker_image_pull(
@@ -5175,7 +5175,7 @@ async def docker_image_pull(
 
 @mcp.tool(
     name="docker_image_pull_status",
-    tags={"docker", "image", "compute", "monitoring", "read-only"},
+    tags={"docker", "image", "compute", "monitoring", "read-only", "strict-output"},
     annotations={"read_only": True},
 )
 async def docker_image_pull_status(
@@ -5207,7 +5207,7 @@ async def docker_image_pull_status(
 
 @mcp.tool(
     name="docker_image_load",
-    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"read_only": False},
 )
 async def docker_image_load(
@@ -5250,7 +5250,7 @@ async def docker_image_load(
 
 @mcp.tool(
     name="docker_image_delete",
-    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    tags={"docker", "image", "compute", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"read_only": False},
 )
 async def docker_image_delete(
@@ -5410,7 +5410,7 @@ async def dynamips_idlepc_calibrate(
 
 @mcp.tool(
     name="image_catalog_sync",
-    tags={"image", "catalog", "reconciliation", "bounded", "mutating", "requires-confirmation"},
+    tags={"image", "catalog", "reconciliation", "bounded", "mutating", "requires-confirmation", "strict-output"},
     annotations={"read_only": False},
 )
 async def image_catalog_sync(
@@ -5543,7 +5543,7 @@ async def symbol_delete(
 
 @mcp.tool(
     name="qemu_image_create",
-    tags={"qemu", "image", "disk", "modifies-state"},
+    tags={"qemu", "image", "disk", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def qemu_image_create(
@@ -5623,7 +5623,7 @@ async def qemu_image_create(
 
 @mcp.tool(
     name="qemu_node_disk_create",
-    tags={"qemu", "disk", "node", "modifies-state"},
+    tags={"qemu", "disk", "node", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def qemu_node_disk_create(
@@ -5710,7 +5710,7 @@ async def qemu_node_disk_create(
 
 @mcp.tool(
     name="qemu_node_disk_resize",
-    tags={"qemu", "disk", "node", "modifies-state", "admin-only"},
+    tags={"qemu", "disk", "node", "modifies-state", "admin-only", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def qemu_node_disk_resize(
@@ -5751,7 +5751,7 @@ async def qemu_node_disk_resize(
 
 @mcp.tool(
     name="qemu_node_disk_delete",
-    tags={"qemu", "disk", "node", "modifies-state", "destructive", "admin-only"},
+    tags={"qemu", "disk", "node", "modifies-state", "destructive", "admin-only", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def qemu_node_disk_delete(
@@ -5813,7 +5813,7 @@ async def image_compatibility(
 
 @mcp.tool(
     name="image_upload",
-    tags={"image", "upload", "file-transfer", "modifies-state"},
+    tags={"image", "upload", "file-transfer", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def image_upload(
@@ -5859,7 +5859,7 @@ async def image_upload(
 
 @mcp.tool(
     name="appliance",
-    tags={"appliance", "template", "inventory", "modifies-state"},
+    tags={"appliance", "template", "inventory", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def appliance(
@@ -5925,7 +5925,7 @@ async def appliance(
 
 @mcp.tool(
     name="image_template_install",
-    tags={"image", "template", "install", "modifies-state"},
+    tags={"image", "template", "install", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def image_template_install(
@@ -5955,7 +5955,7 @@ async def image_template_install(
 
 @mcp.tool(
     name="qemu_template_create",
-    tags={"template", "qemu", "image", "modifies-state"},
+    tags={"template", "qemu", "image", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def qemu_template_create(
@@ -6129,7 +6129,7 @@ async def qemu_template_create(
 
 @mcp.tool(
     name="dynamips_template_create",
-    tags={"template", "dynamips", "image", "modifies-state"},
+    tags={"template", "dynamips", "image", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def dynamips_template_create(
@@ -6298,7 +6298,7 @@ async def dynamips_template_create(
 
 @mcp.tool(
     name="iou_template_create",
-    tags={"template", "iou", "image", "modifies-state"},
+    tags={"template", "iou", "image", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def iou_template_create(
@@ -6391,7 +6391,7 @@ async def iou_template_create(
 
 @mcp.tool(
     name="vpcs_template_create",
-    tags={"template", "vpcs", "modifies-state", "requires-confirmation"},
+    tags={"template", "vpcs", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def vpcs_template_create(
@@ -6457,7 +6457,7 @@ async def vpcs_template_create(
 
 @mcp.tool(
     name="ethernet_hub_template_create",
-    tags={"template", "ethernet", "hub", "modifies-state", "requires-confirmation"},
+    tags={"template", "ethernet", "hub", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def ethernet_hub_template_create(
@@ -6529,7 +6529,7 @@ async def ethernet_hub_template_create(
 
 @mcp.tool(
     name="ethernet_switch_template_create",
-    tags={"template", "ethernet", "switch", "modifies-state", "requires-confirmation"},
+    tags={"template", "ethernet", "switch", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def ethernet_switch_template_create(
@@ -6610,7 +6610,7 @@ async def ethernet_switch_template_create(
 
 @mcp.tool(
     name="cloud_template_create",
-    tags={"template", "cloud", "compute", "network", "modifies-state", "requires-confirmation"},
+    tags={"template", "cloud", "compute", "network", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def cloud_template_create(
@@ -6700,7 +6700,7 @@ async def cloud_template_create(
 
 @mcp.tool(
     name="docker_template_create",
-    tags={"template", "docker", "image", "compute", "modifies-state", "requires-confirmation"},
+    tags={"template", "docker", "image", "compute", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def docker_template_create(
@@ -6850,7 +6850,7 @@ async def docker_template_create(
 
 @mcp.tool(
     name="virtualbox_template_create",
-    tags={"template", "virtualbox", "compute", "vm", "modifies-state", "requires-confirmation"},
+    tags={"template", "virtualbox", "compute", "vm", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def virtualbox_template_create(
@@ -6989,7 +6989,7 @@ async def virtualbox_template_create(
 
 @mcp.tool(
     name="vmware_template_create",
-    tags={"template", "vmware", "compute", "vm", "modifies-state", "requires-confirmation"},
+    tags={"template", "vmware", "compute", "vm", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def vmware_template_create(
@@ -7115,7 +7115,7 @@ async def vmware_template_create(
 
 @mcp.tool(
     name="template_manage",
-    tags={"template", "metadata", "duplicate", "delete", "modifies-state"},
+    tags={"template", "metadata", "duplicate", "delete", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def template_manage(
@@ -7180,7 +7180,7 @@ async def template_manage(
 
 @mcp.tool(
     name="template_base_config",
-    tags={"template", "base-config", "configuration", "modifies-state"},
+    tags={"template", "base-config", "configuration", "modifies-state", "strict-output"},
     annotations={"modifies_state": True},
 )
 async def template_base_config(
@@ -8523,7 +8523,7 @@ TOOL_REGISTRY = {
     },
     "image_catalog_sync": {
         "categories": ["image", "catalog", "reconciliation"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "bounded", "asynchronous-job"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "bounded", "asynchronous-job", "strict-output"],
         "resources": [],
         "description": (
             "Preview controller-wide image catalog reconciliation, inspect bounded job status, "
@@ -8540,7 +8540,7 @@ TOOL_REGISTRY = {
     },
     "image_upload": {
         "categories": ["image", "file-transfer"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming", "strict-output"],
         "resources": [],
         "description": (
             "Preview and hash an allowlisted image, then confirm one verified streaming upload; "
@@ -8586,14 +8586,14 @@ TOOL_REGISTRY = {
     },
     "appliance": {
         "categories": ["appliance", "template", "inventory"],
-        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": ["appliances://", "appliances://{appliance_id}"],
         "description": "Search or read local appliance definitions, then preview and confirm template installation",
         "actions": ["list", "get", "install"],
     },
     "image_template_install": {
         "categories": ["image", "template", "install"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview matching existing images and confirm template creation for the exact checksum set",
         "actions": ["preview", "create"],
@@ -8628,28 +8628,28 @@ TOOL_REGISTRY = {
     },
     "qemu_image_create": {
         "categories": ["qemu", "image", "disk"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a blank QEMU image in the controller catalog",
         "actions": ["preview", "create"],
     },
     "qemu_node_disk_create": {
         "categories": ["qemu", "disk", "node"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a blank disk in a stopped QEMU node's working directory",
         "actions": ["preview", "create"],
     },
     "qemu_node_disk_resize": {
         "categories": ["qemu", "disk", "node"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "admin"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "admin", "strict-output"],
         "resources": [],
         "description": "Superadmin-only preview and extension of a node-local QEMU disk after controller-wide reference checks",
         "actions": ["preview", "resize"],
     },
     "qemu_node_disk_delete": {
         "categories": ["qemu", "disk", "node"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive", "admin"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive", "admin", "strict-output"],
         "resources": [],
         "description": "Superadmin-only preview and deletion of an unreferenced QEMU node-local disk after controller-wide reference checks",
         "actions": ["preview", "delete"],
@@ -8844,112 +8844,112 @@ TOOL_REGISTRY = {
     },
     "qemu_template_create": {
         "categories": ["template", "qemu", "image"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a QEMU template from exact controller images and typed disk settings",
         "actions": ["preview", "create"],
     },
     "dynamips_template_create": {
         "categories": ["template", "dynamips", "image"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and confirm a Dynamips template from an exact controller-indexed IOS image",
         "actions": ["preview", "create"],
     },
     "iou_template_create": {
         "categories": ["template", "iou", "image"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and confirm an IOU template from an exact controller-indexed IOL image",
         "actions": ["preview", "create"],
     },
     "vpcs_template_create": {
         "categories": ["template", "vpcs", "network"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a custom VPCS template with typed startup script and console settings",
         "actions": ["preview", "create"],
     },
     "ethernet_hub_template_create": {
         "categories": ["template", "ethernet", "hub", "network"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create an Ethernet hub template with a typed custom port layout",
         "actions": ["preview", "create"],
     },
     "ethernet_switch_template_create": {
         "categories": ["template", "ethernet", "switch", "network"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create an Ethernet switch template with typed VLAN and QinQ port mappings",
         "actions": ["preview", "create"],
     },
     "cloud_template_create": {
         "categories": ["template", "cloud", "compute", "network"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a Cloud template after preflighting mappings on an explicit compute",
         "actions": ["preview", "create"],
     },
     "virtualbox_template_create": {
         "categories": ["template", "virtualbox", "compute", "vm"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a VirtualBox template from an exact inventoried VM on an explicit compute",
         "actions": ["preview", "create"],
     },
     "vmware_template_create": {
         "categories": ["template", "vmware", "compute", "vm"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a VMware template from an exact inventoried VMX path on an explicit compute",
         "actions": ["preview", "create"],
     },
     "docker_image_pull": {
         "categories": ["docker", "image", "compute"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and submit an image pull on an explicit GNS3 compute",
         "actions": ["preview", "pull"],
     },
     "docker_image_pull_status": {
         "categories": ["docker", "image", "compute", "monitoring"],
-        "capabilities": ["read-only"],
+        "capabilities": ["read-only", "strict-output"],
         "resources": [],
         "description": "Compare Docker inventory with a local pre-pull snapshot; events are advisory and completion is not causally verified",
         "actions": ["status"],
     },
     "docker_image_load": {
         "categories": ["docker", "image", "compute", "file-transfer"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "streaming", "strict-output"],
         "resources": [],
         "description": "Preview and stream a docker save archive to an explicit GNS3 compute",
         "actions": ["preview", "load"],
     },
     "docker_image_delete": {
         "categories": ["docker", "image", "compute"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and remove an exact Docker image reference from an explicit compute",
         "actions": ["preview", "delete"],
     },
     "docker_template_create": {
         "categories": ["template", "docker", "image", "compute"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "Preview and create a Docker template after verifying an exact image reference on its compute",
         "actions": ["preview", "create"],
     },
     "template_manage": {
         "categories": ["template", "metadata", "management"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "destructive", "strict-output"],
         "resources": [],
         "description": "Preview metadata changes, duplicate, or delete non-built-in templates; images are preserved",
         "actions": ["update", "duplicate", "delete"],
     },
     "template_base_config": {
         "categories": ["template", "configuration", "base-config"],
-        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation"],
+        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation", "strict-output"],
         "resources": [],
         "description": "List or read template base configs, or preview and confirm a safe-basename file update",
         "actions": ["list", "get", "update"],

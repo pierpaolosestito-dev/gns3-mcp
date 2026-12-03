@@ -4399,3 +4399,11 @@ Il wrapper pubblico `template_base_config` ora dichiara e restituisce `TemplateB
 L'output `get` contiene la configurazione richiesta e il warning già previsto, poiché l'utente ha esplicitamente domandato il testo; `list` non contiene testo di file e preview/update continuano a esporre hash e byte size senza replicare la configurazione. Il parser verifica la forma strict, il target e la correlazione con input/digest. Non sono stati aggiunti contenuti ai rami di update o nuovi log.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions su wrapper/parser e tutti i parametri correlati; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. La tranche H2f6i5e è chiusa.
+
+### H2f6i5f - Registry e documentazione structured output (2026-12-03)
+
+I 24 wrapper image, Docker image, QEMU image/disk, template create/manage/base-config ora includono il tag MCP `strict-output`; i loro 24 descriptor `TOOL_REGISTRY` riportano la capability corrispondente. Non sono cambiati gli altri tag/capability, le categorie, le azioni, le risorse o gli altri campi descriptor. Gli output Pydantic strict coprono ogni branch esposto da questi wrapper, mantenendo le stringhe JSON dei runner per i consumer interni. Gli ErrorResponse e i branch `invalid_request` già presenti restano type-safe; l'output non riconosciuto è il fallback fisso redatto `invalid_response`. `template_base_config(action="get")` conserva il testo solo perché espressamente richiesto; list/update non lo duplicano.
+
+README e instructions descrivono il ritorno di `structuredContent` insieme al testo JSON legacy, la gestione di output non validi, `appliance` per list/get/install e la particolarità del file base-config in get.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; confronto AST con il registry precedente; 93 tool decorati, 94 descriptor e unico extra `export_topology_diagram`; 24/24 tag/capability presenti con i metadata preesistenti invariati; linee Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. H2f6i5 (wiring pubblico) è completata; H2f6i5g-audit resta per i wrapper strict preesistenti.
