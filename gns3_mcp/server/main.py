@@ -5670,20 +5670,25 @@ async def qemu_image_create(
 ) -> QemuImageCreateOutput:
     """Preview and create a blank QEMU image in the controller image catalog."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await qemu_image_create_impl(
-        app.gns3,
-        image_name=image_name,
-        image_format=image_format,
-        size_mb=size_mb,
-        preallocation=preallocation,
-        cluster_size=cluster_size,
-        refcount_bits=refcount_bits,
-        lazy_refcounts=lazy_refcounts,
-        subformat=subformat,
-        static=static,
-        zeroed_grain=zeroed_grain,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "qemu_image_create",
+        confirm,
+        expected_plan_sha256,
+        qemu_image_create_impl(
+            app.gns3,
+            image_name=image_name,
+            image_format=image_format,
+            size_mb=size_mb,
+            preallocation=preallocation,
+            cluster_size=cluster_size,
+            refcount_bits=refcount_bits,
+            lazy_refcounts=lazy_refcounts,
+            subformat=subformat,
+            static=static,
+            zeroed_grain=zeroed_grain,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_qemu_image_create_output(
         result_text,
@@ -5753,22 +5758,27 @@ async def qemu_node_disk_create(
 ) -> QemuNodeDiskCreateOutput:
     """Preview and create a blank QEMU disk inside one node's working directory."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await qemu_node_disk_create_impl(
-        app.gns3,
-        app.current_project_id,
-        node_name=node_name,
-        disk_name=disk_name,
-        image_format=image_format,
-        size_mb=size_mb,
-        preallocation=preallocation,
-        cluster_size=cluster_size,
-        refcount_bits=refcount_bits,
-        lazy_refcounts=lazy_refcounts,
-        subformat=subformat,
-        static=static,
-        zeroed_grain=zeroed_grain,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "qemu_node_disk_create",
+        confirm,
+        expected_plan_sha256,
+        qemu_node_disk_create_impl(
+            app.gns3,
+            app.current_project_id,
+            node_name=node_name,
+            disk_name=disk_name,
+            image_format=image_format,
+            size_mb=size_mb,
+            preallocation=preallocation,
+            cluster_size=cluster_size,
+            refcount_bits=refcount_bits,
+            lazy_refcounts=lazy_refcounts,
+            subformat=subformat,
+            static=static,
+            zeroed_grain=zeroed_grain,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_qemu_node_disk_create_output(
         result_text,
@@ -5810,14 +5820,19 @@ async def qemu_node_disk_resize(
 ) -> QemuNodeDiskResizeOutput:
     """Superadmin-only preview and extension of a QEMU node-local disk after controller-wide reference and stopped-node checks."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await qemu_node_disk_resize_impl(
-        app.gns3,
-        app.current_project_id,
-        node_name=node_name,
-        disk_name=disk_name,
-        extend_mb=extend_mb,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "qemu_node_disk_resize",
+        confirm,
+        expected_plan_sha256,
+        qemu_node_disk_resize_impl(
+            app.gns3,
+            app.current_project_id,
+            node_name=node_name,
+            disk_name=disk_name,
+            extend_mb=extend_mb,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_qemu_node_disk_resize_output(
         result_text,
@@ -5850,13 +5865,18 @@ async def qemu_node_disk_delete(
 ) -> QemuNodeDiskDeleteOutput:
     """Superadmin-only preview and deletion of a QEMU node-local disk after a controller-wide reference scan."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await qemu_node_disk_delete_impl(
-        app.gns3,
-        app.current_project_id,
-        node_name=node_name,
-        disk_name=disk_name,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        "qemu_node_disk_delete",
+        confirm,
+        expected_plan_sha256,
+        qemu_node_disk_delete_impl(
+            app.gns3,
+            app.current_project_id,
+            node_name=node_name,
+            disk_name=disk_name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_qemu_node_disk_delete_output(
         result_text,

@@ -4476,3 +4476,13 @@ Per `image_catalog_sync(action="start")`, il solo POST live diventa un task shie
 Verifica source-only H3k3: AST parse e compilazione in-memory di cinque moduli; parita 21/21 scope e 15/15 action/schema/route; assertions sui sei wrapper, hash gate, shield/drain/no-GET e deadline, handle strict e ordine tracker/operation ID prima della POST, query store-only, linee aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest. Registry, capability/tag, README e instructions restano nel wiring finale H3k6.
 
 Verifica source-only: AST parse e compilazione in-memory dei quattro moduli Python modificati; assertions su hash controller/candidate, confronto prima della POST e correlazione strict dell output; `git diff --check` pulito. Nessun test automatico, import runtime o accesso controller/compute/guest.
+
+### H3k4 - Receipt di cancellazione per le mutazioni QEMU (2026-12-03)
+
+I wrapper `qemu_image_create`, `qemu_node_disk_create`, `qemu_node_disk_resize` e `qemu_node_disk_delete` ora passano il writer esistente allo helper `_run_controller_resource_mutation_with_receipt`, associando action, `confirm` e `expected_plan_sha256`. La receipt viene attivata soltanto con `confirm=True`, fingerprint SHA-256 valido e nessun receipt esterno attivo; preview e preflight senza dispatch non vengono scambiati per una mutazione avvenuta. I matcher action/metodo/path QEMU erano gia presenti nello scope generico.
+
+Se la chiamata viene cancellata, lo snapshot conserva soltanto action, fase, dispatch e status HTTP quando gia osservati, con `causality_established=false`. Non include project, node, filename, payload, inventory o dettagli del sidecar. Il catch di cancellazione e la query receipt non eseguono GET, retry o rollback. I read-back gia esistenti dopo response o errori ordinari restano nei runner; `CancelledError` li interrompe e la receipt non afferma un risultato che non ha osservato.
+
+Il resize resta limitato alla variazione additiva richiesta e non puo dichiarare verificata la virtual capacity: GNS3 espone file metadata, non la capacita virtuale risultante. Per delete, l output ordinario puo rileggere disk e `.md5sum`, ma la receipt non conserva queste osservazioni ne attribuisce causalita.
+
+Verifica source-only H3k4: AST parse e compilazione in-memory di `main.py`, `operation_receipts.py` e `qemu_disk_tools.py`; assertions sui quattro wrapper, action, confirm/fingerprint e route; parita allowlist/schema/route 15/15; helper che registra e ripropaga `CancelledError`; `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest. Registry, capability/tag, README e instructions restano nel wiring finale H3k6.
