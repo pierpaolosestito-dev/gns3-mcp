@@ -10,6 +10,8 @@ from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeNetworkInterfaceInfo, ErrorCode
 from batch_models import MAX_TEMPLATE_PORTS
 from pydantic import ValidationError
+from template_creation_reconciliation import create_template_with_reconciliation
+from tools.network_template_output_models import _validate_created_template
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -387,10 +389,24 @@ async def _preview_or_create(
             indent=2,
             ensure_ascii=False,
         )
+
+    def validate_create_acknowledgement(created: dict[str, Any]) -> None:
+        _validate_created_template(
+            created, payload=payload, template_type=payload["template_type"]
+        )
+
+    created, unknown_outcome = await create_template_with_reconciliation(
+        gns3,
+        payload,
+        operation=operation,
+        error_label="GNS3 network template creation",
+        acknowledgement_validator=validate_create_acknowledgement,
+    )
+    if unknown_outcome is not None:
+        return unknown_outcome
+    if created is None:
+        raise ValueError("Template creation returned neither a template nor an unknown outcome")
     try:
-        created: Any = await gns3.create_template(payload)
-        if not isinstance(created, dict):
-            raise ValueError("GNS3 template creation response must be a JSON object")
         return json.dumps(
             {
                 "status": "created",
@@ -402,20 +418,9 @@ async def _preview_or_create(
             ensure_ascii=False,
         )
     except Exception as exc:
-        try:
-            _, observed_collisions, _, _ = await _read_template_plan(gns3, payload)
-        except Exception:
-            observed_collisions = []
-        return json.dumps(
-            {
-                "status": "creation_outcome_unknown",
-                "operation": operation,
-                "error": redacted_exception_summary(exc, label="GNS3 network template creation"),
-                "matching_templates_observed": observed_collisions,
-                "message": "The create request may have reached GNS3; inspect the listed templates before retrying.",
-            },
-            indent=2,
-            ensure_ascii=False,
+        return _error(
+            f"Failed to create {operation} template",
+            redacted_exception_summary(exc, label="GNS3 network template response"),
         )
 
 

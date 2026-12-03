@@ -30,6 +30,10 @@ from tools.template_output_models import (
     _validate_template_record,
     _validate_template_json_tree,
 )
+from tools.template_creation_output_models import (
+    TemplateCreationOutcomeUnknownOutput,
+    validate_creation_outcome_unknown,
+)
 
 
 _MAX_VM_TEMPLATE_COLLISIONS = 200_000
@@ -245,6 +249,7 @@ VMTemplateCreateOutput = Union[
     VMTemplateNotFoundOutput,
     VMTemplatePlanOutput,
     VMTemplateCreatedOutput,
+    TemplateCreationOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
@@ -256,6 +261,7 @@ _VM_TEMPLATE_OUTPUT_ADAPTERS = {
     "name_conflict": TypeAdapter(VMTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(VMTemplatePlanOutput),
     "created": TypeAdapter(VMTemplateCreatedOutput),
+    "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 _VM_TEMPLATE_INVALID_REQUEST_MESSAGES = {
     "virtualbox": _VIRTUALBOX_INVALID_REQUEST_MESSAGE,
@@ -588,6 +594,14 @@ def structure_vm_template_create_output(
         if isinstance(result, VMTemplateNotFoundOutput):
             return _validate_not_found(result, vm_type=vm_type, payload=payload)
         operation = _VM_OPERATIONS[vm_type]
+        if isinstance(result, TemplateCreationOutcomeUnknownOutput):
+            return validate_creation_outcome_unknown(
+                result,
+                expected_payload=payload,
+                operation=operation,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            )
         if isinstance(result, VMTemplatePlanOutput):
             if result.operation != operation or not _strict_json_equal(result.template, payload):
                 raise ValueError("VM template plan does not match the requested operation and settings")

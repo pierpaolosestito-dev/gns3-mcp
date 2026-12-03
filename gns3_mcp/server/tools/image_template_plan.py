@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
+from template_creation_reconciliation import create_template_with_reconciliation
+from tools.template_output_models import _validate_template_record
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -133,10 +135,25 @@ async def create_single_image_template(
         preview["next_action"] = "Review this plan and confirm again using its current plan_sha256."
         return json.dumps(preview, indent=2, ensure_ascii=False)
 
+    def validate_create_acknowledgement(created: dict[str, Any]) -> None:
+        _validate_template_record(
+            created,
+            expected_payload=payload,
+            template_type=payload["template_type"],
+        )
+
+    template, unknown_outcome = await create_template_with_reconciliation(
+        gns3,
+        payload,
+        operation=f"create_{payload.get('template_type')}_template",
+        error_label="GNS3 image-template creation",
+        acknowledgement_validator=validate_create_acknowledgement,
+    )
+    if unknown_outcome is not None:
+        return unknown_outcome
+    if template is None:
+        raise ValueError("Template creation returned neither a template nor an unknown outcome")
     try:
-        template = await gns3.create_template(payload)
-        if not isinstance(template, dict):
-            raise ValueError("GNS3 template creation response must be a JSON object")
         return json.dumps(
             {
                 "status": "created",

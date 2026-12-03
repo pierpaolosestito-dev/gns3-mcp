@@ -13,6 +13,8 @@ from batch_models import (
 )
 from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeVMwareVMInfo, ComputeVirtualBoxVMInfo, ErrorCode
+from template_creation_reconciliation import create_template_with_reconciliation
+from tools.vm_template_output_models import _validate_created_template
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -279,10 +281,22 @@ async def _preview_or_create_vm_template(
             indent=2,
             ensure_ascii=False,
         )
+
+    def validate_create_acknowledgement(created: dict[str, Any]) -> None:
+        _validate_created_template(created, payload=payload, vm_type=vm_type)
+
+    created, unknown_outcome = await create_template_with_reconciliation(
+        gns3,
+        payload,
+        operation=f"create_{vm_type}_template",
+        error_label="GNS3 VM template creation",
+        acknowledgement_validator=validate_create_acknowledgement,
+    )
+    if unknown_outcome is not None:
+        return unknown_outcome
+    if created is None:
+        raise ValueError("Template creation returned neither a template nor an unknown outcome")
     try:
-        created: Any = await gns3.create_template(payload)
-        if not isinstance(created, dict):
-            raise ValueError("GNS3 template creation response must be a JSON object")
         return json.dumps(
             {
                 "status": "created",

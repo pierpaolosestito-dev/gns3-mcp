@@ -29,6 +29,10 @@ from tools.template_output_models import (
     _validate_expected_payload,
     _validate_template_record,
 )
+from tools.template_creation_output_models import (
+    TemplateCreationOutcomeUnknownOutput,
+    validate_creation_outcome_unknown,
+)
 
 
 _MAX_PORTS = 64
@@ -39,7 +43,6 @@ _NETWORK_CONCURRENCY_NOTE = (
 _NETWORK_CONFLICT_MESSAGE = "A template with this exact name and version already exists."
 _NETWORK_PREVIEW_NEXT_ACTION = "Review settings and target, then repeat with confirm=True and this plan_sha256."
 _NETWORK_STALE_NEXT_ACTION = "Review the refreshed state and confirm again using its plan_sha256."
-_NETWORK_UNKNOWN_MESSAGE = "The create request may have reached GNS3; inspect the listed templates before retrying."
 _CLOUD_PREFLIGHT_NOTE = (
     "Ethernet interface names are matched on the selected compute; TAP bridge role is checked when reported."
 )
@@ -272,19 +275,7 @@ class NetworkTemplateCreatedOutput(_NetworkOutputModel):
         return self
 
 
-class NetworkTemplateOutcomeUnknownOutput(_NetworkOutputModel):
-    status: Literal["creation_outcome_unknown"]
-    operation: Literal[
-        "create_vpcs_template",
-        "create_ethernet_hub_template",
-        "create_ethernet_switch_template",
-        "create_cloud_template",
-    ]
-    error: Annotated[StrictStr, Field(min_length=1, max_length=4096)]
-    matching_templates_observed: list[NetworkTemplateCollisionOutput] = Field(
-        max_length=_MAX_NETWORK_COLLISIONS
-    )
-    message: Literal[_NETWORK_UNKNOWN_MESSAGE]
+NetworkTemplateOutcomeUnknownOutput = TemplateCreationOutcomeUnknownOutput
 
 
 NetworkTemplateCreateOutput = Union[
@@ -300,7 +291,7 @@ _NETWORK_TEMPLATE_ADAPTERS = {
     "name_conflict": TypeAdapter(NetworkTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(NetworkTemplatePlanOutput),
     "created": TypeAdapter(NetworkTemplateCreatedOutput),
-    "creation_outcome_unknown": TypeAdapter(NetworkTemplateOutcomeUnknownOutput),
+    "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 _PORTS_BY_TYPE = {
     "ethernet_hub": _HUB_PORTS_ADAPTER,
@@ -675,10 +666,13 @@ def structure_network_template_create_output(
             return result
 
         if isinstance(result, NetworkTemplateOutcomeUnknownOutput):
-            if result.operation != operation or not confirm or expected_plan_sha256 is None:
-                raise ValueError("unknown network template outcome is not bound to a confirmed operation")
-            _validate_collisions(result.matching_templates_observed, payload=expected_payload)
-            return result
+            return validate_creation_outcome_unknown(
+                result,
+                expected_payload=expected_payload,
+                operation=operation,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            )
 
         return result
     except (

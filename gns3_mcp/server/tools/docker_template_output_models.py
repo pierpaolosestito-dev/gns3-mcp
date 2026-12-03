@@ -39,6 +39,10 @@ from tools.template_output_models import (
     _strict_json_equal,
     _validate_template_json_tree,
 )
+from tools.template_creation_output_models import (
+    TemplateCreationOutcomeUnknownOutput,
+    validate_creation_outcome_unknown,
+)
 
 
 _MAX_DOCKER_TEMPLATE_COLLISIONS = 200_000
@@ -246,6 +250,7 @@ DockerTemplateCreateOutput = Union[
     DockerTemplateImageNotInstalledOutput,
     DockerTemplatePlanOutput,
     DockerTemplateCreatedOutput,
+    TemplateCreationOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
@@ -258,6 +263,7 @@ _DOCKER_TEMPLATE_OUTPUT_ADAPTERS = {
     "name_conflict": TypeAdapter(DockerTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(DockerTemplatePlanOutput),
     "created": TypeAdapter(DockerTemplateCreatedOutput),
+    "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 
 
@@ -707,6 +713,15 @@ def structure_docker_template_create_output(
         if status not in _DOCKER_TEMPLATE_OUTPUT_ADAPTERS:
             raise ValueError("Docker template output status is unsupported")
         result = _DOCKER_TEMPLATE_OUTPUT_ADAPTERS[status].validate_python(parsed, strict=True)
+        if isinstance(result, TemplateCreationOutcomeUnknownOutput):
+            payload = _validate_expected_payload(expected_payload)
+            return validate_creation_outcome_unknown(
+                result,
+                expected_payload=payload,
+                operation="create_docker_template",
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            )
         if isinstance(result, DockerTemplateImageNotInstalledOutput):
             payload = _validate_expected_payload(expected_payload)
             if result.compute_id != payload["compute_id"] or result.image != payload["image"]:

@@ -18,6 +18,8 @@ from batch_models import (
 )
 from error_utils import create_error_response, redacted_exception_summary
 from models import ComputeDockerImageInfo, ErrorCode
+from template_creation_reconciliation import create_template_with_reconciliation
+from tools.docker_template_output_models import _validate_created_docker_template
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -473,10 +475,24 @@ async def create_docker_template_impl(
             indent=2,
             ensure_ascii=False,
         )
+
+    def validate_create_acknowledgement(created: dict[str, Any]) -> None:
+        safe_created = _safe_template_settings(created)
+        _validate_created_docker_template(safe_created, expected_payload=payload)
+
+    created, unknown_outcome = await create_template_with_reconciliation(
+        gns3,
+        payload,
+        operation="create_docker_template",
+        error_label="GNS3 Docker template creation",
+        redact_error=bool(environment or extra_configs),
+        acknowledgement_validator=validate_create_acknowledgement,
+    )
+    if unknown_outcome is not None:
+        return unknown_outcome
+    if created is None:
+        raise ValueError("Template creation returned neither a template nor an unknown outcome")
     try:
-        created: Any = await gns3.create_template(payload)
-        if not isinstance(created, dict):
-            raise ValueError("GNS3 template creation response must be a JSON object")
         safe_created = _safe_template_settings(dict(created))
         return json.dumps(
             {
@@ -492,9 +508,7 @@ async def create_docker_template_impl(
             ensure_ascii=False,
         )
     except Exception as exc:
-        details = (
-            "GNS3 rejected the template request. Error details are redacted because the request included environment or injected configuration content."
-            if environment or extra_configs
-            else redacted_exception_summary(exc, label="GNS3 Docker template creation")
+        return _error(
+            "Failed to format Docker template response",
+            redacted_exception_summary(exc, label="Docker template response formatting"),
         )
-        return _error("Failed to create Docker template", details)

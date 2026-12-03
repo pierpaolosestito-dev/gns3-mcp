@@ -19,6 +19,10 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from tools.template_creation_output_models import (
+    TemplateCreationOutcomeUnknownOutput,
+    validate_creation_outcome_unknown,
+)
 
 
 _MAX_TEMPLATE_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -594,12 +598,14 @@ class SingleImageTemplateCreatedOutput(_TemplateOutputModel):
 QemuTemplateCreateOutput = Union[
     QemuTemplatePlanOutput,
     QemuTemplateCreatedOutput,
+    TemplateCreationOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
 SingleImageTemplateCreateOutput = Union[
     SingleImageTemplatePlanOutput,
     SingleImageTemplateCreatedOutput,
+    TemplateCreationOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
@@ -610,12 +616,14 @@ _QEMU_TEMPLATE_ADAPTERS = {
     "name_conflict": TypeAdapter(QemuTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(QemuTemplatePlanOutput),
     "created": TypeAdapter(QemuTemplateCreatedOutput),
+    "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 _SINGLE_IMAGE_TEMPLATE_ADAPTERS = {
     "preview": TypeAdapter(SingleImageTemplatePlanOutput),
     "name_conflict": TypeAdapter(SingleImageTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(SingleImageTemplatePlanOutput),
     "created": TypeAdapter(SingleImageTemplateCreatedOutput),
+    "creation_outcome_unknown": TypeAdapter(TemplateCreationOutcomeUnknownOutput),
 }
 _INVALID_TEMPLATE_OUTPUT = TemplateInvalidResponseOutput(
     status="invalid_response", failure_category="template_output_invalid"
@@ -793,6 +801,14 @@ def structure_qemu_template_create_output(
         result = _QEMU_TEMPLATE_ADAPTERS[status].validate_python(payload, strict=True)
         if isinstance(result, TemplateInvalidResponseOutput):
             return result
+        if isinstance(result, TemplateCreationOutcomeUnknownOutput):
+            return validate_creation_outcome_unknown(
+                result,
+                expected_payload=expected_payload,
+                operation="create_qemu_template",
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            )
         if isinstance(result, QemuTemplatePlanOutput):
             if not _strict_json_equal(result.template, expected_payload):
                 raise ValueError("QEMU template plan does not match the requested settings")
@@ -854,6 +870,14 @@ def structure_single_image_template_create_output(
         if status not in _SINGLE_IMAGE_TEMPLATE_ADAPTERS:
             raise ValueError("single-image template output status is unsupported")
         result = _SINGLE_IMAGE_TEMPLATE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, TemplateCreationOutcomeUnknownOutput):
+            return validate_creation_outcome_unknown(
+                result,
+                expected_payload=expected_payload,
+                operation=f"create_{template_type}_template",
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            )
         if isinstance(result, SingleImageTemplatePlanOutput):
             if result.operation != f"create_{template_type}_template":
                 raise ValueError("single-image template operation does not match its type")
