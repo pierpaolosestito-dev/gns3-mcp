@@ -59,18 +59,23 @@ def _environment_summary(value: str | None) -> dict[str, Any]:
     return {"configured": True, "entry_count": len(entries), "variable_names": keys}
 
 
+def _extra_config_summary(item: dict[str, Any]) -> dict[str, Any]:
+    content = item.get("content", "")
+    content_bytes = content.encode("utf-8")
+    return {
+        "target": item["target"],
+        "content_bytes": len(content_bytes),
+        "content_sha256": hashlib.sha256(content_bytes).hexdigest(),
+    }
+
+
 def _safe_template_settings(payload: dict[str, Any]) -> dict[str, Any]:
     safe = dict(payload)
     environment = safe.pop("environment", None)
     extra_configs = safe.pop("extra_configs", None)
     safe["environment_summary"] = _environment_summary(environment)
     safe["extra_configs_summary"] = [
-        {
-            "target": item["target"],
-            "content_bytes": len(item["content"].encode("utf-8")),
-            "content_sha256": hashlib.sha256(item["content"].encode("utf-8")).hexdigest(),
-        }
-        for item in (extra_configs or [])
+        _extra_config_summary(item) for item in (extra_configs or [])
     ]
     return safe
 
@@ -480,6 +485,7 @@ async def create_docker_template_impl(
                 "compute": current_compute,
                 "image": image,
                 "image_transfer_requested": False,
+                "plan_sha256": current_hash,
                 "configuration_note": "Environment values and injected config contents were redacted from this response.",
             },
             indent=2,

@@ -4189,3 +4189,16 @@ Il summary `compute` deve corrispondere al `compute_id` richiesto. Per Cloud, il
 Il parser non e ancora collegato ai wrapper pubblici, che restano stringhe fino a H2f6i5.
 
 Verifica statica: AST e compilazione in-memory di tutti i 201 file Python; AST parity su operation e detail di tutte e quattro le funzioni creator; controlli source su status/collision/digest/preflight; tutte le 694 righe del nuovo modulo entro 120 colonne, nessuno spazio finale e `git diff --check`. Nessun test automatico, import runtime, controller, compute o guest live.
+
+
+### H2f6i4c - Parser strict Docker template create (2026-12-03)
+
+Aggiunto `gns3_mcp/server/tools/docker_template_output_models.py`, ancora non collegato al wrapper pubblico fino a H2f6i5. Il parser riusa il decoder bounded dei template (JSON massimo 16 MiB, depth 64, un milione di valori, chiavi duplicate e costanti non standard rifiutate) e valida sei status e l'ErrorResponse legacy: `invalid_request`, `image_not_installed_on_compute`, `preview`, `name_conflict`, `changed_since_preview` e `created`.
+
+Le summary `compute`, record Docker immagine e collisioni sono allowlisted e strict; la preview ricostruisce il digest canonico dagli stessi campi del runner: payload completo, compute, singolo record immagine esatta e collisioni name/version ordinate. L'output `created` ora espone `plan_sha256` calcolato dopo la rilettura dei prerequisiti; il parser lo confronta con il digest confermato e lega template, compute e image alla richiesta. Questo hash è metadato prodotto dal runner e non prova l'accettazione causale lato controller.
+
+Il template creato è validato secondo il modello Docker controller della release 3.1.0a7 e una allowlist dei campi comuni e Docker; i campi raw `environment` e `extra_configs` sono rifiutati nell'output. Si restituiscono solo il numero/nome delle variabili e target, byte e SHA-256 dei file iniettati. Il modello locale `DockerExtraConfig` ha `content` vuoto di default, ma la normalizzazione omette il campo se non impostato: il summary runner ora usa il default vuoto invece di indicizzarlo, evitando l'errore nel preview quando viene fornito solo `target`. Riferimento primario: [schema Docker template GNS3 v3.1.0a7](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/schemas/controller/templates/docker_templates.py).
+
+`start_command` rimane ancora visibile nel summary del template e nei risultati; la redazione di quel campo è il follow-up H2f6i4j. Gli errori post-dispatch non sono riconciliati in questa tranche; resta H2f6i4g.
+
+Verifica statica: AST e compilazione in-memory dei 199 moduli Python; source assertions su tutti gli status, envelope creato, digest, summary redatte e rifiuto dei campi segreti; 781 righe del parser entro 120 colonne e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
