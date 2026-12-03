@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from datetime import datetime
 from typing import Annotated, Literal, Union
 
 from pydantic import (
@@ -12,6 +14,8 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictFloat,
+    StrictInt,
     StrictStr,
     TypeAdapter,
     ValidationError,
@@ -26,6 +30,8 @@ from tools.appliance_read_output_models import ApplianceReadErrorOutput
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_DOCKER_IMAGES = 20_000
+# The upstream 8 MiB inventory cap permits fewer than 600,000 minimal Docker image records.
+_MAX_DOCKER_IMAGE_COUNT = 600_000
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 _OPERATION_ID_PATTERN = r"^[0-9a-f]{32}$"
 _PULL_PREVIEW_OPERATION = "docker_image_pull_or_update"
@@ -53,6 +59,35 @@ _PULL_UNCERTAIN_MESSAGE = (
 )
 _PULL_UNCERTAIN_NEXT = (
     "Call docker_image_pull_status with this compute_id, image, and operation_id; do not retry blindly."
+)
+_PULL_STATUS_NOT_FOUND_MESSAGE = (
+    "No unexpired local pull operation matches this exact operation ID, compute, and image. "
+    "The tracker is process-local and bounded."
+)
+_PULL_STATUS_PRESENT_MESSAGE = (
+    "The exact reference appeared after the initial inventory, but this observation cannot prove that "
+    "this request caused it or that the pull completed."
+)
+_PULL_STATUS_CHANGED_MESSAGE = (
+    "The exact reference changed after the initial inventory, but this observation cannot prove that "
+    "this request caused the change or that the pull completed."
+)
+_PULL_STATUS_UNKNOWN_MESSAGE = "Inventory state is ambiguous; no completion claim can be made."
+_PULL_STATUS_PENDING_MESSAGE = (
+    "No distinguishable inventory transition is visible yet; the pull may still be running or its "
+    "outcome may be unobservable."
+)
+_PULL_STATUS_READ_ERROR_MESSAGE = "The compute inventory could not be read; no completion claim can be made."
+_PULL_STATUS_NEXT_ACTION = (
+    "Inspect docker_image_inventory and, if useful, notification(action='read', "
+    "filter_action='docker.image.pull') before deciding whether another pull is needed."
+)
+_DOCKER_PULL_OBSERVATION_STATUSES = (
+    "observed_present",
+    "observed_changed",
+    "unknown",
+    "pending_or_unobserved",
+    "read_error",
 )
 
 
@@ -172,12 +207,170 @@ class DockerPullUncertainOutput(_DockerImageTargetOutput):
     next_action: Literal[_PULL_UNCERTAIN_NEXT]
 
 
+class DockerPullStatusNotFoundOutput(_DockerImageTargetOutput):
+    status: Literal["operation_not_found"]
+    operation_id: Annotated[StrictStr, Field(pattern=_OPERATION_ID_PATTERN, min_length=32, max_length=32)]
+    message: Literal[_PULL_STATUS_NOT_FOUND_MESSAGE]
+
+
+class DockerPullPreviousObservationOutput(_DockerImageOutputModel):
+    status: Literal[
+        "observed_present",
+        "observed_changed",
+        "unknown",
+        "pending_or_unobserved",
+        "read_error",
+    ]
+    inventory_match_count: StrictInt | None = Field(ge=0, le=_MAX_DOCKER_IMAGE_COUNT)
+    observed_at: Annotated[StrictStr, Field(min_length=1, max_length=64)]
+
+    @field_validator("observed_at")
+    @classmethod
+    def validate_observed_at(cls, value: str) -> str:
+        try:
+            observed_at = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("previous Docker pull observation timestamp must be ISO 8601") from exc
+        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+            raise ValueError("previous Docker pull observation timestamp must include a timezone")
+        return value
+
+    @model_validator(mode="after")
+    def validate_previous_count(self) -> "DockerPullPreviousObservationOutput":
+        if (
+            self.status == "read_error" and self.inventory_match_count is not None
+        ) or (self.status != "read_error" and self.inventory_match_count is None):
+            raise ValueError("previous Docker pull count does not match its read status")
+        if self.status in {"observed_present", "observed_changed"} and self.inventory_match_count != 1:
+            raise ValueError("previous observed Docker pull state requires one exact image match")
+        return self
+
+
+class DockerPullNotificationUnavailableOutput(_DockerImageOutputModel):
+    available: Literal[False]
+    advisory_only: Literal[True]
+    matching_event_count: Literal[0]
+    state: Literal["not_connected", "unavailable"]
+
+
+class DockerPullNotificationAvailableOutput(_DockerImageOutputModel):
+    available: Literal[True]
+    advisory_only: Literal[True]
+    matching_event_count: Annotated[StrictInt, Field(ge=0, le=100)]
+    latest_state: Literal[
+        "started",
+        "pulling",
+        "downloading",
+        "extracting",
+        "in_progress",
+        "completed",
+        "failed",
+        "error",
+        "success",
+        "unknown",
+    ] | None
+    latest_received_at: Annotated[StrictStr, Field(max_length=64)] | None
+    causal_to_operation_verified: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_notification_summary(self) -> "DockerPullNotificationAvailableOutput":
+        if self.matching_event_count == 0 and (
+            self.latest_state is not None or self.latest_received_at is not None
+        ):
+            raise ValueError("empty Docker pull notification summary cannot include a latest event")
+        if self.matching_event_count > 0 and self.latest_state is None:
+            raise ValueError("matched Docker pull notifications require an allowlisted latest state")
+        return self
+
+
+DockerPullNotificationAdvisoryOutput = Union[
+    DockerPullNotificationUnavailableOutput,
+    DockerPullNotificationAvailableOutput,
+]
+
+
+class DockerPullObservationOutput(_DockerImageTargetOutput):
+    status: Literal[
+        "observed_present",
+        "observed_changed",
+        "unknown",
+        "pending_or_unobserved",
+        "read_error",
+    ]
+    operation_id: Annotated[StrictStr, Field(pattern=_OPERATION_ID_PATTERN, min_length=32, max_length=32)]
+    submission_status: Literal["submitting", "submitted", "submission_uncertain"]
+    inventory_state: Literal[
+        "present",
+        "present_changed",
+        "ambiguous",
+        "absent_after_initial_presence",
+        "absent",
+        "unchanged",
+        "unknown",
+    ]
+    inventory_match_count: StrictInt | None = Field(ge=0, le=_MAX_DOCKER_IMAGE_COUNT)
+    wait_seconds: Annotated[StrictFloat, Field(ge=0, le=30)]
+    inventory_read_error: StrictBool
+    previous_observation: DockerPullPreviousObservationOutput | None
+    completion_verified: Literal[False]
+    causal_completion_verified: Literal[False]
+    message: Literal[
+        _PULL_STATUS_PRESENT_MESSAGE,
+        _PULL_STATUS_CHANGED_MESSAGE,
+        _PULL_STATUS_UNKNOWN_MESSAGE,
+        _PULL_STATUS_PENDING_MESSAGE,
+        _PULL_STATUS_READ_ERROR_MESSAGE,
+    ]
+    notification_advisory: DockerPullNotificationAdvisoryOutput
+    next_action: Literal[_PULL_STATUS_NEXT_ACTION]
+
+    @model_validator(mode="after")
+    def validate_observation_state(self) -> "DockerPullObservationOutput":
+        expected = {
+            "observed_present": ("present", 1, False, _PULL_STATUS_PRESENT_MESSAGE),
+            "observed_changed": ("present_changed", 1, False, _PULL_STATUS_CHANGED_MESSAGE),
+            "unknown": (None, None, False, _PULL_STATUS_UNKNOWN_MESSAGE),
+            "pending_or_unobserved": (None, None, False, _PULL_STATUS_PENDING_MESSAGE),
+            "read_error": ("unknown", None, True, _PULL_STATUS_READ_ERROR_MESSAGE),
+        }[self.status]
+        expected_state, expected_count, expected_read_error, expected_message = expected
+        if self.inventory_read_error is not expected_read_error or self.message != expected_message:
+            raise ValueError("Docker pull observation error flag or message does not match status")
+        if self.status == "unknown":
+            if self.inventory_read_error or self.inventory_match_count is None:
+                raise ValueError("unknown Docker pull observation requires a successful bounded inventory read")
+            if self.inventory_state == "ambiguous":
+                pass
+            elif self.inventory_state == "absent_after_initial_presence" and self.inventory_match_count == 0:
+                pass
+            else:
+                raise ValueError("unknown Docker pull observation state does not match inventory evidence")
+        elif self.status == "pending_or_unobserved":
+            if self.inventory_read_error or self.inventory_state not in {"absent", "unchanged"}:
+                raise ValueError("pending Docker pull observation requires absent or unchanged inventory")
+            count = 0 if self.inventory_state == "absent" else 1
+            if self.inventory_match_count != count:
+                raise ValueError("pending Docker pull observation count does not match inventory state")
+        elif (
+            self.inventory_state != expected_state
+            or self.inventory_match_count != expected_count
+            or self.inventory_read_error is not expected_read_error
+        ):
+            raise ValueError("Docker pull observation fields do not match status")
+        return self
+
+
 DockerPullOutput = Union[
     ApplianceReadErrorOutput,
     DockerPullConflictOutput,
     DockerPullPreviewOutput,
     DockerPullSubmissionOutput,
     DockerPullUncertainOutput,
+]
+DockerPullStatusOutput = Union[
+    ApplianceReadErrorOutput,
+    DockerPullStatusNotFoundOutput,
+    DockerPullObservationOutput,
 ]
 
 
@@ -193,6 +386,14 @@ _DOCKER_PULL_ADAPTERS = {
     "submitted": TypeAdapter(DockerPullSubmissionOutput),
     "submitted_tracking_unavailable": TypeAdapter(DockerPullSubmissionOutput),
     "submission_uncertain": TypeAdapter(DockerPullUncertainOutput),
+}
+_DOCKER_PULL_STATUS_ADAPTERS = {
+    "error": TypeAdapter(ApplianceReadErrorOutput),
+    "operation_not_found": TypeAdapter(DockerPullStatusNotFoundOutput),
+    **{
+        status: TypeAdapter(DockerPullObservationOutput)
+        for status in _DOCKER_PULL_OBSERVATION_STATUSES
+    },
 }
 _INVALID_DOCKER_IMAGE_OUTPUT = DockerImageInvalidResponseOutput(
     status="invalid_response", failure_category="docker_image_output_invalid"
@@ -236,6 +437,8 @@ def _validate_docker_image_json_tree(root: dict[str, object]) -> None:
             if len(value.encode("utf-8", errors="strict")) > 16 * 1024:
                 raise ValueError("Docker image output contains an oversized string")
         elif value is None or type(value) in {bool, int}:
+            continue
+        elif type(value) is float and math.isfinite(value):
             continue
         else:
             raise ValueError("Docker image output contains a non-JSON value")
@@ -317,4 +520,53 @@ def structure_docker_image_pull_output(
                 raise ValueError("Docker pull dispatch is missing its confirmation digest")
         return result
     except (TypeError, ValueError, ValidationError, RecursionError):
+        return _INVALID_DOCKER_IMAGE_OUTPUT
+
+
+def structure_docker_image_pull_status_output(
+    value: str,
+    *,
+    compute_id: str | None = None,
+    image: str | None = None,
+    operation_id: str | None = None,
+    wait_seconds: int | float | None = None,
+) -> DockerPullStatusOutput | DockerImageInvalidResponseOutput:
+    """Validate Docker pull status observations without claiming completion or causality."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("Docker image output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_docker_image_keys,
+            parse_constant=_reject_docker_image_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Docker image output must be a JSON object")
+        _validate_docker_image_json_tree(payload)
+        status = payload.get("status")
+        adapter_name = "error" if "error" in payload else status
+        if not isinstance(adapter_name, str) or adapter_name not in _DOCKER_PULL_STATUS_ADAPTERS:
+            raise ValueError("Docker pull status output is not supported")
+        result = _DOCKER_PULL_STATUS_ADAPTERS[adapter_name].validate_python(payload, strict=True)
+        if isinstance(result, ApplianceReadErrorOutput):
+            return result
+        if compute_id is not None and result.compute_id != compute_id.strip():
+            raise ValueError("Docker pull status compute does not match the request")
+        if image is not None and result.image != image.strip():
+            raise ValueError("Docker pull status image does not match the request")
+        if operation_id is not None and result.operation_id != operation_id:
+            raise ValueError("Docker pull status operation ID does not match the request")
+        if isinstance(result, DockerPullObservationOutput):
+            if type(payload.get("wait_seconds")) is not float:
+                raise ValueError("Docker pull status wait duration must be emitted as a JSON float")
+            if wait_seconds is not None and (
+                isinstance(wait_seconds, bool)
+                or not isinstance(wait_seconds, int | float)
+                or not 0 <= wait_seconds <= 30
+                or not math.isfinite(float(wait_seconds))
+                or result.wait_seconds != float(wait_seconds)
+            ):
+                raise ValueError("Docker pull status wait duration does not match the request")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
         return _INVALID_DOCKER_IMAGE_OUTPUT
