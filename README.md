@@ -1051,7 +1051,7 @@ docker-compose up -d
 | `GNS3_NODE_CREATE_RECOVERY_WAIT` | No | `60` | Seconds to keep looking for the node after a timeout or unusable successful response (hard maximum 60), then name and place it |
 | `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS` | No | Disabled | Local directories the MCP may read for GNS3 image uploads and Docker archive loads; separated by the OS path separator |
 | `GNS3_IMAGE_UPLOAD_MAX_BYTES` | No | `21474836480` | Maximum size in bytes (20 GiB) for a GNS3 image or Docker archive upload |
-| `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Maximum seconds allowed for one GNS3 image or Docker archive upload |
+| `GNS3_IMAGE_UPLOAD_TIMEOUT` | No | `1800` | Finite positive maximum seconds allowed for one GNS3 image or Docker archive upload |
 | `GNS3_PROJECT_ARCHIVE_ALLOWED_DIRS` | No | Disabled | Local directories readable for project archive inspection; separated by the OS path separator |
 | `GNS3_PROJECT_EXPORT_ALLOWED_DIRS` | No | Disabled | Local directories writable for project archive export; separated by the OS path separator |
 | `GNS3_PCAP_EXPORT_ALLOWED_DIRS` | No | Disabled | Local directories readable for PCAP timeline analysis and writable for stopped PCAP export or live partial stream; separated by the OS path separator |

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import threading
@@ -102,8 +103,10 @@ def resolve_allowed_upload_file(file_path: str) -> tuple[Path, int, float, int]:
         )
     except ValueError as exc:
         raise ValueError("Image upload limit and timeout settings must be numeric") from exc
-    if max_bytes <= 0 or timeout <= 0:
-        raise ValueError("Image upload limit and timeout must be greater than zero")
+    if max_bytes <= 0 or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(
+            "Image upload limit must be greater than zero and timeout must be finite and greater than zero"
+        )
     if file_size > max_bytes:
         raise ValueError(
             f"Image size {file_size} bytes exceeds GNS3_IMAGE_UPLOAD_MAX_BYTES ({max_bytes})"

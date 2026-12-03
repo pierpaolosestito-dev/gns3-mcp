@@ -4423,3 +4423,9 @@ Il limite 20.000 record dell'inventario immagini è ora definito una sola volta 
 Per `appliance(action="install")`, l'input UUID ha schema esatto a 36 caratteri con gruppi canonici e viene validato/canonicalizzato nel runner prima della GET e del POST; UUID upper-case è accettato e normalizzato a lower-case. Il parser correlaziona gli ID per valore UUID canonico così il risultato resta coerente con la request normalizzata. La versione facoltativa ha un limite di 16.384 caratteri, uguale al limite per le versioni lette dal catalogo, nel campo MCP e nel runner prima di ogni richiesta. La validazione di `appliance(action="get")` riusa lo stesso canonicalizer.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions su limiti condivisi, schema strict, guard prima delle richieste, UUID normalization, input/output correlation e bounded inventory; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest.
+
+### H2f6i7 - Timeout finito per upload immagini e Docker (2026-12-03)
+
+`resolve_allowed_upload_file` valida ora che `GNS3_IMAGE_UPLOAD_TIMEOUT` sia strettamente positivo e finito dopo il parsing. Il default resta 1.800 secondi; valori positivi finiti restano accettati. `NaN`, `Infinity`, `-Infinity`, zero e valori negativi diventano errori di preflight prima che `image_upload` legga l'inventario o `docker_image_load` ispezioni il tar, interroghi il compute o invii il POST. La regola è condivisa da entrambi i tool e documentata in README, `.env.example` e instructions.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; source assertions su `math.isfinite`, default invariato, entrambi i consumer e ordine dei guard prima dei read/dispatch; guide con limite finito e positivo; linee Python aggiunte <=120 e `git diff --check`. Nessun test automatico/import runtime/controller/compute/guest live.
