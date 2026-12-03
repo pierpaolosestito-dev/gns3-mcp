@@ -442,29 +442,18 @@ async def create_vpcs_template_impl(
 ) -> str:
     """Preview or create a VPCS template with an optional startup script reference."""
     try:
-        payload = _validate_common(
-            template_type="vpcs",
+        payload = _build_vpcs_template_payload(
             name=name,
             version=version,
+            compute_id=compute_id,
+            base_script_file=base_script_file,
+            console_type=console_type,
+            console_auto_start=console_auto_start,
             category=category,
             usage=usage,
             default_name_format=default_name_format,
             tags=tags,
-            compute_id=compute_id,
         )
-        if base_script_file is not None:
-            filename = _validate_text(base_script_file, "base_script_file", required=True, maximum=128)
-            if _SAFE_FILENAME.fullmatch(filename) is None or filename in (".", ".."):
-                raise ValueError("base_script_file must be a safe basename without path separators")
-            payload["base_script_file"] = filename
-        if console_type is not None:
-            if console_type not in _VPCS_CONSOLES:
-                raise ValueError("console_type must be telnet, ssh, or none")
-            payload["console_type"] = console_type
-        if console_auto_start is not None:
-            if not isinstance(console_auto_start, bool):
-                raise ValueError("console_auto_start must be boolean")
-            payload["console_auto_start"] = console_auto_start
     except Exception as exc:
         return _error(
             "Invalid VPCS template settings",
@@ -483,6 +472,46 @@ async def create_vpcs_template_impl(
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
+
+
+def _build_vpcs_template_payload(
+    *,
+    name: str,
+    version: str | None,
+    compute_id: str | None,
+    base_script_file: str | None,
+    console_type: str | None,
+    console_auto_start: bool | None,
+    category: str,
+    usage: str,
+    default_name_format: str | None,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    """Build the exact normalized VPCS payload shared by the runner and MCP wrapper."""
+    payload = _validate_common(
+        template_type="vpcs",
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        compute_id=compute_id,
+    )
+    if base_script_file is not None:
+        filename = _validate_text(base_script_file, "base_script_file", required=True, maximum=128)
+        if _SAFE_FILENAME.fullmatch(filename) is None or filename in (".", ".."):
+            raise ValueError("base_script_file must be a safe basename without path separators")
+        payload["base_script_file"] = filename
+    if console_type is not None:
+        if console_type not in _VPCS_CONSOLES:
+            raise ValueError("console_type must be telnet, ssh, or none")
+        payload["console_type"] = console_type
+    if console_auto_start is not None:
+        if not isinstance(console_auto_start, bool):
+            raise ValueError("console_auto_start must be boolean")
+        payload["console_auto_start"] = console_auto_start
+    return payload
 
 
 def _validate_ports_identity(ports: list[dict[str, Any]], *, maximum: int = MAX_TEMPLATE_PORTS) -> None:
@@ -553,6 +582,108 @@ def _validated_switch_ports(value: Any) -> list[dict[str, Any]]:
     return sorted(ports, key=lambda port: port["port_number"])
 
 
+def _build_hub_template_payload(
+    *,
+    name: str,
+    ports_mapping: list[dict[str, Any]],
+    version: str | None,
+    compute_id: str | None,
+    category: str,
+    usage: str,
+    default_name_format: str | None,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    payload = _validate_common(
+        template_type="ethernet_hub",
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        compute_id=compute_id,
+    )
+    payload["ports_mapping"] = _validated_hub_ports(ports_mapping)
+    return payload
+
+
+def _build_switch_template_payload(
+    *,
+    name: str,
+    ports_mapping: list[dict[str, Any]],
+    version: str | None,
+    compute_id: str | None,
+    console_type: str | None,
+    category: str,
+    usage: str,
+    default_name_format: str | None,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    payload = _validate_common(
+        template_type="ethernet_switch",
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        compute_id=compute_id,
+    )
+    payload["ports_mapping"] = _validated_switch_ports(ports_mapping)
+    if console_type is not None:
+        if console_type not in {"none", "telnet"}:
+            raise ValueError("console_type must be none or telnet")
+        payload["console_type"] = console_type
+    return payload
+
+
+def _build_cloud_template_payload(
+    *,
+    name: str,
+    compute_id: str,
+    ports_mapping: list[dict[str, Any]],
+    version: str | None,
+    remote_console_host: str | None,
+    remote_console_port: int | None,
+    remote_console_type: str | None,
+    remote_console_http_path: str | None,
+    category: str,
+    usage: str,
+    default_name_format: str | None,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    payload = _validate_common(
+        template_type="cloud",
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        default_name_format=default_name_format,
+        tags=tags,
+        compute_id=compute_id,
+    )
+    if not payload.get("compute_id"):
+        raise ValueError("compute_id is required for a Cloud template")
+    payload["ports_mapping"] = _validated_cloud_ports(ports_mapping)
+    if remote_console_host is not None:
+        payload["remote_console_host"] = _validate_host_or_ip(
+            remote_console_host, "remote_console_host"
+        )
+    if remote_console_port is not None:
+        if type(remote_console_port) is not int or not 1 <= remote_console_port <= 65535:
+            raise ValueError("remote_console_port must be an integer from 1 to 65535")
+        payload["remote_console_port"] = remote_console_port
+    if remote_console_type is not None:
+        if remote_console_type not in {"telnet", "ssh", "vnc", "spice", "http", "https", "none"}:
+            raise ValueError("remote_console_type must be telnet, ssh, vnc, spice, http, https, or none")
+        payload["remote_console_type"] = remote_console_type
+    if remote_console_http_path is not None:
+        payload["remote_console_http_path"] = _validate_text(
+            remote_console_http_path, "remote_console_http_path", required=True, maximum=2048
+        )
+    return payload
+
+
 async def create_ethernet_hub_template_impl(
     gns3: "IGns3Client",
     *,
@@ -569,17 +700,16 @@ async def create_ethernet_hub_template_impl(
 ) -> str:
     """Preview or create an Ethernet hub template with an explicit port layout."""
     try:
-        payload = _validate_common(
-            template_type="ethernet_hub",
+        payload = _build_hub_template_payload(
             name=name,
+            ports_mapping=ports_mapping,
             version=version,
+            compute_id=compute_id,
             category=category,
             usage=usage,
             default_name_format=default_name_format,
             tags=tags,
-            compute_id=compute_id,
         )
-        payload["ports_mapping"] = _validated_hub_ports(ports_mapping)
     except Exception as exc:
         return _error(
             "Invalid Ethernet hub template settings",
@@ -613,21 +743,17 @@ async def create_ethernet_switch_template_impl(
 ) -> str:
     """Preview or create an Ethernet switch template with typed VLAN port settings."""
     try:
-        payload = _validate_common(
-            template_type="ethernet_switch",
+        payload = _build_switch_template_payload(
             name=name,
+            ports_mapping=ports_mapping,
             version=version,
+            compute_id=compute_id,
+            console_type=console_type,
             category=category,
             usage=usage,
             default_name_format=default_name_format,
             tags=tags,
-            compute_id=compute_id,
         )
-        payload["ports_mapping"] = _validated_switch_ports(ports_mapping)
-        if console_type is not None:
-            if console_type not in {"none", "telnet"}:
-                raise ValueError("console_type must be none or telnet")
-            payload["console_type"] = console_type
     except Exception as exc:
         return _error(
             "Invalid Ethernet switch template settings",
@@ -667,33 +793,20 @@ async def create_cloud_template_impl(
 ) -> str:
     """Preview or create a Cloud template with compute-bound interface mappings."""
     try:
-        payload = _validate_common(
-            template_type="cloud",
+        payload = _build_cloud_template_payload(
             name=name,
+            compute_id=compute_id,
+            ports_mapping=ports_mapping,
             version=version,
+            remote_console_host=remote_console_host,
+            remote_console_port=remote_console_port,
+            remote_console_type=remote_console_type,
+            remote_console_http_path=remote_console_http_path,
             category=category,
             usage=usage,
             default_name_format=default_name_format,
             tags=tags,
-            compute_id=compute_id,
         )
-        if not payload.get("compute_id"):
-            raise ValueError("compute_id is required for a Cloud template")
-        payload["ports_mapping"] = _validated_cloud_ports(ports_mapping)
-        if remote_console_host is not None:
-            payload["remote_console_host"] = _validate_host_or_ip(remote_console_host, "remote_console_host")
-        if remote_console_port is not None:
-            if type(remote_console_port) is not int or not 1 <= remote_console_port <= 65535:
-                raise ValueError("remote_console_port must be an integer from 1 to 65535")
-            payload["remote_console_port"] = remote_console_port
-        if remote_console_type is not None:
-            if remote_console_type not in {"telnet", "ssh", "vnc", "spice", "http", "https", "none"}:
-                raise ValueError("remote_console_type must be telnet, ssh, vnc, spice, http, https, or none")
-            payload["remote_console_type"] = remote_console_type
-        if remote_console_http_path is not None:
-            payload["remote_console_http_path"] = _validate_text(
-                remote_console_http_path, "remote_console_http_path", required=True, maximum=2048
-            )
     except Exception as exc:
         return _error(
             "Invalid Cloud template settings",

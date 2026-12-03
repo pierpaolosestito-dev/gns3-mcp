@@ -4369,3 +4369,11 @@ I wrapper pubblici `qemu_template_create`, `dynamips_template_create` e `iou_tem
 I parser QEMU e single-image classificano il JSON ricevuto prima di validare il payload atteso. In questo modo un ErrorResponse strutturalmente valido resta typed anche quando l'input semantico non consente una correlazione del piano. Il ramo `status=invalid_request` già emesso dal pre-validator Dynamips per slot/WIC ora ha un modello strict `{status,message}` ed è incluso nell'output tipizzato.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; source assertions su tre wrapper, parser e builder condivisi; parser ErrorResponse/invalid_request prima del controllo payload; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. Capability/tag e descrizioni pubbliche restano nella tranche H2f6i5f.
+
+### H2f6i5d2 - Wiring output template VPCS/hub/switch/Cloud (2026-12-03)
+
+I wrapper `vpcs_template_create`, `ethernet_hub_template_create`, `ethernet_switch_template_create` e `cloud_template_create` ora restituiscono `NetworkTemplateCreateOutput`. I builder condivisi `_build_vpcs_template_payload`, `_build_hub_template_payload`, `_build_switch_template_payload` e `_build_cloud_template_payload` sono usati sia dal runner sia dal wrapper per normalizzare name/version, campi opzionali, mapping porte, VLAN/QinQ, interfacce Cloud, compute e console remota. Le convalide o le richieste HTTP non cambiano.
+
+Il modello strict condiviso `TemplateInvalidRequestOutput` preserva lo status `{status,message}` già restituito prima del runner da hub/switch/Cloud quando il mapping non è valido; l'output type lo include solo per famiglie che possono emetterlo. Il parser network classifica prima ErrorResponse e `invalid_request`, poi valida e correla `expected_payload`, così gli errori originali restano leggibili anche con dati input non normalizzabili.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions sui quattro wrapper, parser e builder condivisi; ordine parser prima di expected-payload validation; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. Capability/tag e descrizioni pubbliche restano nella tranche H2f6i5f.

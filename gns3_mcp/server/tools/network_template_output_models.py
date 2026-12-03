@@ -19,6 +19,7 @@ from pydantic import (
 
 from tools.template_output_models import (
     TemplateErrorResponseOutput,
+    TemplateInvalidRequestOutput,
     TemplateInvalidResponseOutput,
     _INVALID_TEMPLATE_OUTPUT,
     _SHA256_PATTERN,
@@ -283,10 +284,12 @@ NetworkTemplateCreateOutput = Union[
     NetworkTemplateCreatedOutput,
     NetworkTemplateOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
+    TemplateInvalidRequestOutput,
     TemplateInvalidResponseOutput,
 ]
 
 _NETWORK_TEMPLATE_ADAPTERS = {
+    "invalid_request": TypeAdapter(TemplateInvalidRequestOutput),
     "preview": TypeAdapter(NetworkTemplatePlanOutput),
     "name_conflict": TypeAdapter(NetworkTemplatePlanOutput),
     "changed_since_preview": TypeAdapter(NetworkTemplatePlanOutput),
@@ -592,6 +595,17 @@ def structure_network_template_create_output(
 ) -> NetworkTemplateCreateOutput:
     """Validate built-in network-template output against the normalized request and confirmation."""
     try:
+        parsed = _parse_template_json(value)
+        status = parsed.get("status")
+        if status is None:
+            return _TEMPLATE_ERROR_ADAPTER.validate_python(parsed, strict=True)
+        if status == "invalid_request":
+            return _NETWORK_TEMPLATE_ADAPTERS[status].validate_python(parsed, strict=True)
+        if status not in _NETWORK_TEMPLATE_ADAPTERS:
+            raise ValueError("network template output status is unsupported")
+        result = _NETWORK_TEMPLATE_ADAPTERS[status].validate_python(parsed, strict=True)
+        if isinstance(result, TemplateInvalidResponseOutput):
+            return result
         if type(confirm) is not bool:
             raise ValueError("confirm must be a boolean")
         if expected_plan_sha256 is not None and (
@@ -603,13 +617,6 @@ def structure_network_template_create_output(
         if template_type not in {"vpcs", "ethernet_hub", "ethernet_switch", "cloud"}:
             raise ValueError("expected network template type is unsupported")
         _validate_network_payload(expected_payload, template_type)
-        parsed = _parse_template_json(value)
-        status = parsed.get("status")
-        if status is None:
-            return _TEMPLATE_ERROR_ADAPTER.validate_python(parsed, strict=True)
-        if status not in _NETWORK_TEMPLATE_ADAPTERS:
-            raise ValueError("network template output status is unsupported")
-        result = _NETWORK_TEMPLATE_ADAPTERS[status].validate_python(parsed, strict=True)
         operation = next(key for key, item in _TEMPLATE_TYPE_BY_OPERATION.items() if item == template_type)
 
         if isinstance(result, NetworkTemplatePlanOutput):

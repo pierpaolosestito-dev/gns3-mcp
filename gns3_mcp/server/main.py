@@ -303,10 +303,18 @@ from tools.marker_output_models import MarkerToolOutput, structure_marker_output
 from tools.link_update_output_models import structure_link_update_output
 from tools.link_update_tools import link_update_plan_impl
 from tools.network_template_tools import (
+    _build_cloud_template_payload,
+    _build_hub_template_payload,
+    _build_switch_template_payload,
+    _build_vpcs_template_payload,
     create_cloud_template_impl,
     create_ethernet_hub_template_impl,
     create_ethernet_switch_template_impl,
     create_vpcs_template_impl,
+)
+from tools.network_template_output_models import (
+    NetworkTemplateCreateOutput,
+    structure_network_template_create_output,
 )
 from tools.node_tools import (
     MAX_NODE_FILE_CONTENT_BYTES,
@@ -6388,10 +6396,10 @@ async def vpcs_template_create(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> NetworkTemplateCreateOutput:
     """Preview or create a typed VPCS template with an optional base startup script."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await create_vpcs_template_impl(
+    result_text = await create_vpcs_template_impl(
         app.gns3,
         name=name,
         version=version,
@@ -6403,6 +6411,27 @@ async def vpcs_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_vpcs_template_payload(
+            name=name,
+            version=version,
+            compute_id=compute_id,
+            base_script_file=base_script_file,
+            console_type=console_type,
+            console_auto_start=console_auto_start,
+            category=category,
+            usage=usage,
+            default_name_format=default_name_format,
+            tags=tags,
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_network_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6432,16 +6461,21 @@ async def ethernet_hub_template_create(
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
     confirm: Annotated[StrictBool, "False previews; True creates after matching preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
-) -> str:
+) -> NetworkTemplateCreateOutput:
     """Preview or create an Ethernet hub template with a custom port layout."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_ports = normalize_ethernet_hub_ports(ports_mapping)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Hub ports do not match the supported schema."}
+        return structure_network_template_create_output(
+            json.dumps(
+                {"status": "invalid_request", "message": "Hub ports do not match the supported schema."}
+            ),
+            expected_payload={},
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_ethernet_hub_template_impl(
+    result_text = await create_ethernet_hub_template_impl(
         app.gns3,
         name=name,
         ports_mapping=validated_ports,
@@ -6451,6 +6485,25 @@ async def ethernet_hub_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_hub_template_payload(
+            name=name,
+            ports_mapping=validated_ports,
+            version=version,
+            compute_id=compute_id,
+            category=category,
+            usage=usage,
+            default_name_format=default_name_format,
+            tags=tags,
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_network_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6484,16 +6537,24 @@ async def ethernet_switch_template_create(
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
     confirm: Annotated[StrictBool, "False previews; True creates after matching preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
-) -> str:
+) -> NetworkTemplateCreateOutput:
     """Preview or create an Ethernet switch template with VLAN and QinQ port settings."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_ports = normalize_ethernet_switch_ports(ports_mapping)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Switch ports do not match the supported schema."}
+        return structure_network_template_create_output(
+            json.dumps(
+                {
+                    "status": "invalid_request",
+                    "message": "Switch ports do not match the supported schema.",
+                }
+            ),
+            expected_payload={},
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_ethernet_switch_template_impl(
+    result_text = await create_ethernet_switch_template_impl(
         app.gns3,
         name=name,
         ports_mapping=validated_ports,
@@ -6504,6 +6565,26 @@ async def ethernet_switch_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_switch_template_payload(
+            name=name,
+            ports_mapping=validated_ports,
+            version=version,
+            compute_id=compute_id,
+            console_type=console_type,
+            category=category,
+            usage=usage,
+            default_name_format=default_name_format,
+            tags=tags,
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_network_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -6543,16 +6624,21 @@ async def cloud_template_create(
     tags: Annotated[List[str] | None, "Optional template metadata tags"] = None,
     confirm: Annotated[StrictBool, "False previews; True creates after matching compute/interface preview"] = False,
     expected_plan_sha256: Annotated[str | None, "Copy the preview plan_sha256 when confirming"] = None,
-) -> str:
+) -> NetworkTemplateCreateOutput:
     """Preview or create a Cloud template after checking mappings on its target compute."""
     app: IAppContext = ctx.request_context.lifespan_context
     try:
         validated_ports = normalize_cloud_ports(ports_mapping)
     except ValueError:
-        return json.dumps(
-            {"status": "invalid_request", "message": "Cloud ports do not match the supported schema."}
+        return structure_network_template_create_output(
+            json.dumps(
+                {"status": "invalid_request", "message": "Cloud ports do not match the supported schema."}
+            ),
+            expected_payload={},
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
-    return await create_cloud_template_impl(
+    result_text = await create_cloud_template_impl(
         app.gns3,
         name=name,
         compute_id=compute_id,
@@ -6566,6 +6652,29 @@ async def cloud_template_create(
         usage=usage,
         default_name_format=default_name_format,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    try:
+        expected_payload = _build_cloud_template_payload(
+            name=name,
+            compute_id=compute_id,
+            ports_mapping=validated_ports,
+            version=version,
+            remote_console_host=remote_console_host,
+            remote_console_port=remote_console_port,
+            remote_console_type=remote_console_type,
+            remote_console_http_path=remote_console_http_path,
+            category=category,
+            usage=usage,
+            default_name_format=default_name_format,
+            tags=tags,
+        )
+    except (TypeError, ValueError):
+        expected_payload = {}
+    return structure_network_template_create_output(
+        result_text,
+        expected_payload=expected_payload,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
