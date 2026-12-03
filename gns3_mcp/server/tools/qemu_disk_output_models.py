@@ -50,6 +50,26 @@ _IMAGE_SCOPE_WARNING = (
     "This creates an image in the controller's default QEMU image directory; "
     "it does not prove availability on a specific compute."
 )
+_NODE_DISK_OPERATION = "create_blank_qemu_node_disk"
+_NODE_DISK_SCOPE_WARNING = (
+    "This disk is created inside the selected node's working directory and is not a controller-catalog image."
+)
+_NODE_DISK_STOPPED_WARNING = (
+    "The tool requires the node to be stopped; GNS3 itself does not enforce this guard for disk creation."
+)
+_NODE_DISK_SPACE_WARNING = (
+    "Disk free space is not checked by the GNS3 API; full preallocation may consume the requested virtual size."
+)
+_NODE_DISK_RAW_WARNING = "The controller may reject raw images when allow_raw_images is disabled."
+_NODE_DISK_CONFLICT_MESSAGE = (
+    "A file with this name already exists in the node working directory. No request was sent."
+)
+_NODE_DISK_STALE_MESSAGE = (
+    "The node state or disk filename inventory changed after preview. Review the new plan before confirming."
+)
+_UUID_CANONICAL_PATTERN = (
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 _IMAGE_CREATE_MESSAGES = {
     "invalid_parameters": {
         "One or more QEMU disk settings are invalid or outside the supported limits.",
@@ -115,6 +135,7 @@ QemuSha256 = Annotated[StrictStr, Field(pattern=_SHA256_PATTERN, min_length=64, 
 QemuExceptionType = Annotated[StrictStr, Field(pattern=_EXCEPTION_TYPE_PATTERN, max_length=128)]
 QemuText = Annotated[StrictStr, Field(min_length=1, max_length=_MAX_OUTPUT_TEXT_BYTES)]
 QemuMetadataText = Annotated[StrictStr, Field(max_length=_MAX_OUTPUT_TEXT_BYTES)]
+QemuCanonicalUuid = Annotated[StrictStr, Field(pattern=_UUID_CANONICAL_PATTERN, min_length=36, max_length=36)]
 
 
 class _QemuDiskOutputModel(BaseModel):
@@ -341,6 +362,280 @@ QemuImageCreateOutput = Union[
     QemuDiskInvalidResponseOutput,
 ]
 
+_NODE_DISK_CREATE_MESSAGES = {
+    "project_not_found": {"Open a GNS3 project before managing node-local QEMU disks"},
+    "invalid_project": {"The current GNS3 project identifier is invalid"},
+    "invalid_parameters": {
+        "One or more QEMU disk settings are invalid or outside the supported limits.",
+        "node_name must be a non-empty exact node name",
+        "confirm must be boolean",
+        "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value",
+    },
+    "preflight_failed": {
+        "Unable to verify the exact QEMU node and its working-directory file inventory. No request was sent.",
+        "Unable to repeat the QEMU node/file preflight. No request was sent.",
+    },
+    "node_not_stopped": {
+        "Node-local disk creation is allowed by this tool only when the QEMU node is stopped.",
+        "The QEMU node is no longer stopped. No request was sent.",
+    },
+    "confirmation_required": {
+        "Repeat with confirm=true and the plan_sha256 returned by the preview."
+    },
+    "stale_plan": {
+        "The node state or disk filename inventory changed after preview. Review the new plan before confirming."
+    },
+    "creation_outcome_unknown": {
+        "The create request failed and the node file inventory could not be reread. Inspect GNS3 before retrying."
+    },
+    "disk_present_after_request_error": {
+        "The request failed but the named file is present; its origin is uncertain. Do not retry blindly."
+    },
+    "creation_not_observed": {
+        "The request failed and the named file was not observed. Inspect GNS3 before retrying."
+    },
+    "creation_accepted_unverified": {
+        (
+            "GNS3 accepted the create request, but the node file inventory could not verify the disk. "
+            "Inspect GNS3 before retrying."
+        ),
+        (
+            "GNS3 accepted the create request, but the named file is not visible in the reread inventory. "
+            "Inspect GNS3 before retrying."
+        ),
+    },
+    "creation_ambiguous": {
+        "GNS3 accepted the create request, but multiple matching filenames were observed. Inspect GNS3 before retrying."
+    },
+}
+_NODE_DISK_CREATE_ERROR_FIELDS = {
+    "project_not_found": ({"status", "error"},),
+    "invalid_project": ({"status", "error"},),
+    "invalid_parameters": (
+        {"status", "error"},
+        {"status", "error", "code"},
+    ),
+    "preflight_failed": ({"status", "error", "project_id", "node_name", "error_type"},),
+    "node_not_stopped": ({"status", "error", "target", "observed_status"},),
+    "confirmation_required": ({"status", "error", "preview"},),
+    "stale_plan": ({"status", "error", "target", "existing_files", "plan_sha256"},),
+    "creation_outcome_unknown": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "request_error_type",
+            "reconcile_error_type", "plan_sha256",
+        },
+    ),
+    "disk_present_after_request_error": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "observed_files",
+            "request_error_type", "plan_sha256",
+        },
+    ),
+    "creation_not_observed": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "observed_files",
+            "request_error_type", "plan_sha256",
+        },
+    ),
+    "creation_accepted_unverified": (
+        {"status", "error", "project_id", "node_name", "disk_name", "plan_sha256"},
+        {
+            "status", "error", "project_id", "node_name", "disk_name",
+            "verification_error_type", "plan_sha256",
+        },
+    ),
+    "creation_ambiguous": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "observed_files",
+            "plan_sha256",
+        },
+    ),
+}
+
+
+class QemuNodeDiskTargetOutput(_QemuDiskOutputModel):
+    project_id: QemuCanonicalUuid
+    node_id: QemuCanonicalUuid
+    name: QemuText
+    node_type: Literal["qemu"]
+    status: QemuText
+    compute_id: QemuText
+    disk_name: QemuImageName | None = None
+
+    @model_validator(mode="after")
+    def validate_target_metadata(self) -> "QemuNodeDiskTargetOutput":
+        if "disk_name" in self.model_fields_set and self.disk_name is None:
+            raise ValueError("QEMU node disk target must omit unset disk names")
+        return self
+
+
+class QemuNodeDiskFileOutput(_QemuDiskOutputModel):
+    filename: QemuImageName
+    size_bytes: Annotated[StrictInt, Field(ge=0)]
+    file_type: QemuMetadataText
+    created_at: QemuMetadataText | None = None
+    modified_at: QemuMetadataText | None = None
+
+    @model_validator(mode="after")
+    def validate_optional_metadata(self) -> "QemuNodeDiskFileOutput":
+        optional = {"created_at", "modified_at"}
+        if any(key in self.model_fields_set and getattr(self, key) is None for key in optional):
+            raise ValueError("QEMU node disk file metadata must omit null timestamps")
+        return self
+
+
+class QemuNodeDiskCreatePreviewOutput(_QemuDiskOutputModel):
+    status: Literal["preview", "name_conflict"]
+    operation: Literal[_NODE_DISK_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    parameters: QemuImageParametersOutput
+    virtual_size_mb: Annotated[StrictInt, Field(ge=1, le=_MAX_SIZE_MB)]
+    max_size_mb: Literal[_MAX_SIZE_MB]
+    existing_files: list[QemuNodeDiskFileOutput] = Field(max_length=10_000)
+    warnings: list[QemuText] = Field(min_length=3, max_length=4)
+    plan_sha256: QemuSha256
+    message: Literal[_NODE_DISK_CONFLICT_MESSAGE] | None = None
+
+    @model_validator(mode="after")
+    def validate_node_disk_preview(self) -> "QemuNodeDiskCreatePreviewOutput":
+        disk_name = self.target.disk_name
+        if disk_name is None or self.target.status != "stopped":
+            raise ValueError("QEMU node disk preview requires a stopped named target")
+        if self.virtual_size_mb != self.parameters.size:
+            raise ValueError("QEMU node disk size does not match its format parameters")
+        if any(file.filename.casefold() != disk_name.casefold() for file in self.existing_files):
+            raise ValueError("QEMU node disk file observations do not match the requested basename")
+        if self.warnings != _qemu_node_disk_warnings(self.parameters.format):
+            raise ValueError("QEMU node disk warnings do not match the selected format")
+        if self.status == "preview":
+            if self.existing_files or "message" in self.model_fields_set:
+                raise ValueError("QEMU node disk preview cannot include a conflict message")
+        else:
+            if not self.existing_files or self.message != _NODE_DISK_CONFLICT_MESSAGE:
+                raise ValueError("QEMU node disk conflict requires matching files and its fixed message")
+        expected_plan = _qemu_node_disk_create_plan_sha256(
+            self.target, self.parameters, self.existing_files
+        )
+        if self.plan_sha256.casefold() != expected_plan:
+            raise ValueError("QEMU node disk preview digest does not match the allowlisted plan")
+        return self
+
+
+class QemuNodeDiskCreatedOutput(_QemuDiskOutputModel):
+    status: Literal["created_and_verified"]
+    operation: Literal[_NODE_DISK_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    file: QemuNodeDiskFileOutput
+    warnings: list[QemuText] = Field(min_length=3, max_length=4)
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_created_disk(self) -> "QemuNodeDiskCreatedOutput":
+        if (
+            self.target.disk_name is None
+            or self.target.status != "stopped"
+            or self.file.filename.casefold() != self.target.disk_name.casefold()
+        ):
+            raise ValueError("Created QEMU node disk does not match a stopped named target")
+        if self.warnings != _qemu_node_disk_warnings_from_values(self.warnings):
+            raise ValueError("QEMU node disk warning list is malformed")
+        return self
+
+
+class QemuNodeDiskCreateErrorOutput(_QemuDiskOutputModel):
+    status: Literal[
+        "project_not_found",
+        "invalid_project",
+        "invalid_parameters",
+        "preflight_failed",
+        "node_not_stopped",
+        "confirmation_required",
+        "stale_plan",
+        "creation_outcome_unknown",
+        "disk_present_after_request_error",
+        "creation_not_observed",
+        "creation_accepted_unverified",
+        "creation_ambiguous",
+    ]
+    error: QemuText
+    code: Literal["INVALID_PARAMETER"] | None = None
+    project_id: QemuCanonicalUuid | None = None
+    node_name: QemuText | None = None
+    disk_name: QemuImageName | None = None
+    error_type: QemuExceptionType | None = None
+    target: QemuNodeDiskTargetOutput | None = None
+    observed_status: QemuMetadataText | None = None
+    preview: QemuNodeDiskCreatePreviewOutput | None = None
+    existing_files: list[QemuNodeDiskFileOutput] | None = None
+    request_error_type: QemuExceptionType | None = None
+    reconcile_error_type: QemuExceptionType | None = None
+    verification_error_type: QemuExceptionType | None = None
+    observed_files: list[QemuNodeDiskFileOutput] | None = None
+    plan_sha256: QemuSha256 | None = None
+
+    @model_validator(mode="after")
+    def validate_error_shape(self) -> "QemuNodeDiskCreateErrorOutput":
+        actual = set(self.model_fields_set)
+        if not any(actual == allowed for allowed in _NODE_DISK_CREATE_ERROR_FIELDS[self.status]):
+            raise ValueError("QEMU node disk error output field-set does not match its status")
+        if any(getattr(self, key) is None for key in actual - {"status", "error"}):
+            raise ValueError("QEMU node disk error output cannot emit explicit null metadata")
+        if self.error not in _NODE_DISK_CREATE_MESSAGES[self.status]:
+            raise ValueError("QEMU node disk error message does not match its status")
+        if self.status == "node_not_stopped":
+            if (
+                self.target is None
+                or self.target.disk_name is not None
+                or self.target.status == "stopped"
+                or self.observed_status != self.target.status
+            ):
+                raise ValueError("QEMU node disk stopped-state error has inconsistent target metadata")
+        if self.status == "confirmation_required" and self.preview is not None:
+            if self.preview.status != "preview":
+                raise ValueError("QEMU node disk confirmation error must include a fresh preview")
+        if self.status == "stale_plan" and (
+            self.target is None
+            or self.target.disk_name is None
+            or self.target.status != "stopped"
+            or self.existing_files is None
+        ):
+            raise ValueError("QEMU stale node disk plan requires a stopped target and file observations")
+        if self.status in {"stale_plan", "disk_present_after_request_error", "creation_ambiguous"}:
+            disk_name = self.target.disk_name if self.status == "stale_plan" and self.target else self.disk_name
+            files = self.existing_files if self.status == "stale_plan" else self.observed_files
+            if disk_name is None or files is None or any(
+                file.filename.casefold() != disk_name.casefold() for file in files
+            ):
+                raise ValueError("QEMU node disk observations do not match the requested basename")
+        if self.status == "disk_present_after_request_error" and not self.observed_files:
+            raise ValueError("QEMU disk-present error requires an observed file")
+        if self.status == "creation_not_observed" and self.observed_files:
+            raise ValueError("QEMU creation-not-observed error requires an empty observation")
+        if self.status == "creation_ambiguous" and (
+            self.observed_files is None or len(self.observed_files) < 2
+        ):
+            raise ValueError("QEMU ambiguous creation requires multiple observed files")
+        if self.status == "creation_accepted_unverified" and "verification_error_type" in actual:
+            if self.error != (
+                "GNS3 accepted the create request, but the node file inventory could not verify the disk. "
+                "Inspect GNS3 before retrying."
+            ):
+                raise ValueError("QEMU node disk verification error message does not match its outcome")
+        elif self.status == "creation_accepted_unverified" and self.error != (
+            "GNS3 accepted the create request, but the named file is not visible in the reread inventory. "
+            "Inspect GNS3 before retrying."
+        ):
+            raise ValueError("QEMU node disk unverified error message does not match its outcome")
+        return self
+
+
+QemuNodeDiskCreateOutput = Union[
+    QemuNodeDiskCreatePreviewOutput,
+    QemuNodeDiskCreatedOutput,
+    QemuNodeDiskCreateErrorOutput,
+    QemuDiskInvalidResponseOutput,
+]
+
 
 def _qemu_image_warnings(parameters: QemuImageParametersOutput) -> list[str]:
     warnings: list[str] = []
@@ -373,6 +668,49 @@ def _qemu_image_create_plan_sha256(
     }
     plan = json.dumps(plan_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(plan.encode("utf-8")).hexdigest()
+
+
+def _qemu_node_disk_create_plan_sha256(
+    target: QemuNodeDiskTargetOutput,
+    parameters: QemuImageParametersOutput,
+    existing_files: list[QemuNodeDiskFileOutput],
+) -> str:
+    if target.disk_name is None:
+        raise ValueError("QEMU node disk plan requires a disk filename")
+    node = {
+        "node_id": target.node_id,
+        "name": target.name,
+        "node_type": target.node_type,
+        "status": target.status,
+        "compute_id": target.compute_id,
+    }
+    plan_data = {
+        "project_id": target.project_id,
+        "node": node,
+        "disk_name": target.disk_name,
+        "parameters": parameters.model_dump(mode="json", exclude_unset=True),
+        "existing_file_matches": [
+            file.model_dump(mode="json", exclude_unset=True) for file in existing_files
+        ],
+    }
+    plan = json.dumps(plan_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(plan.encode("utf-8")).hexdigest()
+
+
+def _qemu_node_disk_warnings(image_format: str) -> list[str]:
+    warnings = [_NODE_DISK_SCOPE_WARNING, _NODE_DISK_STOPPED_WARNING, _NODE_DISK_SPACE_WARNING]
+    if image_format == "raw":
+        warnings.append(_NODE_DISK_RAW_WARNING)
+    return warnings
+
+
+def _qemu_node_disk_warnings_from_values(warnings: list[str]) -> list[str]:
+    if tuple(warnings) not in {
+        tuple(_qemu_node_disk_warnings("qcow2")),
+        tuple(_qemu_node_disk_warnings("raw")),
+    }:
+        raise ValueError("QEMU node disk output contains an unknown warning")
+    return warnings
 
 
 def _reject_duplicate_qemu_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -430,6 +768,23 @@ _QEMU_IMAGE_CREATE_ADAPTERS = {
     "creation_not_observed": TypeAdapter(QemuImageCreateErrorOutput),
     "creation_accepted_unverified": TypeAdapter(QemuImageCreateErrorOutput),
     "creation_ambiguous": TypeAdapter(QemuImageCreateErrorOutput),
+}
+_QEMU_NODE_DISK_CREATE_ADAPTERS = {
+    "preview": TypeAdapter(QemuNodeDiskCreatePreviewOutput),
+    "name_conflict": TypeAdapter(QemuNodeDiskCreatePreviewOutput),
+    "created_and_verified": TypeAdapter(QemuNodeDiskCreatedOutput),
+    "project_not_found": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "invalid_project": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "invalid_parameters": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "preflight_failed": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "node_not_stopped": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "confirmation_required": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "stale_plan": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "creation_outcome_unknown": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "disk_present_after_request_error": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "creation_not_observed": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "creation_accepted_unverified": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+    "creation_ambiguous": TypeAdapter(QemuNodeDiskCreateErrorOutput),
 }
 _INVALID_QEMU_DISK_OUTPUT = QemuDiskInvalidResponseOutput(
     status="invalid_response", failure_category="qemu_disk_output_invalid"
@@ -639,3 +994,286 @@ def _qemu_image_warnings_from_request(
         warnings.append(_IMAGE_FULL_PREALLOCATION_WARNING)
     warnings.append(_IMAGE_SCOPE_WARNING)
     return warnings
+
+
+def _qemu_node_disk_parameters_from_request(
+    *,
+    image_format: str,
+    size_mb: int,
+    preallocation: str | None,
+    cluster_size: int | None,
+    refcount_bits: int | None,
+    lazy_refcounts: str | None,
+    subformat: str | None,
+    static: str | None,
+    zeroed_grain: str | None,
+) -> QemuImageParametersOutput:
+    values: dict[str, object] = {"format": image_format, "size": size_mb}
+    values.update(
+        {
+            key: value
+            for key, value in {
+                "preallocation": preallocation,
+                "cluster_size": cluster_size,
+                "refcount_bits": refcount_bits,
+                "lazy_refcounts": lazy_refcounts,
+                "subformat": subformat,
+                "static": static,
+                "zeroed_grain": zeroed_grain,
+            }.items()
+            if value is not None
+        }
+    )
+    return QemuImageParametersOutput.model_validate(values, strict=True)
+
+
+def _validate_qemu_node_disk_target(
+    target: QemuNodeDiskTargetOutput,
+    *,
+    project_id: str,
+    node_name: str,
+    disk_name: str,
+    require_disk_name: bool = True,
+) -> None:
+    if target.project_id != project_id or target.name != node_name or target.node_type != "qemu":
+        raise ValueError("QEMU node disk target does not match the current project and node")
+    if require_disk_name and target.disk_name != disk_name:
+        raise ValueError("QEMU node disk target filename does not match the request")
+    if not require_disk_name and target.disk_name is not None:
+        raise ValueError("QEMU node-not-stopped target must omit the requested disk filename")
+
+
+def structure_qemu_node_disk_create_output(
+    value: str,
+    *,
+    current_project_id: str | None,
+    node_name: str,
+    disk_name: str,
+    image_format: str,
+    size_mb: int,
+    preallocation: str | None = None,
+    cluster_size: int | None = None,
+    refcount_bits: int | None = None,
+    lazy_refcounts: str | None = None,
+    subformat: str | None = None,
+    static: str | None = None,
+    zeroed_grain: str | None = None,
+    confirm: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> QemuNodeDiskCreateOutput:
+    """Strictly validate node-local QEMU disk output and its visible plan digest."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("QEMU disk output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_qemu_keys,
+            parse_constant=_reject_qemu_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("QEMU node disk output must be a JSON object")
+        _validate_qemu_json_tree(payload)
+        status = payload.get("status")
+        if status not in _QEMU_NODE_DISK_CREATE_ADAPTERS:
+            raise ValueError("QEMU node disk create output status is not supported")
+        for key in ("existing_files", "observed_files"):
+            records = payload.get(key)
+            if records is not None:
+                if not isinstance(records, list):
+                    raise ValueError("QEMU node disk file observations must be arrays")
+                if any(type(record) is not dict for record in records):
+                    raise ValueError("QEMU node disk file observation must be an object")
+        result = _QEMU_NODE_DISK_CREATE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, QemuDiskInvalidResponseOutput):
+            return result
+        if confirm is not None and type(confirm) is not bool and not (
+            isinstance(result, QemuNodeDiskCreateErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU node disk confirm input must be boolean")
+        if expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ) and not (
+            isinstance(result, QemuNodeDiskCreateErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU node disk confirmation digest input is invalid")
+
+        project_missing = not isinstance(current_project_id, str) or not current_project_id
+        if project_missing:
+            if not isinstance(result, QemuNodeDiskCreateErrorOutput) or result.status != "project_not_found":
+                raise ValueError("QEMU node disk output does not match the missing project context")
+            return result
+        try:
+            expected_project_id = str(UUID(current_project_id))
+        except (ValueError, TypeError, AttributeError):
+            if not isinstance(result, QemuNodeDiskCreateErrorOutput) or result.status != "invalid_project":
+                raise ValueError("QEMU node disk output does not match the invalid project context")
+            return result
+        if isinstance(result, QemuNodeDiskCreateErrorOutput) and result.status in {
+            "project_not_found",
+            "invalid_project",
+        }:
+            raise ValueError("QEMU node disk output reports an incorrect project-context error")
+        invalid_request_error: str | None = None
+        invalid_request_has_code = True
+        try:
+            if (
+                not isinstance(disk_name, str)
+                or re.fullmatch(_IMAGE_NAME_PATTERN, disk_name) is None
+                or disk_name in {".", ".."}
+            ):
+                raise ValueError("invalid disk name")
+            parameters = _qemu_node_disk_parameters_from_request(
+                image_format=image_format,
+                size_mb=size_mb,
+                preallocation=preallocation,
+                cluster_size=cluster_size,
+                refcount_bits=refcount_bits,
+                lazy_refcounts=lazy_refcounts,
+                subformat=subformat,
+                static=static,
+                zeroed_grain=zeroed_grain,
+            )
+        except (TypeError, ValueError, ValidationError):
+            invalid_request_error = (
+                "One or more QEMU disk settings are invalid or outside the supported limits."
+            )
+        if invalid_request_error is None and (not isinstance(node_name, str) or not node_name.strip()):
+            invalid_request_error = "node_name must be a non-empty exact node name"
+            invalid_request_has_code = False
+        if invalid_request_error is None and type(confirm) is not bool:
+            invalid_request_error = "confirm must be boolean"
+        if invalid_request_error is None and expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ):
+            invalid_request_error = (
+                "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value"
+            )
+        if invalid_request_error is not None:
+            if (
+                not isinstance(result, QemuNodeDiskCreateErrorOutput)
+                or result.status != "invalid_parameters"
+                or result.error != invalid_request_error
+                or ("code" in result.model_fields_set) != invalid_request_has_code
+            ):
+                raise ValueError("QEMU node disk output does not match the invalid request")
+            return result
+        if isinstance(result, QemuNodeDiskCreateErrorOutput) and result.status == "invalid_parameters":
+            raise ValueError("QEMU node disk output reports invalid parameters for a valid request")
+
+        if isinstance(result, QemuNodeDiskCreatePreviewOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            _validate_qemu_image_request_parameters(
+                result.parameters,
+                image_format=image_format,
+                size_mb=size_mb,
+                preallocation=preallocation,
+                cluster_size=cluster_size,
+                refcount_bits=refcount_bits,
+                lazy_refcounts=lazy_refcounts,
+                subformat=subformat,
+                static=static,
+                zeroed_grain=zeroed_grain,
+            )
+            if result.warnings != _qemu_node_disk_warnings(image_format):
+                raise ValueError("QEMU node disk warnings do not match the request")
+            if result.status == "preview" and confirm is not False:
+                raise ValueError("QEMU node disk preview requires confirm=false")
+        elif isinstance(result, QemuNodeDiskCreatedOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            if confirm is not True or expected_plan_sha256 is None:
+                raise ValueError("QEMU node disk create output requires a confirmed preview digest")
+            if result.plan_sha256.casefold() != expected_plan_sha256.casefold():
+                raise ValueError("QEMU node disk create plan does not match the confirmed digest")
+            if result.warnings != _qemu_node_disk_warnings(image_format):
+                raise ValueError("QEMU node disk create warnings do not match the request")
+        elif isinstance(result, QemuNodeDiskCreateErrorOutput):
+            if result.status == "preflight_failed":
+                if result.project_id != expected_project_id or result.node_name != node_name:
+                    raise ValueError("QEMU node disk preflight error target does not match the request")
+            elif result.status == "node_not_stopped":
+                if result.target is None:
+                    raise ValueError("QEMU node-not-stopped output is missing its target")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                    require_disk_name=False,
+                )
+            elif result.status == "confirmation_required":
+                if confirm is not True or expected_plan_sha256 is not None or result.preview is None:
+                    raise ValueError("QEMU node disk confirmation-required output does not match the request")
+                _validate_qemu_node_disk_target(
+                    result.preview.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                _validate_qemu_image_request_parameters(
+                    result.preview.parameters,
+                    image_format=image_format,
+                    size_mb=size_mb,
+                    preallocation=preallocation,
+                    cluster_size=cluster_size,
+                    refcount_bits=refcount_bits,
+                    lazy_refcounts=lazy_refcounts,
+                    subformat=subformat,
+                    static=static,
+                    zeroed_grain=zeroed_grain,
+                )
+                if result.preview.warnings != _qemu_node_disk_warnings(image_format):
+                    raise ValueError("QEMU node disk confirmation preview warnings do not match the request")
+            elif result.status == "stale_plan":
+                if result.target is None or result.existing_files is None:
+                    raise ValueError("QEMU stale-plan output is missing refreshed state")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU stale node disk plan requires a confirmed preview digest")
+                expected_current_plan = _qemu_node_disk_create_plan_sha256(
+                    result.target, parameters, result.existing_files
+                )
+                if result.plan_sha256 is None or result.plan_sha256.casefold() != expected_current_plan:
+                    raise ValueError("QEMU stale node disk digest does not match its refreshed state")
+                if result.plan_sha256.casefold() == expected_plan_sha256.casefold():
+                    raise ValueError("QEMU stale node disk digest must differ from the confirmed digest")
+            elif result.status in {
+                "creation_outcome_unknown",
+                "disk_present_after_request_error",
+                "creation_not_observed",
+                "creation_accepted_unverified",
+                "creation_ambiguous",
+            }:
+                if (
+                    result.project_id != expected_project_id
+                    or result.node_name != node_name
+                    or result.disk_name != disk_name
+                ):
+                    raise ValueError("QEMU node disk mutation outcome target does not match the request")
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU node disk mutation outcome requires confirm=true and its plan digest")
+                if result.plan_sha256 is None or (
+                    result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("QEMU node disk mutation plan does not match the confirmed digest")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_QEMU_DISK_OUTPUT
