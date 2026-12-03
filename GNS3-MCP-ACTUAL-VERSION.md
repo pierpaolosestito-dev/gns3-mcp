@@ -4083,3 +4083,21 @@ Il modello file e separato da `NodeFileInfoOutput` perche l output QEMU deve con
 Il digest SHA-256 della preview e ricostruito dal project ID canonicalizzato, identita/stato del nodo, basename, parametri e record file corrispondenti, con lo stesso JSON canonico del runner. La seconda lettura prima del POST e i relativi esiti restano distinti: `stale_plan` contiene target/file/digest aggiornati e viene confrontato con la conferma; gli errori dopo POST distinguono file osservato, non osservato, inventario non leggibile e risultati ambigui. Il read-back non dimostra causalita. L inventario nodi usa cap 8 MiB, i file cap 4 MiB/10.000 record e l acknowledgement POST cap 64 KiB. Il parser non e ancora collegato al wrapper pubblico, che resta `str`; H2f6i5 cura il wiring.
 
 Verifica statica: AST/source parity su status, field-set/messaggi, adapter preview/error/success, target, campi file allowlisted e chiavi digest; `python -m compileall -q gns3_mcp/server`, tutte le 1.279 righe Python <=120 e `git diff --check`. Nessun test automatico, import runtime, controller, compute o guest live.
+
+
+## H2f6i3c0 - Basename guard per resize/delete QEMU (2026-12-03)
+
+`qemu_node_disk_resize` e `qemu_node_disk_delete` ora respingono i basename esatti `.` e `..` con l errore `invalid_parameters` gia previsto. Prima il controllo regex li ammetteva, a differenza dei runner di creazione; il rifiuto avviene prima del reference scan superadmin e prima di qualsiasi richiesta REST. Il client URL-encoda il valore del basename come segmento di path, quindi non e opportuno inoltrare componenti che non rappresentano un file.
+
+Verifica statica AST: i guard nei runner resize/delete precedono rispettivamente i call-site `read_state`/reference scan; `python -m compileall -q gns3_mcp/server` e `git diff --check` passano. Nessun test automatico, import runtime o chiamata a controller/compute/guest.
+
+
+## H2f6i3c1 - Output strict bounded per `qemu_node_disk_resize` (2026-12-03)
+
+`tools/qemu_disk_output_models.py` aggiunge i modelli strict per preview, blocker di stato/reference/linked-clone, piano stale, confirmation-required e i risultati successivi a PUT (`resize_accepted_file_observed`, `resize_accepted_state_changed`, `resize_outcome_unknown`, `resize_accepted_unverified`). Sono coperti i 15 status e le 16 shape di errore source, inclusi i field-set condizionali e i messaggi esatti. I record di reference accettano solo project ID, node ID/nome, proprieta e certezza; il path non viene esposto.
+
+Il parser lega project UUID, nome nodo, basename, estensione, confirm e digest atteso. Controlla il target QEMU stopped, le reference locali ammesse e la scansione superadmin limitata ai progetti visibili; blocker external reference e linked-clone non possono diventare preview. Il digest completo non e ricostruibile dall output perche include path key, sidecar e fingerprint della scansione; il parser verifica il confronto con l hash atteso dove emesso, senza inventare un ricalcolo. La API non espone la capacita virtuale del disco: resta sempre `logical_capacity_verified=false`; presenza/metadata file dopo PUT non dimostrano causalita. Cap della scansione: 1.000 progetti, 20.000 nodi, batch 8 e 8 MiB per response; file del nodo 4 MiB/10.000 record; acknowledgement PUT 64 KiB.
+
+Il parser bounded rifiuta JSON ambiguo o oltre i limiti comuni. Non e ancora collegato al wrapper pubblico, che resta `str`; H2f6i5 cura il wiring.
+
+Verifica statica: AST parity su 15 status, 16 shape di errore, field-set/messaggi, adapter, target/file/reference e warning; `python -m compileall -q gns3_mcp/server`, 1.849 righe Python <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller/compute/guest.

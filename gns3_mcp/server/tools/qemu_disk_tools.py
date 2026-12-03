@@ -957,7 +957,11 @@ async def qemu_node_disk_resize_impl(
         return _error("invalid_project", "The current GNS3 project identifier is invalid")
     if not isinstance(node_name, str) or not node_name.strip():
         return _error("invalid_parameters", "node_name must be a non-empty exact node name")
-    if not isinstance(disk_name, str) or _IMAGE_NAME.fullmatch(disk_name) is None:
+    if (
+        not isinstance(disk_name, str)
+        or _IMAGE_NAME.fullmatch(disk_name) is None
+        or disk_name in {".", ".."}
+    ):
         return _error(
             "invalid_parameters",
             "disk_name must be a safe filename-only ASCII basename",
@@ -1194,7 +1198,11 @@ async def qemu_node_disk_delete_impl(
         return _error("invalid_project", "The current GNS3 project identifier is invalid")
     if not isinstance(node_name, str) or not node_name.strip():
         return _error("invalid_parameters", "node_name must be a non-empty exact node name")
-    if not isinstance(disk_name, str) or _IMAGE_NAME.fullmatch(disk_name) is None:
+    if (
+        not isinstance(disk_name, str)
+        or _IMAGE_NAME.fullmatch(disk_name) is None
+        or disk_name in {".", ".."}
+    ):
         return _error(
             "invalid_parameters",
             "disk_name must be a safe filename-only ASCII basename",

@@ -67,6 +67,129 @@ _NODE_DISK_CONFLICT_MESSAGE = (
 _NODE_DISK_STALE_MESSAGE = (
     "The node state or disk filename inventory changed after preview. Review the new plan before confirming."
 )
+_RESIZE_OPERATION = "extend_qemu_node_disk"
+_RESIZE_SCOPE = "all_controller_projects_verified_superadmin"
+_RESIZE_WARNING_ADDITIVE = "The extension is additive in MiB; this tool does not shrink the disk."
+_RESIZE_WARNING_CAPACITY = (
+    "GNS3 lists file size and timestamps, not virtual disk capacity. A successful PUT and file-list "
+    "reconciliation cannot prove the resulting virtual size."
+)
+_RESIZE_WARNING_SUPERADMIN = (
+    "Reference scanning requires a verified GNS3 superadmin because non-superadmin project listings "
+    "may be filtered. Filesystem aliases cannot be ruled out."
+)
+_RESIZE_WARNING_TARGET_SLOTS = (
+    "The target node configuration references this disk through the listed QEMU field(s); "
+    "it must remain stopped during the operation."
+)
+_RESIZE_WARNING_NODE_CHANGED = (
+    "The node was no longer stopped during post-operation reconciliation."
+)
+_RESIZE_WARNING_REFERENCE_CHANGED = (
+    "A possible external QEMU reference was observed after the resize request."
+)
+_RESIZE_ACCEPTED_MESSAGE = (
+    "The GNS3 PUT was accepted and the disk file is present in the node inventory. The public API "
+    "does not expose its virtual capacity, so inspect the VM/disk before relying on the requested size."
+)
+_RESIZE_CAPACITY_ERROR = (
+    "GNS3 accepted the resize request, but the node file/reference inventory could not verify the result. "
+    "Inspect GNS3 before retrying."
+)
+_RESIZE_ERROR_MESSAGES = {
+    "project_not_found": {"Open a GNS3 project before managing node-local QEMU disks"},
+    "invalid_project": {"The current GNS3 project identifier is invalid"},
+    "invalid_parameters": {
+        "node_name must be a non-empty exact node name",
+        "disk_name must be a safe filename-only ASCII basename",
+        f"extend_mb must be an integer from 1 to {_MAX_SIZE_MB} MiB",
+        "confirm must be boolean",
+        "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value",
+    },
+    "preflight_failed": {
+        "Unable to verify the QEMU node, disk file, or complete controller-wide reference scope. No request was sent.",
+        "Unable to repeat the disk/reference preflight. No request was sent.",
+    },
+    "node_not_stopped": {
+        "Node-local disk resize is allowed by this tool only when the QEMU node is stopped.",
+        "The QEMU node is no longer stopped. No request was sent.",
+    },
+    "disk_referenced_elsewhere": {
+        "The disk is referenced by another QEMU node or may be referenced through custom options. No request was sent.",
+        "A QEMU disk reference appeared after preview. No request was sent.",
+    },
+    "linked_clone_overlay_present": {
+        (
+            "A linked-clone overlay exists in the selected node. The public file inventory cannot prove "
+            "its backing relationship, so resize is blocked."
+        ),
+        "A linked-clone overlay appeared after preview. No request was sent.",
+    },
+    "linked_clone_state_unknown": {
+        (
+            "A possible linked-clone overlay exists but the node's linked_clone property is unavailable. "
+            "No request was sent."
+        )
+    },
+    "confirmation_required": {
+        "Repeat with confirm=true and the plan_sha256 returned by the preview."
+    },
+    "stale_plan": {
+        (
+            "The node, file metadata, or reference inventory changed after preview. "
+            "Review the refreshed plan before confirming."
+        )
+    },
+    "resize_outcome_unknown": {
+        "The resize request failed and the node file inventory could not be reread. Inspect GNS3 before retrying.",
+        (
+            "The resize request failed. The named file remains present, but the virtual capacity is not "
+            "observable; inspect GNS3 before retrying."
+        ),
+    },
+    "resize_accepted_unverified": {_RESIZE_CAPACITY_ERROR},
+}
+_RESIZE_ERROR_FIELDS = {
+    "project_not_found": ({"status", "error"},),
+    "invalid_project": ({"status", "error"},),
+    "invalid_parameters": (
+        {"status", "error"},
+        {"status", "error", "code"},
+    ),
+    "preflight_failed": (
+        {"status", "error", "project_id", "node_name", "disk_name", "error_type"},
+    ),
+    "node_not_stopped": ({"status", "error", "target", "observed_status"},),
+    "disk_referenced_elsewhere": (
+        {"status", "error", "target", "references", "scanned_scope"},
+        {"status", "error", "target", "references"},
+    ),
+    "linked_clone_overlay_present": (
+        {"status", "error", "target", "reference_fields", "overlay_filenames"},
+        {"status", "error", "target", "overlay_filenames"},
+    ),
+    "linked_clone_state_unknown": (
+        {"status", "error", "target", "possible_overlay_filenames"},
+    ),
+    "confirmation_required": ({"status", "error", "preview"},),
+    "stale_plan": ({"status", "error", "target", "current_file", "plan_sha256"},),
+    "resize_outcome_unknown": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "request_error_type",
+            "reconcile_error_type", "plan_sha256",
+        },
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "file_after_request",
+            "possible_references_after_request", "request_error_type", "plan_sha256",
+        },
+    ),
+    "resize_accepted_unverified": (
+        {
+            "status", "error", "project_id", "node_name", "disk_name", "after_status",
+            "verification_error_type", "logical_capacity_verified", "plan_sha256",
+        },
+    ),
+}
 _UUID_CANONICAL_PATTERN = (
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
@@ -136,6 +259,42 @@ QemuExceptionType = Annotated[StrictStr, Field(pattern=_EXCEPTION_TYPE_PATTERN, 
 QemuText = Annotated[StrictStr, Field(min_length=1, max_length=_MAX_OUTPUT_TEXT_BYTES)]
 QemuMetadataText = Annotated[StrictStr, Field(max_length=_MAX_OUTPUT_TEXT_BYTES)]
 QemuCanonicalUuid = Annotated[StrictStr, Field(pattern=_UUID_CANONICAL_PATTERN, min_length=36, max_length=36)]
+QemuDiskReferenceProperty = Literal[
+    "hda_disk_image",
+    "hda_disk_image_backing_file",
+    "hdb_disk_image",
+    "hdb_disk_image_backing_file",
+    "hdc_disk_image",
+    "hdc_disk_image_backing_file",
+    "hdd_disk_image",
+    "hdd_disk_image_backing_file",
+    "cdrom_image",
+    "cdrom2_image",
+    "kernel_image",
+    "initrd",
+    "bios_image",
+    "options",
+]
+QemuDiskTargetSlot = Literal[
+    "hda_disk_image",
+    "hda_disk_image_backing_file",
+    "hdb_disk_image",
+    "hdb_disk_image_backing_file",
+    "hdc_disk_image",
+    "hdc_disk_image_backing_file",
+    "hdd_disk_image",
+    "hdd_disk_image_backing_file",
+    "options",
+]
+QemuDiskOverlayFilename = Literal[
+    "hda_disk.qcow2",
+    "hdb_disk.qcow2",
+    "hdc_disk.qcow2",
+    "hdd_disk.qcow2",
+]
+QemuDiskReferenceCertainty = Literal[
+    "exact_path", "possible_path", "possible_command_line_reference"
+]
 
 
 class _QemuDiskOutputModel(BaseModel):
@@ -637,6 +796,191 @@ QemuNodeDiskCreateOutput = Union[
 ]
 
 
+class QemuDiskReferenceOutput(_QemuDiskOutputModel):
+    project_id: QemuCanonicalUuid
+    node_id: QemuMetadataText
+    node_name: QemuMetadataText
+    property: QemuDiskReferenceProperty
+    certainty: QemuDiskReferenceCertainty
+
+
+class QemuDiskReferenceScanOutput(_QemuDiskOutputModel):
+    status: Literal["clear_for_visible_projects"]
+    scope: Literal[_RESIZE_SCOPE]
+    other_node_references: list[QemuDiskReferenceOutput] = Field(max_length=_MAX_OUTPUT_ARRAY_ITEMS)
+
+
+class QemuNodeDiskResizePreviewOutput(_QemuDiskOutputModel):
+    status: Literal["preview"]
+    operation: Literal[_RESIZE_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    current_file: QemuNodeDiskFileOutput
+    current_virtual_capacity_mb: Literal[None]
+    extend_mb: Annotated[StrictInt, Field(ge=1, le=_MAX_SIZE_MB)]
+    max_extension_mb: Literal[_MAX_SIZE_MB]
+    references_on_target_node: list[QemuDiskTargetSlot] = Field(max_length=9)
+    reference_scan: QemuDiskReferenceScanOutput
+    warnings: list[QemuText] = Field(min_length=3, max_length=4)
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_resize_preview(self) -> "QemuNodeDiskResizePreviewOutput":
+        disk_name = self.target.disk_name
+        if disk_name is None or self.target.status != "stopped":
+            raise ValueError("QEMU disk resize preview requires a stopped named target")
+        if self.current_file.filename.casefold() != disk_name.casefold():
+            raise ValueError("QEMU disk resize file does not match the target basename")
+        if self.reference_scan.other_node_references:
+            raise ValueError("QEMU disk resize preview cannot report blocking external references")
+        if len(self.references_on_target_node) != len(set(self.references_on_target_node)):
+            raise ValueError("QEMU disk resize target reference fields must be unique")
+        expected_warnings = _qemu_resize_preview_warnings(self.references_on_target_node)
+        if self.warnings != expected_warnings:
+            raise ValueError("QEMU disk resize warnings do not match the target reference fields")
+        return self
+
+
+class QemuNodeDiskResizeAcceptedOutput(_QemuDiskOutputModel):
+    status: Literal["resize_accepted_file_observed", "resize_accepted_state_changed"]
+    operation: Literal[_RESIZE_OPERATION]
+    target: QemuNodeDiskTargetOutput
+    extend_mb: Annotated[StrictInt, Field(ge=1, le=_MAX_SIZE_MB)]
+    file_before: QemuNodeDiskFileOutput
+    file_after: QemuNodeDiskFileOutput
+    file_metadata_changed: StrictBool
+    other_node_references_after_request: list[QemuDiskReferenceOutput] = Field(
+        max_length=_MAX_OUTPUT_ARRAY_ITEMS
+    )
+    logical_capacity_verified: Literal[False]
+    warnings: list[QemuText] = Field(max_length=2)
+    message: Literal[_RESIZE_ACCEPTED_MESSAGE]
+    plan_sha256: QemuSha256
+
+    @model_validator(mode="after")
+    def validate_resize_accepted(self) -> "QemuNodeDiskResizeAcceptedOutput":
+        disk_name = self.target.disk_name
+        if disk_name is None:
+            raise ValueError("QEMU resize acknowledgement target must include a disk filename")
+        if (
+            self.file_before.filename.casefold() != disk_name.casefold()
+            or self.file_after.filename.casefold() != disk_name.casefold()
+        ):
+            raise ValueError("QEMU resize acknowledgement files do not match the target basename")
+        before = self.file_before.model_dump(mode="json", exclude_unset=True)
+        after = self.file_after.model_dump(mode="json", exclude_unset=True)
+        if self.file_metadata_changed is not (before != after):
+            raise ValueError("QEMU resize file_metadata_changed does not match the file observations")
+        expected_status = (
+            "resize_accepted_file_observed"
+            if self.target.status == "stopped"
+            else "resize_accepted_state_changed"
+        )
+        if self.status != expected_status:
+            raise ValueError("QEMU resize acknowledgement status does not match the observed node state")
+        expected_warnings = _qemu_resize_post_warnings(
+            node_stopped=self.target.status == "stopped",
+            has_references=bool(self.other_node_references_after_request),
+        )
+        if self.warnings != expected_warnings:
+            raise ValueError("QEMU resize acknowledgement warnings do not match read-back state")
+        return self
+
+
+class QemuNodeDiskResizeErrorOutput(_QemuDiskOutputModel):
+    status: Literal[
+        "project_not_found",
+        "invalid_project",
+        "invalid_parameters",
+        "preflight_failed",
+        "node_not_stopped",
+        "disk_referenced_elsewhere",
+        "linked_clone_overlay_present",
+        "linked_clone_state_unknown",
+        "confirmation_required",
+        "stale_plan",
+        "resize_outcome_unknown",
+        "resize_accepted_unverified",
+    ]
+    error: QemuText
+    code: Literal["INVALID_PARAMETER"] | None = None
+    project_id: QemuCanonicalUuid | None = None
+    node_name: QemuText | None = None
+    disk_name: QemuImageName | None = None
+    error_type: QemuExceptionType | None = None
+    target: QemuNodeDiskTargetOutput | None = None
+    observed_status: QemuMetadataText | None = None
+    references: list[QemuDiskReferenceOutput] | None = None
+    scanned_scope: Literal[_RESIZE_SCOPE] | None = None
+    reference_fields: list[QemuDiskTargetSlot] | None = None
+    overlay_filenames: list[QemuDiskOverlayFilename] | None = None
+    possible_overlay_filenames: list[QemuDiskOverlayFilename] | None = None
+    preview: QemuNodeDiskResizePreviewOutput | None = None
+    current_file: QemuNodeDiskFileOutput | None = None
+    request_error_type: QemuExceptionType | None = None
+    reconcile_error_type: QemuExceptionType | None = None
+    file_after_request: QemuNodeDiskFileOutput | None = None
+    possible_references_after_request: list[QemuDiskReferenceOutput] | None = None
+    after_status: Literal["unknown"] | None = None
+    verification_error_type: QemuExceptionType | None = None
+    logical_capacity_verified: Literal[False] | None = None
+    plan_sha256: QemuSha256 | None = None
+
+    @model_validator(mode="after")
+    def validate_resize_error(self) -> "QemuNodeDiskResizeErrorOutput":
+        actual = set(self.model_fields_set)
+        if not any(actual == allowed for allowed in _RESIZE_ERROR_FIELDS[self.status]):
+            raise ValueError("QEMU disk resize error output field-set does not match its status")
+        if any(getattr(self, key) is None for key in actual - {"status", "error"}):
+            raise ValueError("QEMU disk resize error output cannot emit explicit null metadata")
+        if self.error not in _RESIZE_ERROR_MESSAGES[self.status]:
+            raise ValueError("QEMU disk resize error message does not match its status")
+        if self.status == "node_not_stopped":
+            if (
+                self.target is None
+                or self.target.disk_name is None
+                or self.target.status == "stopped"
+                or self.observed_status != self.target.status
+            ):
+                raise ValueError("QEMU resize stopped-state error has inconsistent target metadata")
+        if self.status == "disk_referenced_elsewhere" and not self.references:
+            raise ValueError("QEMU referenced-disk error requires at least one reference")
+        if self.status == "linked_clone_overlay_present" and not self.overlay_filenames:
+            raise ValueError("QEMU linked-clone error requires an observed overlay")
+        if self.status == "linked_clone_state_unknown" and not self.possible_overlay_filenames:
+            raise ValueError("QEMU linked-clone uncertainty requires a possible overlay")
+        if self.status == "confirmation_required" and self.preview is not None:
+            if self.preview.status != "preview":
+                raise ValueError("QEMU resize confirmation error must include a fresh preview")
+        if self.status == "stale_plan" and (
+            self.target is None
+            or self.target.disk_name is None
+            or self.target.status != "stopped"
+            or self.current_file is None
+            or self.current_file.filename.casefold() != self.target.disk_name.casefold()
+        ):
+            raise ValueError("QEMU stale resize plan requires a stopped target and current file")
+        if self.status == "resize_outcome_unknown" and "file_after_request" in actual:
+            if (
+                self.file_after_request is None
+                or self.disk_name is None
+                or self.file_after_request.filename.casefold() != self.disk_name.casefold()
+            ):
+                raise ValueError("QEMU resize unknown outcome has an inconsistent observed file")
+        if self.status == "resize_accepted_unverified" and (
+            self.after_status != "unknown" or self.logical_capacity_verified is not False
+        ):
+            raise ValueError("QEMU resize accepted-unverified flags are inconsistent")
+        return self
+
+
+QemuNodeDiskResizeOutput = Union[
+    QemuNodeDiskResizePreviewOutput,
+    QemuNodeDiskResizeAcceptedOutput,
+    QemuNodeDiskResizeErrorOutput,
+    QemuDiskInvalidResponseOutput,
+]
+
+
 def _qemu_image_warnings(parameters: QemuImageParametersOutput) -> list[str]:
     warnings: list[str] = []
     if parameters.format == "raw":
@@ -713,6 +1057,22 @@ def _qemu_node_disk_warnings_from_values(warnings: list[str]) -> list[str]:
     return warnings
 
 
+def _qemu_resize_preview_warnings(reference_fields: list[str]) -> list[str]:
+    warnings = [_RESIZE_WARNING_ADDITIVE, _RESIZE_WARNING_CAPACITY, _RESIZE_WARNING_SUPERADMIN]
+    if reference_fields:
+        warnings.append(_RESIZE_WARNING_TARGET_SLOTS)
+    return warnings
+
+
+def _qemu_resize_post_warnings(*, node_stopped: bool, has_references: bool) -> list[str]:
+    warnings: list[str] = []
+    if not node_stopped:
+        warnings.append(_RESIZE_WARNING_NODE_CHANGED)
+    if has_references:
+        warnings.append(_RESIZE_WARNING_REFERENCE_CHANGED)
+    return warnings
+
+
 def _reject_duplicate_qemu_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -785,6 +1145,23 @@ _QEMU_NODE_DISK_CREATE_ADAPTERS = {
     "creation_not_observed": TypeAdapter(QemuNodeDiskCreateErrorOutput),
     "creation_accepted_unverified": TypeAdapter(QemuNodeDiskCreateErrorOutput),
     "creation_ambiguous": TypeAdapter(QemuNodeDiskCreateErrorOutput),
+}
+_QEMU_NODE_DISK_RESIZE_ADAPTERS = {
+    "preview": TypeAdapter(QemuNodeDiskResizePreviewOutput),
+    "resize_accepted_file_observed": TypeAdapter(QemuNodeDiskResizeAcceptedOutput),
+    "resize_accepted_state_changed": TypeAdapter(QemuNodeDiskResizeAcceptedOutput),
+    "project_not_found": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "invalid_project": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "invalid_parameters": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "preflight_failed": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "node_not_stopped": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "disk_referenced_elsewhere": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "linked_clone_overlay_present": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "linked_clone_state_unknown": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "confirmation_required": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "stale_plan": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "resize_outcome_unknown": TypeAdapter(QemuNodeDiskResizeErrorOutput),
+    "resize_accepted_unverified": TypeAdapter(QemuNodeDiskResizeErrorOutput),
 }
 _INVALID_QEMU_DISK_OUTPUT = QemuDiskInvalidResponseOutput(
     status="invalid_response", failure_category="qemu_disk_output_invalid"
@@ -1274,6 +1651,199 @@ def structure_qemu_node_disk_create_output(
                     result.plan_sha256.casefold() != expected_plan_sha256.casefold()
                 ):
                     raise ValueError("QEMU node disk mutation plan does not match the confirmed digest")
+        return result
+    except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
+        return _INVALID_QEMU_DISK_OUTPUT
+
+
+def structure_qemu_node_disk_resize_output(
+    value: str,
+    *,
+    current_project_id: str | None,
+    node_name: str,
+    disk_name: str,
+    extend_mb: int,
+    confirm: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> QemuNodeDiskResizeOutput:
+    """Strictly validate QEMU resize outcomes without asserting virtual capacity."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("QEMU disk output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_qemu_keys,
+            parse_constant=_reject_qemu_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("QEMU resize output must be a JSON object")
+        _validate_qemu_json_tree(payload)
+        status = payload.get("status")
+        if status not in _QEMU_NODE_DISK_RESIZE_ADAPTERS:
+            raise ValueError("QEMU node disk resize output status is not supported")
+        for key in (
+            "references",
+            "other_node_references",
+            "other_node_references_after_request",
+            "possible_references_after_request",
+        ):
+            records = payload.get(key)
+            if records is not None:
+                if not isinstance(records, list) or any(type(record) is not dict for record in records):
+                    raise ValueError("QEMU resize reference observations must be arrays of objects")
+        result = _QEMU_NODE_DISK_RESIZE_ADAPTERS[status].validate_python(payload, strict=True)
+        if isinstance(result, QemuDiskInvalidResponseOutput):
+            return result
+        if confirm is not None and type(confirm) is not bool and not (
+            isinstance(result, QemuNodeDiskResizeErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU resize confirm input must be boolean")
+        if expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ) and not (
+            isinstance(result, QemuNodeDiskResizeErrorOutput)
+            and result.status == "invalid_parameters"
+        ):
+            raise ValueError("QEMU resize confirmation digest input is invalid")
+
+        project_missing = not isinstance(current_project_id, str) or not current_project_id
+        if project_missing:
+            if not isinstance(result, QemuNodeDiskResizeErrorOutput) or result.status != "project_not_found":
+                raise ValueError("QEMU resize output does not match the missing project context")
+            return result
+        try:
+            expected_project_id = str(UUID(current_project_id))
+        except (ValueError, TypeError, AttributeError):
+            if not isinstance(result, QemuNodeDiskResizeErrorOutput) or result.status != "invalid_project":
+                raise ValueError("QEMU resize output does not match the invalid project context")
+            return result
+        if isinstance(result, QemuNodeDiskResizeErrorOutput) and result.status in {
+            "project_not_found",
+            "invalid_project",
+        }:
+            raise ValueError("QEMU resize output reports an incorrect project-context error")
+
+        invalid_request_error: str | None = None
+        invalid_request_has_code = True
+        if not isinstance(node_name, str) or not node_name.strip():
+            invalid_request_error = "node_name must be a non-empty exact node name"
+            invalid_request_has_code = False
+        elif (
+            not isinstance(disk_name, str)
+            or re.fullmatch(_IMAGE_NAME_PATTERN, disk_name) is None
+            or disk_name in {".", ".."}
+        ):
+            invalid_request_error = "disk_name must be a safe filename-only ASCII basename"
+        elif type(extend_mb) is not int or not 1 <= extend_mb <= _MAX_SIZE_MB:
+            invalid_request_error = f"extend_mb must be an integer from 1 to {_MAX_SIZE_MB} MiB"
+        elif type(confirm) is not bool:
+            invalid_request_error = "confirm must be boolean"
+        elif expected_plan_sha256 is not None and (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+        ):
+            invalid_request_error = (
+                "expected_plan_sha256 must be a 64-character SHA-256 hexadecimal value"
+            )
+        if invalid_request_error is not None:
+            if (
+                not isinstance(result, QemuNodeDiskResizeErrorOutput)
+                or result.status != "invalid_parameters"
+                or result.error != invalid_request_error
+                or ("code" in result.model_fields_set) != invalid_request_has_code
+            ):
+                raise ValueError("QEMU resize output does not match the invalid request")
+            return result
+        if isinstance(result, QemuNodeDiskResizeErrorOutput) and result.status == "invalid_parameters":
+            raise ValueError("QEMU resize output reports invalid parameters for a valid request")
+
+        if isinstance(result, QemuNodeDiskResizePreviewOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            if result.extend_mb != extend_mb or confirm is not False:
+                raise ValueError("QEMU resize preview does not match the requested extension/confirmation")
+        elif isinstance(result, QemuNodeDiskResizeAcceptedOutput):
+            _validate_qemu_node_disk_target(
+                result.target,
+                project_id=expected_project_id,
+                node_name=node_name,
+                disk_name=disk_name,
+            )
+            if result.extend_mb != extend_mb:
+                raise ValueError("QEMU resize acknowledgement extension does not match the request")
+            if confirm is not True or expected_plan_sha256 is None:
+                raise ValueError("QEMU resize acknowledgement requires confirm=true and its plan digest")
+            if result.plan_sha256.casefold() != expected_plan_sha256.casefold():
+                raise ValueError("QEMU resize plan does not match the confirmed digest")
+        elif isinstance(result, QemuNodeDiskResizeErrorOutput):
+            if result.status == "preflight_failed":
+                if (
+                    result.project_id != expected_project_id
+                    or result.node_name != node_name
+                    or result.disk_name != disk_name
+                ):
+                    raise ValueError("QEMU resize preflight error target does not match the request")
+            elif result.status in {
+                "node_not_stopped",
+                "disk_referenced_elsewhere",
+                "linked_clone_overlay_present",
+                "linked_clone_state_unknown",
+            }:
+                if result.target is None:
+                    raise ValueError("QEMU resize blocker is missing its target")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                if result.status != "node_not_stopped" and result.target.status != "stopped":
+                    raise ValueError("QEMU resize blocker does not match the stopped-node preflight")
+            elif result.status == "confirmation_required":
+                if confirm is not True or expected_plan_sha256 is not None or result.preview is None:
+                    raise ValueError("QEMU resize confirmation-required output does not match the request")
+                _validate_qemu_node_disk_target(
+                    result.preview.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                if result.preview.extend_mb != extend_mb:
+                    raise ValueError("QEMU resize confirmation preview extension does not match the request")
+            elif result.status == "stale_plan":
+                if result.target is None or result.current_file is None:
+                    raise ValueError("QEMU stale resize output is missing refreshed state")
+                _validate_qemu_node_disk_target(
+                    result.target,
+                    project_id=expected_project_id,
+                    node_name=node_name,
+                    disk_name=disk_name,
+                )
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU stale resize plan requires a confirmed preview digest")
+                if result.plan_sha256 is None or (
+                    result.plan_sha256.casefold() == expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("QEMU stale resize plan must differ from the confirmed digest")
+            elif result.status in {"resize_outcome_unknown", "resize_accepted_unverified"}:
+                if (
+                    result.project_id != expected_project_id
+                    or result.node_name != node_name
+                    or result.disk_name != disk_name
+                ):
+                    raise ValueError("QEMU resize outcome target does not match the request")
+                if confirm is not True or expected_plan_sha256 is None:
+                    raise ValueError("QEMU resize outcome requires confirm=true and its plan digest")
+                if result.plan_sha256 is None or (
+                    result.plan_sha256.casefold() != expected_plan_sha256.casefold()
+                ):
+                    raise ValueError("QEMU resize outcome plan does not match the confirmed digest")
         return result
     except (TypeError, ValueError, OverflowError, ValidationError, RecursionError):
         return _INVALID_QEMU_DISK_OUTPUT
