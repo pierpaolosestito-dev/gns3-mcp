@@ -14,10 +14,13 @@ if TYPE_CHECKING:
 
 
 _MAX_BASE_CONFIG_BYTES = 256 * 1024
+_MAX_BASE_CONFIG_RESPONSE_BYTES = 1024 * 1024
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _content_size_bytes(content: str) -> int:
+    if len(content) > _MAX_BASE_CONFIG_BYTES:
+        raise ValueError(f"base config content exceeds {_MAX_BASE_CONFIG_BYTES} UTF-8 bytes")
     try:
         size = len(content.encode("utf-8"))
     except UnicodeEncodeError as exc:
@@ -39,6 +42,8 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
 
 
 def _validate_filename(filename: str) -> str | None:
+    if not isinstance(filename, str):
+        return "filename must be a string"
     if filename in {".", ".."} or _SAFE_FILENAME.fullmatch(filename) is None:
         return (
             "filename must be a plain basename of 1 to 128 letters, digits, dots, "
@@ -75,19 +80,45 @@ def _plan_hash(
 async def _load_template_and_filenames(
     gns3: "IGns3Client", template_id: str
 ) -> tuple[dict[str, Any], list[str]]:
-    template: Any = await gns3.get_template(template_id)
+    template: Any = await gns3.get_template(
+        template_id, max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES
+    )
     if not isinstance(template, dict):
         raise ValueError("GNS3 template response must be a JSON object")
-    raw_files: Any = await gns3.get_template_base_configs(template_id)
+    if template.get("template_id") != template_id:
+        raise ValueError("GNS3 template detail does not match the requested template ID")
+    if type(template.get("builtin")) is not bool:
+        raise ValueError("GNS3 template builtin flag must be boolean")
+    template_name = template.get("name")
+    if not isinstance(template_name, str) or not template_name or len(template_name) > 4096:
+        raise ValueError("GNS3 template detail must contain a bounded name")
+    raw_files: Any = await gns3.get_template_base_configs(
+        template_id, max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES
+    )
     if not isinstance(raw_files, list):
         raise ValueError("GNS3 base-config list response must be a JSON array")
     filenames: list[str] = []
     for item in raw_files:
+        if type(item) is not dict or set(item) != {"filename"}:
+            raise ValueError("GNS3 base-config list items must contain only filename")
         filename = item.get("filename") if isinstance(item, dict) else None
-        if not isinstance(filename, str):
+        if not isinstance(filename, str) or not filename or len(filename) > 4096:
             raise ValueError("GNS3 base-config list items must contain a filename string")
         filenames.append(filename)
-    return template, sorted(set(filenames))
+    if len(filenames) != len(set(filenames)):
+        raise ValueError("GNS3 base-config list contains duplicate filenames")
+    return template, sorted(filenames)
+
+
+def _read_base_config_content(result: Any, template_id: str, filename: str) -> str:
+    if (
+        not isinstance(result, dict)
+        or result.get("template_id") != template_id
+        or result.get("filename") != filename
+        or not isinstance(result.get("content"), str)
+    ):
+        raise ValueError("GNS3 base-config response identity or content is invalid")
+    return result["content"]
 
 
 async def template_base_config_impl(
@@ -102,6 +133,8 @@ async def template_base_config_impl(
     """List/read configs or preview and update one safe per-template file."""
     if action not in {"list", "get", "update"}:
         return _error("Invalid base-config action", action, ErrorCode.INVALID_PARAMETER)
+    if type(confirm) is not bool:
+        return _error("Invalid confirmation", "confirm must be a boolean.", ErrorCode.INVALID_PARAMETER)
     try:
         normalized_id = str(UUID(template_id))
     except (TypeError, ValueError, AttributeError):
@@ -112,10 +145,10 @@ async def template_base_config_impl(
         )
 
     if action == "list":
-        if filename is not None or content is not None or confirm:
+        if filename is not None or content is not None or confirm or expected_plan_sha256 is not None:
             return _error(
                 "Unexpected base-config parameters",
-                "The list action does not accept filename, content, or confirmation parameters.",
+                "List accepts no filename, content, confirm, or expected_plan_sha256 parameters.",
                 ErrorCode.INVALID_PARAMETER,
             )
         try:
@@ -147,10 +180,10 @@ async def template_base_config_impl(
         return _error("Invalid base-config filename", filename_error, ErrorCode.INVALID_PARAMETER)
 
     if action == "get":
-        if content is not None or confirm:
+        if content is not None or confirm or expected_plan_sha256 is not None:
             return _error(
                 "Unexpected base-config parameters",
-                "The get action does not accept content or confirmation parameters.",
+                "Get accepts only filename; content, confirm, and expected_plan_sha256 are not allowed.",
                 ErrorCode.INVALID_PARAMETER,
             )
         try:
@@ -161,11 +194,14 @@ async def template_base_config_impl(
                     f"'{filename}' is not listed for template '{normalized_id}'.",
                     ErrorCode.TEMPLATE_NOT_FOUND,
                 )
-            result: Any = await gns3.get_template_base_config(normalized_id, filename)
-            if not isinstance(result, dict) or not isinstance(result.get("content"), str):
-                raise ValueError("GNS3 base-config response must contain text content")
+            result: Any = await gns3.get_template_base_config(
+                normalized_id,
+                filename,
+                max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES,
+            )
+            base_config_content = _read_base_config_content(result, normalized_id, filename)
             try:
-                content_size = _content_size_bytes(result["content"])
+                content_size = _content_size_bytes(base_config_content)
             except ValueError as exc:
                 return _error(
                     "Base config exceeds the read limit",
@@ -177,7 +213,7 @@ async def template_base_config_impl(
                     "template_id": normalized_id,
                     "template_name": template.get("name"),
                     "filename": filename,
-                    "content": result["content"],
+                    "content": base_config_content,
                     "size_bytes": content_size,
                     "sensitive_content_possible": True,
                     "warning": "Base configuration may contain passwords or other secrets.",
@@ -213,10 +249,32 @@ async def template_base_config_impl(
             "content must not contain a NUL character.",
             ErrorCode.INVALID_PARAMETER,
         )
+    if expected_plan_sha256 is not None and not confirm:
+        return _error(
+            "Unexpected plan confirmation",
+            "expected_plan_sha256 is accepted only with confirm=True.",
+            ErrorCode.INVALID_PARAMETER,
+        )
+    if confirm:
+        if expected_plan_sha256 is None:
+            return _error(
+                "Plan confirmation is required",
+                "Pass the plan_sha256 value returned by the preview as expected_plan_sha256.",
+                ErrorCode.MISSING_PARAMETER,
+            )
+        if (
+            not isinstance(expected_plan_sha256, str)
+            or re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None
+        ):
+            return _error(
+                "Invalid plan confirmation",
+                "expected_plan_sha256 must be a 64-character SHA-256 value from the preview.",
+                ErrorCode.INVALID_PARAMETER,
+            )
 
     try:
         template, filenames = await _load_template_and_filenames(gns3, normalized_id)
-        if template.get("builtin"):
+        if template["builtin"]:
             return _error(
                 "Built-in template base configs cannot be changed",
                 "GNS3 protects built-in templates from modification.",
@@ -225,12 +283,12 @@ async def template_base_config_impl(
         current_content: str | None = None
         file_exists = filename in filenames
         if file_exists:
-            current_result: Any = await gns3.get_template_base_config(normalized_id, filename)
-            if not isinstance(current_result, dict) or not isinstance(
-                current_result.get("content"), str
-            ):
-                raise ValueError("GNS3 base-config response must contain text content")
-            current_content = current_result["content"]
+            current_result: Any = await gns3.get_template_base_config(
+                normalized_id,
+                filename,
+                max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES,
+            )
+            current_content = _read_base_config_content(current_result, normalized_id, filename)
             _content_size_bytes(current_content)
 
         plan_hash, identity = _plan_hash(normalized_id, filename, current_content, content)
@@ -264,23 +322,10 @@ async def template_base_config_impl(
             )
             return json.dumps(preview, indent=2, ensure_ascii=False)
 
-        if expected_plan_sha256 is None:
-            return _error(
-                "Plan confirmation is required",
-                "Pass the plan_sha256 value returned by the preview as expected_plan_sha256.",
-                ErrorCode.MISSING_PARAMETER,
-            )
-        if re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is None:
-            return _error(
-                "Invalid plan confirmation",
-                "expected_plan_sha256 must be a 64-character SHA-256 value from the preview.",
-                ErrorCode.INVALID_PARAMETER,
-            )
-
         current_template, current_filenames = await _load_template_and_filenames(
             gns3, normalized_id
         )
-        if current_template.get("builtin"):
+        if current_template["builtin"]:
             return _error(
                 "Built-in template base configs cannot be changed",
                 "GNS3 protects built-in templates from modification.",
@@ -289,12 +334,12 @@ async def template_base_config_impl(
         current_exists = filename in current_filenames
         latest_content: str | None = None
         if current_exists:
-            current_result = await gns3.get_template_base_config(normalized_id, filename)
-            if not isinstance(current_result, dict) or not isinstance(
-                current_result.get("content"), str
-            ):
-                raise ValueError("GNS3 base-config response must contain text content")
-            latest_content = current_result["content"]
+            current_result = await gns3.get_template_base_config(
+                normalized_id,
+                filename,
+                max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES,
+            )
+            latest_content = _read_base_config_content(current_result, normalized_id, filename)
             _content_size_bytes(latest_content)
         current_hash, current_identity = _plan_hash(
             normalized_id, filename, latest_content, content
@@ -313,8 +358,13 @@ async def template_base_config_impl(
             return json.dumps(preview, indent=2, ensure_ascii=False)
 
         result = await gns3.update_template_base_config(normalized_id, filename, content)
-        if not isinstance(result, dict):
-            raise ValueError("GNS3 base-config update response must be a JSON object")
+        if (
+            not isinstance(result, dict)
+            or result.get("template_id") != normalized_id
+            or result.get("filename") != filename
+            or result.get("content") != content
+        ):
+            raise ValueError("GNS3 base-config update acknowledgement does not match the request")
         return json.dumps(
             {
                 "status": "updated",
@@ -323,6 +373,7 @@ async def template_base_config_impl(
                 "file_created": not current_exists,
                 "size_bytes": new_size,
                 "content_sha256": identity["new_content_sha256"],
+                "plan_sha256": current_hash,
                 "content_returned": False,
             },
             indent=2,
