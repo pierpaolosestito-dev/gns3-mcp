@@ -58,7 +58,11 @@ async def prepare_single_image_template_plan(
         "image_type": image.get("image_type"),
         "availability": image.get("availability"),
     }
-    identity = {"template": payload, "image": image_summary}
+    identity = {
+        "template": payload,
+        "image": image_summary,
+        "name_version_collisions": collisions,
+    }
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     plan_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     preview = {
@@ -93,8 +97,17 @@ async def create_single_image_template(
 ) -> str:
     """Apply the current preview only when the caller confirms its exact SHA-256 plan."""
     if preview["name_version_collisions"]:
-        preview["status"] = "name_conflict"
-        preview["message"] = "A template with this exact name and version already exists."
+        if (
+            confirm
+            and isinstance(expected_plan_sha256, str)
+            and re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is not None
+            and expected_plan_sha256.lower() != plan_hash
+        ):
+            preview["status"] = "changed_since_preview"
+            preview["next_action"] = "Review this plan and confirm again using its current plan_sha256."
+        else:
+            preview["status"] = "name_conflict"
+            preview["message"] = "A template with this exact name and version already exists."
         return json.dumps(preview, indent=2, ensure_ascii=False)
     if not confirm:
         preview["next_action"] = (

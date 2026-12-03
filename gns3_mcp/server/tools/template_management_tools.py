@@ -260,6 +260,7 @@ async def _prepare_plan(
     identity = {
         "payload": payload,
         "images": sorted(images_by_path.values(), key=lambda item: item["path"]),
+        "name_version_collisions": collisions,
     }
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     plan_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -388,8 +389,17 @@ async def create_qemu_template_impl(
         )
 
     if preview["name_version_collisions"]:
-        preview["status"] = "name_conflict"
-        preview["message"] = "A template with this exact name and version already exists."
+        if (
+            confirm
+            and isinstance(expected_plan_sha256, str)
+            and re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is not None
+            and expected_plan_sha256.lower() != plan_hash
+        ):
+            preview["status"] = "changed_since_preview"
+            preview["next_action"] = "Review this plan and confirm again using its new plan_sha256."
+        else:
+            preview["status"] = "name_conflict"
+            preview["message"] = "A template with this exact name and version already exists."
         return json.dumps(preview, indent=2, ensure_ascii=False)
 
     if not confirm:
@@ -472,7 +482,11 @@ def _validate_update(changes: dict[str, Any]) -> str | None:
 
 
 def _mutation_preview(
-    action: str, template_id: str, template: dict[str, Any], changes: dict[str, Any]
+    action: str,
+    template_id: str,
+    template: dict[str, Any],
+    changes: dict[str, Any],
+    name_version_conflicts: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     identity = {
         "action": action,
@@ -481,6 +495,8 @@ def _mutation_preview(
         "changes": changes,
         "prune_images": False,
     }
+    if name_version_conflicts is not None:
+        identity["name_version_conflicts"] = name_version_conflicts
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
     plan_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     preview: dict[str, Any] = {
@@ -505,7 +521,27 @@ def _mutation_preview(
             "No separate read-only usage endpoint is exposed. The GNS3 3.1 controller delete "
             "service checks project references and can reject deletion if a project uses this template."
         )
+    if name_version_conflicts is not None:
+        preview["conflicts"] = name_version_conflicts
     return preview, plan_hash
+
+
+async def _template_name_version_conflicts(
+    gns3: "IGns3Client",
+    template_id: str,
+    name: Any,
+    version: Any,
+) -> list[dict[str, Any]]:
+    templates: Any = await gns3.get_templates()
+    if not isinstance(templates, list) or any(not isinstance(item, dict) for item in templates):
+        raise ValueError("GNS3 template inventory response must be an array of objects")
+    return [
+        _template_summary(item)
+        for item in templates
+        if item.get("template_id") != template_id
+        and item.get("name") == name
+        and item.get("version") == version
+    ]
 
 
 async def manage_template_impl(
@@ -567,27 +603,31 @@ async def manage_template_impl(
                 ErrorCode.INVALID_PARAMETER,
             )
 
-        preview, plan_hash = _mutation_preview(action, normalized_id, template, changes)
+        conflicts: list[dict[str, Any]] | None = None
         if action == "update" and ("name" in changes or "version" in changes):
-            templates: Any = await gns3.get_templates()
-            if not isinstance(templates, list) or any(
-                not isinstance(item, dict) for item in templates
-            ):
-                raise ValueError("GNS3 template inventory response must be an array of objects")
             target_name = changes.get("name", template.get("name"))
             target_version = changes.get("version", template.get("version"))
-            conflicts = [
-                _template_summary(item)
-                for item in templates
-                if item.get("template_id") != normalized_id
-                and item.get("name") == target_name
-                and item.get("version") == target_version
-            ]
-            if conflicts:
+            conflicts = await _template_name_version_conflicts(
+                gns3, normalized_id, target_name, target_version
+            )
+        preview, plan_hash = _mutation_preview(
+            action, normalized_id, template, changes, conflicts
+        )
+        if conflicts:
+            if (
+                confirm
+                and isinstance(expected_plan_sha256, str)
+                and re.fullmatch(r"[a-fA-F0-9]{64}", expected_plan_sha256) is not None
+                and expected_plan_sha256.lower() != plan_hash
+            ):
+                preview["status"] = "changed_since_preview"
+                preview["next_action"] = (
+                    "Review this current template state and confirm again using its plan_sha256."
+                )
+            else:
                 preview["status"] = "name_conflict"
-                preview["conflicts"] = conflicts
                 preview["message"] = "Another template already has this exact name and version."
-                return json.dumps(preview, indent=2, ensure_ascii=False)
+            return json.dumps(preview, indent=2, ensure_ascii=False)
 
         if not confirm:
             preview["next_action"] = (
@@ -611,7 +651,16 @@ async def manage_template_impl(
         current: Any = await gns3.get_template(normalized_id)
         if not isinstance(current, dict):
             raise ValueError("GNS3 template response must be a JSON object")
-        current_preview, current_hash = _mutation_preview(action, normalized_id, current, changes)
+        current_conflicts: list[dict[str, Any]] | None = None
+        if action == "update" and ("name" in changes or "version" in changes):
+            target_name = changes.get("name", current.get("name"))
+            target_version = changes.get("version", current.get("version"))
+            current_conflicts = await _template_name_version_conflicts(
+                gns3, normalized_id, target_name, target_version
+            )
+        current_preview, current_hash = _mutation_preview(
+            action, normalized_id, current, changes, current_conflicts
+        )
         if current.get("builtin"):
             return _error(
                 "Built-in templates cannot be changed",
@@ -623,6 +672,10 @@ async def manage_template_impl(
             current_preview["next_action"] = (
                 "Review this current template state and confirm again using its plan_sha256."
             )
+            return json.dumps(current_preview, indent=2, ensure_ascii=False)
+        if current_conflicts:
+            current_preview["status"] = "name_conflict"
+            current_preview["message"] = "Another template already has this exact name and version."
             return json.dumps(current_preview, indent=2, ensure_ascii=False)
 
         if action == "update":
