@@ -4499,6 +4499,12 @@ Per `template_base_config_update`, dopo la validazione stretta dell ACK PUT e pr
 
 Verifica source-only H3k5: AST parse e compilazione in-memory di `main.py`, `operation_receipts.py`, `template_creation_reconciliation.py`, `template_management_tools.py` e `template_base_config_tools.py`; assertions su dieci wrapper create, mapping manage, base-config update, marker prima dei reader esistenti, ordine ACK/readback e invarianti schema strict; `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest. Registry/capability/tag, README e instructions restano nel wiring finale H3k6.
 
+### D2 - Candidate emulator-specific gia coperte (2026-12-03)
+
+La verifica statica dei candidati D2 non ha trovato una funzione aggiuntiva da implementare: `dynamips_idlepc_calibrate` offre la calibrazione runtime revisionabile e confermata; `compute_vm_inventory` elenca le VM VirtualBox/VMware per compute; i tool QEMU gia esistenti gestiscono catalog image, dischi node-local e template. `node(set)` e `dynamips_template_create` permettono di assegnare Idle-PC esplicitamente. Percio D2 si chiude come coperta senza introdurre duplicati o API REST arbitrarie.
+
+Le route upstream di proposta Idle-PC non vengono esposte: l audit G3c documenta reset temporaneo a `0x0`, possibili start/stop e rischio di lasciare il nodo avviato su errore. La creazione blank VMDK e esclusa separatamente per il mapping upstream `vdmk` (B6a1). Il resto resta confinato ai tool tipizzati esistenti e ai loro limiti per azione.
+
 ### H3k6 - Wiring discovery e documentazione delle receipt controller (2026-12-03)
 
 L audit ha confermato che `controller_resource_mutation` era gia presente nella scope `Literal` MCP, nell output strict discriminato e nel model receipt; mancava l esposizione coerente nella discovery dei writer e nelle guide. Ora i 22 tool che registrano questa receipt dichiarano il tag MCP `cancellation-receipt` e la capability omonima nel `TOOL_REGISTRY`, preservando marker strict-output, capabilities, categorie e descrizioni preesistenti. Copertura: image sync, appliance/image-template install, tre operazioni Docker, quattro QEMU, dieci creator template, `template_manage` e `template_base_config`.
