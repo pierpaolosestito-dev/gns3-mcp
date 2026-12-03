@@ -1,0 +1,320 @@
+"""Strict structured output models for Docker image management tools."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Annotated, Literal, Union
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+
+from models import ComputeDockerImageInfo
+from tools.appliance_read_output_models import ApplianceReadErrorOutput
+
+
+_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_MAX_DOCKER_IMAGES = 20_000
+_SHA256_PATTERN = r"^[a-f0-9]{64}$"
+_OPERATION_ID_PATTERN = r"^[0-9a-f]{32}$"
+_PULL_PREVIEW_OPERATION = "docker_image_pull_or_update"
+_PULL_MUTABLE_TAG_NOTE = (
+    "Tags can point to changed content; use a digest reference when reproducibility matters."
+)
+_PULL_CONFLICT_MESSAGE = (
+    "This exact image reference is already installed; set update_existing=true to explicitly pull/update it."
+)
+_PULL_SUBMITTED_MESSAGE = (
+    "GNS3 accepted the request. The local operation ID tracks inventory observations only and does not "
+    "correlate a controller event or prove pull completion."
+)
+_PULL_TRACKED_NEXT = (
+    "Call docker_image_pull_status with this compute_id, image, and operation_id to inspect bounded "
+    "inventory observations."
+)
+_PULL_UNTRACKED_NEXT = (
+    "The local tracker record expired or was evicted; inspect docker_image_inventory before deciding "
+    "whether another pull is needed."
+)
+_PULL_UNCERTAIN_MESSAGE = (
+    "The request may have reached GNS3 before the client error. Inspect docker_image_pull_status and "
+    "the compute inventory before retrying."
+)
+_PULL_UNCERTAIN_NEXT = (
+    "Call docker_image_pull_status with this compute_id, image, and operation_id; do not retry blindly."
+)
+
+
+class _DockerImageOutputModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
+    )
+
+    @model_serializer(mode="wrap")
+    def serialize_set_fields_only(self, handler):
+        serialized = handler(self)
+        if not isinstance(serialized, dict):
+            return serialized
+        return {key: value for key, value in serialized.items() if key in self.model_fields_set}
+
+
+class _DockerImageTargetOutput(_DockerImageOutputModel):
+    compute_id: Annotated[StrictStr, Field(min_length=1, max_length=255)]
+    image: Annotated[StrictStr, Field(min_length=1, max_length=512)]
+
+    @field_validator("image")
+    @classmethod
+    def validate_image_reference(cls, value: str) -> str:
+        if value != value.strip() or any(char.isspace() or ord(char) < 32 for char in value):
+            raise ValueError("Docker image reference must be normalized and contain no whitespace")
+        return value
+
+
+DockerPlanSha256 = Annotated[
+    StrictStr, Field(pattern=_SHA256_PATTERN, min_length=64, max_length=64)
+]
+
+
+def _docker_pull_plan_sha256(
+    compute_id: str,
+    image: str,
+    existing_images: list[ComputeDockerImageInfo],
+    update_existing: bool,
+) -> str:
+    payload = {
+        "compute_id": compute_id,
+        "image": image,
+        "existing_images": [
+            item.model_dump(mode="json", exclude_none=False)
+            for item in sorted(existing_images, key=lambda item: (item.image, item.id or ""))
+        ],
+        "update_existing": update_existing,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_exact_reference_inventory(
+    images: list[ComputeDockerImageInfo], image: str
+) -> None:
+    if any(item.image != image for item in images):
+        raise ValueError("Docker pull inventory must contain only the exact requested reference")
+    sort_keys = [(item.image, item.id or "") for item in images]
+    if sort_keys != sorted(sort_keys):
+        raise ValueError("Docker pull inventory records are not in canonical order")
+
+
+class DockerPullConflictOutput(_DockerImageTargetOutput):
+    status: Literal["conflict"]
+    existing_images: list[ComputeDockerImageInfo] = Field(min_length=1, max_length=_MAX_DOCKER_IMAGES)
+    message: Literal[_PULL_CONFLICT_MESSAGE]
+    pull_started: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_exact_reference_inventory(self) -> "DockerPullConflictOutput":
+        _validate_exact_reference_inventory(self.existing_images, self.image)
+        return self
+
+
+class DockerPullPreviewOutput(_DockerImageTargetOutput):
+    status: Literal["preview"]
+    operation: Literal[_PULL_PREVIEW_OPERATION]
+    update_existing: StrictBool
+    existing_images: list[ComputeDockerImageInfo] = Field(max_length=_MAX_DOCKER_IMAGES)
+    plan_sha256: DockerPlanSha256
+    confirmation_required: Literal[True]
+    mutable_tag_note: Literal[_PULL_MUTABLE_TAG_NOTE]
+    next_action: Literal["Repeat with confirm=true and this plan_sha256 to submit the pull."]
+
+    @model_validator(mode="after")
+    def validate_pull_plan(self) -> "DockerPullPreviewOutput":
+        _validate_exact_reference_inventory(self.existing_images, self.image)
+        if self.update_existing is not bool(self.existing_images):
+            raise ValueError("pull update flag does not match the exact-reference inventory")
+        if self.plan_sha256 != _docker_pull_plan_sha256(
+            self.compute_id, self.image, self.existing_images, self.update_existing
+        ):
+            raise ValueError("Docker pull plan digest does not match its inventory")
+        return self
+
+
+class DockerPullSubmissionOutput(_DockerImageTargetOutput):
+    status: Literal["submitted", "submitted_tracking_unavailable"]
+    operation_id: Annotated[StrictStr, Field(pattern=_OPERATION_ID_PATTERN, min_length=32, max_length=32)]
+    pull_completed: Literal[False]
+    message: Literal[_PULL_SUBMITTED_MESSAGE]
+    next_action: Literal[_PULL_TRACKED_NEXT, _PULL_UNTRACKED_NEXT]
+
+    @model_validator(mode="after")
+    def validate_tracker_result(self) -> "DockerPullSubmissionOutput":
+        expected = _PULL_TRACKED_NEXT if self.status == "submitted" else _PULL_UNTRACKED_NEXT
+        if self.next_action != expected:
+            raise ValueError("Docker pull next action does not match tracker availability")
+        return self
+
+
+class DockerPullUncertainOutput(_DockerImageTargetOutput):
+    status: Literal["submission_uncertain"]
+    operation_id: Annotated[StrictStr, Field(pattern=_OPERATION_ID_PATTERN, min_length=32, max_length=32)]
+    pull_completed: Literal[False]
+    message: Literal[_PULL_UNCERTAIN_MESSAGE]
+    next_action: Literal[_PULL_UNCERTAIN_NEXT]
+
+
+DockerPullOutput = Union[
+    ApplianceReadErrorOutput,
+    DockerPullConflictOutput,
+    DockerPullPreviewOutput,
+    DockerPullSubmissionOutput,
+    DockerPullUncertainOutput,
+]
+
+
+class DockerImageInvalidResponseOutput(_DockerImageOutputModel):
+    status: Literal["invalid_response"]
+    failure_category: Literal["docker_image_output_invalid"]
+
+
+_DOCKER_PULL_ADAPTERS = {
+    "error": TypeAdapter(ApplianceReadErrorOutput),
+    "conflict": TypeAdapter(DockerPullConflictOutput),
+    "preview": TypeAdapter(DockerPullPreviewOutput),
+    "submitted": TypeAdapter(DockerPullSubmissionOutput),
+    "submitted_tracking_unavailable": TypeAdapter(DockerPullSubmissionOutput),
+    "submission_uncertain": TypeAdapter(DockerPullUncertainOutput),
+}
+_INVALID_DOCKER_IMAGE_OUTPUT = DockerImageInvalidResponseOutput(
+    status="invalid_response", failure_category="docker_image_output_invalid"
+)
+
+
+def _reject_duplicate_docker_image_keys(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, item in pairs:
+        if key in result:
+            raise ValueError("Docker image output contains a duplicate JSON key")
+        result[key] = item
+    return result
+
+
+def _reject_docker_image_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _validate_docker_image_json_tree(root: dict[str, object]) -> None:
+    stack: list[tuple[object, int]] = [(root, 0)]
+    values = 0
+    while stack:
+        value, depth = stack.pop()
+        values += 1
+        if depth > 16 or values > 100_000:
+            raise ValueError("Docker image output exceeds its JSON tree bounds")
+        if type(value) is dict:
+            for key, child in value.items():
+                if not isinstance(key, str) or len(key) > 256:
+                    raise ValueError("Docker image output contains an oversized JSON key")
+                key.encode("utf-8", errors="strict")
+                stack.append((child, depth + 1))
+        elif type(value) is list:
+            if len(value) > _MAX_DOCKER_IMAGES:
+                raise ValueError("Docker image output contains too many array items")
+            stack.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            if len(value.encode("utf-8", errors="strict")) > 16 * 1024:
+                raise ValueError("Docker image output contains an oversized string")
+        elif value is None or type(value) in {bool, int}:
+            continue
+        else:
+            raise ValueError("Docker image output contains a non-JSON value")
+
+
+def _validate_docker_image_records(payload: dict[str, object]) -> None:
+    records = payload.get("existing_images")
+    if not isinstance(records, list):
+        raise ValueError("Docker pull inventory must be an array")
+    for record in records:
+        if type(record) is not dict or set(record) - {"image", "id", "size", "created"}:
+            raise ValueError("Docker pull inventory contains an invalid record shape")
+        image = record.get("image")
+        if not isinstance(image, str) or not 1 <= len(image) <= 1024:
+            raise ValueError("Docker pull inventory contains an invalid image reference")
+        image_id = record.get("id")
+        if image_id is not None and (not isinstance(image_id, str) or len(image_id) > 256):
+            raise ValueError("Docker pull inventory contains an invalid image ID")
+        size = record.get("size")
+        if size is not None and (type(size) is not int or size < 0):
+            raise ValueError("Docker pull inventory contains an invalid image size")
+        created = record.get("created")
+        if created is not None and not (
+            type(created) is int or (isinstance(created, str) and len(created) <= 128)
+        ):
+            raise ValueError("Docker pull inventory contains an invalid creation timestamp")
+
+
+def structure_docker_image_pull_output(
+    value: str,
+    *,
+    compute_id: str | None = None,
+    image: str | None = None,
+    confirm: bool | None = None,
+    update_existing: bool | None = None,
+    expected_plan_sha256: str | None = None,
+) -> DockerPullOutput | DockerImageInvalidResponseOutput:
+    """Validate Docker pull response metadata and exact preview digest."""
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError("Docker image output exceeds its byte limit")
+        payload = json.loads(
+            value,
+            object_pairs_hook=_reject_duplicate_docker_image_keys,
+            parse_constant=_reject_docker_image_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Docker image output must be a JSON object")
+        _validate_docker_image_json_tree(payload)
+        status = payload.get("status")
+        if status in {"conflict", "preview"}:
+            _validate_docker_image_records(payload)
+        adapter_name = "error" if "error" in payload else status
+        if not isinstance(adapter_name, str) or adapter_name not in _DOCKER_PULL_ADAPTERS:
+            raise ValueError("Docker pull output status is not supported")
+        result = _DOCKER_PULL_ADAPTERS[adapter_name].validate_python(payload, strict=True)
+        if isinstance(result, ApplianceReadErrorOutput):
+            return result
+        if compute_id is not None and result.compute_id != compute_id.strip():
+            raise ValueError("Docker pull output compute does not match the request")
+        if image is not None and result.image != image.strip():
+            raise ValueError("Docker pull output image does not match the request")
+        if isinstance(result, DockerPullConflictOutput):
+            if update_existing is True:
+                raise ValueError("pull conflict does not match update_existing=true")
+        elif isinstance(result, DockerPullPreviewOutput):
+            if confirm is True or (
+                update_existing is not None and result.update_existing is not update_existing
+            ):
+                raise ValueError("Docker pull preview does not match the request")
+        else:
+            if confirm is False:
+                raise ValueError("Docker pull dispatch output requires confirm=true")
+            if expected_plan_sha256 is not None and (
+                re.fullmatch(_SHA256_PATTERN, expected_plan_sha256) is None
+            ):
+                raise ValueError("Docker pull dispatch used an invalid confirmation digest")
+            if confirm is True and expected_plan_sha256 is None:
+                raise ValueError("Docker pull dispatch is missing its confirmation digest")
+        return result
+    except (TypeError, ValueError, ValidationError, RecursionError):
+        return _INVALID_DOCKER_IMAGE_OUTPUT
