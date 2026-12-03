@@ -49,6 +49,10 @@ _BASE_CONFIG_STALE_NEXT_ACTION = (
     "Review current file state and confirm again with this plan_sha256."
 )
 _BASE_CONFIG_NO_CHANGE_MESSAGE = "The stored base config already has this content."
+_UNKNOWN_BASE_CONFIG_UPDATE_MESSAGE = (
+    "The base-config PUT may have reached GNS3. Read-back is an observation only and does not "
+    "establish which actor wrote the content. Do not retry until reviewing the current file state."
+)
 
 
 class _TemplateBaseConfigOutputModel(BaseModel):
@@ -217,6 +221,10 @@ class TemplateBaseConfigUpdatedOutput(_TemplateBaseConfigOutputModel):
     content_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
     plan_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
     content_returned: Literal[False]
+    verification_state: Literal["desired_content_observed"]
+    observed_content_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
+    observed_size_bytes: Annotated[StrictInt, Field(ge=0, le=_MAX_BASE_CONFIG_BYTES)]
+    causality_established: Literal[False]
 
     @field_validator("template_id")
     @classmethod
@@ -229,12 +237,96 @@ class TemplateBaseConfigUpdatedOutput(_TemplateBaseConfigOutputModel):
             raise ValueError("base-config template ID must be canonical")
         return value
 
+    @model_validator(mode="after")
+    def validate_read_back(self) -> "TemplateBaseConfigUpdatedOutput":
+        if (
+            self.observed_content_sha256.casefold() != self.content_sha256.casefold()
+            or self.observed_size_bytes != self.size_bytes
+        ):
+            raise ValueError("updated base-config read-back does not match the requested content")
+        return self
+
+
+class TemplateBaseConfigUpdateOutcomeUnknownOutput(_TemplateBaseConfigOutputModel):
+    status: Literal["update_outcome_unknown"]
+    operation: Literal["update_template_base_config"]
+    template_id: Annotated[StrictStr, Field(min_length=36, max_length=36)]
+    filename: Annotated[StrictStr, Field(pattern=_SAFE_FILENAME_PATTERN)]
+    reconciliation_state: Literal[
+        "desired_content_observed",
+        "desired_content_not_observed",
+        "target_absent",
+        "read_back_unavailable",
+    ]
+    content_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
+    size_bytes: Annotated[StrictInt, Field(ge=0, le=_MAX_BASE_CONFIG_BYTES)]
+    observed_content_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)] | None
+    observed_size_bytes: Annotated[StrictInt, Field(ge=0, le=_MAX_BASE_CONFIG_BYTES)] | None
+    plan_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
+    content_returned: Literal[False]
+    causality_established: Literal[False]
+    error: Annotated[StrictStr, Field(min_length=1, max_length=512)]
+    message: Literal[_UNKNOWN_BASE_CONFIG_UPDATE_MESSAGE]
+
+    @field_validator("template_id")
+    @classmethod
+    def require_canonical_uuid(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("base-config template ID must be a UUID") from exc
+        if canonical != value:
+            raise ValueError("base-config template ID must be canonical")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reconciliation_state(self) -> "TemplateBaseConfigUpdateOutcomeUnknownOutput":
+        fields = {
+            "status",
+            "operation",
+            "template_id",
+            "filename",
+            "reconciliation_state",
+            "content_sha256",
+            "size_bytes",
+            "observed_content_sha256",
+            "observed_size_bytes",
+            "plan_sha256",
+            "content_returned",
+            "causality_established",
+            "error",
+            "message",
+        }
+        if set(self.model_fields_set) != fields:
+            raise ValueError("unknown base-config update field-set is invalid")
+        observed_state = self.reconciliation_state in {
+            "desired_content_observed",
+            "desired_content_not_observed",
+        }
+        has_observation = (
+            self.observed_content_sha256 is not None
+            and self.observed_size_bytes is not None
+        )
+        if observed_state != has_observation:
+            raise ValueError("base-config read-back hashes do not match its reconciliation state")
+        if (self.observed_content_sha256 is None) != (self.observed_size_bytes is None):
+            raise ValueError("base-config read-back hash and size must be present together")
+        if observed_state:
+            matches_request = (
+                self.observed_content_sha256.casefold() == self.content_sha256.casefold()
+                and self.observed_size_bytes == self.size_bytes
+            )
+            if self.reconciliation_state == "desired_content_observed" and not matches_request:
+                raise ValueError("base-config observed state does not match the requested content")
+        return self
+
 
 TemplateBaseConfigOutput = Union[
     TemplateBaseConfigListOutput,
     TemplateBaseConfigGetOutput,
     TemplateBaseConfigPlanOutput,
     TemplateBaseConfigUpdatedOutput,
+    TemplateBaseConfigUpdateOutcomeUnknownOutput,
     TemplateErrorResponseOutput,
     TemplateInvalidResponseOutput,
 ]
@@ -244,6 +336,7 @@ _BASE_CONFIG_OUTPUT_ADAPTERS = {
     "no_change": TypeAdapter(TemplateBaseConfigPlanOutput),
     "changed_since_preview": TypeAdapter(TemplateBaseConfigPlanOutput),
     "updated": TypeAdapter(TemplateBaseConfigUpdatedOutput),
+    "update_outcome_unknown": TypeAdapter(TemplateBaseConfigUpdateOutcomeUnknownOutput),
 }
 _BASE_CONFIG_OUTPUT_MODEL_ADAPTERS = {
     "list": TypeAdapter(TemplateBaseConfigListOutput),

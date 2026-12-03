@@ -6,8 +6,11 @@ import re
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+import httpx
+
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
+from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -16,6 +19,10 @@ if TYPE_CHECKING:
 _MAX_BASE_CONFIG_BYTES = 256 * 1024
 _MAX_BASE_CONFIG_RESPONSE_BYTES = 1024 * 1024
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_UNKNOWN_BASE_CONFIG_UPDATE_MESSAGE = (
+    "The base-config PUT may have reached GNS3. Read-back is an observation only and does not "
+    "establish which actor wrote the content. Do not retry until reviewing the current file state."
+)
 
 
 def _content_size_bytes(content: str) -> int:
@@ -119,6 +126,82 @@ def _read_base_config_content(result: Any, template_id: str, filename: str) -> s
     ):
         raise ValueError("GNS3 base-config response identity or content is invalid")
     return result["content"]
+
+
+async def _read_base_config_after_update(
+    gns3: "IGns3Client", template_id: str, filename: str
+) -> tuple[str, str | None, int | None, str | None]:
+    try:
+        result: Any = await gns3.get_template_base_config(
+            template_id,
+            filename,
+            max_response_bytes=_MAX_BASE_CONFIG_RESPONSE_BYTES,
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return "target_absent", None, None, None
+        return "read_back_unavailable", None, None, None
+    except Exception:
+        return "read_back_unavailable", None, None, None
+    try:
+        if type(result) is not dict or set(result) != {"template_id", "filename", "content"}:
+            raise ValueError("GNS3 base-config read-back field-set is invalid")
+        content = _read_base_config_content(result, template_id, filename)
+        size_bytes = _content_size_bytes(content)
+        content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    except Exception:
+        return "read_back_unavailable", None, None, None
+    return "target_present", content_sha256, size_bytes, content
+
+
+async def _unknown_base_config_update_outcome(
+    gns3: "IGns3Client",
+    template_id: str,
+    filename: str,
+    expected_content_sha256: str,
+    expected_size_bytes: int,
+    expected_content: str,
+    plan_sha256: str,
+    error: Exception,
+    observation: tuple[str, str | None, int | None, str | None] | None = None,
+) -> str:
+    if observation is None:
+        observation = await _read_base_config_after_update(gns3, template_id, filename)
+    state, observed_hash, observed_size, observed_content = observation
+    if state == "target_absent":
+        reconciliation_state = "target_absent"
+    elif state == "read_back_unavailable":
+        reconciliation_state = "read_back_unavailable"
+    elif (
+        observed_content == expected_content
+        and observed_hash == expected_content_sha256
+        and observed_size == expected_size_bytes
+    ):
+        reconciliation_state = "desired_content_observed"
+    else:
+        reconciliation_state = "desired_content_not_observed"
+    return json.dumps(
+        {
+            "status": "update_outcome_unknown",
+            "operation": "update_template_base_config",
+            "template_id": template_id,
+            "filename": filename,
+            "reconciliation_state": reconciliation_state,
+            "content_sha256": expected_content_sha256,
+            "size_bytes": expected_size_bytes,
+            "observed_content_sha256": observed_hash,
+            "observed_size_bytes": observed_size,
+            "plan_sha256": plan_sha256,
+            "content_returned": False,
+            "causality_established": False,
+            "error": redacted_exception_summary(
+                error, label="GNS3 template base-config update"
+            ),
+            "message": _UNKNOWN_BASE_CONFIG_UPDATE_MESSAGE,
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 async def template_base_config_impl(
@@ -357,27 +440,71 @@ async def template_base_config_impl(
             )
             return json.dumps(preview, indent=2, ensure_ascii=False)
 
-        result = await gns3.update_template_base_config(normalized_id, filename, content)
+        ensure_mutations_allowed("GNS3 operation 'update_template_base_config'")
+        try:
+            result = await gns3.update_template_base_config(normalized_id, filename, content)
+            if (
+                type(result) is not dict
+                or set(result) != {"template_id", "filename", "content"}
+                or result.get("template_id") != normalized_id
+                or result.get("filename") != filename
+                or result.get("content") != content
+            ):
+                raise ValueError(
+                    "GNS3 base-config update acknowledgement does not match the request"
+                )
+        except MutationPolicyError:
+            raise
+        except Exception as exc:
+            return await _unknown_base_config_update_outcome(
+                gns3,
+                normalized_id,
+                filename,
+                current_identity["new_content_sha256"],
+                new_size,
+                content,
+                current_hash,
+                exc,
+            )
+        observation = await _read_base_config_after_update(gns3, normalized_id, filename)
+        readback_state, observed_hash, observed_size, observed_content = observation
         if (
-            not isinstance(result, dict)
-            or result.get("template_id") != normalized_id
-            or result.get("filename") != filename
-            or result.get("content") != content
+            readback_state == "target_present"
+            and observed_content == content
+            and observed_hash == identity["new_content_sha256"]
+            and observed_size == new_size
         ):
-            raise ValueError("GNS3 base-config update acknowledgement does not match the request")
-        return json.dumps(
-            {
-                "status": "updated",
-                "template_id": normalized_id,
-                "filename": filename,
-                "file_created": not current_exists,
-                "size_bytes": new_size,
-                "content_sha256": identity["new_content_sha256"],
-                "plan_sha256": current_hash,
-                "content_returned": False,
-            },
-            indent=2,
-            ensure_ascii=False,
+            return json.dumps(
+                {
+                    "status": "updated",
+                    "template_id": normalized_id,
+                    "filename": filename,
+                    "file_created": not current_exists,
+                    "size_bytes": new_size,
+                    "content_sha256": identity["new_content_sha256"],
+                    "plan_sha256": current_hash,
+                    "content_returned": False,
+                    "verification_state": "desired_content_observed",
+                    "observed_content_sha256": observed_hash,
+                    "observed_size_bytes": observed_size,
+                    "causality_established": False,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        verification_error = ValueError(
+            "GNS3 base-config read-back did not match the requested content"
+        )
+        return await _unknown_base_config_update_outcome(
+            gns3,
+            normalized_id,
+            filename,
+            identity["new_content_sha256"],
+            new_size,
+            content,
+            current_hash,
+            verification_error,
+            observation=observation,
         )
     except Exception as exc:
         return _error(
