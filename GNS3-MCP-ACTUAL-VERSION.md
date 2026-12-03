@@ -4101,3 +4101,14 @@ Il parser lega project UUID, nome nodo, basename, estensione, confirm e digest a
 Il parser bounded rifiuta JSON ambiguo o oltre i limiti comuni. Non e ancora collegato al wrapper pubblico, che resta `str`; H2f6i5 cura il wiring.
 
 Verifica statica: AST parity su 15 status, 16 shape di errore, field-set/messaggi, adapter, target/file/reference e warning; `python -m compileall -q gns3_mcp/server`, 1.849 righe Python <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller/compute/guest.
+
+
+## H2f6i3c2 - Identita target nei read-back QEMU post-mutation (2026-12-03)
+
+Il resize e il delete cercavano il nodo di nuovo tramite nome nei read-back dopo PUT/DELETE. Se il nodo fosse stato sostituito con un altro QEMU omonimo, le inventory del sostituto potevano essere attribuite alla mutazione inviata al `node_id` precedente.
+
+`qemu_disk_tools.py` ora confronta il `node_id` osservato con quello usato per la mutation in tutti i quattro rami: resize request failed, resize accepted, delete request failed e delete accepted. Una differenza viene trattata come fallimento della riconciliazione e confluisce negli output incerti/non verificati gia previsti; non vengono letti o riportati i file del nodo sostitutivo. Non si aggiunge una nuova shape pubblica e non si ritenta la mutation.
+
+La modifica chiude solo l'attribuzione del read-back: GNS3 non espone un conditional mutation token, quindi resta una finestra TOCTOU tra preflight finale e dispatch.
+
+Verifica statica: AST/source assertions sui due guard per runner e il loro ordine nei quattro rami; compilazione in-memory dei 196 file Python, 12 righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o chiamata live a controller/compute/guest.

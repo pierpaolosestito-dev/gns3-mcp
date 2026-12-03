@@ -228,6 +228,13 @@ async def _read_node_disk_state(
     return safe_node, matches, hashlib.sha256(plan.encode("utf-8")).hexdigest()
 
 
+def _require_same_node_identity(expected_target: dict[str, Any], observed_target: dict[str, Any]) -> None:
+    expected_node_id = expected_target.get("node_id")
+    observed_node_id = observed_target.get("node_id")
+    if not isinstance(expected_node_id, str) or observed_node_id != expected_node_id:
+        raise ValueError("GNS3 QEMU node identity changed after disk mutation")
+
+
 def _node_properties(node: dict[str, Any]) -> dict[str, Any]:
     properties = node.get("properties")
     if properties is None:
@@ -1118,7 +1125,8 @@ async def qemu_node_disk_resize_impl(
         )
     except Exception as exc:
         try:
-            _, observed_file, _, observed_references, _, _, _, _ = await read_state()
+            observed_target, observed_file, _, observed_references, _, _, _, _ = await read_state()
+            _require_same_node_identity(current_target, observed_target)
         except Exception as reconcile_exc:
             return _error(
                 "resize_outcome_unknown",
@@ -1144,6 +1152,7 @@ async def qemu_node_disk_resize_impl(
 
     try:
         after_target, after_file, _, after_references, _, _, _, _ = await read_state()
+        _require_same_node_identity(current_target, after_target)
     except Exception as exc:
         return _error(
             "resize_accepted_unverified",
@@ -1340,6 +1349,7 @@ async def qemu_node_disk_delete_impl(
             post_target, _, _ = await _read_node_disk_state(
                 gns3, project_id, node_name, disk_name, {"operation": "delete"}
             )
+            _require_same_node_identity(current_target, post_target)
             post_files_raw = await gns3.get_node_files(project_id, post_target["node_id"], recursive=False)
             if not isinstance(post_files_raw, list) or len(post_files_raw) > _MAX_NODE_FILES:
                 raise ValueError("GNS3 post-delete file inventory is invalid")
@@ -1374,6 +1384,7 @@ async def qemu_node_disk_delete_impl(
         post_target, _, _ = await _read_node_disk_state(
             gns3, project_id, node_name, disk_name, {"operation": "delete"}
         )
+        _require_same_node_identity(current_target, post_target)
         post_files_raw = await gns3.get_node_files(project_id, post_target["node_id"], recursive=False)
         if not isinstance(post_files_raw, list) or len(post_files_raw) > _MAX_NODE_FILES:
             raise ValueError("GNS3 post-delete file inventory is invalid")
