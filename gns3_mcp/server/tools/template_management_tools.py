@@ -785,6 +785,30 @@ def _validate_update(changes: dict[str, Any]) -> str | None:
     return None
 
 
+def _build_template_manage_changes(
+    *,
+    name: str | None,
+    version: str | None,
+    category: str | None,
+    usage: str | None,
+    netmiko_device_type: str | None,
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    """Normalize update changes exactly as the runner and public output parser expect."""
+    return {
+        key: value
+        for key, value in {
+            "name": name.strip() if name is not None else None,
+            "version": version,
+            "category": category,
+            "usage": usage,
+            "netmiko_device_type": netmiko_device_type,
+            "tags": tags,
+        }.items()
+        if value is not None
+    }
+
+
 def _mutation_preview(
     action: str,
     template_id: str,
@@ -873,18 +897,14 @@ async def manage_template_impl(
             ErrorCode.INVALID_PARAMETER,
         )
 
-    changes = {
-        key: value
-        for key, value in {
-            "name": name.strip() if name is not None else None,
-            "version": version,
-            "category": category,
-            "usage": usage,
-            "netmiko_device_type": netmiko_device_type,
-            "tags": tags,
-        }.items()
-        if value is not None
-    }
+    changes = _build_template_manage_changes(
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        netmiko_device_type=netmiko_device_type,
+        tags=tags,
+    )
     if action == "update":
         validation_error = _validate_update(changes)
         if validation_error:

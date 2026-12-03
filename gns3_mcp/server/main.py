@@ -523,8 +523,13 @@ from tools.symbol_inventory_output_models import (
 from tools.symbol_export_tools import symbol_export_impl
 from tools.symbol_delete_tools import symbol_delete_impl
 from tools.template_base_config_tools import template_base_config_impl
+from tools.template_base_config_output_models import (
+    TemplateBaseConfigOutput,
+    structure_template_base_config_output,
+)
 from tools.template_management_tools import (
     _build_qemu_template_payload,
+    _build_template_manage_changes,
     create_qemu_template_impl,
     manage_template_impl,
 )
@@ -533,6 +538,10 @@ from tools.template_output_models import (
     SingleImageTemplateCreateOutput,
     structure_qemu_template_create_output,
     structure_single_image_template_create_output,
+)
+from tools.template_manage_output_models import (
+    TemplateManageOutput,
+    structure_template_manage_output,
 )
 from tools.tftp_tools import (
     tftp_impl,
@@ -7135,10 +7144,10 @@ async def template_manage(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> TemplateManageOutput:
     """Preview or manage a template; image files are preserved on deletion."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await manage_template_impl(
+    result_text = await manage_template_impl(
         app.gns3,
         action=action,
         template_id=template_id,
@@ -7148,6 +7157,22 @@ async def template_manage(
         usage=usage,
         netmiko_device_type=netmiko_device_type,
         tags=tags,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    expected_changes = _build_template_manage_changes(
+        name=name,
+        version=version,
+        category=category,
+        usage=usage,
+        netmiko_device_type=netmiko_device_type,
+        tags=tags,
+    )
+    return structure_template_manage_output(
+        result_text,
+        action=action,
+        template_id=template_id,
+        expected_changes=expected_changes,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -7178,11 +7203,20 @@ async def template_base_config(
         str | None,
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
-) -> str:
+) -> TemplateBaseConfigOutput:
     """List, read, or preview/update a template's base configuration files."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await template_base_config_impl(
+    result_text = await template_base_config_impl(
         app.gns3,
+        action=action,
+        template_id=template_id,
+        filename=filename,
+        content=content,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    return structure_template_base_config_output(
+        result_text,
         action=action,
         template_id=template_id,
         filename=filename,

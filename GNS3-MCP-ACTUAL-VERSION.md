@@ -4385,3 +4385,17 @@ I wrapper `docker_template_create`, `virtualbox_template_create` e `vmware_templ
 `_build_vm_template_payload` viene usato sia dai runner VirtualBox/VMware sia dai wrapper; tiene distinto `vmname` da `vmx_path`, conserva la versione normalizzata e omette impostazioni opzionali assenti. I custom adapter passano dal medesimo validatore/canonicalizzatore nel builder. I parser Docker/VM già classificano `invalid_request` ed ErrorResponse prima della correlazione payload, perciò quegli errori restano leggibili anche se il payload atteso non si costruisce.
 
 Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions sui tre wrapper, parser e builder condivisi; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. Capability/tag e descrizioni pubbliche restano nella tranche H2f6i5f.
+
+### H2f6i5e1 - Wiring output `template_manage` (2026-12-03)
+
+Il wrapper pubblico `template_manage` ora dichiara e restituisce `TemplateManageOutput` con il parser strict; passa action, template UUID originale, changes attese, confirmation e digest esattamente ricevuti dal runner. `_build_template_manage_changes` è condiviso tra wrapper e implementazione: `name` viene stripped e gli altri valori restano immutati; solo `None` viene rimosso. Il parser continua a ricevere ErrorResponse prima del controllo degli input, così gli errori runner mantengono lo schema tipizzato. `manage_template_impl` continua a restituire JSON string per i propri consumer interni.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions su wrapper/parser/builder; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. `template_base_config` resta in H2f6i5e2.
+
+### H2f6i5e2 - Wiring output `template_base_config` (2026-12-03)
+
+Il wrapper pubblico `template_base_config` ora dichiara e restituisce `TemplateBaseConfigOutput` attraverso il parser bounded. Correla action, template ID, filename, content richiesto, confirm e digest del piano. Le implementazioni interne continuano a produrre JSON string, mantenendo compatibili i consumer esistenti.
+
+L'output `get` contiene la configurazione richiesta e il warning già previsto, poiché l'utente ha esplicitamente domandato il testo; `list` non contiene testo di file e preview/update continuano a esporre hash e byte size senza replicare la configurazione. Il parser verifica la forma strict, il target e la correlazione con input/digest. Non sono stati aggiunti contenuti ai rami di update o nuovi log.
+
+Verifica statica: AST parse e compilazione in-memory di 207 moduli Python; assertions su wrapper/parser e tutti i parametri correlati; righe Python aggiunte <=120 e `git diff --check`. Nessun test automatico, import runtime o accesso live a controller, compute o guest. La tranche H2f6i5e è chiusa.
