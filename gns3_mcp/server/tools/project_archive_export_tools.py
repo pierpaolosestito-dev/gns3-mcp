@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
+from urllib.parse import urlsplit
 
 from error_utils import create_error_response, redacted_exception_summary
 from interfaces import IGns3Client
@@ -93,9 +94,36 @@ def _output_target(output_path: str, limits: _Limits) -> Path:
     return target
 
 
+def _allowlist_root_index(target: Path, limits: _Limits) -> int:
+    for index, root in enumerate(limits.allowed_roots):
+        if target.parent.is_relative_to(root):
+            return index
+    raise PermissionError("The destination is outside the configured export roots")
+
+
+def _public_server_origin(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        if (
+            parts.scheme not in {"http", "https"}
+            or not hostname
+            or parts.username is not None
+            or parts.password is not None
+        ):
+            return None
+        port = parts.port
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        return f"{parts.scheme.casefold()}://{host}" + (f":{port}" if port else "")
+    except ValueError:
+        return None
+
+
 def _fingerprint(value: dict[str, Any]) -> str:
     canonical = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
     return hmac.new(_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -254,6 +282,7 @@ def _plan(
     include_images: bool,
     include_snapshots: bool,
     max_bytes: int,
+    allowlist_root_index: int,
 ) -> tuple[dict[str, Any], str]:
     server = getattr(gns3, "base_url", None)
     if not isinstance(server, str):
@@ -268,6 +297,7 @@ def _plan(
             "state_fingerprint": state["state_fingerprint"],
         },
         "destination": str(target),
+        "allowlist_root_index": allowlist_root_index,
         "include_images": include_images,
         "include_snapshots": include_snapshots,
         "compression": "zip",
@@ -288,12 +318,13 @@ def _preview(
         "status": status,
         "dry_run": True,
         "target": {
-            "server": plan["server"],
+            "server": _public_server_origin(plan["server"]),
             "project_id": plan["project"]["project_id"],
             "project_name": plan["project"]["name"],
             "project_status": plan["project"]["status"],
             "locked": state["locked"],
-            "destination_path": plan["destination"],
+            "destination_file_name": Path(plan["destination"]).name,
+            "allowlist_root_index": plan["allowlist_root_index"],
             "node_count": state["node_count"],
             "link_count": state["link_count"],
             "drawing_count": state["drawing_count"],
@@ -341,7 +372,9 @@ def _failed_result(status: str, message: str, *, details: str | None = None, **e
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
-def _remove_staging_file(staging_path: Path | None) -> dict[str, Any]:
+def _remove_staging_file(
+    staging_path: Path | None, *, allowlist_root_index: int | None = None
+) -> dict[str, Any]:
     if staging_path is None:
         return {"staged_archive_removed": True}
     try:
@@ -349,7 +382,8 @@ def _remove_staging_file(staging_path: Path | None) -> dict[str, Any]:
     except OSError:
         return {
             "staged_archive_removed": False,
-            "staging_path": str(staging_path),
+            "staging_file_name": staging_path.name,
+            "allowlist_root_index": allowlist_root_index,
             "manual_cleanup_required": True,
         }
     return {"staged_archive_removed": True}
@@ -407,6 +441,7 @@ async def project_archive_export_impl(
         limits = load_project_export_limits()
         timeout = _export_timeout_seconds()
         target = _output_target(output_path, limits)
+        allowlist_root_index = _allowlist_root_index(target, limits)
         state = await _read_project_state(gns3, project_id)
     except PermissionError:
         return create_error_response(
@@ -438,7 +473,13 @@ async def project_archive_export_impl(
         )
 
     plan, plan_hmac = _plan(
-        gns3, state, target, include_images, include_snapshots, limits.max_archive_bytes
+        gns3,
+        state,
+        target,
+        include_images,
+        include_snapshots,
+        limits.max_archive_bytes,
+        allowlist_root_index,
     )
     if state["blockers"]:
         return _preview(
@@ -518,7 +559,13 @@ async def project_archive_export_impl(
             message="The project is no longer in an exportable state; no archive was started.",
         )
     confirmed_plan, confirmed_hmac = _plan(
-        gns3, confirmed_state, target, include_images, include_snapshots, limits.max_archive_bytes
+        gns3,
+        confirmed_state,
+        target,
+        include_images,
+        include_snapshots,
+        limits.max_archive_bytes,
+        _allowlist_root_index(target_rechecked, limits),
     )
     if not hmac.compare_digest(confirmed_hmac, plan_hmac):
         return _preview(
@@ -577,17 +624,29 @@ async def project_archive_export_impl(
             return _failed_result(
                 "project_changed_during_export",
                 "The project became locked, running, or unreadable during export; the staged archive was not published.",
-                **_remove_staging_file(staging_path),
+                controller_side_effect="GNS3 may have saved the current topology with project.dump().",
+                **_remove_staging_file(
+                    staging_path, allowlist_root_index=plan["allowlist_root_index"]
+                ),
             )
         _, final_hmac = _plan(
-            gns3, final_state, target, include_images, include_snapshots, limits.max_archive_bytes
+            gns3,
+            final_state,
+            target,
+            include_images,
+            include_snapshots,
+            limits.max_archive_bytes,
+            plan["allowlist_root_index"],
         )
         if not hmac.compare_digest(final_hmac, plan_hmac):
             return _failed_result(
                 "project_changed_during_export",
                 "The observable project inventory changed during export; the staged archive was not published.",
                 project_id=project_id,
-                **_remove_staging_file(staging_path),
+                controller_side_effect="GNS3 may have saved the current topology with project.dump().",
+                **_remove_staging_file(
+                    staging_path, allowlist_root_index=plan["allowlist_root_index"]
+                ),
             )
 
         try:
@@ -597,7 +656,10 @@ async def project_archive_export_impl(
                 "destination_changed",
                 "The destination directory changed during export; the archive was not published.",
                 details=type(exc).__name__,
-                **_remove_staging_file(staging_path),
+                controller_side_effect="GNS3 may have saved the current topology with project.dump().",
+                **_remove_staging_file(
+                    staging_path, allowlist_root_index=plan["allowlist_root_index"]
+                ),
             )
         if resolved_parent != target.parent or not any(
             resolved_parent.is_relative_to(root) for root in limits.allowed_roots
@@ -605,7 +667,10 @@ async def project_archive_export_impl(
             return _failed_result(
                 "destination_changed",
                 "The destination directory changed outside its configured allowlist; the archive was not published.",
-                **_remove_staging_file(staging_path),
+                controller_side_effect="GNS3 may have saved the current topology with project.dump().",
+                **_remove_staging_file(
+                    staging_path, allowlist_root_index=plan["allowlist_root_index"]
+                ),
             )
         try:
             os.link(staging_path, target)
@@ -613,10 +678,15 @@ async def project_archive_export_impl(
             return _failed_result(
                 "destination_exists",
                 "The destination appeared during export; no existing file was overwritten.",
-                **_remove_staging_file(staging_path),
+                controller_side_effect="GNS3 may have saved the current topology with project.dump().",
+                **_remove_staging_file(
+                    staging_path, allowlist_root_index=plan["allowlist_root_index"]
+                ),
             )
         published = True
-        staging_cleanup = _remove_staging_file(staging_path)
+        staging_cleanup = _remove_staging_file(
+            staging_path, allowlist_root_index=plan["allowlist_root_index"]
+        )
         if staging_cleanup.get("staged_archive_removed"):
             staging_path = None
 
@@ -625,7 +695,8 @@ async def project_archive_export_impl(
             if staging_cleanup.get("staged_archive_removed")
             else "success_with_warning",
             "local_archive_published": True,
-            "destination_path": str(target),
+            "output_file_name": target.name,
+            "allowlist_root_index": plan["allowlist_root_index"],
             "project_id": project_id,
             "project_name": state["project_name"],
             "archive": {
@@ -657,7 +728,9 @@ async def project_archive_export_impl(
             encoded = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         return encoded
     except asyncio.TimeoutError:
-        staging_cleanup = _remove_staging_file(staging_path)
+        staging_cleanup = _remove_staging_file(
+            staging_path, allowlist_root_index=plan["allowlist_root_index"]
+        )
         return _failed_result(
             "timed_out",
             "The bounded project export exceeded its deadline; no complete archive was published.",
@@ -666,7 +739,9 @@ async def project_archive_export_impl(
             **staging_cleanup,
         )
     except _ArchiveFailure as exc:
-        staging_cleanup = _remove_staging_file(staging_path)
+        staging_cleanup = _remove_staging_file(
+            staging_path, allowlist_root_index=plan["allowlist_root_index"]
+        )
         return _failed_result(
             "archive_validation_failed",
             "The streamed archive did not pass C3b integrity and manifest validation; it was not published.",
@@ -675,7 +750,9 @@ async def project_archive_export_impl(
             **staging_cleanup,
         )
     except Exception as exc:
-        staging_cleanup = _remove_staging_file(staging_path)
+        staging_cleanup = _remove_staging_file(
+            staging_path, allowlist_root_index=plan["allowlist_root_index"]
+        )
         return _failed_result(
             "success_with_warning" if published else "failed_or_uncertain",
             "The archive was published, but local staging cleanup needs attention."
@@ -688,7 +765,8 @@ async def project_archive_export_impl(
                 else "No GNS3 export request was started."
             ),
             local_archive_published=published,
-            destination_path=str(target) if published else None,
+            output_file_name=target.name if published else None,
+            allowlist_root_index=plan["allowlist_root_index"],
             **staging_cleanup,
         )
     finally:
@@ -698,4 +776,6 @@ async def project_archive_export_impl(
             except OSError:
                 pass
         if staging_path is not None:
-            _remove_staging_file(staging_path)
+            _remove_staging_file(
+                staging_path, allowlist_root_index=plan["allowlist_root_index"]
+            )

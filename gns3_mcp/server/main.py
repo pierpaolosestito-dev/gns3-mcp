@@ -377,6 +377,12 @@ from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
+from tools.project_archive_output_models import (
+    ProjectArchiveExportOutput,
+    ProjectArchiveInspectOutput,
+    structure_project_archive_export_output,
+    structure_project_archive_inspect_output,
+)
 from tools.project_docs_plan_tools import (
     _MAX_README_BYTES,
     _PROJECT_DOCS_READ_DEADLINE_SECONDS,
@@ -4842,7 +4848,10 @@ async def lab_report_export(
 
 @mcp.tool(
     name="project_archive",
-    tags={"project", "archive", "backup", "inventory", "mutating", "requires-confirmation"},
+    tags={
+        "project", "archive", "backup", "inventory", "mutating", "requires-confirmation",
+        "structured-inspect", "structured-export",
+    },
 )
 async def project_archive(
     ctx: Context,
@@ -4871,12 +4880,15 @@ async def project_archive(
         str | None,
         "Exact process-local confirmation HMAC returned by the latest export/import preview",
     ] = None,
-) -> str:
-    """Inspect a local archive, export a project, or import an archive as a new project."""
+) -> str | ProjectArchiveInspectOutput | ProjectArchiveExportOutput:
+    """Inspect with structured output, or export/import an archive as a project."""
     if action == "inspect":
         if file_path is None:
-            return json.dumps({"error": "file_path is required for action='inspect'"})
-        return await project_archive_inspect_impl(file_path)
+            return structure_project_archive_inspect_output(
+                json.dumps({"error": "file_path is required for action='inspect'"})
+            )
+        result = await project_archive_inspect_impl(file_path)
+        return structure_project_archive_inspect_output(result)
     if action == "import":
         if file_path is None:
             return json.dumps({"error": "file_path is required for action='import'"})
@@ -4891,14 +4903,25 @@ async def project_archive(
             expected_plan_hmac_sha256=expected_plan_hmac_sha256,
         )
     if project_id is None or output_path is None:
-        return json.dumps({"error": "project_id and output_path are required for action='export'"})
+        return structure_project_archive_export_output(
+            json.dumps({"error": "project_id and output_path are required for action='export'"}),
+            project_id=project_id,
+            confirm=confirm,
+            expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+        )
     app: IAppContext = ctx.request_context.lifespan_context
-    return await project_archive_export_impl(
+    result = await project_archive_export_impl(
         app.gns3,
         project_id=project_id,
         output_path=output_path,
         include_images=include_images,
         include_snapshots=include_snapshots,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+    return structure_project_archive_export_output(
+        result,
+        project_id=project_id,
         confirm=confirm,
         expected_plan_hmac_sha256=expected_plan_hmac_sha256,
     )
@@ -9360,9 +9383,16 @@ TOOL_REGISTRY = {
     },
     "project_archive": {
         "categories": ["project", "archive", "backup", "inventory"],
-        "capabilities": ["read-only", "archive-validation", "dependency-manifest", "mutating", "requires-confirmation", "bounded-streaming-export", "bounded-streaming-import"],
+        "capabilities": [
+            "read-only", "archive-validation", "dependency-manifest", "mutating",
+            "requires-confirmation", "bounded-streaming-export", "bounded-streaming-import",
+            "structured-inspect-output", "structured-export-output",
+        ],
         "resources": [],
-        "description": "Inspect a local archive, or preview and confirm bounded GNS3 project archive export/import",
+        "description": (
+            "Inspect/export return bounded structured output; import returns bounded JSON text "
+            "pending its separate mutation/reconciliation output model"
+        ),
         "actions": ["inspect", "export", "import"],
     },
     "snapshot": {
