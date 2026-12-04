@@ -121,6 +121,7 @@ _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "link_port_auto": (3, 1, 0, 0, 7),
     "link_show_filters_icon": (3, 1, 0, 0, 3),
     "node_file_inventory": (3, 1, 0, 0, 2),
+    "snapshot_restore_symlink_safe": (3, 1, 0, 0, 5),
     "template_base_config": (3, 1, 0, 0, 5),
     "template_usage_node_name_v2": (2, 2, 40, 3, 0),
     "traffic_markers": (3, 1, 0, 0, 5),
@@ -143,6 +144,9 @@ _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES = frozenset(
 _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES = frozenset(
     (3, 1, 0, 0, alpha) for alpha in range(5, 8)
 )
+_CONTROLLER_SNAPSHOT_RESTORE_SAFE_RELEASES = frozenset(
+    (3, 1, 0, 0, alpha) for alpha in range(5, 8)
+)
 _CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES = frozenset(
     {(2, 2, patch, 3, 0) for patch in range(40, 63)}
     | {(2, 2, patch, 3, 1) for patch in (40, 44, 48, 56, 58)}
@@ -151,6 +155,7 @@ _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
     "cloud_nat_node_detail_refresh": _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES,
     "link_iface": _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES,
     "link_port_auto": frozenset({(3, 1, 0, 0, 7)}),
+    "snapshot_restore_symlink_safe": _CONTROLLER_SNAPSHOT_RESTORE_SAFE_RELEASES,
     "template_usage_node_name_v2": _CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES,
 }
 _CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 3.0
@@ -197,6 +202,15 @@ _CONTROLLER_RELEASE_FEATURE_ROUTES: tuple[tuple[str, tuple[re.Pattern[str], ...]
         ),
     ),
     ("controller_statistics", (re.compile(r"^/v3/statistics$"),)),
+    (
+        "snapshot_restore_symlink_safe",
+        (
+            re.compile(
+                rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/snapshots/"
+                rf"{_API_VERSION_UUID_SEGMENT}/restore$"
+            ),
+        ),
+    ),
 )
 _V2_ROUTE_ALLOWLIST: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("GET", re.compile(r"^/v3/version$"), "server_version"),
@@ -3322,6 +3336,7 @@ class GNS3Client(IGns3Client):
         """POST /v3/projects/{project_id}/snapshots/{snapshot_id}/restore."""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
         snapshot_id = _canonical_snapshot_uuid(snapshot_id, "snapshot_id")
+        await self.require_controller_release_feature("snapshot_restore_symlink_safe")
         response = await self.client.post(
             f"{self.base_url}/v3/projects/{project_id}/snapshots/{snapshot_id}/restore",
             headers=self._headers(),

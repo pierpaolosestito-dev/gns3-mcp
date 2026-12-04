@@ -600,10 +600,38 @@ async def _observe_restored_project(
     }
 
 
+async def _snapshot_restore_release_block(
+    app: "IAppContext", project_id: str
+) -> str | None:
+    """Block snapshot restore unless this v3 release has an audited symlink fix."""
+    if getattr(app.gns3, "api_version", 3) != 3:
+        return None
+    from exceptions import GNS3ControllerReleaseFeatureUnsupportedError
+
+    try:
+        await app.gns3.require_controller_release_feature("snapshot_restore_symlink_safe")
+    except GNS3ControllerReleaseFeatureUnsupportedError:
+        return _json(
+            {
+                "status": "blocked",
+                "action": "restore",
+                "project_id": project_id,
+                "reason": "unsupported_controller_release_feature",
+                "restore_attempted": False,
+                "retry_safe": False,
+            }
+        )
+    return None
+
+
 async def _restore_snapshot_confirmed(
     app: "IAppContext", project_id: str, plan: dict[str, Any]
 ) -> str:
     from mutation_policy import MutationPolicyError
+
+    release_block = await _snapshot_restore_release_block(app, project_id)
+    if release_block:
+        return release_block
 
     before_state = plan["state"]
     target_snapshot_id = plan["request"]["snapshot_id"]
@@ -847,6 +875,11 @@ async def _snapshot_mutation_impl(
     project_id = _canonical_uuid(project_id)
     if project_id is None:
         return _json({"status": "invalid_arguments", "reason": "project_id_must_be_canonical_uuid"})
+
+    if action == "restore":
+        release_block = await _snapshot_restore_release_block(app, project_id)
+        if release_block:
+            return release_block
 
     try:
         state, state_error = await asyncio.wait_for(
