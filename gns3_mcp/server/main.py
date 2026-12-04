@@ -377,7 +377,17 @@ from tools.node_connectivity_tools import node_connectivity_plan_impl
 from tools.project_archive_export_tools import project_archive_export_impl
 from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
-from tools.project_docs_plan_tools import project_docs_plan_impl
+from tools.project_docs_plan_tools import (
+    _MAX_README_BYTES,
+    _PROJECT_DOCS_READ_DEADLINE_SECONDS,
+    _PROJECTS_MAX_RECORDS,
+    _PROJECTS_RESPONSE_BYTES,
+    project_docs_plan_impl,
+)
+from tools.project_docs_output_models import (
+    ProjectDocsWriteOutput,
+    structure_project_docs_write_output,
+)
 from tools.project_duplicate_tools import project_duplicate_impl
 from tools.project_duplicate_output_models import (
     ProjectDuplicateOutput,
@@ -7936,7 +7946,7 @@ async def ssh_file_upload(
 
 @mcp.tool(
     name="project_docs",
-    tags={"documentation", "project", "plan", "mutating", "requires-confirmation"},
+    tags={"documentation", "project", "plan", "mutating", "requires-confirmation", "structured-write"},
 )
 async def project_docs(
     ctx: Context,
@@ -7950,12 +7960,12 @@ async def project_docs(
     expected_plan_sha256: Annotated[
         str | None, "Exact plan_sha256 from the latest update or append preview"
     ] = None,
-) -> str:
+) -> str | ProjectDocsWriteOutput:
     """Read or safely update project README documentation.
 
-    Update and append return a redacted plan first and require its exact hash for
-    confirmation. Content fingerprints are process-local HMAC-SHA-256 values; raw
-    README text and unkeyed content hashes are not included in write previews/results.
+    Update and append return strict structured output, a redacted plan first, and require
+    its exact hash for confirmation. Content fingerprints are process-local HMAC-SHA-256
+    values; raw README text and unkeyed content hashes are not included in write results.
     Append composes the block with the existing README on the server and does not return
     the existing text. The get action returns the requested README text verbatim.
 
@@ -7972,7 +7982,7 @@ async def project_docs(
         - Non-secret node-management notes
 
     Returns:
-        JSON with README content for 'get', or a content-redacted plan/result for writes
+        JSON text with README content for 'get'; strict structured, path-redacted output for writes
 
     Examples:
         # Get README
@@ -7992,15 +8002,47 @@ async def project_docs(
     app: IAppContext = ctx.request_context.lifespan_context
 
     if not project_id:
-        error = await validate_current_project(app)
+        try:
+            error = await asyncio.wait_for(
+                validate_current_project(
+                    app,
+                    max_response_bytes=_PROJECTS_RESPONSE_BYTES,
+                    max_records=_PROJECTS_MAX_RECORDS,
+                ),
+                timeout=_PROJECT_DOCS_READ_DEADLINE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            error = json.dumps(
+                ErrorResponse(
+                    error="Failed to validate project",
+                    details="The bounded project inventory read exceeded its deadline.",
+                    suggested_action="Check GNS3 server responsiveness and select an exact project.",
+                ).model_dump(),
+                indent=2,
+            )
         if error:
+            if action in {"update", "append"}:
+                return structure_project_docs_write_output(
+                    error,
+                    action=action,
+                    project_id=project_id,
+                    content=content,
+                    confirm=confirm,
+                    expected_plan_sha256=expected_plan_sha256,
+                )
             return error
         project_id = app.current_project_id
 
     if action == "get":
         # Get project README
         try:
-            readme_content = await app.gns3.get_project_readme(project_id)
+            _, readme_content = await asyncio.wait_for(
+                app.gns3.get_project_readme_state(
+                    project_id,
+                    max_bytes=_MAX_README_BYTES,
+                ),
+                timeout=_PROJECT_DOCS_READ_DEADLINE_SECONDS,
+            )
             return json.dumps(
                 {
                     "project_id": project_id,
@@ -8022,11 +8064,19 @@ async def project_docs(
             )
 
     elif action in {"update", "append"}:
-        return await project_docs_plan_impl(
+        result = await project_docs_plan_impl(
             app.gns3,
             project_id,
             content,
             action=action,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+        return structure_project_docs_write_output(
+            result,
+            action=action,
+            project_id=project_id,
+            content=content,
             confirm=confirm,
             expected_plan_sha256=expected_plan_sha256,
         )
@@ -9630,9 +9680,9 @@ TOOL_REGISTRY = {
     },
     "project_docs": {
         "categories": ["docs", "project", "documentation"],
-        "capabilities": ["plan", "mutating", "requires-confirmation"],
+        "capabilities": ["plan", "mutating", "requires-confirmation", "structured-write-output"],
         "resources": ["projects://{project_id}/readme"],
-        "description": "Read a project README or preview, confirm and verify a redacted README update/append",
+        "description": "Read README as text; update/append return strict path-redacted output with confirmation",
         "actions": ["get", "update", "append"],
     },
     "console": {

@@ -1,5 +1,6 @@
 """Confirmed project README updates with secret-safe previews and reconciliation."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -10,6 +11,10 @@ from uuid import UUID
 
 _README_PLAN_KEY = secrets.token_bytes(32)
 _MAX_README_BYTES = 1024 * 1024
+_PROJECTS_RESPONSE_BYTES = 8 * 1024 * 1024
+_PROJECTS_MAX_RECORDS = 20_000
+_SNAPSHOT_READ_DEADLINE_SECONDS = 30.0
+_PROJECT_DOCS_READ_DEADLINE_SECONDS = 20.0
 
 
 def _canonical_json(value: Any) -> str:
@@ -90,8 +95,19 @@ def _append_markdown_block(existing_content: str, fragment: str) -> str | None:
 
 
 async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
-    projects = await gns3.get_projects()
-    if not isinstance(projects, list):
+    deadline = asyncio.get_running_loop().time() + _SNAPSHOT_READ_DEADLINE_SECONDS
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    projects = await asyncio.wait_for(
+        gns3.get_projects(max_response_bytes=_PROJECTS_RESPONSE_BYTES),
+        timeout=remaining,
+    )
+    if (
+        not isinstance(projects, list)
+        or len(projects) > _PROJECTS_MAX_RECORDS
+        or any(not isinstance(item, dict) for item in projects)
+    ):
         raise ValueError("Project inventory is incomplete")
 
     normalized_id = str(UUID(project_id))
@@ -115,7 +131,13 @@ async def _read_snapshot(gns3: Any, project_id: str) -> dict[str, Any]:
     if path is not None and not isinstance(path, str):
         raise ValueError("Target project path is invalid")
 
-    exists, content = await gns3.get_project_readme_state(normalized_id)
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    exists, content = await asyncio.wait_for(
+        gns3.get_project_readme_state(normalized_id, max_bytes=_MAX_README_BYTES),
+        timeout=remaining,
+    )
     if not isinstance(exists, bool) or not isinstance(content, str):
         raise ValueError("README state is incomplete")
     info = _content_info(content)
@@ -168,6 +190,14 @@ def _build_action_plan(
     return _build_plan(snapshot, proposed_content, action)
 
 
+def _public_project_target(project: dict[str, Any]) -> dict[str, Any]:
+    """Return project identity and state without exposing controller filesystem paths."""
+    return {
+        "project_id": project["project_id"],
+        "name": project["name"],
+        "status": project["status"],
+    }
+
 def _already_satisfied(snapshot: dict[str, Any], fragment: str) -> str:
     return json.dumps(
         {
@@ -175,7 +205,7 @@ def _already_satisfied(snapshot: dict[str, Any], fragment: str) -> str:
             "dry_run": True,
             "operation": "project_docs.append",
             "message": "The exact Markdown block is already present; no README write was sent.",
-            "target": snapshot["project"],
+            "target": _public_project_target(snapshot["project"]),
             "readme": {
                 "exists": snapshot["readme"]["exists"],
                 **_content_info(snapshot["readme"]["content"]),
@@ -197,7 +227,7 @@ def _preview(plan: dict[str, Any], plan_sha256: str, status: str = "preview") ->
             "status": status,
             "dry_run": True,
             "operation": plan["operation"],
-            "target": plan["project"],
+            "target": _public_project_target(plan["project"]),
             "readme_before": {
                 "exists": plan["previous"]["exists"],
                 "hmac_sha256": plan["previous"]["hmac_sha256"],
@@ -296,7 +326,7 @@ async def project_docs_plan_impl(
                     "status": "invalid_request",
                     "dry_run": True,
                     "message": "The new README content exceeds the configured size limit.",
-                    "target": snapshot["project"],
+                    "target": _public_project_target(snapshot["project"]),
                 },
                 indent=2,
             )
@@ -306,7 +336,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent; a safe update plan could not be constructed.",
                 "error_type": type(exc).__name__,
-                "target": snapshot["project"],
+                "target": _public_project_target(snapshot["project"]),
             },
             indent=2,
         )
@@ -317,7 +347,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent; a safe update plan could not be constructed.",
                 "error_type": type(exc).__name__,
-                "target": snapshot["project"],
+                "target": _public_project_target(snapshot["project"]),
             },
             indent=2,
         )
@@ -357,7 +387,7 @@ async def project_docs_plan_impl(
                     "status": "plan_changed",
                     "dry_run": True,
                     "message": "The current README changed and the combined document exceeds the size limit; review a new smaller append plan.",
-                    "target": before["project"],
+                    "target": _public_project_target(before["project"]),
                     "limits": {"max_readme_bytes": _MAX_README_BYTES},
                 },
                 indent=2,
@@ -368,7 +398,7 @@ async def project_docs_plan_impl(
                 "dry_run": True,
                 "message": "No README write was sent because a safe confirmed plan could not be reconstructed.",
                 "error_type": type(exc).__name__,
-                "target": before["project"],
+                "target": _public_project_target(before["project"]),
             },
             indent=2,
         )
@@ -445,7 +475,7 @@ async def project_docs_plan_impl(
             "status": status,
             "dry_run": False,
             "message": message,
-            "target": after["project"],
+            "target": _public_project_target(after["project"]),
             "write_reported_success": write_reported_success,
             "write_error_type": write_error_type,
             "readme_before": {

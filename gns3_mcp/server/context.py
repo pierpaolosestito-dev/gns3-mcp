@@ -52,6 +52,7 @@ See docs/DI_USAGE_GUIDE.md for usage patterns and examples.
 import json
 import logging
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from di_container import Dependencies
 from models import ErrorResponse
@@ -124,7 +125,10 @@ def get_dependencies() -> Dependencies:
 
 
 async def validate_current_project(
-    app: "IAppContext", *, max_response_bytes: int | None = None
+    app: "IAppContext",
+    *,
+    max_response_bytes: int | None = None,
+    max_records: int | None = None,
 ) -> str | None:
     """Validate the selected project, selecting automatically only when unambiguous.
 
@@ -137,12 +141,52 @@ async def validate_current_project(
     Returns:
         Error message (JSON string) if invalid, None if valid
     """
+    if max_records is not None and (
+        type(max_records) is not int or not 1 <= max_records <= 200_000
+    ):
+        return json.dumps(
+            ErrorResponse(
+                error="Project inventory limit is invalid",
+                details="The configured project-record limit is outside the supported range.",
+                suggested_action="Use a positive project-record limit no greater than 200000.",
+            ).model_dump(),
+            indent=2,
+        )
     try:
         # Get project list directly from API
         if max_response_bytes is None:
             projects = await app.gns3.get_projects()
         else:
             projects = await app.gns3.get_projects(max_response_bytes=max_response_bytes)
+
+        if max_records is not None and (
+            not isinstance(projects, list)
+            or len(projects) > max_records
+            or any(
+                not isinstance(project, dict)
+                or not isinstance(project.get("project_id"), str)
+                or not isinstance(project.get("name"), str)
+                or not isinstance(project.get("status"), str)
+                for project in projects
+            )
+        ):
+            return json.dumps(
+                ErrorResponse(
+                    error="Project inventory is incomplete",
+                    details="The bounded project list is oversized or contains an incomplete record.",
+                    suggested_action="Inspect project inventory and select one exact project before retrying.",
+                ).model_dump(),
+                indent=2,
+            )
+        if max_records is not None:
+            try:
+                if any(
+                    str(UUID(project["project_id"])) != project["project_id"]
+                    for project in projects
+                ):
+                    raise ValueError("Project inventory contains a non-canonical project ID")
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError("Project inventory contains an invalid project ID") from exc
 
         # If no project connected, try to auto-connect to opened project
         if not app.current_project_id:
