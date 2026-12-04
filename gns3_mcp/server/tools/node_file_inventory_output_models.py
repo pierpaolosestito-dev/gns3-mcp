@@ -130,7 +130,7 @@ class NodeFileInventoryCompleteOutput(_NodeFileInventoryOutputModel):
 
 
 class NodeFileInventoryErrorOutput(_NodeFileInventoryOutputModel):
-    status: Literal["error", "timeout", "limit_exceeded"]
+    status: Literal["blocked", "error", "timeout", "limit_exceeded"]
     error: Annotated[StrictStr, Field(min_length=1, max_length=256)]
     project_id: Annotated[StrictStr, Field(max_length=64)]
     node_id: Annotated[StrictStr, Field(max_length=64)]

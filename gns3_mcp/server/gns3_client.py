@@ -115,6 +115,7 @@ _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
     "link_show_filters_icon": (3, 1, 0, 0, 3),
+    "node_file_inventory": (3, 1, 0, 0, 2),
     "template_base_config": (3, 1, 0, 0, 5),
     "traffic_markers": (3, 1, 0, 0, 5),
 }
@@ -140,6 +141,15 @@ _CONTROLLER_RELEASE_FEATURE_ROUTES: tuple[tuple[str, tuple[re.Pattern[str], ...]
             re.compile(rf"^/v3/templates/{_API_VERSION_UUID_SEGMENT}/base-configs$"),
             re.compile(
                 rf"^/v3/templates/{_API_VERSION_UUID_SEGMENT}/base-config/[^/]+$"
+            ),
+        ),
+    ),
+    (
+        "node_file_inventory",
+        (
+            re.compile(
+                rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/"
+                rf"{_API_VERSION_UUID_SEGMENT}/files$"
             ),
         ),
     ),

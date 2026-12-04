@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from error_utils import redacted_exception_summary
+from exceptions import GNS3ControllerReleaseFeatureUnsupportedError
 from models import NodeFileInfo
 
 if TYPE_CHECKING:
@@ -133,6 +134,16 @@ async def node_file_inventory_impl(
         return _error(
             "timeout",
             "Node file inventory exceeded its 30 second deadline",
+            project_id=project_text,
+            node_id=node_text,
+        )
+    except GNS3ControllerReleaseFeatureUnsupportedError:
+        project_text = str(project_id)[:64]
+        node_text = str(node_id)[:64]
+        return _error(
+            "blocked",
+            "Node file inventory requires a verified GNS3 v3.1.0a2 or later "
+            "controller release; the route was not sent.",
             project_id=project_text,
             node_id=node_text,
         )
