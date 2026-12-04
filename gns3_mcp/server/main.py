@@ -1247,6 +1247,37 @@ async def _run_controller_shutdown_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_proxy_action_with_receipt(
+    scope: str,
+    action: str,
+    receipt_key: str | None,
+    operation: Any,
+) -> Any:
+    """Keep a target-free receipt only when a caller supplies a fresh opaque key."""
+    allowed_actions = {
+        "tftp_mutation": {"upload", "delete"},
+        "http_client": {"get", "status"},
+    }
+    if (
+        scope not in {"tftp_mutation", "http_client"}
+        or action not in allowed_actions[scope]
+        or not isinstance(receipt_key, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", receipt_key) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt(scope, receipt_key.casefold())
+    receipt.begin_proxy_request(action)
+    receipt_token = set_active_operation_receipt(receipt)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_active_operation_receipt(receipt_token)
+
+
 def _bounded_resource_result(mime_type: str):
     """Apply common path-argument, error-redaction and output limits to an MCP resource."""
 
@@ -5141,19 +5172,23 @@ def operation_receipt(
             "access_group",
             "access_role",
             "access_acl",
+            "tftp_mutation",
+            "http_client",
         ],
         "Confirmed operation family whose cancellation receipt should be queried",
     ],
     fingerprint: Annotated[
         str,
-        "The exact 64-character diff_sha256 or plan_sha256/expected_plan_sha256 shown for confirmation",
+        "Exact confirmed plan hash, or the same fresh 64-hex receipt_key supplied to TFTP/HTTP",
     ],
 ) -> OperationReceiptResult:
     """Read a bounded process-local receipt for a cancelled confirmed operation.
 
     Controller resource receipts cover confirmed image sync/install, Docker, QEMU,
     and template/base-config writes. Local-file receipts cover report/symbol publication
-    and disclose only a safe basename plus worker outcome; the query only reads local state.
+    and disclose only a safe basename plus worker outcome. TFTP/HTTP proxy receipts use
+    caller-generated receipt_key values and disclose only action and transport evidence.
+    The query only reads process-local state.
     """
     return operation_receipt_impl(scope, fingerprint)
 
@@ -8619,6 +8654,11 @@ async def tftp(
     filename: Annotated[str | None, "Safe single-component ASCII filename for upload/download/delete"] = None,
     content: Annotated[bytes | None, "File content for upload (raw bytes)"] = None,
     overwrite: Annotated[StrictBool, "Set true only when the target file is intended to be replaced"] = False,
+    receipt_key: Annotated[
+        StrictStr | None,
+        Field(min_length=64, max_length=64, pattern=r"^[a-fA-F0-9]{64}$"),
+        "Optional fresh random 64-hex key for operation_receipt if this upload/delete is cancelled",
+    ] = None,
 ) -> str | TFTPMutationOutput:
     """Manage TFTP server files (CRUD-style)
 
@@ -8708,7 +8748,15 @@ async def tftp(
         }
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    result = await tftp_impl(app, action, filename, content, overwrite)
+    if action in {"upload", "delete"}:
+        result = await _run_proxy_action_with_receipt(
+            "tftp_mutation",
+            action,
+            receipt_key,
+            tftp_impl(app, action, filename, content, overwrite),
+        )
+    else:
+        result = await tftp_impl(app, action, filename, content, overwrite)
     if action in {"upload", "delete"}:
         return structure_tftp_mutation_output(
             result,
@@ -8741,6 +8789,11 @@ async def http_client(
     headers: Annotated[
         HTTPClientHeaders | None,
         "Optional bounded text-to-text HTTP headers; proxy policy applies configured limits and forbidden names",
+    ] = None,
+    receipt_key: Annotated[
+        StrictStr | None,
+        Field(min_length=64, max_length=64, pattern=r"^[a-fA-F0-9]{64}$"),
+        "Optional fresh random 64-hex key for operation_receipt if this request is cancelled",
     ] = None,
 ) -> str:
     """HTTP/HTTPS client for lab device web interfaces (CRUD-style)
@@ -8823,7 +8876,12 @@ async def http_client(
         return json.dumps(
             {"success": False, "action": action, "error": "HTTP headers do not match the supported schema"}
         )
-    return await http_client_impl(app, action, url, timeout, verify_ssl, validated_headers)
+    return await _run_proxy_action_with_receipt(
+        "http_client",
+        action,
+        receipt_key,
+        http_client_impl(app, action, url, timeout, verify_ssl, validated_headers),
+    )
 
 
 # ============================================================================

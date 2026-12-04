@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_proxy_operation_dispatch, mark_proxy_operation_response
 from ssh_proxy_client import create_ssh_proxy_client
 
 if TYPE_CHECKING:
@@ -210,8 +211,12 @@ async def _tftp_mutation_impl(
                     f"{SSH_PROXY_URL}/tftp",
                     json={"action": "delete", "filename": filename},
                 )
+            mark_proxy_operation_dispatch("tftp_mutation", action)
             async with request as response:
                 response_status_code = response.status_code
+                mark_proxy_operation_response(
+                    "tftp_mutation", action, response_status_code
+                )
                 if response_status_code == 409 and action == "upload" and not overwrite:
                     return _tftp_mutation_result(
                         action=action,

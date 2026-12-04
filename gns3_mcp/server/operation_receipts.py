@@ -39,6 +39,8 @@ ReceiptScope = Literal[
     "access_group",
     "access_role",
     "access_acl",
+    "tftp_mutation",
+    "http_client",
 ]
 ReceiptStatus = Literal["completed", "partial", "uncertain", "not_attempted"]
 
@@ -82,6 +84,8 @@ _SCOPES = frozenset(
         "access_group",
         "access_role",
         "access_acl",
+        "tftp_mutation",
+        "http_client",
     }
 )
 _NODE_MUTATION_ACTIONS = frozenset(
@@ -145,6 +149,8 @@ _OPERATION_NAMES = frozenset(
         "access_group",
         "access_role",
         "access_acl",
+        "tftp_mutation",
+        "http_client",
         "local_file_publication",
     }
 )
@@ -599,6 +605,56 @@ class _AccessAclReceiptOperation(_ReceiptOutputModel):
     causality_established: Literal[False]
 
 
+class _TFTPMutationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["tftp_mutation"]
+    action: Literal["upload", "delete"]
+    status: Literal["not_attempted", "uncertain"]
+    phase: Literal["preflight", "dispatch", "response"]
+    proxy_request_dispatched: bool
+    proxy_response_received: bool
+    proxy_status_code: int | None = Field(default=None, ge=100, le=599)
+    causality_established: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_proxy_evidence(self):
+        if self.proxy_response_received != (self.proxy_status_code is not None):
+            raise ValueError("a proxy status requires a received response")
+        if self.proxy_request_dispatched != (self.phase in {"dispatch", "response"}):
+            raise ValueError("proxy dispatch evidence must match the receipt phase")
+        if self.proxy_response_received and self.phase != "response":
+            raise ValueError("proxy response evidence requires the response phase")
+        if self.status == "not_attempted" and self.phase != "preflight":
+            raise ValueError("not_attempted TFTP operation cannot include dispatch evidence")
+        if self.status == "uncertain" and not self.proxy_request_dispatched:
+            raise ValueError("uncertain TFTP operation requires possible proxy dispatch")
+        return self
+
+
+class _HTTPClientReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["http_client"]
+    action: Literal["get", "status"]
+    status: Literal["not_attempted", "uncertain"]
+    phase: Literal["preflight", "dispatch", "response"]
+    proxy_request_dispatched: bool
+    proxy_response_received: bool
+    proxy_status_code: int | None = Field(default=None, ge=100, le=599)
+    causality_established: Literal[False]
+
+    @model_validator(mode="after")
+    def validate_proxy_evidence(self):
+        if self.proxy_response_received != (self.proxy_status_code is not None):
+            raise ValueError("a proxy status requires a received response")
+        if self.proxy_request_dispatched != (self.phase in {"dispatch", "response"}):
+            raise ValueError("proxy dispatch evidence must match the receipt phase")
+        if self.proxy_response_received and self.phase != "response":
+            raise ValueError("proxy response evidence requires the response phase")
+        if self.status == "not_attempted" and self.phase != "preflight":
+            raise ValueError("not_attempted HTTP request cannot include dispatch evidence")
+        if self.status == "uncertain" and not self.proxy_request_dispatched:
+            raise ValueError("uncertain HTTP request requires possible proxy dispatch")
+        return self
+
+
 ReceiptOperationOutput = Annotated[
     Union[
         _StandardReceiptOperation,
@@ -621,6 +677,8 @@ ReceiptOperationOutput = Annotated[
         _AccessGroupReceiptOperation,
         _AccessRoleReceiptOperation,
         _AccessAclReceiptOperation,
+        _TFTPMutationReceiptOperation,
+        _HTTPClientReceiptOperation,
     ],
     Field(discriminator="operation"),
 ]
@@ -688,6 +746,8 @@ class ActiveOperationReceipt:
     current_controller_resource_phase: Literal[
         "preflight", "dispatch", "response", "readback"
     ] = "preflight"
+    current_proxy_phase: Literal["preflight", "dispatch", "response"] = "preflight"
+    current_proxy_status_code: int | None = None
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
     expected_node_target_count: int | None = None
     _parent: ActiveOperationReceipt | None = field(default=None, repr=False)
@@ -706,6 +766,37 @@ class ActiveOperationReceipt:
         self.current_ssh_file_upload_response_received = False
         self.current_ssh_file_upload_status_code = None
         self.current_ssh_file_upload_acknowledged = False
+        self.current_proxy_phase = "preflight"
+        self.current_proxy_status_code = None
+
+    def begin_proxy_request(self, action: str) -> None:
+        """Start a target-free receipt for one caller-keyed SSH-proxy request."""
+        allowed_actions = {
+            "tftp_mutation": {"upload", "delete"},
+            "http_client": {"get", "status"},
+        }
+        if self.scope not in allowed_actions or action not in allowed_actions[self.scope]:
+            return
+        self.current_operation = self.scope
+        self.current_action = action
+        self.current_proxy_phase = "preflight"
+        self.current_proxy_status_code = None
+
+    def mark_proxy_request_dispatch(self) -> None:
+        if self.current_operation == self.scope and self.current_action is not None:
+            self.current_proxy_phase = "dispatch"
+            self.current_proxy_status_code = None
+
+    def mark_proxy_response(self, status_code: int) -> None:
+        if (
+            self.current_operation == self.scope
+            and self.current_action is not None
+            and self.current_proxy_phase == "dispatch"
+            and type(status_code) is int
+            and 100 <= status_code <= 599
+        ):
+            self.current_proxy_phase = "response"
+            self.current_proxy_status_code = status_code
 
     def begin_node_target(
         self,
@@ -1533,6 +1624,8 @@ class ActiveOperationReceipt:
         }
 
     def cancellation_snapshot(self) -> dict[str, object]:
+        if self.scope in {"tftp_mutation", "http_client"}:
+            return self._proxy_request_cancellation_snapshot()
         if self.scope == "local_file_publication":
             return self._local_file_publication_cancellation_snapshot()
         if self.scope == "controller_resource_mutation":
@@ -1585,6 +1678,37 @@ class ActiveOperationReceipt:
             "operations": operations,
             "later_steps_status": "not_attempted",
             "operation_count_truncated": self.operation_count_truncated,
+        }
+
+    def _proxy_request_cancellation_snapshot(self) -> dict[str, object]:
+        if (
+            self.current_operation != self.scope
+            or self.current_action is None
+            or self.current_proxy_phase not in {"preflight", "dispatch", "response"}
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        dispatched = self.current_proxy_phase in {"dispatch", "response"}
+        status = "uncertain" if dispatched else "not_attempted"
+        row = {
+            "operation": self.scope,
+            "action": self.current_action,
+            "status": status,
+            "phase": self.current_proxy_phase,
+            "proxy_request_dispatched": dispatched,
+            "proxy_response_received": self.current_proxy_status_code is not None,
+            "proxy_status_code": self.current_proxy_status_code,
+            "causality_established": False,
+        }
+        return {
+            "status": status,
+            "operations": [row],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
         }
 
     def _link_capture_cancellation_snapshot(self) -> dict[str, object]:
@@ -2119,6 +2243,32 @@ def mark_operation_dispatch() -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if receipt is not None:
         receipt.mark_dispatch()
+
+
+def mark_proxy_operation_dispatch(scope: str, action: str) -> None:
+    """Mark only the exact MCP-to-proxy request tracked by a caller key."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == scope
+        and receipt.current_operation == scope
+        and receipt.current_action == action
+        and scope in {"tftp_mutation", "http_client"}
+    ):
+        receipt.mark_proxy_request_dispatch()
+
+
+def mark_proxy_operation_response(scope: str, action: str, status_code: int) -> None:
+    """Record only the bounded HTTP status from the matching SSH-proxy request."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if (
+        receipt is not None
+        and receipt.scope == scope
+        and receipt.current_operation == scope
+        and receipt.current_action == action
+        and scope in {"tftp_mutation", "http_client"}
+    ):
+        receipt.mark_proxy_response(status_code)
 
 
 def mark_local_file_publication_started(output_file_name: str) -> None:
@@ -2964,6 +3114,14 @@ def _resume_instruction(scope: str) -> str:
         "access_acl": (
             "Inspect the ACL entry and current endpoint, principal, group membership, and role state; "
             "request a fresh access_acl preview and never retry an uncertain ACL mutation blindly."
+        ),
+        "tftp_mutation": (
+            "Inspect the named TFTP file with list/download/status before retrying; the receipt records "
+            "proxy transport evidence and does not verify whether upload or delete completed."
+        ),
+        "http_client": (
+            "Inspect the caller-selected service outside MCP before repeating GET or HEAD; the receipt "
+            "records proxy transport evidence and does not claim whether the target changed."
         ),
         "image_upload": "Inspect image_inventory and request a fresh image_upload preview before another upload.",
         "ssh_file_upload": (

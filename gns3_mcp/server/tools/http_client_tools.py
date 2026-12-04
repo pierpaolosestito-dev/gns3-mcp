@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_proxy_operation_dispatch, mark_proxy_operation_response
 from ssh_proxy_client import create_ssh_proxy_client
 
 if TYPE_CHECKING:
@@ -133,7 +134,9 @@ async def http_client_impl(
 
         # Make request to SSH proxy
         async with create_ssh_proxy_client(timeout=30.0) as client:
+            mark_proxy_operation_dispatch("http_client", action)
             response = await client.post(f"{SSH_PROXY_URL}/http-client", json=request_data)
+            mark_proxy_operation_response("http_client", action, response.status_code)
             response.raise_for_status()
             return json.dumps(response.json(), indent=2)
 
