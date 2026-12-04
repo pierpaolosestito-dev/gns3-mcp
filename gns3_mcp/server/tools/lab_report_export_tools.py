@@ -17,6 +17,10 @@ from typing import Any
 from uuid import UUID
 
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import (
+    mark_local_file_publication_outcome,
+    mark_local_file_publication_started,
+)
 from tools.lab_report_tools import lab_report_impl
 
 _PLAN_KEY = secrets.token_bytes(32)
@@ -296,16 +300,49 @@ def _publish_no_overwrite(target: Path, report_bytes: bytes) -> None:
             pass
 
 
+def _consume_publication_task_result(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except BaseException:
+        pass
+
+
+def _settled_publication_outcome(task: asyncio.Task[Any]) -> str:
+    if not task.done() or task.cancelled():
+        return "unknown"
+    try:
+        task.result()
+    except Exception:
+        return "not_published"
+    except BaseException:
+        return "unknown"
+    return "published"
+
+
 async def _critical_io(function: Any, *args: Any) -> Any:
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
     except asyncio.CancelledError:
         try:
             await asyncio.shield(task)
+        except asyncio.CancelledError:
+            mark_local_file_publication_outcome(_settled_publication_outcome(task))
+            if not task.done():
+                task.add_done_callback(_consume_publication_task_result)
+            raise
         except Exception:
-            pass
+            mark_local_file_publication_outcome("not_published")
+        else:
+            mark_local_file_publication_outcome("published")
         raise
+    except Exception:
+        mark_local_file_publication_outcome("not_published")
+        raise
+    mark_local_file_publication_outcome("published")
+    return result
 
 
 async def lab_report_export_impl(
@@ -530,6 +567,7 @@ async def lab_report_export_impl(
     _PREVIEW_CACHE.pop(expected_fingerprint, None)
     report_bytes = cached["report_bytes"]
     try:
+        mark_local_file_publication_started(final_target.name)
         await _critical_io(_publish_no_overwrite, final_target, report_bytes)
     except asyncio.CancelledError:
         raise

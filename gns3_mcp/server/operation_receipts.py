@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 ReceiptScope = Literal[
@@ -28,6 +28,7 @@ ReceiptScope = Literal[
     "link_mutation",
     "link_capture_mutation",
     "link_capture_export",
+    "local_file_publication",
     "drawing_mutation",
     "controller_settings",
     "iou_license",
@@ -49,6 +50,14 @@ _CAPTURE_EXPORT_STAGING_NAME_RE = re.compile(
     r"^\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.[A-Za-z0-9_-]{1,64}"
     r"\.pcap(?:\.stream)?\.part$"
 )
+_LOCAL_FILE_PUBLICATION_NAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.(?:json|svg|png|gif|jpe?g)$",
+    re.IGNORECASE,
+)
+_LOCAL_FILE_PUBLICATION_RESERVED_NAME_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\..*)?$",
+    re.IGNORECASE,
+)
 _SCOPES = frozenset(
     {
         "lab_plan",
@@ -62,6 +71,7 @@ _SCOPES = frozenset(
         "link_mutation",
         "link_capture_mutation",
         "link_capture_export",
+        "local_file_publication",
         "drawing_mutation",
         "controller_settings",
         "iou_license",
@@ -135,6 +145,7 @@ _OPERATION_NAMES = frozenset(
         "access_group",
         "access_role",
         "access_acl",
+        "local_file_publication",
     }
 )
 _OPERATION_STATUSES = frozenset(
@@ -451,6 +462,51 @@ class _LinkCaptureExportReceiptOperation(_ReceiptOutputModel):
         return self
 
 
+class _LocalFilePublicationReceiptOperation(_ReceiptOutputModel):
+    operation: Literal["local_file_publication"]
+    action: Literal["lab_report_export", "symbol_export"]
+    status: Literal["partial", "uncertain", "not_attempted"]
+    phase: Literal["preflight", "publish"]
+    output_file_name: str | None = Field(
+        default=None,
+        max_length=125,
+    )
+    publication_outcome: Literal["published", "not_published", "unknown"]
+    causality_established: Literal[False]
+
+    @field_validator("output_file_name")
+    @classmethod
+    def validate_output_file_name(cls, value: str | None) -> str | None:
+        if value is not None and _LOCAL_FILE_PUBLICATION_NAME_RE.fullmatch(value) is None:
+            raise ValueError("local export receipt basename is invalid")
+        return value
+
+    @model_validator(mode="after")
+    def validate_publication_evidence(self):
+        if self.output_file_name is not None and _LOCAL_FILE_PUBLICATION_RESERVED_NAME_RE.fullmatch(
+            self.output_file_name
+        ):
+            raise ValueError("local export receipt basename cannot be a reserved Windows name")
+        if self.phase == "preflight":
+            if (
+                self.status != "not_attempted"
+                or self.output_file_name is not None
+                or self.publication_outcome != "not_published"
+            ):
+                raise ValueError("preflight local export receipt cannot claim publication")
+        elif self.output_file_name is None:
+            raise ValueError("publish receipt requires a safe output basename")
+        elif self.publication_outcome == "published":
+            if self.status != "partial":
+                raise ValueError("published output after cancellation must be partial")
+        elif self.publication_outcome == "not_published":
+            if self.status != "not_attempted":
+                raise ValueError("failed local publication cannot claim a created file")
+        elif self.status != "uncertain":
+            raise ValueError("unknown local publication outcome must remain uncertain")
+        return self
+
+
 class _DrawingMutationReceiptOperation(_ReceiptOutputModel):
     operation: Literal["drawing_mutation"]
     action: Literal["create", "update", "delete"]
@@ -554,6 +610,7 @@ ReceiptOperationOutput = Annotated[
         _LinkMutationReceiptOperation,
         _LinkCaptureMutationReceiptOperation,
         _LinkCaptureExportReceiptOperation,
+        _LocalFilePublicationReceiptOperation,
         _DrawingMutationReceiptOperation,
         _ControllerSettingsReceiptOperation,
         _IOULicenseReceiptOperation,
@@ -594,7 +651,7 @@ OperationReceiptResult = Annotated[
 
 @dataclass(slots=True)
 class ActiveOperationReceipt:
-    """Ephemeral cancellation context; it never stores plans, commands, or output."""
+    """Ephemeral cancellation context without full paths, plans, commands, or output contents."""
 
     scope: ReceiptScope
     fingerprint: str
@@ -623,6 +680,11 @@ class ActiveOperationReceipt:
     ] = "preflight"
     current_capture_export_staging_name: str | None = None
     current_capture_export_staging_removed: bool | None = None
+    current_local_file_publication_phase: Literal["preflight", "publish"] = "preflight"
+    current_local_file_output_name: str | None = None
+    current_local_file_publication_outcome: Literal[
+        "published", "not_published", "unknown"
+    ] = "not_published"
     current_controller_resource_phase: Literal[
         "preflight", "dispatch", "response", "readback"
     ] = "preflight"
@@ -768,6 +830,45 @@ class ActiveOperationReceipt:
         self.current_capture_export_phase = "preflight"
         self.current_capture_export_staging_name = None
         self.current_capture_export_staging_removed = None
+
+    def begin_local_file_publication_action(self, action: str) -> None:
+        """Begin one target-free local publication receipt keyed by its confirmed plan."""
+        if self.scope != "local_file_publication" or action not in {
+            "lab_report_export",
+            "symbol_export",
+        }:
+            return
+        self.current_operation = "local_file_publication"
+        self.current_action = action
+        self.current_local_file_publication_phase = "preflight"
+        self.current_local_file_output_name = None
+        self.current_local_file_publication_outcome = "not_published"
+
+    def mark_local_file_publication_started(self, output_file_name: str) -> None:
+        if (
+            self.scope != "local_file_publication"
+            or self.current_operation != "local_file_publication"
+        ):
+            return
+        self.current_local_file_publication_phase = "publish"
+        self.current_local_file_output_name = (
+            output_file_name
+            if isinstance(output_file_name, str)
+            and _LOCAL_FILE_PUBLICATION_NAME_RE.fullmatch(output_file_name) is not None
+            and _LOCAL_FILE_PUBLICATION_RESERVED_NAME_RE.fullmatch(output_file_name) is None
+            else None
+        )
+        self.current_local_file_publication_outcome = "unknown"
+
+    def set_local_file_publication_outcome(self, outcome: str) -> None:
+        if (
+            self.scope != "local_file_publication"
+            or self.current_operation != "local_file_publication"
+            or self.current_local_file_publication_phase != "publish"
+            or outcome not in {"published", "not_published", "unknown"}
+        ):
+            return
+        self.current_local_file_publication_outcome = outcome
 
     def mark_link_capture_export_staging(self, staging_file_name: str) -> None:
         if (
@@ -1432,6 +1533,8 @@ class ActiveOperationReceipt:
         }
 
     def cancellation_snapshot(self) -> dict[str, object]:
+        if self.scope == "local_file_publication":
+            return self._local_file_publication_cancellation_snapshot()
         if self.scope == "controller_resource_mutation":
             return self._controller_resource_mutation_cancellation_snapshot()
         if self.scope == "node_mutation":
@@ -1564,6 +1667,44 @@ class ActiveOperationReceipt:
                 else None
             ),
             "manual_cleanup_required": status == "uncertain",
+        }
+        return {
+            "status": status,
+            "operations": [row],
+            "later_steps_status": "not_attempted",
+            "operation_count_truncated": False,
+        }
+
+    def _local_file_publication_cancellation_snapshot(self) -> dict[str, object]:
+        action = self.current_action
+        if (
+            self.current_operation != "local_file_publication"
+            or action not in {"lab_report_export", "symbol_export"}
+        ):
+            return {
+                "status": "not_attempted",
+                "operations": [],
+                "later_steps_status": "not_attempted",
+                "operation_count_truncated": False,
+            }
+        phase = self.current_local_file_publication_phase
+        outcome = self.current_local_file_publication_outcome
+        if phase == "preflight":
+            status: Literal["partial", "uncertain", "not_attempted"] = "not_attempted"
+        elif outcome == "published":
+            status = "partial"
+        elif outcome == "not_published":
+            status = "not_attempted"
+        else:
+            status = "uncertain"
+        row = {
+            "operation": "local_file_publication",
+            "action": action,
+            "status": status,
+            "phase": phase,
+            "output_file_name": self.current_local_file_output_name,
+            "publication_outcome": outcome,
+            "causality_established": False,
         }
         return {
             "status": status,
@@ -1978,6 +2119,18 @@ def mark_operation_dispatch() -> None:
     receipt = _ACTIVE_RECEIPT.get()
     if receipt is not None:
         receipt.mark_dispatch()
+
+
+def mark_local_file_publication_started(output_file_name: str) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.mark_local_file_publication_started(output_file_name)
+
+
+def mark_local_file_publication_outcome(outcome: str) -> None:
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.set_local_file_publication_outcome(outcome)
 
 
 def mark_ssh_file_upload_dispatch() -> None:
@@ -2840,6 +2993,10 @@ def _resume_instruction(scope: str) -> str:
             "Inspect the exact destination and query the configured PCAP export directory for the reported "
             "staging basename only when cleanup is unresolved; remove that staging artifact deliberately, "
             "then request a fresh link_capture preview before another export."
+        ),
+        "local_file_publication": (
+            "Inspect the exact destination directory and basename; request a fresh report or symbol preview "
+            "before another export and never retry before checking whether the file exists."
         ),
         "node_mutation": "Inspect node/project state and request a fresh node-action preview before another mutation.",
         "drawing_mutation": (

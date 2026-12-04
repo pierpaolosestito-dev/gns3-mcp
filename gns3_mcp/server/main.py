@@ -1074,6 +1074,34 @@ async def _run_link_capture_export_with_receipt(
         reset_active_operation_receipt(receipt_token)
 
 
+async def _run_local_file_publication_with_receipt(
+    action: Literal["lab_report_export", "symbol_export"],
+    confirm: bool,
+    fingerprint: str | None,
+    operation: Any,
+) -> Any:
+    """Retain only basename and worker outcome for confirmed local file exports."""
+    if (
+        confirm is not True
+        or not isinstance(fingerprint, str)
+        or re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint) is None
+        or active_operation_receipt() is not None
+    ):
+        return await operation
+    receipt = ActiveOperationReceipt("local_file_publication", fingerprint.casefold())
+    receipt.begin_local_file_publication_action(action)
+    if receipt.current_operation != "local_file_publication":
+        return await operation
+    receipt_token = set_active_operation_receipt(receipt)
+    try:
+        return await operation
+    except asyncio.CancelledError:
+        record_cancelled_operation(receipt)
+        raise
+    finally:
+        reset_active_operation_receipt(receipt_token)
+
+
 async def _run_drawing_mutation_with_receipt(
     action: str,
     target_id: str | None,
@@ -4838,7 +4866,7 @@ async def lab_report(
     name="lab_report_export",
     tags={
         "lab", "project", "report", "export", "mutating", "requires-confirmation",
-        "strict-output",
+        "strict-output", "cancellation-receipt",
     },
 )
 async def lab_report_export(
@@ -4856,12 +4884,17 @@ async def lab_report_export(
 ) -> LabReportExportOutput:
     """Preview and confirm a bounded, redacted report export to one new local JSON file."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result = await lab_report_export_impl(
-        app,
-        project_id=project_id,
-        output_path=output_path,
-        confirm=confirm,
-        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    result = await _run_local_file_publication_with_receipt(
+        "lab_report_export",
+        confirm,
+        expected_plan_hmac_sha256,
+        lab_report_export_impl(
+            app,
+            project_id=project_id,
+            output_path=output_path,
+            confirm=confirm,
+            expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+        ),
     )
     return structure_lab_report_export_output(
         result,
@@ -5093,6 +5126,7 @@ def operation_receipt(
             "link_mutation",
             "link_capture_mutation",
             "link_capture_export",
+            "local_file_publication",
             "drawing_mutation",
             "controller_settings",
             "iou_license",
@@ -5114,7 +5148,8 @@ def operation_receipt(
     """Read a bounded process-local receipt for a cancelled confirmed operation.
 
     Controller resource receipts cover confirmed image sync/install, Docker, QEMU,
-    and template/base-config writes; querying one only reads the local receipt store.
+    and template/base-config writes. Local-file receipts cover report/symbol publication
+    and disclose only a safe basename plus worker outcome; the query only reads local state.
     """
     return operation_receipt_impl(scope, fingerprint)
 
@@ -5800,7 +5835,7 @@ async def symbol_dimensions(
     name="symbol_export",
     tags={
         "symbol", "image", "export", "writes-local-files", "requires-confirmation",
-        "mutating", "strict-output",
+        "mutating", "strict-output", "cancellation-receipt",
     },
     annotations={"modifies_state": True},
 )
@@ -5818,12 +5853,17 @@ async def symbol_export(
 ) -> SymbolExportOutput:
     """Preview and confirm one bounded symbol export to a new allowlisted local file."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result = await symbol_export_impl(
-        app.gns3,
-        symbol_id=symbol_id,
-        output_path=output_path,
-        confirm=confirm,
-        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    result = await _run_local_file_publication_with_receipt(
+        "symbol_export",
+        confirm,
+        expected_plan_hmac_sha256,
+        symbol_export_impl(
+            app.gns3,
+            symbol_id=symbol_id,
+            output_path=output_path,
+            confirm=confirm,
+            expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+        ),
     )
     return structure_symbol_export_output(
         result,
@@ -9322,7 +9362,7 @@ TOOL_REGISTRY = {
         "categories": ["symbol", "image", "export"],
         "capabilities": [
             "plan", "mutating", "requires-confirmation", "writes-local-files", "bounded",
-            "strict-output",
+            "strict-output", "cancellation-receipt",
         ],
         "resources": [],
         "description": "Preview and confirm bounded export of an exact controller symbol to a new file under GNS3_SYMBOL_EXPORT_ALLOWED_DIRS",
@@ -9482,7 +9522,7 @@ TOOL_REGISTRY = {
         "categories": ["lab", "project", "report", "export"],
         "capabilities": [
             "bounded", "redacted", "mutating", "requires-confirmation", "no-overwrite",
-            "strict-output",
+            "strict-output", "cancellation-receipt",
         ],
         "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Preview and confirm a bounded operational report export to one new JSON file under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS",
@@ -9542,7 +9582,8 @@ TOOL_REGISTRY = {
         "description": (
             "Read a bounded redacted cancellation receipt by the exact confirmed fingerprint, "
             "including image sync/install, Docker, QEMU, template/base-config, link capture, "
-            "image deletion, Dynamips Idle-PC, guest uploads, API-key, access and controller actions; "
+            "image deletion, Dynamips Idle-PC, guest uploads, local report/symbol publications, "
+            "API-key, access and controller actions; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],

@@ -6,6 +6,8 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 
 ## Rules
 
+- **Cancelled local file publication.** After cancellation of a confirmed `lab_report_export` or `symbol_export`, query `operation_receipt(scope="local_file_publication", fingerprint=<same plan_hmac_sha256>)`. The process-local receipt identifies the action/phase and exposes only the safe output basename and publication outcome (`published`, `not_published`, or `unknown`); it always reports `causality_established=false`. Preflight cancellation has no basename and reports `not_attempted`. The query does not inspect the filesystem, clean up, retry, or roll back. Inspect the intended destination before a fresh preview; receipts expire after 15 minutes and are lost on restart or store eviction.
+
 - **Input types.** Send tool integers, booleans, and decimal values as JSON numbers/booleans; numeric strings are rejected. Decimal fields accept integer or decimal JSON numbers, but reject booleans and non-finite values. Prompt arguments are strings. Use `null` to clear a patch value only where the tool explicitly permits it.
 - **Use these tools only.** The server handles GNS3 controller authentication; never call the API with curl or httpx.
 - **GNS3 controller credential.** The server accepts exactly one `GNS3_PASSWORD` or `GNS3_API_KEY`. A GNS3 API key has the format `gns3_<UUID>_<64 lowercase hex>` and is used directly as the GNS3 Bearer credential; it has the same privileges as its owner. `GNS3_API_KEY` is not `MCP_API_KEY` (MCP HTTP/SSE access) or `SSH_PROXY_API_KEY` (SSH proxy access). Keep it in the server environment or a credential store, never in tool arguments or project notes.
