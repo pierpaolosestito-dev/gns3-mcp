@@ -84,10 +84,29 @@ class LinkBatchLinkSummaryOutput(_LinkBatchOutputModel):
 class LinkBatchConnectEndpointOutput(_LinkBatchOutputModel):
     node_id: LinkBatchUuid
     node_name: Annotated[StrictStr, Field(max_length=512)]
-    adapter_number: LinkBatchCoordinate
-    port_number: LinkBatchCoordinate
+    adapter_number: LinkBatchCoordinate | None = None
+    port_number: LinkBatchCoordinate | None = None
     port_name: Annotated[StrictStr, Field(max_length=512)] | None
-    port_existence: Literal["observed", "unknown"]
+    port_selector: Literal["auto"] | None = None
+    port_existence: Literal["observed", "unknown", "controller_selects"]
+
+    @model_validator(mode="after")
+    def validate_selector_coordinates(self):
+        if self.port_selector == "auto":
+            if (
+                self.adapter_number is not None
+                or self.port_number is not None
+                or self.port_name is not None
+                or self.port_existence != "controller_selects"
+            ):
+                raise ValueError("auto endpoints must defer physical coordinates to GNS3")
+        elif (
+            self.adapter_number is None
+            or self.port_number is None
+            or self.port_existence == "controller_selects"
+        ):
+            raise ValueError("fixed endpoints require adapter and port coordinates")
+        return self
 
 
 class LinkBatchConnectPlanOutput(_LinkBatchOutputModel):
@@ -208,6 +227,17 @@ class LinkBatchCompletedOutcomeOutput(LinkBatchOutcomeBase):
     status: Literal["completed"]
     link_id: LinkBatchUuid
     verification: LinkBatchText
+    assigned_endpoints: list[LinkBatchEndpointSummaryOutput] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
+
+    @model_validator(mode="after")
+    def validate_assigned_endpoints(self):
+        if self.action == "connect" and self.assigned_endpoints is None:
+            raise ValueError("completed connects require observed endpoint assignments")
+        if self.action == "disconnect" and self.assigned_endpoints is not None:
+            raise ValueError("disconnect outcomes cannot include assigned endpoints")
+        return self
 
 
 class LinkBatchNoDispatchOutcomeOutput(LinkBatchOutcomeBase):
@@ -235,6 +265,9 @@ class LinkBatchApiErrorOutcomeOutput(LinkBatchOutcomeBase):
     ] | None = None
     api_http_status: StrictInt | None = Field(default=None, ge=100, le=599)
     reason: LinkBatchText
+    assigned_endpoints: list[LinkBatchEndpointSummaryOutput] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
 
     @model_validator(mode="after")
     def validate_response_error_metadata(self):
@@ -246,6 +279,10 @@ class LinkBatchApiErrorOutcomeOutput(LinkBatchOutcomeBase):
             raise ValueError("link-create response errors require a fixed failure category")
         if not is_response_error and has_response_metadata:
             raise ValueError("response metadata is only valid for link-create response errors")
+        if self.assigned_endpoints is not None and (
+            self.action != "connect" or self.status != "effect_observed_after_api_error"
+        ):
+            raise ValueError("assigned endpoints require an observed connect effect")
         return self
 
 

@@ -3870,8 +3870,8 @@ async def link(
         (
             "Actions: list links; read exact-link detail, filters, or effective Cloud/NAT interface "
             "(iface on audited v3.0.5/.6 and v3.1.0a1-a7; partial fallback on a5-a7); "
-            "preview/confirm "
-            "connect-disconnect batches, one conditional "
+            "preview/confirm connect-disconnect batches (one standalone connect may request "
+            "port_a or port_b='auto' on exact GNS3 v3.1.0a7); one conditional "
             "link update, or one non-conditional exact-link reset."
         ),
     ],
@@ -3889,7 +3889,12 @@ async def link(
     connections: Annotated[
         List[LinkOperation] | None,
         Field(
-            description="One to 64 ordered connect/disconnect operations for 'batch'",
+            description=(
+                "One to 64 ordered connect/disconnect operations for 'batch'. A single standalone "
+                "connect may set port_a or port_b to 'auto' on exact GNS3 v3.1.0a7; omit the "
+                "matching adapter field. The preview shows the selector and the result reports "
+                "the assigned coordinates after read-back."
+            ),
             min_length=1,
             max_length=MAX_LINK_BATCH_OPERATIONS,
         ),
@@ -3946,6 +3951,9 @@ async def link(
 
     Connection Operations (for 'batch' action):
         Connect: {action: "connect", node_a, node_b, port_a, port_b, adapter_a, adapter_b}
+        One standalone connect may use port_a="auto" or port_b="auto" on exact v3.1.0a7;
+        omit adapter_a/adapter_b for the endpoint using auto. The preview cannot know its
+        concrete coordinates; the completed result returns assigned_endpoints from read-back.
         Disconnect: {action: "disconnect", link_id}
 
     Port addressing:
@@ -3980,6 +3988,15 @@ async def link(
         ...     "adapter_b": 0
         ... }])
         # Repeat with confirm=True and expected_plan_sha256 from the preview.
+
+        # One exact v3.1.0a7 controller-selected free compatible port
+        >>> link(action="batch", connections=[{
+        ...     "action": "connect",
+        ...     "node_a": "Router1",
+        ...     "node_b": "Router2",
+        ...     "port_a": "auto",
+        ...     "port_b": 0
+        ... }])
 
         # Disconnect link (batch)
         >>> link(action="batch", connections=[{"action": "disconnect", "link_id": "abc123"}])

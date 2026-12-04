@@ -329,19 +329,36 @@ def _build_link_plan(
         if node_a is None or node_b is None:
             blockers.append(f"Operation {index} refers to a node name not found in this project.")
             break
-        adapter_a, port_a, port_a_name, error = validator.resolve_adapter_identifier(
-            operation.node_a, operation.adapter_a, operation.port_a
-        )
-        if error:
-            blockers.append(f"Operation {index} cannot resolve endpoint A: {error}")
-            break
-        adapter_b, port_b, port_b_name, error = validator.resolve_adapter_identifier(
-            operation.node_b, operation.adapter_b, operation.port_b
-        )
-        if error:
-            blockers.append(f"Operation {index} cannot resolve endpoint B: {error}")
-            break
-        if (node_a["node_id"], adapter_a, port_a) == (node_b["node_id"], adapter_b, port_b):
+        auto_a = operation.port_a == "auto"
+        auto_b = operation.port_b == "auto"
+        if auto_a:
+            adapter_a = port_a = None
+            port_a_name = None
+            error = None
+        else:
+            adapter_a, port_a, port_a_name, error = validator.resolve_adapter_identifier(
+                operation.node_a, operation.adapter_a, operation.port_a
+            )
+            if error:
+                blockers.append(f"Operation {index} cannot resolve endpoint A: {error}")
+                break
+        if auto_b:
+            adapter_b = port_b = None
+            port_b_name = None
+            error = None
+        else:
+            adapter_b, port_b, port_b_name, error = validator.resolve_adapter_identifier(
+                operation.node_b, operation.adapter_b, operation.port_b
+            )
+            if error:
+                blockers.append(f"Operation {index} cannot resolve endpoint B: {error}")
+                break
+        if (
+            not auto_a
+            and not auto_b
+            and (node_a["node_id"], adapter_a, port_a)
+            == (node_b["node_id"], adapter_b, port_b)
+        ):
             blockers.append(f"Operation {index} uses the same physical port for both link endpoints.")
             break
         ports_a = node_a.get("ports")
@@ -352,14 +369,16 @@ def _build_link_plan(
         if isinstance(ports_b, list) and not ports_b:
             blockers.append(f"Operation {index} endpoint B node has an observed empty port list.")
             break
-        port_error = validator._validate_port_exists(node_a, adapter_a, port_a, operation.node_a)
-        if port_error:
-            blockers.append(f"Operation {index} endpoint A is invalid: {port_error}")
-            break
-        port_error = validator._validate_port_exists(node_b, adapter_b, port_b, operation.node_b)
-        if port_error:
-            blockers.append(f"Operation {index} endpoint B is invalid: {port_error}")
-            break
+        if not auto_a:
+            port_error = validator._validate_port_exists(node_a, adapter_a, port_a, operation.node_a)
+            if port_error:
+                blockers.append(f"Operation {index} endpoint A is invalid: {port_error}")
+                break
+        if not auto_b:
+            port_error = validator._validate_port_exists(node_b, adapter_b, port_b, operation.node_b)
+            if port_error:
+                blockers.append(f"Operation {index} endpoint B is invalid: {port_error}")
+                break
 
         endpoint_a = {
             "node_id": node_a["node_id"],
@@ -367,7 +386,14 @@ def _build_link_plan(
             "adapter_number": adapter_a,
             "port_number": port_a,
             "port_name": port_a_name,
-            "port_existence": "observed" if isinstance(ports_a, list) else "unknown",
+            "port_existence": (
+                "controller_selects"
+                if auto_a
+                else "observed"
+                if isinstance(ports_a, list)
+                else "unknown"
+            ),
+            **({"port_selector": "auto"} if auto_a else {}),
         }
         endpoint_b = {
             "node_id": node_b["node_id"],
@@ -375,23 +401,32 @@ def _build_link_plan(
             "adapter_number": adapter_b,
             "port_number": port_b,
             "port_name": port_b_name,
-            "port_existence": "observed" if isinstance(ports_b, list) else "unknown",
+            "port_existence": (
+                "controller_selects"
+                if auto_b
+                else "observed"
+                if isinstance(ports_b, list)
+                else "unknown"
+            ),
+            **({"port_selector": "auto"} if auto_b else {}),
         }
         if not isinstance(ports_a, list) or not isinstance(ports_b, list):
             plan_warnings.append(
                 f"Operation {index} uses an endpoint whose node does not expose a complete port list; port existence is unknown."
             )
-        key_a = (node_a["node_id"], adapter_a, port_a)
-        key_b = (node_b["node_id"], adapter_b, port_b)
-        occupied_by_a = sorted(occupied.get(key_a, set()))
-        occupied_by_b = sorted(occupied.get(key_b, set()))
+        key_a = (node_a["node_id"], adapter_a, port_a) if not auto_a else None
+        key_b = (node_b["node_id"], adapter_b, port_b) if not auto_b else None
+        occupied_by_a = sorted(occupied.get(key_a, set())) if key_a is not None else []
+        occupied_by_b = sorted(occupied.get(key_b, set())) if key_b is not None else []
         if occupied_by_a or occupied_by_b:
             blockers.append(
                 f"Operation {index} uses an occupied endpoint (A: {occupied_by_a or 'free'}, B: {occupied_by_b or 'free'})."
             )
             break
-        occupied[key_a] = {f"planned:{index}"}
-        occupied[key_b] = {f"planned:{index}"}
+        if key_a is not None:
+            occupied[key_a] = {f"planned:{index}"}
+        if key_b is not None:
+            occupied[key_b] = {f"planned:{index}"}
         resolved_operations.append(
             {
                 "index": index,
@@ -476,9 +511,54 @@ def _link_plan_preview(
 
 
 def _link_endpoints_match(link: dict[str, Any], expected: list[dict[str, Any]]) -> bool:
-    actual_keys = sorted(_endpoint_key(endpoint) for endpoint in link["nodes"])
-    expected_keys = sorted(_endpoint_key(endpoint) for endpoint in expected)
-    return actual_keys == expected_keys
+    actual = link.get("nodes")
+    if not isinstance(actual, list) or len(actual) != 2 or len(expected) != 2:
+        return False
+
+    def matches(wanted: dict[str, Any], observed: dict[str, Any]) -> bool:
+        if wanted.get("node_id") != observed.get("node_id"):
+            return False
+        if wanted.get("port_selector") == "auto":
+            return True
+        return (
+            wanted.get("adapter_number") == observed.get("adapter_number")
+            and wanted.get("port_number") == observed.get("port_number")
+        )
+
+    return (
+        matches(expected[0], actual[0]) and matches(expected[1], actual[1])
+    ) or (matches(expected[0], actual[1]) and matches(expected[1], actual[0]))
+
+
+def _link_create_endpoint(endpoint: dict[str, Any]) -> dict[str, Any]:
+    if endpoint.get("port_selector") == "auto":
+        return {"node_id": endpoint["node_id"], "port": "auto"}
+    return {
+        "node_id": endpoint["node_id"],
+        "adapter_number": endpoint["adapter_number"],
+        "port_number": endpoint["port_number"],
+    }
+
+
+def _assigned_endpoint_summaries(
+    link: dict[str, Any], nodes_by_id: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    summaries = [
+        {
+            "node_id": endpoint["node_id"],
+            "node_name": nodes_by_id.get(endpoint["node_id"], {}).get("name"),
+            "adapter_number": endpoint["adapter_number"],
+            "port_number": endpoint["port_number"],
+            "port_name": endpoint.get("name"),
+        }
+        for endpoint in link["nodes"]
+    ]
+    return sorted(
+        summaries,
+        key=lambda endpoint: (
+            endpoint["node_id"], endpoint["adapter_number"], endpoint["port_number"]
+        ),
+    )
 
 
 def _verify_operation_delta(
@@ -584,6 +664,31 @@ async def link_batch_plan_impl(
             indent=2,
         )
 
+    has_auto_port = any(
+        isinstance(operation, ConnectOperation)
+        and (operation.port_a == "auto" or operation.port_b == "auto")
+        for operation in parsed_operations
+    )
+    if has_auto_port and (
+        len(parsed_operations) != 1
+        or not isinstance(parsed_operations[0], ConnectOperation)
+    ):
+        return _link_plan_json(
+            {
+                "status": "invalid_request",
+                "message": "Automatic port selection is limited to one standalone connect operation.",
+                "dry_run": True,
+            },
+            indent=2,
+        )
+
+    auto_release_supported = True
+    if has_auto_port:
+        try:
+            await gns3.require_controller_release_feature("link_port_auto")
+        except Exception:
+            auto_release_supported = False
+
     try:
         snapshot = await _read_bounded_link_snapshot(gns3, project_id)
         plan, blockers = _build_link_plan(
@@ -592,6 +697,16 @@ async def link_batch_plan_impl(
             snapshot,
             parsed_operations,
         )
+        if has_auto_port and not auto_release_supported:
+            blockers.append(
+                "Automatic port selection requires the exact source-audited "
+                "GNS3 v3.1.0a7 release; no link request was sent."
+            )
+        if has_auto_port:
+            plan["warnings"].append(
+                "The preview records the controller auto selector; GNS3 chooses the "
+                "concrete port during dispatch and read-back reports the assigned port."
+            )
     except Exception as exc:
         logger.warning("Could not build link plan (%s)", type(exc).__name__)
         return _link_plan_json(
@@ -726,16 +841,8 @@ async def link_batch_plan_impl(
             else:
                 link_spec = {
                     "nodes": [
-                        {
-                            "node_id": operation["node_a_id"],
-                            "adapter_number": operation["endpoint_a"]["adapter_number"],
-                            "port_number": operation["endpoint_a"]["port_number"],
-                        },
-                        {
-                            "node_id": operation["node_b_id"],
-                            "adapter_number": operation["endpoint_b"]["adapter_number"],
-                            "port_number": operation["endpoint_b"]["port_number"],
-                        },
+                        _link_create_endpoint(operation["endpoint_a"]),
+                        _link_create_endpoint(operation["endpoint_b"]),
                     ]
                 }
                 response = await gns3.create_link(
@@ -805,6 +912,11 @@ async def link_batch_plan_impl(
                     else "The API call failed; inspect the current topology before retrying."
                 ),
             }
+            if changed and operation["action"] == "connect":
+                api_error_outcome["assigned_endpoints"] = _assigned_endpoint_summaries(
+                    _snapshot_link_map(after)[observed_link_id],
+                    {node["node_id"]: node for node in after["nodes"]},
+                )
             if api_failure_category is not None:
                 api_error_outcome["api_failure_category"] = api_failure_category
             if api_http_status is not None:
@@ -836,6 +948,16 @@ async def link_batch_plan_impl(
                 "status": "completed",
                 "link_id": observed_link_id,
                 "verification": verification,
+                **(
+                    {
+                        "assigned_endpoints": _assigned_endpoint_summaries(
+                            _snapshot_link_map(after)[observed_link_id],
+                            {node["node_id"]: node for node in after["nodes"]},
+                        )
+                    }
+                    if operation["action"] == "connect"
+                    else {}
+                ),
             }
         )
         if receipt is not None and receipt.scope == "link_mutation":

@@ -657,6 +657,7 @@ async def get_node_details_impl(app: "IAppContext", node_name: str) -> str:
             ports=node.get("ports"),
             label=node.get("label"),
             symbol=node.get("symbol"),
+            tags=node.get("tags"),
             # Hardware properties
             ram=props.get("ram"),
             cpus=props.get("cpus"),

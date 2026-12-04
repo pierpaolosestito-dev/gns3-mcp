@@ -7,10 +7,18 @@ import math
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Union
+from typing import Annotated, Any, Dict, List, Literal, Union
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 # Project Models
 
@@ -306,6 +314,7 @@ class NodeInfo(BaseModel):
     ports: List[Dict[str, Any]] | None = None
     label: Dict[str, Any] | None = None
     symbol: str | None = None
+    tags: List[StrictStr] | None = Field(default=None, max_length=64)
 
     # Hardware properties (QEMU nodes)
     ram: int | None = None
@@ -316,6 +325,24 @@ class NodeInfo(BaseModel):
     hdb_disk_image: str | None = None
     cdrom_image: str | None = None
     options: str | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_native_node_tags(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, list) or len(value) > 64:
+            raise ValueError("GNS3 node tags exceed the supported list bound")
+        for tag in value:
+            if not isinstance(tag, str):
+                raise ValueError("GNS3 node tags contain a non-string value")
+            try:
+                tag_bytes = tag.encode("utf-8")
+            except UnicodeError as exc:
+                raise ValueError("GNS3 node tag is not valid UTF-8 text") from exc
+            if len(tag_bytes) > 128:
+                raise ValueError("GNS3 node tag exceeds the supported text bound")
+        return value
 
     def to_detail_view(self) -> Dict[str, Any]:
         """Detail view - show all fields"""
@@ -410,14 +437,26 @@ class ConnectOperation(BaseModel):
     action: Literal["connect"]
     node_a: str = Field(description="Name of first node")
     node_b: str = Field(description="Name of second node")
-    port_a: int = Field(ge=0, description="Port number on node A")
-    port_b: int = Field(ge=0, description="Port number on node B")
+    port_a: Annotated[StrictInt, Field(ge=0)] | Literal["auto"] = Field(
+        description="Physical port number or the controller-selected 'auto' port"
+    )
+    port_b: Annotated[StrictInt, Field(ge=0)] | Literal["auto"] = Field(
+        description="Physical port number or the controller-selected 'auto' port"
+    )
     adapter_a: Union[str, int] = Field(
         default=0, description="Adapter on node A (name like 'eth0' or number)"
     )
     adapter_b: Union[str, int] = Field(
         default=0, description="Adapter on node B (name like 'eth0' or number)"
     )
+
+    @model_validator(mode="after")
+    def validate_auto_port_adapter(self):
+        if self.port_a == "auto" and "adapter_a" in self.model_fields_set:
+            raise ValueError("adapter_a must be omitted when port_a is auto")
+        if self.port_b == "auto" and "adapter_b" in self.model_fields_set:
+            raise ValueError("adapter_b must be omitted when port_b is auto")
+        return self
 
     model_config = ConfigDict(
         json_schema_extra={

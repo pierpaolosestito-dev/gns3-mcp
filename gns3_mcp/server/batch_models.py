@@ -15,6 +15,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 MAX_CONSOLE_BATCH_OPERATIONS = 32
@@ -383,10 +384,18 @@ class LinkConnectOperation(_LinkOperationModel):
     action: Literal["connect"]
     node_a: StrictStr
     node_b: StrictStr
-    port_a: StrictInt = Field(ge=0)
-    port_b: StrictInt = Field(ge=0)
+    port_a: Annotated[StrictInt, Field(ge=0)] | Literal["auto"]
+    port_b: Annotated[StrictInt, Field(ge=0)] | Literal["auto"]
     adapter_a: StrictInt | StrictStr = 0
     adapter_b: StrictInt | StrictStr = 0
+
+    @model_validator(mode="after")
+    def validate_auto_port_adapter(self):
+        if self.port_a == "auto" and "adapter_a" in self.model_fields_set:
+            raise ValueError("adapter_a must be omitted when port_a is auto")
+        if self.port_b == "auto" and "adapter_b" in self.model_fields_set:
+            raise ValueError("adapter_b must be omitted when port_b is auto")
+        return self
 
 
 class LinkDisconnectOperation(_LinkOperationModel):

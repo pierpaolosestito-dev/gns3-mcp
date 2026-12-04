@@ -503,6 +503,7 @@ async def get_node_impl(app: "IAppContext", project_id: str, node_id: str) -> st
             ports=node.get("ports"),
             label=node.get("label"),
             symbol=node.get("symbol"),
+            tags=node.get("tags"),
             ram=props.get("ram"),
             cpus=props.get("cpus"),
             adapters=props.get("adapters"),

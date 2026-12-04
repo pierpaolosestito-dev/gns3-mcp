@@ -118,6 +118,7 @@ _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "cloud_nat_node_detail_refresh": (3, 1, 0, 0, 5),
     "controller_statistics": (3, 1, 0, 0, 5),
     "link_iface": (3, 0, 5, 3, 0),
+    "link_port_auto": (3, 1, 0, 0, 7),
     "link_show_filters_icon": (3, 1, 0, 0, 3),
     "node_file_inventory": (3, 1, 0, 0, 2),
     "template_base_config": (3, 1, 0, 0, 5),
@@ -143,6 +144,7 @@ _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES = frozenset(
 _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
     "cloud_nat_node_detail_refresh": _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES,
     "link_iface": _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES,
+    "link_port_auto": frozenset({(3, 1, 0, 0, 7)}),
 }
 _CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 3.0
 _CONTROLLER_RELEASE_PREFLIGHT_RESPONSE_BYTES = 16 * 1024
@@ -4552,6 +4554,12 @@ class GNS3Client(IGns3Client):
 
         Successful responses require HTTP 201, a JSON object, and a valid link_id UUID.
         """
+        endpoints = link_spec.get("nodes") if isinstance(link_spec, dict) else None
+        if isinstance(endpoints, list) and any(
+            isinstance(endpoint, dict) and endpoint.get("port") == "auto"
+            for endpoint in endpoints
+        ):
+            await self.require_controller_release_feature("link_port_auto")
         response_limit = (
             _LINK_CREATE_RESPONSE_MAX_BYTES
             if max_response_bytes is None
