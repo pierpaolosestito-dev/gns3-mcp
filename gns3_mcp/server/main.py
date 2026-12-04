@@ -379,8 +379,10 @@ from tools.project_archive_import_tools import project_archive_import_impl
 from tools.project_archive_tools import project_archive_inspect_impl
 from tools.project_archive_output_models import (
     ProjectArchiveExportOutput,
+    ProjectArchiveImportOutput,
     ProjectArchiveInspectOutput,
     structure_project_archive_export_output,
+    structure_project_archive_import_output,
     structure_project_archive_inspect_output,
 )
 from tools.project_docs_plan_tools import (
@@ -4850,7 +4852,7 @@ async def lab_report_export(
     name="project_archive",
     tags={
         "project", "archive", "backup", "inventory", "mutating", "requires-confirmation",
-        "structured-inspect", "structured-export",
+        "strict-output", "structured-inspect", "structured-export", "structured-import",
     },
 )
 async def project_archive(
@@ -4880,8 +4882,8 @@ async def project_archive(
         str | None,
         "Exact process-local confirmation HMAC returned by the latest export/import preview",
     ] = None,
-) -> str | ProjectArchiveInspectOutput | ProjectArchiveExportOutput:
-    """Inspect with structured output, or export/import an archive as a project."""
+) -> ProjectArchiveInspectOutput | ProjectArchiveExportOutput | ProjectArchiveImportOutput:
+    """Inspect, export or import an archive with bounded structured output."""
     if action == "inspect":
         if file_path is None:
             return structure_project_archive_inspect_output(
@@ -4891,13 +4893,29 @@ async def project_archive(
         return structure_project_archive_inspect_output(result)
     if action == "import":
         if file_path is None:
-            return json.dumps({"error": "file_path is required for action='import'"})
+            result = json.dumps({"error": "file_path is required for action='import'"})
+            return structure_project_archive_import_output(
+                result,
+                new_project_id=new_project_id,
+                name=name,
+                allow_image_import=allow_image_import,
+                confirm=confirm,
+                expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+            )
         app: IAppContext = ctx.request_context.lifespan_context
-        return await project_archive_import_impl(
+        result = await project_archive_import_impl(
             app.gns3,
             file_path=file_path,
             name=name,
             new_project_id=new_project_id,
+            allow_image_import=allow_image_import,
+            confirm=confirm,
+            expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+        )
+        return structure_project_archive_import_output(
+            result,
+            new_project_id=new_project_id,
+            name=name,
             allow_image_import=allow_image_import,
             confirm=confirm,
             expected_plan_hmac_sha256=expected_plan_hmac_sha256,
@@ -9386,12 +9404,13 @@ TOOL_REGISTRY = {
         "capabilities": [
             "read-only", "archive-validation", "dependency-manifest", "mutating",
             "requires-confirmation", "bounded-streaming-export", "bounded-streaming-import",
-            "structured-inspect-output", "structured-export-output",
+            "strict-output", "structured-inspect-output", "structured-export-output",
+            "structured-import-output",
         ],
         "resources": [],
         "description": (
-            "Inspect/export return bounded structured output; import returns bounded JSON text "
-            "pending its separate mutation/reconciliation output model"
+            "Inspect, export, and import return bounded strict structured output; import preserves "
+            "UUID-correlated created/partial/uncertain outcomes after bounded reconciliation"
         ),
         "actions": ["inspect", "export", "import"],
     },

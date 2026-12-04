@@ -14,12 +14,12 @@ import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
-from urllib.parse import urlsplit
 
 from error_utils import create_error_response, redacted_exception_summary
 from interfaces import IGns3Client
 from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from tools.project_archive_output_models import sanitize_server_origin
 from tools.project_archive_tools import (
     _MAX_OUTPUT_BYTES,
     _MAX_TOPOLOGY_RECORDS,
@@ -99,26 +99,6 @@ def _allowlist_root_index(target: Path, limits: _Limits) -> int:
         if target.parent.is_relative_to(root):
             return index
     raise PermissionError("The destination is outside the configured export roots")
-
-
-def _public_server_origin(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parts = urlsplit(value)
-        hostname = parts.hostname
-        if (
-            parts.scheme not in {"http", "https"}
-            or not hostname
-            or parts.username is not None
-            or parts.password is not None
-        ):
-            return None
-        port = parts.port
-        host = f"[{hostname}]" if ":" in hostname else hostname
-        return f"{parts.scheme.casefold()}://{host}" + (f":{port}" if port else "")
-    except ValueError:
-        return None
 
 
 def _fingerprint(value: dict[str, Any]) -> str:
@@ -318,7 +298,7 @@ def _preview(
         "status": status,
         "dry_run": True,
         "target": {
-            "server": _public_server_origin(plan["server"]),
+            "server": sanitize_server_origin(plan["server"]),
             "project_id": plan["project"]["project_id"],
             "project_name": plan["project"]["name"],
             "project_status": plan["project"]["status"],

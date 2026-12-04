@@ -21,6 +21,7 @@ from error_utils import create_error_response, redacted_exception_summary
 from interfaces import IGns3Client
 from models import ErrorCode, is_safe_project_name
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from tools.project_archive_output_models import sanitize_server_origin
 from tools.project_archive_tools import (
     _ArchiveFailure,
     _MAX_CENTRAL_DIRECTORY_BYTES,
@@ -651,7 +652,7 @@ def _preview(
         },
         "new_project_id": plan["new_project_id"],
         "target_preflight": {
-            "server": plan["server"],
+            "server": sanitize_server_origin(plan["server"]),
             "gns3_version": target_state["target_version"],
             "source_version_matches_target": manifest["gns3_version"]
             == target_state["target_version"],
