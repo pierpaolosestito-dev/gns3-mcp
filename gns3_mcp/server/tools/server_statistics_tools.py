@@ -12,6 +12,7 @@ from admin_profile import (
     AdminProfileDisabledError,
     require_verified_superadmin,
 )
+from exceptions import GNS3ControllerReleaseFeatureUnsupportedError
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -531,6 +532,8 @@ async def server_statistics_impl(
         raise
     except asyncio.TimeoutError:
         return _failure("deadline_exceeded")
+    except GNS3ControllerReleaseFeatureUnsupportedError:
+        return _failure("unsupported_controller_release")
     except Exception:
         return _failure("statistics_unavailable")
     after, after_error = await _read_compute_inventory(gns3, deadline)

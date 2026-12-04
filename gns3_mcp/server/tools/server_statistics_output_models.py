@@ -247,6 +247,7 @@ class ServerStatisticsError(_ServerStatisticsModel):
     failure_category: Literal[
         "admin_profile_disabled",
         "superadmin_identity_required",
+        "unsupported_controller_release",
         "statistics_unavailable",
         "deadline_exceeded",
         "output_limit_exceeded",

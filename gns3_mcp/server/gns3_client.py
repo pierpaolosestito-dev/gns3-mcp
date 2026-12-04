@@ -114,6 +114,7 @@ _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
 )
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
+    "controller_statistics": (3, 1, 0, 0, 5),
     "link_show_filters_icon": (3, 1, 0, 0, 3),
     "node_file_inventory": (3, 1, 0, 0, 2),
     "template_base_config": (3, 1, 0, 0, 5),
@@ -153,6 +154,7 @@ _CONTROLLER_RELEASE_FEATURE_ROUTES: tuple[tuple[str, tuple[re.Pattern[str], ...]
             ),
         ),
     ),
+    ("controller_statistics", (re.compile(r"^/v3/statistics$"),)),
 )
 _V2_ROUTE_ALLOWLIST: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("GET", re.compile(r"^/v3/version$"), "server_version"),
