@@ -96,7 +96,12 @@ async def periodic_console_cleanup(console: ConsoleManager):
             logger.error("Error in cleanup task (%s)", type(e).__name__)
 
 
-async def refresh_current_project(gns3: GNS3Client, context: IAppContext) -> dict | None:
+async def refresh_current_project(
+    gns3: GNS3Client,
+    context: IAppContext,
+    *,
+    max_response_bytes: int | None = None,
+) -> dict | None:
     """Pick a current project only when none is selected (GM-109)
 
     Used after each successful authentication (background keep-alive every 5 min,
@@ -109,7 +114,10 @@ async def refresh_current_project(gns3: GNS3Client, context: IAppContext) -> dic
     Returns:
         The current project as GNS3 lists it (may be closed), or None
     """
-    projects = await gns3.get_projects()
+    if max_response_bytes is None:
+        projects = await gns3.get_projects()
+    else:
+        projects = await gns3.get_projects(max_response_bytes=max_response_bytes)
 
     if context.current_project_id:
         current = next(

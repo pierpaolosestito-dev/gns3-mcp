@@ -71,7 +71,7 @@ uvx gns3-mcp@latest configure --instructions
 
 ### Updating
 
-`gns3_connection(action="check")` tells the agent the MCP package version, the bounded GNS3 controller version read when connected, and whether PyPI has a newer release (`update_available`, with the command for your install). The existing `version` field remains the MCP package version; `mcp_version` labels it explicitly, while `controller_version` reports `observed` or `unknown`. Controller version is informational and does not prove endpoint or schema compatibility. The PyPI lookup waits at most 300 ms and stays silent on a slow or broken network; `GNS3_MCP_UPDATE_CHECK=false` turns it off.
+`gns3_connection(action="check")` returns bounded strict action-specific output for check/retry/reconnect, with the selected action in the result. Check reports connection state, fixed server URL, mutation policy, admin profile, redacted error, sessions, the current project and separate MCP/controller versions. While connected, the controller version GET is capped at 16 KiB/3 s; current-project inventory reads for check/retry/reconnect use an 8 MiB cap and 20 s deadline. If check cannot read project details, it keeps only the selected ID. A failed retry/reconnect project refresh leaves current_project null. The legacy version remains the MCP package version; mcp_version labels it explicitly, and controller_version is informational rather than proof of API compatibility. The optional PyPI notice waits at most 300 ms; GNS3_MCP_UPDATE_CHECK=false disables it. Retry re-authenticates; reconnect also clears console sessions and the notification subscription, while SSH proxy sessions remain open.
 
 | Installed with | Update |
 |---|---|
@@ -146,7 +146,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 
 | Tool | Actions / purpose |
 |------|-------------------|
-| `gns3_connection` | `check`, `retry`, `reconnect` |
+| `gns3_connection` | check, retry, reconnect; strict action-specific structured output |
 | `project` | `list`, `open`, `create` (safe filename-component name, preview and exact fingerprint confirmation; auto-opens; optional `resource_pool_id` creates in a pool for superadmins), `close`, `delete`, `duplicate` (native copy; safe name, preview and exact fingerprint confirmation; source must be open, unlocked and stopped). `open`, `close`, standard/pool `create`, `delete`, and `duplicate` return strict MCP structured content while preserving their JSON result shape |
 | `project_stats` | Read-only bounded native object counts with strict MCP structured output; requires the exact project UUID and an open project |
 | `access_whoami` | Read-only authenticated GNS3 username, user ID, active state and superadmin flag; sensitive profile fields are omitted |

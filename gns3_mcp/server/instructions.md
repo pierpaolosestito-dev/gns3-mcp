@@ -147,7 +147,7 @@ Automation for GNS3 v3 network labs: projects, nodes, links, device consoles (te
 | `export_topology_diagram` | SVG/PNG of the canvas |
 | `notification` | `subscribe`, `read`, `unsubscribe`, `status` |
 | `query_resource` | read any resource URI (list below) |
-| `gns3_connection` | `check`, `retry`, `reconnect` |
+| `gns3_connection` | check, retry, reconnect; strict action-specific structured output |
 | `tftp`, `http_client` | Bounded TFTP file operations and HTTP requests through the authenticated SSH proxy; `http_client.headers` is a strict text-to-text map with proxy-enforced policy |
 | `search_tools` | find tools by category or capability |
 
@@ -545,7 +545,7 @@ SSH status/history/buffer and proxy health share a streaming JSON reader with `A
 
 ## Connection
 
-The server starts without waiting for GNS3 and authenticates in the background (retry 5 s -> 300 s). `gns3_connection(action="check")` shows the state and last error, the current project, and separate MCP and GNS3 controller versions. The legacy `version` field is the MCP package version; `mcp_version` names it explicitly. `controller_version` reports an allowlisted controller version as `observed` or `unknown`, with a bounded GET only while connected. It does not determine endpoint/schema compatibility. When PyPI has a newer gns3-mcp the result adds `update_available` with the update command - tell the user. `retry` re-authenticates now, `reconnect` also clears console/SSH/notification sessions (use after a GNS3 restart; a single dropped console needs no reconnect).
+The server starts without waiting for GNS3 and authenticates in the background (retry 5 s -> 300 s). `gns3_connection(action="check")` returns bounded strict action-specific output for check/retry/reconnect; malformed or oversized runner JSON becomes a redacted invalid_response. Check reports connection state, the selected current project, mutation policy, admin profile, active sessions, and separate MCP/controller versions. The controller version GET is capped at 16 KiB/3 s; current-project inventory reads during check/retry/reconnect use an 8 MiB cap and 20 s deadline. When check cannot read project details it returns the selected ID only; a failed retry/reconnect refresh leaves current_project null. The legacy version field remains the MCP package version; mcp_version labels it explicitly. controller_version is informational, not proof of endpoint/schema compatibility. A newer PyPI release adds update_available and waits at most 300 ms; GNS3_MCP_UPDATE_CHECK=false disables it. Retry re-authenticates and refreshes project selection only when appropriate. Reconnect also clears console sessions and notification subscription; SSH proxy sessions remain open.
 
 ## Troubleshooting
 

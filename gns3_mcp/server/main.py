@@ -604,6 +604,10 @@ from tools.ios_bgp_adjacency_tools import (
     structure_ios_bgp_neighbor_wait_output,
 )
 from update_check import update_notice
+from tools.gns3_connection_output_models import (
+    GNS3ConnectionOutput,
+    structure_gns3_connection_output,
+)
 from workflow_catalog import (
     WorkflowParameterInput,
     WorkflowPrerequisiteAttestationInput,
@@ -1957,6 +1961,9 @@ async def node_setup(
 # MCP Tools - Connection Management (v0.38.0)
 # ============================================================================
 
+_CONNECTION_PROJECTS_RESPONSE_BYTES = 8 * 1024 * 1024
+_CONNECTION_PROJECTS_READ_TIMEOUT_SECONDS = 20
+
 
 def _controller_version_summary(raw: object) -> dict[str, Any]:
     version = raw.get("version") if isinstance(raw, dict) else None
@@ -1976,7 +1983,7 @@ def _controller_version_summary(raw: object) -> dict[str, Any]:
 
 @mcp.tool(
     name="gns3_connection",
-    tags={"connection", "management", "diagnostics"},
+    tags={"connection", "management", "diagnostics", "strict-output"},
 )
 async def gns3_connection(
     ctx: Context,
@@ -1984,10 +1991,10 @@ async def gns3_connection(
         Literal["check", "retry", "reconnect"],
         "Action: 'check' (status, current project, MCP/controller versions, newer gns3-mcp release), "
         "'retry' (re-auth only), "
-        "'reconnect' (re-auth + clear all console/SSH/notification sessions); "
+        "'reconnect' (re-auth + clear console and notification sessions; SSH proxy sessions remain); "
         "check also reports mutation policy and admin-profile state",
     ],
-) -> str:
+) -> GNS3ConnectionOutput:
     """Manage GNS3 server connection
 
     CRUD-style connection management tool.
@@ -1998,14 +2005,14 @@ async def gns3_connection(
           and `update_available` with the update command when PyPI has a newer release - looked up within 300 ms,
           omitted otherwise)
         - retry: Force immediate re-authentication (bypasses exponential backoff)
-        - reconnect: Full reconnect - re-authenticate AND clear all console/SSH/notification sessions.
-          Use after GNS3 server restart, project switch, or when sessions are stale.
+        - reconnect: Full reconnect - re-authenticate and clear console/notification sessions.
+          SSH proxy sessions remain open. Use after GNS3 server restart, project switch, or when sessions are stale.
 
     Args:
         action: Connection action to perform
 
     Returns:
-        JSON with connection status or reconnection result
+        Strict action-specific connection status or reconnection result
 
     Examples:
         # Check connection status
@@ -2056,7 +2063,10 @@ async def gns3_connection(
             current_project = {"id": app.current_project_id}
             if gns3.is_connected:
                 try:
-                    projects = await gns3.get_projects()
+                    projects = await asyncio.wait_for(
+                        gns3.get_projects(max_response_bytes=_CONNECTION_PROJECTS_RESPONSE_BYTES),
+                        timeout=_CONNECTION_PROJECTS_READ_TIMEOUT_SECONDS,
+                    )
                     found = next(
                         (p for p in projects if p.get("project_id") == app.current_project_id),
                         None,
@@ -2090,7 +2100,7 @@ async def gns3_connection(
         notice = await update_notice(VERSION)
         if notice:
             status["update_available"] = notice
-        return json.dumps(status, indent=2)
+        return structure_gns3_connection_output(action, json.dumps(status, indent=2))
 
     elif action == "retry":
         # Force immediate reconnection (auth only, no session cleanup)
@@ -2102,7 +2112,14 @@ async def gns3_connection(
             current = None
             try:
                 # Keeps the selected project; picks one only if none is selected (GM-109)
-                current = await refresh_current_project(gns3, app)
+                current = await asyncio.wait_for(
+                    refresh_current_project(
+                        gns3,
+                        app,
+                        max_response_bytes=_CONNECTION_PROJECTS_RESPONSE_BYTES,
+                    ),
+                    timeout=_CONNECTION_PROJECTS_READ_TIMEOUT_SECONDS,
+                )
             except Exception as e:
                 logger.warning("Failed to detect opened project (%s)", type(e).__name__)
 
@@ -2121,11 +2138,11 @@ async def gns3_connection(
                 "error": gns3.connection_error,
             }
 
-        return json.dumps(result, indent=2)
+        return structure_gns3_connection_output(action, json.dumps(result, indent=2))
 
     elif action == "reconnect":
-        # Full reconnect: re-auth + clear ALL sessions
-        logger.info("Full reconnect triggered - clearing all sessions")
+        # Full reconnect: re-auth + clear console and notification sessions
+        logger.info("Full reconnect triggered - clearing console and notification sessions")
 
         # 1. Clear console sessions
         console_sessions = app.console.list_sessions()
@@ -2146,7 +2163,14 @@ async def gns3_connection(
         if success:
             try:
                 # Keeps the selected project; picks one only if none is selected (GM-109)
-                current = await refresh_current_project(gns3, app)
+                current = await asyncio.wait_for(
+                    refresh_current_project(
+                        gns3,
+                        app,
+                        max_response_bytes=_CONNECTION_PROJECTS_RESPONSE_BYTES,
+                    ),
+                    timeout=_CONNECTION_PROJECTS_READ_TIMEOUT_SECONDS,
+                )
                 project_name = current.get("name") if current else None
             except Exception as e:
                 logger.warning("Failed to detect opened project (%s)", type(e).__name__)
@@ -2163,7 +2187,7 @@ async def gns3_connection(
             "current_project": project_name,
         }
 
-        return json.dumps(result, indent=2)
+        return structure_gns3_connection_output(action, json.dumps(result, indent=2))
 
 
 # ============================================================================
@@ -8540,10 +8564,10 @@ async def query_resource(
 TOOL_REGISTRY = {
     "gns3_connection": {
         "categories": ["connection", "management", "diagnostics"],
-        "capabilities": ["CRUD", "mutating"],
+        "capabilities": ["CRUD", "mutating", "strict-output"],
         "resources": [],
-        "description": "Check MCP/controller versions, mutation policy, administrative profile and connection state; "
-        "retry auth or reconnect with session cleanup",
+        "description": "Check MCP/controller versions, mutation policy, administrative profile and connection state "
+        "with strict output; retry auth or reconnect with session cleanup",
         "actions": ["check", "retry", "reconnect"],
     },
     "project": {
