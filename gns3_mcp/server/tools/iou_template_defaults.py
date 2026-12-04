@@ -12,6 +12,7 @@ _CONTROLLER_RELEASE_RESPONSE_BYTES = 16 * 1024
 _CONTROLLER_RELEASE_TIMEOUT_SECONDS = 3.0
 _CONTROLLER_RELEASE_PATTERN = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:\.(0|[1-9][0-9]*))?"
     r"(?:(a|b|rc)(0|[1-9][0-9]*))?$"
 )
 
@@ -40,14 +41,24 @@ _IOU_DEFAULTS_V3_1_A7 = {
 }
 # Keep this allowlist exact: an unaudited patch/prerelease must not inherit a nearby profile.
 _IOU_DEFAULTS_BY_RELEASE = {
+    "2.2.53": _IOU_DEFAULTS_PRE_2_2_57,
     "2.2.54": _IOU_DEFAULTS_PRE_2_2_57,
     "2.2.55": _IOU_DEFAULTS_PRE_2_2_57,
+    "2.2.56": _IOU_DEFAULTS_PRE_2_2_57,
     "2.2.56.1": _IOU_DEFAULTS_PRE_2_2_57,
     "2.2.57": _IOU_DEFAULTS_POST_2_2_57,
     "2.2.58": _IOU_DEFAULTS_POST_2_2_57,
+    "2.2.58.1": _IOU_DEFAULTS_POST_2_2_57,
     "2.2.59": _IOU_DEFAULTS_POST_2_2_57,
     "2.2.60": _IOU_DEFAULTS_POST_2_2_57,
     "2.2.61": _IOU_DEFAULTS_POST_2_2_57,
+    "2.2.62": _IOU_DEFAULTS_POST_2_2_57,
+    "3.0.0": _IOU_DEFAULTS_PRE_2_2_57,
+    "3.0.1": _IOU_DEFAULTS_PRE_2_2_57,
+    "3.0.2": _IOU_DEFAULTS_PRE_2_2_57,
+    "3.0.3": _IOU_DEFAULTS_PRE_2_2_57,
+    "3.0.4": _IOU_DEFAULTS_PRE_2_2_57,
+    "3.0.5": _IOU_DEFAULTS_PRE_2_2_57,
     "3.0.6": _IOU_DEFAULTS_PRE_2_2_57,
     "3.1.0a1": _IOU_DEFAULTS_POST_2_2_57,
     "3.1.0a2": _IOU_DEFAULTS_POST_2_2_57,

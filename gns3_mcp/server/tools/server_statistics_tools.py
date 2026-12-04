@@ -140,6 +140,21 @@ def _normalize_compute_record(raw: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_legacy_compute_statistics(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, list):
+        raise _StatisticsResponseError("Legacy server statistics must be an array")
+    compute_count = len(raw)
+    computes = [
+        _normalize_compute_record(item)
+        for item in raw[:_RECORD_LIMIT]
+    ]
+    if compute_count <= _RECORD_LIMIT:
+        ids = [record["compute_id"] for record in computes]
+        if len(set(ids)) != len(ids):
+            raise _StatisticsResponseError("Duplicate compute statistics IDs")
+    return {"compute_count": compute_count, "computes": computes}
+
+
 def _normalize_webwireshark_container(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise _StatisticsResponseError("Web Wireshark entry must be an object")
@@ -186,7 +201,11 @@ def _normalize_map(raw: Any, field: str) -> tuple[list[tuple[str, int]], int]:
 def _normalize_server_statistics(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise _StatisticsResponseError("Server statistics must be an object")
-    uptime = _require_int(raw.get("uptime_seconds"), "uptime_seconds")
+    uptime = (
+        _require_int(raw["uptime_seconds"], "uptime_seconds")
+        if "uptime_seconds" in raw
+        else None
+    )
     raw_computes = raw.get("computes")
     if not isinstance(raw_computes, list):
         raise _StatisticsResponseError("Compute statistics must be an array")
@@ -387,7 +406,8 @@ def _statistics_payload(
         "after_failure_category": after_error,
     }
     complete = (
-        inventory_stable
+        normalized["uptime_seconds"] is not None
+        and inventory_stable
         and compute_ids_complete
         and unknown_count == 0
         and not missing_connected
@@ -403,7 +423,9 @@ def _statistics_payload(
     return {
         "status": "complete" if complete else "partial",
         "observation": (
-            "controller_global_aggregation_is_not_an_atomic_snapshot; complete means no known omissions"
+            "controller_global_aggregation_is_not_an_atomic_snapshot; uptime unavailable before v3.1.0a5"
+            if normalized["uptime_seconds"] is None
+            else "controller_global_aggregation_is_not_an_atomic_snapshot; complete means no known omissions"
         ),
         "uptime_seconds": normalized["uptime_seconds"],
         "computes": compute_rows,
@@ -497,6 +519,41 @@ def _bounded_output(
         counts[largest_key] //= 2
 
 
+def _bounded_compute_only_output(normalized: dict[str, Any]) -> str | None:
+    output_count = len(normalized["computes"])
+    while True:
+        payload = {
+            "status": "partial",
+            "scope": "compute_only",
+            "observation": (
+                "v3_0_statistics_lists_compute_metrics_only_and_may_skip_failed_computes;"
+                "_global_counts_and_uptime_unavailable"
+            ),
+            "computes": normalized["computes"][:output_count],
+            "records": {
+                "total": normalized["compute_count"],
+                "returned": output_count,
+                "omitted": normalized["compute_count"] - output_count,
+            },
+            "limits": {
+                "response_bytes": _RESPONSE_BYTES,
+                "record_limit": _RECORD_LIMIT,
+                "text_characters": 256,
+                "deadline_seconds": int(_DEADLINE_SECONDS),
+                "output_bytes": _OUTPUT_BYTES,
+            },
+        }
+        try:
+            result = json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        except (TypeError, ValueError):
+            return None
+        if len(result.encode("utf-8")) <= _OUTPUT_BYTES:
+            return result
+        if output_count == 0:
+            return None
+        output_count //= 2
+
+
 async def server_statistics_impl(
     gns3: "IGns3Client", *, admin_profile_enabled: bool
 ) -> str:
@@ -534,8 +591,33 @@ async def server_statistics_impl(
         return _failure("deadline_exceeded")
     except GNS3ControllerReleaseFeatureUnsupportedError:
         return _failure("unsupported_controller_release")
+    except ValueError:
+        return json.dumps(
+            {
+                "status": "invalid_response",
+                "failure_category": "server_statistics_output_invalid",
+            },
+            separators=(",", ":"),
+        )
     except Exception:
         return _failure("statistics_unavailable")
+    if isinstance(raw, list):
+        try:
+            normalized_legacy = _normalize_legacy_compute_statistics(raw)
+        except (TypeError, ValueError, OverflowError):
+            return json.dumps(
+                {
+                    "status": "invalid_response",
+                    "failure_category": "server_statistics_output_invalid",
+                },
+                separators=(",", ":"),
+            )
+        result = _bounded_compute_only_output(normalized_legacy)
+        if asyncio.get_running_loop().time() > deadline:
+            return _failure("deadline_exceeded")
+        if result is None:
+            return _failure("output_limit_exceeded")
+        return result
     after, after_error = await _read_compute_inventory(gns3, deadline)
 
     try:

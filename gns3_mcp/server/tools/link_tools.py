@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Any, Dict, List
 from uuid import UUID
 
 from error_utils import create_error_response, redacted_exception_summary
+from exceptions import (
+    GNS3ApiVersionUnsupportedError,
+    GNS3ControllerReleaseFeatureUnsupportedError,
+    GNS3LinkIfaceFallbackPrivilegeError,
+)
 from link_validator import LinkValidator
 from models import (
     CompletedOperation,
@@ -23,6 +28,7 @@ from models import (
     OperationResult,
     validate_connection_operations,
 )
+from link_iface_output_models import LinkIfaceRecovered, LinkIfaceSuccess
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -31,7 +37,9 @@ logger = logging.getLogger(__name__)
 
 _LINK_DETAIL_MAX_BYTES = 512 * 1024
 _LINK_FILTERS_MAX_BYTES = 256 * 1024
+_LINK_IFACE_MAX_BYTES = 16 * 1024
 _LINK_OUTPUT_MAX_BYTES = 768 * 1024
+_LINK_IFACE_OUTPUT_MAX_BYTES = 8 * 1024
 _LINK_DETAIL_CONTROLLER_FIELDS = frozenset(
     {
         "link_id",
@@ -237,6 +245,151 @@ async def get_link_available_filters_impl(
         if type(exc).__name__ == "GNS3ResponseTooLargeError":
             return _link_read_error("invalid_response", "link_filters_exceeded_response_limit")
         return _link_read_error("read_error", type(exc).__name__)
+
+
+def _link_iface_error(status: str, category: str) -> str:
+    return json.dumps(
+        {"status": status, "failure_category": category},
+        separators=(",", ":"),
+    )
+
+
+def _normalize_link_iface(
+    raw: Any, project_id: str, link_id: str, source: str
+) -> str:
+    if not isinstance(raw, dict):
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    common_fields = {"node_id", "type"}
+    has_kind = "kind" in raw
+    kind = raw.get("kind")
+    if has_kind:
+        if kind == "udp":
+            expected_fields = common_fields | {"kind", "lport", "rhost", "rport"}
+        elif kind == "ethernet":
+            expected_fields = common_fields | {"kind", "interface"}
+        else:
+            return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    elif set(raw) == common_fields | {"lport", "rhost", "rport"}:
+        kind = "udp"
+        expected_fields = common_fields | {"lport", "rhost", "rport"}
+    elif set(raw) == common_fields | {"interface"}:
+        kind = "ethernet"
+        expected_fields = common_fields | {"interface"}
+    else:
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    if set(raw) != expected_fields:
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+
+    try:
+        node_id = _canonical_link_target(raw.get("node_id"), "node_id")
+    except (TypeError, ValueError):
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    port_type = raw.get("type")
+    if not isinstance(port_type, str) or len(port_type) > 256:
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+
+    iface: dict[str, Any] = {"kind": kind, "node_id": node_id, "type": port_type}
+    if kind == "udp":
+        local_port = raw.get("lport")
+        remote_port = raw.get("rport")
+        remote_host = raw.get("rhost")
+        if (
+            type(local_port) is not int
+            or not 0 <= local_port <= 65_535
+            or type(remote_port) is not int
+            or not 0 <= remote_port <= 65_535
+            or not isinstance(remote_host, str)
+            or len(remote_host) > 256
+        ):
+            return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+        iface.update(lport=local_port, rhost=remote_host, rport=remote_port)
+    else:
+        interface = raw.get("interface")
+        if not isinstance(interface, str) or len(interface) > 256:
+            return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+        iface["interface"] = interface
+
+    target = {"project_id": project_id, "link_id": link_id}
+    if source == "controller_link_iface":
+        model = LinkIfaceSuccess.model_validate(
+            {
+                "status": "ok",
+                "source": source,
+                "target": target,
+                "iface": iface,
+            },
+            strict=True,
+        )
+    elif source == "node_detail_fallback":
+        model = LinkIfaceRecovered.model_validate(
+            {
+                "status": "partial",
+                "source": source,
+                "freshness": "compute_refresh_or_controller_cache",
+                "target": target,
+                "iface": iface,
+            },
+            strict=True,
+        )
+    else:
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    try:
+        encoded = json.dumps(
+            model.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=True
+        )
+    except (TypeError, ValueError):
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    if len(encoded.encode("utf-8")) > _LINK_IFACE_OUTPUT_MAX_BYTES:
+        return _link_iface_error("invalid_response", "link_iface_schema_mismatch")
+    return encoded
+
+
+async def get_link_iface_impl(
+    gns3: "IGns3Client", project_id: str, link_id: str
+) -> str:
+    """Read the effective Cloud/NAT interface mapping for one exact link."""
+    project_uuid = _canonical_link_target(project_id, "project_id")
+    link_uuid = _canonical_link_target(link_id, "link_id")
+    try:
+        raw, source = await asyncio.wait_for(
+            gns3.get_link_iface(
+                project_uuid,
+                link_uuid,
+                max_response_bytes=_LINK_IFACE_MAX_BYTES,
+            ),
+            timeout=45,
+        )
+        return _normalize_link_iface(raw, project_uuid, link_uuid, source)
+    except asyncio.TimeoutError:
+        return _link_iface_error("timed_out", "link_iface_timeout")
+    except GNS3ControllerReleaseFeatureUnsupportedError:
+        return _link_iface_error(
+            "unsupported_controller_release", "unsupported_controller_release_feature"
+        )
+    except GNS3ApiVersionUnsupportedError:
+        return _link_iface_error("unsupported_api_version", "unsupported_api_version")
+    except GNS3LinkIfaceFallbackPrivilegeError:
+        return _link_iface_error(
+            "forbidden", "link_iface_fallback_requires_node_audit"
+        )
+    except (TypeError, ValueError) as exc:
+        category = (
+            "link_iface_exceeded_response_limit"
+            if type(exc).__name__ == "GNS3ResponseTooLargeError"
+            else "link_iface_schema_mismatch"
+        )
+        return _link_iface_error("invalid_response", category)
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code == 404:
+            return _link_iface_error("not_found", "link_not_found")
+        if status_code == 409:
+            return _link_iface_error("unavailable", "link_iface_mapping_unavailable")
+        if status_code == 403:
+            return _link_iface_error("forbidden", "link_audit_privilege_required")
+        if type(exc).__name__ == "GNS3ResponseTooLargeError":
+            return _link_iface_error("invalid_response", "link_iface_exceeded_response_limit")
+        return _link_iface_error("read_error", "link_iface_read_error")
 
 
 async def get_links_impl(gns3: "IGns3Client", project_id: str) -> str:

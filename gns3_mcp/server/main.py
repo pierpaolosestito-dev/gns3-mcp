@@ -298,6 +298,7 @@ from tools.lab_preflight_output_models import (
     structure_lab_preflight_output,
 )
 from tools.link_batch_output_models import structure_link_batch_output
+from tools.link_iface_output_models import structure_link_iface_output
 from tools.link_plan_tools import link_batch_plan_impl
 from tools.link_reset_output_models import structure_link_reset_output
 from tools.link_capture_tools import (
@@ -321,7 +322,11 @@ from tools.pcap_analysis_output_models import (
 )
 from tools.pcap_analysis_tools import pcap_frame_search_impl, pcap_timeline_impl
 from tools.link_reset_tools import link_reset_plan_impl
-from tools.link_tools import get_link_available_filters_impl, get_link_detail_impl
+from tools.link_tools import (
+    get_link_available_filters_impl,
+    get_link_detail_impl,
+    get_link_iface_impl,
+)
 from tools.marker_tools import (
     link_markers_create_impl,
     link_markers_delete_impl,
@@ -2665,7 +2670,7 @@ async def project_stats(
     annotations={"read_only": True},
 )
 async def server_statistics(ctx: Context) -> ServerStatisticsOutput:
-    """Read bounded controller-wide resource and lab statistics as a verified superadmin."""
+    """Read bounded version-aware controller statistics as a verified superadmin."""
     app: AppContext = ctx.request_context.lifespan_context
     result = await server_statistics_impl(
         app.gns3,
@@ -3861,14 +3866,25 @@ async def console(
 async def link(
     ctx: Context,
     action: Annotated[
-        Literal["list", "detail", "filters", "batch", "update", "reset"],
-        "Action: 'list' (list links), 'detail' (read one exact link), 'filters' (read available filters for one exact link), 'batch' (preview and confirm ordered connect/disconnect operations), 'update' (preview and conditionally update one exact link branch), or 'reset' (preview and confirm one non-conditional exact-link reset)",
+        Literal["list", "detail", "filters", "iface", "batch", "update", "reset"],
+        (
+            "Actions: list links; read exact-link detail, filters, or effective Cloud/NAT interface "
+            "(iface on audited v3.0.5/.6 and v3.1.0a1-a7; partial fallback on a5-a7); "
+            "preview/confirm "
+            "connect-disconnect batches, one conditional "
+            "link update, or one non-conditional exact-link reset."
+        ),
     ],
     project_id: Annotated[
-        str | None, "Project ID for 'list', 'detail', 'filters', 'update', or 'reset'; explicit 'batch' target (batch defaults to the selected project)"
+        str | None,
+        (
+            "Project ID for list/detail/filters/iface/update/reset; explicit batch target "
+            "(batch defaults to the selected project)"
+        ),
     ] = None,
     link_id: Annotated[
-        str | None, "Exact link UUID required for 'detail', 'filters', 'update', and 'reset'"
+        str | None,
+        "Exact link UUID required for detail/filters/iface/update/reset",
     ] = None,
     connections: Annotated[
         List[LinkOperation] | None,
@@ -3915,6 +3931,8 @@ async def link(
         - list: List all links in a project
         - detail: Read one link by exact project and link UUID; output omits capture filesystem paths
         - filters: List the filter capabilities available on one exact link
+        - iface: Read effective Cloud/NAT interface details for one exact link on audited tags
+          v3.0.5/.6 and v3.1.0a1-a7; the a5-a7 node-detail fallback is partial with uncertain freshness.
         - batch: Preview an ordered batch, then apply only with its exact fingerprint
         - update: Preview and apply one conditional per-link update branch (suspend, filters, link_style, show_filters_icon)
         - reset: Preview and reset one exact link once; GNS3 does not accept If-Match on this route
@@ -3940,6 +3958,7 @@ async def link(
         # Read an exact link and see the filter capabilities reported for it
         >>> link(action="detail", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
         >>> link(action="filters", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
+        >>> link(action="iface", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>")
         >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>", suspend=True)
         >>> link(action="update", project_id="<canonical-project-uuid>", link_id="<canonical-link-uuid>",
         ...      filters={"delay": [25, 5]}, confirm=True, expected_plan_sha256="<hash-from-preview>")
@@ -3979,8 +3998,8 @@ async def link(
     possible POST, and uncertain outcomes must not be retried blindly.
 
     Mutating 'batch', 'update', and 'reset' actions return strict action-specific
-    structured content with their bounded JSON text. The 'list', 'detail', and 'filters'
-    action formats remain unchanged.
+    structured content with their bounded JSON text. The list/detail/filters formats
+    remain unchanged; iface returns strict structured content.
 
     Returns: detail/filter data for their read actions, preview/confirmed per-operation
     results for 'batch', a preview/reconciled result for 'update' or 'reset', or a list of links
@@ -4002,6 +4021,12 @@ async def link(
         if not project_id or not link_id:
             raise ValueError("project_id and link_id are required for 'filters' action")
         return await get_link_available_filters_impl(app.gns3, project_id, link_id)
+
+    elif action == "iface":
+        if not project_id or not link_id:
+            raise ValueError("project_id and link_id are required for 'iface' action")
+        result = await get_link_iface_impl(app.gns3, project_id, link_id)
+        return structure_link_iface_output(result)
 
     elif action == "update":
         if not project_id or not link_id:
@@ -9032,7 +9057,7 @@ TOOL_REGISTRY = {
         "capabilities": ["read-only", "bounded", "strict-output", "coverage-aware"],
         "resources": [],
         "description": (
-            "Read allowlisted controller-wide compute, project, node, link, and Web Wireshark statistics; "
+            "Read source-audited GNS3 v3 statistics, including explicit partial outputs for legacy releases; "
             "requires the admin profile and verified superadmin identity"
         ),
         "actions": ["get"],
@@ -9319,6 +9344,8 @@ TOOL_REGISTRY = {
             "bounded",
             "detail",
             "filter-discovery",
+            "interface-discovery",
+            "strict-output",
             "conditional-update",
             "non-conditional-reset",
             "batch",
@@ -9329,8 +9356,12 @@ TOOL_REGISTRY = {
             "reconciliation",
         ],
         "resources": ["links://{project_id}/"],
-        "description": "List or read links, discover per-link filter capabilities, conditionally update or preview/reset one exact link, or apply a reconciled ordered connect/disconnect batch",
-        "actions": ["list", "detail", "filters", "batch", "update", "reset"],
+        "description": (
+            "List or read links, discover per-link filters and source-audited Cloud/NAT interface mappings, "
+            "conditionally update or preview/reset one exact link, or apply a reconciled "
+            "ordered connect/disconnect batch"
+        ),
+        "actions": ["list", "detail", "filters", "iface", "batch", "update", "reset"],
     },
     "link_markers": {
         "categories": ["connection", "packet-inspection", "marker", "inventory", "management", "network"],

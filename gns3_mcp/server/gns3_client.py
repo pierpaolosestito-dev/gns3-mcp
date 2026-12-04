@@ -37,6 +37,7 @@ from exceptions import (
     GNS3ApiKeyMutationError,
     GNS3ApiVersionUnsupportedError,
     GNS3ControllerReleaseFeatureUnsupportedError,
+    GNS3LinkIfaceFallbackPrivilegeError,
     GNS3LinkCreateResponseError,
     GNS3ImageNotFoundError,
     GNS3NodeCreateResponseError,
@@ -114,11 +115,34 @@ _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
 )
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
+    "cloud_nat_node_detail_refresh": (3, 1, 0, 0, 5),
     "controller_statistics": (3, 1, 0, 0, 5),
+    "link_iface": (3, 0, 5, 3, 0),
     "link_show_filters_icon": (3, 1, 0, 0, 3),
     "node_file_inventory": (3, 1, 0, 0, 2),
     "template_base_config": (3, 1, 0, 0, 5),
     "traffic_markers": (3, 1, 0, 0, 5),
+}
+_CONTROLLER_STATISTICS_COMPUTE_ONLY_RELEASES = frozenset(
+    (3, 0, patch, 3, 0) for patch in range(7)
+)
+_CONTROLLER_STATISTICS_PRE_UPTIME_RELEASES = frozenset(
+    (3, 1, 0, 0, alpha) for alpha in range(1, 5)
+)
+_CONTROLLER_STATISTICS_COMPATIBLE_RELEASES = (
+    _CONTROLLER_STATISTICS_COMPUTE_ONLY_RELEASES
+    | _CONTROLLER_STATISTICS_PRE_UPTIME_RELEASES
+)
+_CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES = frozenset(
+    {(3, 0, 5, 3, 0), (3, 0, 6, 3, 0)}
+    | {(3, 1, 0, 0, alpha) for alpha in range(1, 8)}
+)
+_CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES = frozenset(
+    (3, 1, 0, 0, alpha) for alpha in range(5, 8)
+)
+_CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
+    "cloud_nat_node_detail_refresh": _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES,
+    "link_iface": _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES,
 }
 _CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 3.0
 _CONTROLLER_RELEASE_PREFLIGHT_RESPONSE_BYTES = 16 * 1024
@@ -151,6 +175,15 @@ _CONTROLLER_RELEASE_FEATURE_ROUTES: tuple[tuple[str, tuple[re.Pattern[str], ...]
             re.compile(
                 rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/"
                 rf"{_API_VERSION_UUID_SEGMENT}/files$"
+            ),
+        ),
+    ),
+    (
+        "link_iface",
+        (
+            re.compile(
+                rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links/"
+                rf"{_API_VERSION_UUID_SEGMENT}/iface$"
             ),
         ),
     ),
@@ -746,9 +779,18 @@ class GNS3Client(IGns3Client):
             raise GNS3ControllerReleaseFeatureUnsupportedError(
                 feature, None, "version_unavailable"
             )
-        if release_order < minimum_release:
+        statistics_compatibility = (
+            feature == "controller_statistics"
+            and release_order in _CONTROLLER_STATISTICS_COMPATIBLE_RELEASES
+        )
+        if release_order < minimum_release and not statistics_compatibility:
             raise GNS3ControllerReleaseFeatureUnsupportedError(
                 feature, version, "release_too_old"
+            )
+        compatible_releases = _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES.get(feature)
+        if compatible_releases is not None and release_order not in compatible_releases:
+            raise GNS3ControllerReleaseFeatureUnsupportedError(
+                feature, version, "release_not_audited"
             )
 
     async def require_controller_release_feature(self, feature: str) -> None:
@@ -1507,16 +1549,25 @@ class GNS3Client(IGns3Client):
 
     async def get_server_statistics(
         self, *, max_response_bytes: int | None = None
-    ) -> Dict[str, Any]:
-        """GET controller-wide statistics with an optional decoded-body cap."""
+    ) -> Any:
+        """GET statistics in an audited aggregate-object or legacy compute-list shape."""
         await self._ensure_authenticated()
         response = await self._get_json(
             f"{self.base_url}/v3/statistics",
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )
-        if not isinstance(response, dict):
-            raise ValueError("GNS3 server statistics response must be a JSON object")
+        release_order = _controller_release_order(self._controller_version_cache or "")
+        if release_order in _CONTROLLER_STATISTICS_COMPUTE_ONLY_RELEASES:
+            if not isinstance(response, list):
+                raise ValueError("GNS3 v3.0 server statistics response must be an array")
+        elif not isinstance(response, dict):
+            raise ValueError("GNS3 server statistics response must be an object")
+        elif (
+            release_order in _CONTROLLER_STATISTICS_PRE_UPTIME_RELEASES
+            and "uptime_seconds" in response
+        ):
+            raise ValueError("GNS3 pre-a5 statistics response unexpectedly includes uptime")
         return response
 
     async def get_server_settings(
@@ -3478,6 +3529,161 @@ class GNS3Client(IGns3Client):
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ValueError("GNS3 available link filters response must be an array of objects")
         return payload
+
+    async def get_link_iface(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> tuple[Dict[str, Any], str]:
+        """Read exact-link Cloud/NAT interface data, with an audited optional fallback."""
+        project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        link_id = _canonical_snapshot_uuid(link_id, "link_id")
+        await self.require_controller_release_feature("link_iface")
+        await self._ensure_authenticated()
+        try:
+            payload = await asyncio.wait_for(
+                self._get_json(
+                    f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+                    f"{quote(link_id, safe='')}/iface",
+                    headers=self._headers(),
+                    max_response_bytes=max_response_bytes,
+                ),
+                timeout=20,
+            )
+        except Exception as exc:
+            if getattr(getattr(exc, "response", None), "status_code", None) != 409:
+                raise
+            try:
+                await self.require_controller_release_feature(
+                    "cloud_nat_node_detail_refresh"
+                )
+            except (
+                GNS3ApiVersionUnsupportedError,
+                GNS3ControllerReleaseFeatureUnsupportedError,
+            ):
+                raise exc from None
+            payload = await self._get_link_iface_from_node_details(
+                project_id, link_id
+            )
+            if payload is None:
+                raise exc from None
+            return payload, "node_detail_fallback"
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 link interface response must be an object")
+        return payload, "controller_link_iface"
+
+    async def _get_link_iface_from_node_details(
+        self, project_id: str, link_id: str
+    ) -> Dict[str, Any] | None:
+        """Recover a port-zero mapping from a refreshed Cloud/NAT node detail."""
+        link, _etag = await asyncio.wait_for(
+            self.get_link_with_etag(
+                project_id, link_id, max_response_bytes=512 * 1024
+            ),
+            timeout=10,
+        )
+        if not isinstance(link, dict):
+            raise ValueError("GNS3 link detail identity is invalid")
+        try:
+            returned_link_id = _canonical_snapshot_uuid(link.get("link_id"), "link_id")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("GNS3 link detail identity is invalid") from exc
+        if returned_link_id != link_id:
+            raise ValueError("GNS3 link detail identity did not match the target")
+        returned_project_id = link.get("project_id")
+        if returned_project_id is not None:
+            try:
+                returned_project_id = _canonical_snapshot_uuid(
+                    returned_project_id, "project_id"
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("GNS3 link project identity is invalid") from exc
+            if returned_project_id != project_id:
+                raise ValueError("GNS3 link project identity did not match the target")
+        endpoints = link.get("nodes")
+        if not isinstance(endpoints, list) or len(endpoints) != 2:
+            raise ValueError("GNS3 link detail endpoints are invalid")
+
+        matches: list[Dict[str, Any]] = []
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                raise ValueError("GNS3 link endpoint is invalid")
+            node_id = _canonical_snapshot_uuid(endpoint.get("node_id"), "node_id")
+            adapter_number = endpoint.get("adapter_number")
+            port_number = endpoint.get("port_number")
+            if (
+                type(adapter_number) is not int
+                or adapter_number < 0
+                or type(port_number) is not int
+                or not 0 <= port_number <= 65_535
+            ):
+                raise ValueError("GNS3 link endpoint port is invalid")
+            try:
+                node, _node_etag = await asyncio.wait_for(
+                    self.get_node_with_etag(
+                        project_id,
+                        node_id,
+                        expected_node_id=node_id,
+                        max_response_bytes=512 * 1024,
+                        timeout=10,
+                    ),
+                    timeout=10,
+                )
+            except Exception as exc:
+                if getattr(getattr(exc, "response", None), "status_code", None) == 403:
+                    raise GNS3LinkIfaceFallbackPrivilegeError() from None
+                raise
+            if not isinstance(node, dict):
+                raise ValueError("GNS3 node detail response is invalid")
+            if node.get("node_type") not in {"cloud", "nat"}:
+                continue
+            properties = node.get("properties")
+            ports_mapping = properties.get("ports_mapping") if isinstance(properties, dict) else None
+            if not isinstance(ports_mapping, list) or len(ports_mapping) > 512:
+                return None
+            for mapping in ports_mapping:
+                if not isinstance(mapping, dict):
+                    raise ValueError("GNS3 Cloud/NAT mapping entry is invalid")
+                raw_port_number = mapping.get("port_number")
+                if type(raw_port_number) is int:
+                    mapped_port = raw_port_number
+                elif isinstance(raw_port_number, str) and re.fullmatch(
+                    r"[0-9]{1,5}", raw_port_number
+                ):
+                    mapped_port = int(raw_port_number)
+                else:
+                    raise ValueError("GNS3 Cloud/NAT mapping port is invalid")
+                if not 0 <= mapped_port <= 65_535:
+                    raise ValueError("GNS3 Cloud/NAT mapping port is invalid")
+                if mapped_port != port_number:
+                    continue
+                port_type = mapping.get("type")
+                if not isinstance(port_type, str) or len(port_type) > 256:
+                    raise ValueError("GNS3 Cloud/NAT mapping type is invalid")
+                if "udp" in port_type.casefold():
+                    candidate = {
+                        "kind": "udp",
+                        "node_id": node_id,
+                        "type": port_type,
+                        "lport": mapping.get("lport"),
+                        "rhost": mapping.get("rhost"),
+                        "rport": mapping.get("rport"),
+                    }
+                else:
+                    candidate = {
+                        "kind": "ethernet",
+                        "node_id": node_id,
+                        "type": port_type,
+                        "interface": mapping.get("interface"),
+                    }
+                matches.append(candidate)
+                if len(matches) > 1:
+                    raise ValueError("GNS3 link has ambiguous Cloud/NAT port mappings")
+        if not matches:
+            return None
+        return matches[0]
 
     async def get_link_markers(
         self,

@@ -83,8 +83,8 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_server_statistics(
         self, *, max_response_bytes: int | None = None
-    ) -> Dict[str, Any]:
-        """GET bounded controller-wide statistics from /v3/statistics."""
+    ) -> Any:
+        """GET bounded statistics in a source-audited controller response shape."""
         pass
 
     @abstractmethod
@@ -625,6 +625,17 @@ class IGns3Client(ABC):
         max_response_bytes: int,
     ) -> List[Dict[str, Any]]:
         """GET bounded per-link filter capabilities."""
+        pass
+
+    @abstractmethod
+    async def get_link_iface(
+        self,
+        project_id: str,
+        link_id: str,
+        *,
+        max_response_bytes: int,
+    ) -> tuple[Dict[str, Any], str]:
+        """GET bounded effective Cloud/NAT interface details for one exact link."""
         pass
 
     @abstractmethod

@@ -201,12 +201,21 @@ class ServerStatisticsLimits(_ServerStatisticsModel):
     output_bytes: Literal[4_194_304]
 
 
+class ServerStatisticsComputeOnlyLimits(_ServerStatisticsModel):
+    response_bytes: Literal[8_388_608]
+    record_limit: Literal[_MAX_RECORDS]
+    text_characters: Literal[256]
+    deadline_seconds: Literal[90]
+    output_bytes: Literal[4_194_304]
+
+
 class ServerStatisticsAvailable(_ServerStatisticsModel):
     status: Literal["complete", "partial"]
     observation: Literal[
-        "controller_global_aggregation_is_not_an_atomic_snapshot; complete means no known omissions"
+        "controller_global_aggregation_is_not_an_atomic_snapshot; complete means no known omissions",
+        "controller_global_aggregation_is_not_an_atomic_snapshot; uptime unavailable before v3.1.0a5",
     ]
-    uptime_seconds: _NON_NEGATIVE_INT
+    uptime_seconds: _NON_NEGATIVE_INT | None
     computes: list[ServerComputeStatistics] = Field(max_length=_MAX_RECORDS)
     projects: ServerProjectStatistics
     nodes: ServerNodeStatistics
@@ -219,6 +228,8 @@ class ServerStatisticsAvailable(_ServerStatisticsModel):
     @model_validator(mode="after")
     def complete_has_no_known_omissions(self) -> "ServerStatisticsAvailable":
         if self.status == "complete":
+            if self.uptime_seconds is None:
+                raise ValueError("complete statistics require observed uptime")
             record_counts = self.records.model_dump().values()
             if any(count["omitted"] for count in record_counts):
                 raise ValueError("complete statistics cannot omit records")
@@ -242,6 +253,17 @@ class ServerStatisticsAvailable(_ServerStatisticsModel):
         return self
 
 
+class ServerStatisticsComputeOnlyAvailable(_ServerStatisticsModel):
+    status: Literal["partial"]
+    scope: Literal["compute_only"]
+    observation: Literal[
+        "v3_0_statistics_lists_compute_metrics_only_and_may_skip_failed_computes;_global_counts_and_uptime_unavailable"
+    ]
+    computes: list[ServerComputeStatistics] = Field(max_length=_MAX_RECORDS)
+    records: ServerStatisticsRecordCount
+    limits: ServerStatisticsComputeOnlyLimits
+
+
 class ServerStatisticsError(_ServerStatisticsModel):
     status: Literal["error"]
     failure_category: Literal[
@@ -261,6 +283,7 @@ class ServerStatisticsInvalidResponse(_ServerStatisticsModel):
 
 ServerStatisticsOutput = Union[
     ServerStatisticsAvailable,
+    ServerStatisticsComputeOnlyAvailable,
     ServerStatisticsError,
     ServerStatisticsInvalidResponse,
 ]

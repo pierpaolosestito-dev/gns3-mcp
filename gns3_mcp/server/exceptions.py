@@ -182,6 +182,20 @@ class GNS3ControllerReleaseFeatureUnsupportedError(GNS3Error):
         )
 
 
+class GNS3LinkIfaceFallbackPrivilegeError(GNS3Error):
+    """The Cloud/NAT node-detail fallback requires Node.Audit."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            message="The link interface fallback requires Node.Audit.",
+            error_code="LINK_IFACE_FALLBACK_PRIVILEGE_REQUIRED",
+            details={"required_privilege": "Node.Audit"},
+            suggestions=[
+                "Grant Node.Audit or use the direct link interface route when available."
+            ],
+        )
+
+
 class GNS3ProjectCreateResponseError(ValueError):
     """A successful project-create response violated its documented response contract."""
 
