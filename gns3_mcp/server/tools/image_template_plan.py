@@ -22,6 +22,8 @@ async def prepare_single_image_template_plan(
     image_path: str,
     payload: dict[str, Any],
     prerequisite_warning: str,
+    controller_release: dict[str, Any] | None = None,
+    controller_defaults: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Read image/template inventories and fingerprint a typed single-image template payload."""
     images: Any = await gns3.get_images(image_type=image_type, availability="available")
@@ -65,6 +67,11 @@ async def prepare_single_image_template_plan(
         "image": image_summary,
         "name_version_collisions": collisions,
     }
+    if controller_release is not None or controller_defaults is not None:
+        if not isinstance(controller_release, dict) or not isinstance(controller_defaults, dict):
+            raise ValueError("controller release and defaults must be provided together")
+        identity["controller_release"] = controller_release
+        identity["controller_defaults"] = controller_defaults
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     plan_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     preview = {
@@ -85,6 +92,9 @@ async def prepare_single_image_template_plan(
             "create precondition, so the controller remains authoritative if state changes before POST."
         ),
     }
+    if controller_release is not None:
+        preview["controller_release"] = controller_release
+        preview["controller_defaults"] = controller_defaults
     return payload, preview, plan_hash
 
 
@@ -154,18 +164,18 @@ async def create_single_image_template(
     if template is None:
         raise ValueError("Template creation returned neither a template nor an unknown outcome")
     try:
-        return json.dumps(
-            {
-                "status": "created",
-                "template": template,
-                "image": preview["image"],
-                "compute_scope": preview["compute_scope"],
-                "prerequisite_warning": preview["prerequisite_warning"],
-                "image_transfer_requested": False,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        created_output = {
+            "status": "created",
+            "template": template,
+            "image": preview["image"],
+            "compute_scope": preview["compute_scope"],
+            "prerequisite_warning": preview["prerequisite_warning"],
+            "image_transfer_requested": False,
+        }
+        for field in ("controller_release", "controller_defaults"):
+            if field in preview:
+                created_output[field] = preview[field]
+        return json.dumps(created_output, indent=2, ensure_ascii=False)
     except Exception as exc:
         return create_error_response(
             error=f"Failed to create {template_type_label} template",

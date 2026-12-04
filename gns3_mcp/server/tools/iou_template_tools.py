@@ -9,6 +9,10 @@ from tools.image_template_plan import (
     create_single_image_template,
     prepare_single_image_template_plan,
 )
+from tools.iou_template_defaults import (
+    build_iou_controller_default_summary,
+    observe_controller_release,
+)
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -175,6 +179,8 @@ async def create_iou_template_impl(
     )
 
     try:
+        controller_release = await observe_controller_release(gns3)
+        controller_defaults = build_iou_controller_default_summary(payload, controller_release)
         payload, preview, plan_hash = await prepare_single_image_template_plan(
             gns3,
             template_type="iou",
@@ -187,6 +193,8 @@ async def create_iou_template_impl(
                 "or image access on the selected compute. Configure a valid .iourc/license on the GNS3 "
                 "compute before expecting the node to start."
             ),
+            controller_release=controller_release,
+            controller_defaults=controller_defaults,
         )
         return await create_single_image_template(
             gns3, payload, preview, plan_hash, confirm, expected_plan_sha256, "IOU"

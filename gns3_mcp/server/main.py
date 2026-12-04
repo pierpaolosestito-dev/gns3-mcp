@@ -6906,8 +6906,8 @@ async def iou_template_create(
         str | None,
         "Optional default compute ID; omit to select the compute when creating each node",
     ] = None,
-    ram: Annotated[StrictInt | None, "Optional RAM in MB; GNS3 default is 1024 MB"] = None,
-    nvram: Annotated[StrictInt | None, "Optional NVRAM in KB; GNS3 default is 256 KB"] = None,
+    ram: Annotated[StrictInt | None, "Optional RAM in MB; preview reports an audited controller default"] = None,
+    nvram: Annotated[StrictInt | None, "Optional NVRAM in KB; preview reports an audited controller default"] = None,
     ethernet_adapters: Annotated[StrictInt | None, "Optional Ethernet adapter count"] = None,
     serial_adapters: Annotated[StrictInt | None, "Optional serial adapter count"] = None,
     use_default_iou_values: Annotated[StrictBool | None, "Use GNS3's default IOU values"] = None,
@@ -6928,7 +6928,7 @@ async def iou_template_create(
         "On confirmation, copy plan_sha256 from the preview to bind this call to the same plan",
     ] = None,
 ) -> SingleImageTemplateCreateOutput:
-    """Preview or create an IOU template from an indexed IOL image."""
+    """Preview or create an IOU template with source-audited defaults bound to the plan."""
     app: IAppContext = ctx.request_context.lifespan_context
     template_receipt_operation = create_iou_template_impl(
         app.gns3,
@@ -9904,7 +9904,7 @@ TOOL_REGISTRY = {
             "cancellation-receipt",
         ],
         "resources": [],
-        "description": "Preview and confirm an IOU template from an exact controller-indexed IOL image",
+        "description": "Preview and confirm an IOU template with source-audited controller defaults",
         "actions": ["preview", "create"],
     },
     "vpcs_template_create": {

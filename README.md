@@ -231,7 +231,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `qemu_template_create` | Preview and create a QEMU template using available controller images |
 | `dynamips_template_create` | Preview and create a Dynamips template from an available controller IOS image |
 | `dynamips_idlepc_calibrate` | Preview and confirm runtime Idle-PC calibration for one existing Dynamips node; may start/stop it |
-| `iou_template_create` | Preview and create an IOU template from an available controller IOL image |
+| `iou_template_create` | Preview and create an IOU template from an available controller IOL image; release-aware defaults are shown only for source-audited controller releases |
 | `vpcs_template_create` | Preview and create a custom VPCS template with a base script and console defaults |
 | `ethernet_hub_template_create` | Preview and create an Ethernet hub template with a custom port layout |
 | `ethernet_switch_template_create` | Preview and create an Ethernet switch template with typed VLAN/QinQ port mappings |

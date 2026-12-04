@@ -23,6 +23,7 @@ from tools.template_creation_output_models import (
     TemplateCreationOutcomeUnknownOutput,
     validate_creation_outcome_unknown,
 )
+from tools.iou_template_defaults import build_iou_controller_default_summary
 
 
 _MAX_TEMPLATE_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -553,6 +554,8 @@ class SingleImageTemplatePlanOutput(_TemplateOutputModel):
     plan_sha256: Annotated[StrictStr, Field(pattern=_SHA256_PATTERN.pattern)]
     confirmation_required: Literal[True]
     concurrency_note: Literal[_IMAGE_CONCURRENCY_NOTE]
+    controller_release: dict[str, Any] | None = None
+    controller_defaults: dict[str, Any] | None = None
     message: StrictStr | None = None
     next_action: StrictStr | None = None
 
@@ -572,6 +575,10 @@ class SingleImageTemplatePlanOutput(_TemplateOutputModel):
             "confirmation_required",
             "concurrency_note",
         }
+        if self.operation == "create_iou_template":
+            required |= {"controller_release", "controller_defaults"}
+        elif self.controller_release is not None or self.controller_defaults is not None:
+            raise ValueError("Dynamips template plan cannot include IOU release defaults")
         expected = {
             "preview": required | {"next_action"},
             "name_conflict": required | {"message"},
@@ -598,6 +605,8 @@ class SingleImageTemplateCreatedOutput(_TemplateOutputModel):
     ]
     prerequisite_warning: Annotated[StrictStr, Field(max_length=2048)]
     image_transfer_requested: Literal[False]
+    controller_release: dict[str, Any] | None = None
+    controller_defaults: dict[str, Any] | None = None
 
 
 QemuTemplateCreateOutput = Union[
@@ -903,15 +912,17 @@ def structure_single_image_template_create_output(
             if result.prerequisite_warning != _SINGLE_IMAGE_WARNINGS[template_type]:
                 raise ValueError("single-image template warning does not match its type")
             _check_collisions(result.name_version_collisions, payload=expected_payload)
-            actual_hash = _canonical_sha256(
-                {
-                    "template": expected_payload,
-                    "image": image.model_dump(mode="json"),
-                    "name_version_collisions": [
-                        item.model_dump(mode="json") for item in result.name_version_collisions
-                    ],
-                }
+            identity = {
+                "template": expected_payload,
+                "image": image.model_dump(mode="json"),
+                "name_version_collisions": [
+                    item.model_dump(mode="json") for item in result.name_version_collisions
+                ],
+            }
+            identity.update(
+                _validate_single_image_release_context(result, expected_payload, template_type)
             )
+            actual_hash = _canonical_sha256(identity)
             if result.plan_sha256 != actual_hash:
                 raise ValueError("single-image template plan digest does not match its inputs")
             if result.status == "preview" and (confirm or result.name_version_collisions):
@@ -935,13 +946,15 @@ def structure_single_image_template_create_output(
         _validate_template_record(
             result.template, expected_payload=expected_payload, template_type=template_type
         )
-        actual_hash = _canonical_sha256(
-            {
-                "template": expected_payload,
-                "image": result.image.model_dump(mode="json"),
-                "name_version_collisions": [],
-            }
+        identity = {
+            "template": expected_payload,
+            "image": result.image.model_dump(mode="json"),
+            "name_version_collisions": [],
+        }
+        identity.update(
+            _validate_single_image_release_context(result, expected_payload, template_type)
         )
+        actual_hash = _canonical_sha256(identity)
         if (
             not confirm
             or not isinstance(expected_plan_sha256, str)
@@ -956,3 +969,29 @@ def structure_single_image_template_create_output(
 
 def template_type_to_image_type(template_type: Literal["dynamips", "iou"]) -> Literal["ios", "iou"]:
     return "ios" if template_type == "dynamips" else "iou"
+
+
+def _validate_single_image_release_context(
+    result: SingleImageTemplatePlanOutput | SingleImageTemplateCreatedOutput,
+    expected_payload: dict[str, Any],
+    template_type: Literal["dynamips", "iou"],
+) -> dict[str, Any]:
+    release_fields = {"controller_release", "controller_defaults"}
+    present = result.model_fields_set & release_fields
+    if template_type == "dynamips":
+        if present:
+            raise ValueError("Dynamips template output cannot include IOU release defaults")
+        return {}
+    if present != release_fields:
+        raise ValueError("IOU template output requires controller release and defaults")
+    controller_release = result.controller_release
+    controller_defaults = result.controller_defaults
+    if not isinstance(controller_release, dict) or not isinstance(controller_defaults, dict):
+        raise ValueError("IOU controller release context is invalid")
+    expected_defaults = build_iou_controller_default_summary(expected_payload, controller_release)
+    if not _strict_json_equal(controller_defaults, expected_defaults):
+        raise ValueError("IOU controller defaults do not match the observed release")
+    return {
+        "controller_release": controller_release,
+        "controller_defaults": controller_defaults,
+    }
