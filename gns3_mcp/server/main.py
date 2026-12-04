@@ -150,6 +150,12 @@ from tools.gns3vm_inventory_output_models import (
 )
 from tools.gns3vm_settings_tools import gns3vm_settings_update_impl
 from tools.resource_pool_tools import resource_pool_inventory_impl, resource_pool_manage_impl
+from tools.resource_pool_manage_output_models import (
+    PoolManageStructuredOutput,
+    structure_pool_create_rename_output,
+    structure_pool_delete_output,
+    structure_pool_membership_output,
+)
 from tools.resource_pool_inventory_output_models import (
     ResourcePoolInventoryOutput,
     structure_resource_pool_inventory_output,
@@ -4565,7 +4571,7 @@ async def resource_pool_inventory(
 
 @mcp.tool(
     name="resource_pool_manage",
-    tags={"resource-pool", "project", "admin", "modifies-state", "requires-confirmation"},
+    tags={"resource-pool", "project", "admin", "modifies-state", "requires-confirmation", "strict-output"},
     annotations={"read_only": False, "destructiveHint": True},
 )
 async def resource_pool_manage(
@@ -4591,15 +4597,40 @@ async def resource_pool_manage(
         str | None,
         "Exact plan_sha256 from the latest preview; required with confirm=True",
     ] = None,
-) -> str:
+) -> PoolManageStructuredOutput:
     """Preview and confirm resource pool create/rename/delete or membership changes."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await resource_pool_manage_impl(
+    result_text = await resource_pool_manage_impl(
         app.gns3,
         action=action,
         name=name,
         resource_pool_id=resource_pool_id,
         project_id=project_id,
+        confirm=confirm,
+        expected_plan_sha256=expected_plan_sha256,
+    )
+    if action in {"create", "rename"}:
+        return structure_pool_create_rename_output(
+            action,
+            result_text,
+            name=name,
+            resource_pool_id=resource_pool_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    if action in {"add_project", "remove_project"}:
+        return structure_pool_membership_output(
+            action,
+            result_text,
+            resource_pool_id=resource_pool_id,
+            project_id=project_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
+    return structure_pool_delete_output(
+        action,
+        result_text,
+        resource_pool_id=resource_pool_id,
         confirm=confirm,
         expected_plan_sha256=expected_plan_sha256,
     )
@@ -9152,9 +9183,12 @@ TOOL_REGISTRY = {
     },
     "resource_pool_manage": {
         "categories": ["resource-pool", "project", "admin"],
-        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation", "admin"],
+        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation", "admin", "strict-output"],
         "resources": [],
-        "description": "Preview and confirm resource pool create/rename/delete or adding/removing one project",
+        "description": (
+            "Preview and confirm resource pool create/rename/delete or adding/removing one project "
+            "with strict structured output"
+        ),
         "actions": ["create", "rename", "add_project", "remove_project", "delete"],
     },
     "compute_network_interface_inventory": {
