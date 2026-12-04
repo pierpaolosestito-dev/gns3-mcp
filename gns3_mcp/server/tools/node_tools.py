@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx
 from exceptions import (
+    GNS3ControllerReleaseFeatureUnsupportedError,
     GNS3NodeCreateResponseError,
     GNS3NodeLifecycleResponseError,
     GNS3NodeUpdateResponseError,
@@ -3332,6 +3333,14 @@ async def _build_node_create_plan(
         "existing_node_count": len(nodes),
     }
     blockers = []
+    if requested_name and gns3.api_version == 2:
+        try:
+            await gns3.require_controller_release_feature("template_usage_node_name_v2")
+        except GNS3ControllerReleaseFeatureUnsupportedError:
+            blockers.append(
+                "A custom node name is unavailable on this unverified or older v2 release. "
+                "Omit node_name to let GNS3 generate the name."
+            )
     if str(project.get("status", "")).casefold() not in {
         "opened",
         "open",
@@ -3616,6 +3625,26 @@ async def create_node_impl(
                 elif receipt is not None and receipt.scope == "node_mutation":
                     receipt.set_node_target_id(result["node_id"])
         except Exception as e:
+            if isinstance(e, GNS3ControllerReleaseFeatureUnsupportedError):
+                return create_error_response(
+                    error=(
+                        "No node was created: custom node name is unavailable on this GNS3 v2 release"
+                    ),
+                    error_code=e.error_code,
+                    details=(
+                        "Controller release check failed: "
+                        f"{e.details.get('reason', 'release_unavailable')}."
+                    ),
+                    suggested_action=(
+                        "Omit node_name to let GNS3 generate the name, or use an audited "
+                        "v2.2.40–v2.2.62 release."
+                    ),
+                    context={
+                        "project_id": current_project_id,
+                        "template_id": template["template_id"],
+                        "controller_version": e.details.get("controller_version"),
+                    },
+                )
             if isinstance(e, GNS3NodeCreateResponseError):
                 response_error = e
             elif _create_may_still_finish(e):

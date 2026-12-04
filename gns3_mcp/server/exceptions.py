@@ -177,7 +177,7 @@ class GNS3ControllerReleaseFeatureUnsupportedError(GNS3Error):
             error_code="UNSUPPORTED_CONTROLLER_RELEASE_FEATURE",
             details=details,
             suggestions=[
-                "Use a GNS3 controller release that includes this feature and exposes /v3/version."
+                "Use an audited GNS3 controller release that includes this feature and exposes its version endpoint."
             ],
         )
 

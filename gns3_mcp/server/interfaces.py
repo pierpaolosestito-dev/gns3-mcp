@@ -1338,7 +1338,7 @@ class IGns3Client(ABC):
 
     @abstractmethod
     async def require_controller_release_feature(self, feature: str) -> None:
-        """Fail closed unless the configured v3 controller release has this audited feature."""
+        """Fail closed unless the selected controller API/release has this audited feature."""
         pass
 
     # Connection state attributes (not properties - simple state variables)

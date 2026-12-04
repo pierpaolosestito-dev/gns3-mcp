@@ -111,7 +111,7 @@ _API_VERSION_UUID_SEGMENT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 _API_VERSION_COMPUTE_SEGMENT = r"[A-Za-z0-9._~-]{1,128}"
 _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:(a|b|rc)(0|[1-9][0-9]*))?$"
+    r"(?:\.(0|[1-9][0-9]*))?(?:(a|b|rc)(0|[1-9][0-9]*))?$"
 )
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
@@ -122,8 +122,10 @@ _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "link_show_filters_icon": (3, 1, 0, 0, 3),
     "node_file_inventory": (3, 1, 0, 0, 2),
     "template_base_config": (3, 1, 0, 0, 5),
+    "template_usage_node_name_v2": (2, 2, 40, 3, 0),
     "traffic_markers": (3, 1, 0, 0, 5),
 }
+_CONTROLLER_RELEASE_FEATURE_API_VERSIONS = {"template_usage_node_name_v2": 2}
 _CONTROLLER_STATISTICS_COMPUTE_ONLY_RELEASES = frozenset(
     (3, 0, patch, 3, 0) for patch in range(7)
 )
@@ -141,10 +143,15 @@ _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES = frozenset(
 _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES = frozenset(
     (3, 1, 0, 0, alpha) for alpha in range(5, 8)
 )
+_CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES = frozenset(
+    {(2, 2, patch, 3, 0) for patch in range(40, 63)}
+    | {(2, 2, patch, 3, 1) for patch in (40, 44, 48, 56, 58)}
+)
 _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
     "cloud_nat_node_detail_refresh": _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES,
     "link_iface": _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES,
     "link_port_auto": frozenset({(3, 1, 0, 0, 7)}),
+    "template_usage_node_name_v2": _CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES,
 }
 _CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 3.0
 _CONTROLLER_RELEASE_PREFLIGHT_RESPONSE_BYTES = 16 * 1024
@@ -329,14 +336,16 @@ def _controller_release_order(version: str) -> tuple[int, int, int, int, int] | 
     match = _CONTROLLER_RELEASE_VERSION_PATTERN.fullmatch(version)
     if match is None:
         return None
-    major, minor, patch, prerelease, prerelease_number = match.groups()
+    major, minor, patch, build, prerelease, prerelease_number = match.groups()
+    if build is not None and (prerelease is not None or (major, minor) != ("2", "2")):
+        return None
     stage = {"a": 0, "b": 1, "rc": 2, None: 3}[prerelease]
     return (
         int(major),
         int(minor),
         int(patch),
         stage,
-        int(prerelease_number or 0),
+        int(prerelease_number or build or 0),
     )
 
 
@@ -758,8 +767,9 @@ class GNS3Client(IGns3Client):
             return self._controller_version_cache
 
     async def _ensure_controller_release_feature(self, feature: str) -> None:
-        """Fail closed when the controller release cannot provide a routed capability."""
-        if self.api_version != 3:
+        """Fail closed when the controller release cannot provide a registered capability."""
+        feature_api_version = _CONTROLLER_RELEASE_FEATURE_API_VERSIONS.get(feature, 3)
+        if self.api_version != feature_api_version:
             return
         minimum_release = _CONTROLLER_RELEASE_FEATURE_MINIMUMS.get(feature)
         if minimum_release is None:
@@ -796,8 +806,9 @@ class GNS3Client(IGns3Client):
             )
 
     async def require_controller_release_feature(self, feature: str) -> None:
-        """Require a registered v3 controller feature before an operation can proceed."""
-        if self.api_version != 3:
+        """Require a registered release-gated feature for the selected controller API."""
+        feature_api_version = _CONTROLLER_RELEASE_FEATURE_API_VERSIONS.get(feature, 3)
+        if self.api_version != feature_api_version:
             raise GNS3ApiVersionUnsupportedError(self.api_version, feature)
         await self._ensure_controller_release_feature(feature)
 
@@ -5731,6 +5742,12 @@ class GNS3Client(IGns3Client):
 
         timeout: read timeout for this request in seconds (None = client default)
         """
+        if (
+            self.api_version == 2
+            and isinstance(payload.get("name"), str)
+            and payload["name"]
+        ):
+            await self.require_controller_release_feature("template_usage_node_name_v2")
         try:
             data, _etag = await self._request_bounded_json_with_etag(
                 "POST",
