@@ -1,7 +1,7 @@
 """Lab Setup Workflow Prompt
 
-Guides users through creating complete lab topologies with automated node placement,
-link configuration, and IP addressing.
+Guides users through staged declarative lab planning, inventory-backed links, and supported
+guest configuration intents.
 """
 
 import ipaddress
@@ -583,8 +583,6 @@ def render_lab_setup_prompt(
     project_name = validate_prompt_text(project_name, "project_name")
     template_display = markdown_text(template_name)
     project_display = markdown_text(project_name)
-    template_literal = python_string_literal(template_name)
-    project_literal = python_string_literal(project_name)
     export_component = safe_path_component(project_name)
 
     request_error = _topology_request_error(topology_type, device_count)
@@ -648,31 +646,56 @@ def render_lab_setup_prompt(
     if topology_type != "ospf":
         topology_link_address_plan = generate_topology_link_address_plan(topology_type, links)
 
-    # Generate node creation commands
-    node_commands = []
-    for node_name, (x, y) in positions.items():
-        node_commands.append(
-            'node(action="create", template_name={template}, x={x}, y={y}, '
-            'node_name={node})'.format(
-                template=template_literal,
+    # LabPlan uses stable, plan-local keys and exact inventory-backed GNS3 IDs.
+    node_key_by_name: Dict[str, str] = {}
+    node_plan_lines = []
+    for index, (node_name, (x, y)) in enumerate(positions.items(), start=1):
+        node_key = f"node-{index:03d}"
+        node_key_by_name[node_name] = node_key
+        node_plan_lines.append(
+            '    {{"key": "{key}", "name": {name}, "template_id": "<exact template UUID>", '
+            '"compute_id": "<exact observed compute ID>", "x": {x}, "y": {y}, '
+            '"properties": {{}}, "desired_runtime_state": "started"}}'.format(
+                key=node_key,
+                name=python_string_literal(node_name),
                 x=x,
                 y=y,
-                node=python_string_literal(node_name),
             )
         )
 
     # Emit logical links only; exact port coordinates require a live node inventory.
-    if topology_type == "ospf":
-        link_plan_lines = [
-            f"- {item['link_key']}: {item['endpoint_a']['node_name']} <-> "
-            f"{item['endpoint_b']['node_name']}"
+    logical_links = (
+        [
+            (
+                str(item["link_key"]),
+                str(item["endpoint_a"]["node_name"]),
+                str(item["endpoint_b"]["node_name"]),
+            )
             for item in ospf_link_address_plan
         ]
-    else:
-        link_plan_lines = [
-            f"- LINK-{index + 1:04d}: {node_a} <-> {node_b}"
+        if topology_type == "ospf"
+        else [
+            (f"LINK-{index + 1:04d}", node_a, node_b)
             for index, (node_a, node_b) in enumerate(links)
         ]
+    )
+    link_plan_lines = [
+        f"- {link_key}: {node_a} <-> {node_b}"
+        for link_key, node_a, node_b in logical_links
+    ]
+    lab_link_plan_lines = [
+        (
+            '    {{"key": {key}, "endpoint_a": {{"node_key": {node_a_key}, '
+            '"port": {{"port_name": "<exact observed port name>"}}}}, '
+            '"endpoint_b": {{"node_key": {node_b_key}, '
+            '"port": {{"port_name": "<exact observed port name>"}}}}}}'.format(
+                key=python_string_literal(link_key),
+                node_a_key=python_string_literal(node_key_by_name[node_a]),
+                node_b_key=python_string_literal(node_key_by_name[node_b]),
+            )
+        )
+        for link_key, node_a, node_b in logical_links
+    ]
     ospf_link_plan_lines = [
         (
             f"- {item['link_key']} | area {item['area_id']} | subnet {item['subnet_cidr']} | "
@@ -703,57 +726,29 @@ def render_lab_setup_prompt(
             + "\n".join(ospf_link_plan_lines)
             + "\n\nPlanned router IDs:\n"
             + "\n".join(ospf_router_id_plan_lines)
-            + "\n\nAfter nodes start, configure one endpoint at a time only with the exact IOS 15.x "
-            "data-interface workflow from workflow_catalog. Use the observed GNS3 Ethernet port "
-            "name as the candidate interface name; the runner requires the same unique name in the "
-            "guest, checks the observed release and existing subnet overlap, and blocks if any "
-            "evidence differs. Preview and confirm each address separately. If the template, release, "
-            "or interface is not verified, leave the endpoint unconfigured. Then run the executable "
-            "workflow `gns3.guest.interface_admin_state.configure.cisco_ios` once per endpoint with "
-            "that link's exact interface_name, expected_ipv4_address, prefix_length=30, and "
-            'desired_admin_state="up". Preview and confirm each admin-state change separately; '
-            "read-back reports admin state and line protocol separately. Only after each endpoint "
-            "intended to participate in OSPF is administratively up, run "
-            "`gns3.guest.routing.ospf_interface.configure.cisco_ios` once per participating link endpoint "
-            "using process_id=1, that link's area_id, the endpoint node's planned router_id, the exact "
-            "observed interface_name, that endpoint's expected_ipv4_address, and prefix_length=30. "
-            "Attest platform_variant=cisco_ios and the exact guest_release; the runner independently "
-            "checks `show version`. Preview and confirm every interface separately. The runner changes "
-            "only local OSPF process/interface configuration; it does not enable interfaces or save "
-            "startup configuration, and reports "
-            "neighbor state as separate evidence. Setting admin state up does not guarantee line protocol, "
-            "neighbor, or reachability. If an endpoint should remain disabled, use "
-            "desired_admin_state=down and do not claim its OSPF adjacency is available."
-            "\n\nExample shape for each endpoint (fill only from this plan and observed inventory):\n"
-            "```python\n"
-            'workflow_run(workflow_id="gns3.guest.routing.ospf_interface.configure.cisco_ios", '
-            'project_id="<project UUID>", node_id="<node UUID>",\n'
-            '  parameters={"process_id": 1, "area_id": <link area>, '
-            '"router_id": "<planned node router ID>",\n'
-            '    "interface_name": "<exact GNS3 and IOS interface>", '
-            '"expected_ipv4_address": "<planned endpoint /30 host>", "prefix_length": 30},\n'
-            '  prerequisite_attestations={"platform_variant": "cisco_ios", '
-            '"guest_release": "<exact show version release>"})  # preview\n'
-            '```\n'
-            "Confirm only that preview with its returned plan_sha256; do not infer IDs, areas, "
-            "addresses, or interface names. After both endpoints of each link have completed "
-            "OSPF configuration, observe each endpoint with the read-only `ios_ospf_adjacency_wait` "
-            "tool using its planned local/peer router IDs, /30 addresses, area, process, release, "
-            "and exact interface. Continue only when both local observations return `full_observed`; "
-            "this confirms each router's local FULL view of the other and does not prove routes or "
-            "general reachability."
-            "\n\nExample observer shape (repeat once from each endpoint):\n"
-            "```python\n"
-            'ios_ospf_adjacency_wait(project_id="<project UUID>", node_id="<local node UUID>",\n'
-            '  parameters={"guest_release": "<exact show version release>", "process_id": 1, '
-            '"area_id": <link area>, "router_id": "<planned local router ID>",\n'
-            '    "interface_name": "<exact GNS3 and IOS interface>", '
-            '"expected_ipv4_address": "<local /30 host>",\n'
-            '    "expected_neighbor_router_id": "<planned peer router ID>", '
-            '"expected_neighbor_ipv4_address": "<peer /30 host>", '
-            '"timeout_seconds": 60})\n'
-            '```\n'
-            "The observer is read-only, bounded to 5-120 seconds, and never changes configuration."
+            + "\n\nFor each endpoint that is explicitly identified as Cisco IOS 15.x and has an exact "
+            "observed GNS3/guest interface match, add ordered `LabConfigurationIntent` entries to "
+            "the `configurations` list: first `gns3.guest.interface_ipv4.configure.cisco_ios` with "
+            "`interface_name`, `ipv4_address`, and `prefix_length=30`; then "
+            "`gns3.guest.interface_admin_state.configure.cisco_ios` with `interface_name`, "
+            "`expected_ipv4_address`, `prefix_length=30`, and `desired_admin_state=\"up\"`; then "
+            "`gns3.guest.routing.ospf_interface.configure.cisco_ios` with `process_id=1`, the "
+            "planned `area_id` and `router_id`, exact `interface_name`, `expected_ipv4_address`, "
+            "and `prefix_length=30`. Each intent must include the exact `platform_variant` and "
+            "`guest_release` in `prerequisite_attestations`; never infer these from a template name. "
+            "The runner independently checks the release, interface mapping, and existing address "
+            "state. If any prerequisite is unavailable, omit that configuration intent and stage "
+            "only the supported topology. The plan applies intents sequentially after nodes start; "
+            "a failure or uncertain result stops later intents."
+            "\n\nThe IPv4 and admin-state runners do not configure OSPF or save startup configuration. "
+            "Admin state and line protocol are separate evidence; setting admin state up does not "
+            "guarantee line protocol, adjacency, or reachability. After both endpoints of a link "
+            "have completed OSPF configuration, observe each endpoint with the read-only "
+            "`ios_ospf_adjacency_wait` tool using exact local/peer router IDs, /30 addresses, area, "
+            "process, release, and interface. Continue only when both local observations return "
+            "`full_observed`; this confirms each router's local FULL view of the other and does not "
+            "prove routes or general reachability. This observer is separate from LabPlan because "
+            "it is not a registered configuration workflow."
         )
     else:
         address_configuration_instructions = (
@@ -762,12 +757,15 @@ def render_lab_setup_prompt(
             "is not checked against networks outside this plan; compare it with the intended lab and "
             "management networks before configuring addresses. No guest interface names are guessed.\n\n"
             + "\n".join(topology_address_plan_lines)
-            + "\n\nAfter link creation and node startup, configure an address only when the exact guest "
-            "interface is independently matched to the GNS3 endpoint and the selected platform has an "
-            "executable workflow. IOS IPv4 requires the same unique interface name in GNS3 and guest, "
-            "an observed IOS 15.x release, and a fresh overlap check; if any evidence is unavailable, "
-            "leave the address as a plan. For BGP, these are underlay transit addresses only: no ASN, "
-            "BGP peer, route policy, or BGP configuration is generated."
+            + "\n\nAfter exact inventory and guest prerequisites are known, add configuration intents to "
+            "the same `lab_plan` only for workflow IDs marked executable in `workflow_catalog`. "
+            "IOS interface IPv4 uses `gns3.guest.interface_ipv4.configure.cisco_ios` with "
+            "`interface_name`, `ipv4_address`, and `prefix_length`; its runner requires an observed "
+            "IOS 15.x release, the same unique interface name in GNS3 and IOS, and a fresh overlap "
+            "check. Supply exact platform/release attestations and let the runner verify them. If any "
+            "evidence is unavailable, leave that endpoint unconfigured and use a later fresh plan. "
+            "For BGP, these addresses are underlay transit only: no ASN, peer, route policy, or BGP "
+            "configuration is generated."
         )
 
     readme_section = f"""
@@ -843,73 +841,141 @@ This workflow guides creation of a {topology_type} lab topology with inventory-v
 - Template "{template_display}" available (check with resource `templates://`)
 - Sufficient system resources for {total_devices} nodes
 
-## Step 1: Create Project
+## Step 1: Resolve exact templates, images, and compute
 
-Create a new project for this lab:
+Read `templates://`, the relevant compute/resource inventories, and the image inventory for
+the platform. For Docker, check `docker_image_inventory` on the exact target compute;
+controller `image_inventory` does not prove Docker or non-Docker bytes are present on a
+specific compute. If the requested image is absent but the user identifies its exact local
+file path, use the existing `image_upload` preview/confirmation flow only when that file is
+under `GNS3_IMAGE_UPLOAD_ALLOWED_DIRS`, then re-read inventory. If an exact image exists but
+no compatible template exists, use the matching existing template-creation workflow and
+re-read `templates://`. Resolve the exact template UUID and `compute_id` for every node.
+Review supported node properties and image/resource preflight; do not guess image names,
+paths, IDs, or property names. Stop if a target is ambiguous, unavailable, or blocked.
+
+## Step 2: Create or select the project
+
+If the project does not exist, create it with a project-only LabPlan. The project must exist
+before nodes can be safely inventoried; a plan that combines a new project with nodes has an
+unknown initial topology and is blocked. If the user selected an existing project, use its
+exact observed UUID and skip project creation.
+Check for an exact or case-insensitive name collision first; if a matching project exists,
+resolve whether to reuse that exact UUID or use a different project name before writing.
 
 ```python
-project(action="create", name={project_literal})
+project_plan = {{
+    "schema_version": "1.0",
+    "lab_id": "lab-setup",
+    "description": {python_string_literal(topology_desc)},
+    "project": {{"mode": "create", "name": {python_string_literal(project_name)}}},
+    "nodes": [], "links": [], "notes": [],
+    "configurations": [], "verifications": [],
+}}
+lab_plan(action="validate", plan=project_plan)  # schema and catalog only
+lab_plan(action="diff", plan=project_plan)  # read-only live preview
+# After user approval, apply this exact plan with the returned global fingerprint:
+lab_plan(action="apply", plan=project_plan, confirm=True,
+         expected_diff_sha256="<exact current diff_sha256>")
 ```
 
-This first call is a read-only preview. Review the server, name and effects with the user.
-Only after approval, repeat the exact call with `confirm=True` and that preview's
-`plan_sha256` as `expected_plan_sha256`. The confirmed create opens the new project.
+Review the exact target and complete diff with the user. After approval, apply that unchanged
+plan with `confirm=True` and the exact `diff_sha256` returned by `diff`. Never reuse a hash
+after the plan or observed state changes. Use the resulting project UUID for the following
+plans.
 
-## Step 2: Create Nodes
+## Step 3: Create and start the nodes with LabPlan
 
-Each node call below is its own read-only preview; node creation is not a batch operation.
-Review each target/template/name/position with the user. For every node approved, repeat
-the exact same call with `confirm=True` and that call's own `plan_sha256` as
-`expected_plan_sha256`. Never reuse a project hash or another node's hash.
+Layout: nodes are positioned using the {topology_type} layout algorithm. Resolve every
+template and compute ID from current inventory, then form one plan for the existing project:
 
 ```python
-# Preview each node call separately; confirm only that node with its own hash
-{chr(10).join(node_commands)}
+node_specs = [
+{chr(10).join(node_plan_lines)}
+]
+topology_plan = {{
+    "schema_version": "1.0",
+    "lab_id": "lab-setup",
+    "description": {python_string_literal(topology_desc)},
+    "project": {{"mode": "existing", "project_id": "<exact project UUID>"}},
+    "nodes": node_specs,
+    "links": [], "notes": [], "configurations": [], "verifications": [],
+}}
+lab_plan(action="validate", plan=topology_plan)
+lab_plan(action="diff", plan=topology_plan)
+# After user approval, apply this exact plan with the returned global fingerprint:
+lab_plan(action="apply", plan=topology_plan, confirm=True,
+         expected_diff_sha256="<exact current diff_sha256>")
 ```
 
-**Layout**: Nodes are positioned using {topology_type} layout algorithm for optimal visualization.
+Review every node's exact template, compute, image/resource preflight, coordinates, and
+desired `started` state. If any item is blocked, conflicted, or unknown, stop and resolve it;
+do not apply a partial guess. After user approval, apply the exact plan with the returned
+global `diff_sha256`. LabPlan creates the nodes in dependency order and then starts them.
+Inspect the outcome; an uncertain or partial result requires a fresh `diff` before resuming.
+GNS3 `started` state does not prove guest OS readiness.
 
-## Step 3: Resolve and Create Links
+## Step 4: Resolve ports, connect the topology, and add supported guest intents
 
-Logical links (stable order; the IDs are local to this generated plan):
+Logical links (stable order; IDs are local to this generated plan):
 {chr(10).join(link_plan_lines)}
 
-Do not connect every node on adapter 0/port 0. After all node creates are confirmed, call
-`lab_inventory(project_id=<exact UUID returned by project creation>)`. Require
-`project_topology.status="observed"` and both nested `nodes.status` and `links.status` to be
-`observed`; never treat a partial or failed read as a free-port inventory. Resolve every
-generated node name to one exact node UUID. For each node, require `ports_complete=true`
-and `port_occupancy_evidence="derived_from_observed_links"`. Use only ports with
-`link_type="ethernet"`, valid adapter/port coordinates, `occupied=false`, and
-`occupancy_evidence="derived_from_observed_links"`. Sort eligible ports by
-`(adapter_number, port_number)` and allocate one new port per endpoint in logical-link
-order, consuming each coordinate once. If names/IDs are ambiguous, inventory is incomplete,
-occupancy is unknown, or a node lacks enough free Ethernet ports, stop without linking.
+After the nodes exist, call `lab_inventory` for the exact project. Require the topology,
+nodes, and links to be fully observed. Resolve each generated name to one exact node and
+inspect its complete port inventory. For each endpoint, use an unoccupied Ethernet port
+whose occupancy is derived from observed links; do not assume adapter 0/port 0. Allocate a
+physical port only once. If inventory is partial, ambiguous, or lacks enough free ports,
+stop without linking.
 
-Build explicit numeric endpoint pairs using the observed node UUIDs and coordinates. Include
-`expected_link_type="ethernet"` on both endpoints in each candidate to make
-`lab_link_preflight(project_id=..., links=[...])` recheck the type against its fresh node
-inventory. Send at most 64 links per call. Continue only when the overall `status` is
-`completed`, every candidate has `status="preconditions_observed"`, and every check has
-`status="pass"`. For each verified batch, preview `link(action="batch")` using the exact
-node names and observed adapter/port coordinates; review the result and confirm with that
-preview's `plan_sha256`. Re-read inventory and preflight after every confirmed batch because
-the reads are not reservations. An uncertain outcome must be inspected before retrying.
-
-## Step 4: Start Nodes
-
-Start all nodes in the project only after the link batches are confirmed:
+Build a fresh plan for the same project and include the same `node_specs`, plus the exact
+link selectors resolved from inventory. For example, replace each placeholder below with
+the observed unique port name; if names are unavailable, use both numeric adapter/port
+coordinates instead:
 
 ```python
-node(action="set", node_name="*", state_action="start")  # read-only preview
+link_specs = [
+{chr(10).join(lab_link_plan_lines)}
+]
 ```
 
-Review the selected node IDs and states, then repeat this exact request with
-`confirm=True` and the preview's `plan_sha256` as `expected_plan_sha256`. If the plan
-changes, discard the old hash and review a fresh preview. Wait for each guest to reach a
-usable console before attempting configuration.
+Include configuration intents only when the exact guest family, release, interface mapping,
+parameters, and executable workflow are known. Check `workflow_catalog`; do not send guessed
+CLI or use a `catalog_only` workflow. Configuration intents run after the plan's nodes are
+started and after its links are applied. Keep the intent list within LabPlan's limit of 128;
+use another fresh plan for additional intents. If release/interface evidence is unavailable,
+omit guest intents and stage the topology first. Then gather supported read-only evidence or
+the user's exact guest details and create a fresh plan. Never claim unsupported hosts are
+configured. The following is schema guidance only: replace every placeholder with exact
+catalogued values, or set `config_intents=[]` when no verified configuration is ready.
+Use `verifications` only for an exact executable catalog workflow; these run in preview-only
+mode and pass only when the workflow reports `already_satisfied`. Keep observers that are
+not catalog workflows, including `ios_ospf_adjacency_wait`, as separate read-only calls.
 
-## Step 5: Configure IP Addressing
+```python
+guest_intent = {{
+    "key": "<stable intent key>",
+    "node_key": "<one node key from node_specs>",
+    "workflow_id": "<exact executable workflow_catalog ID>",
+    "parameters": {{"<strict workflow parameter>": "<exact value>"}},
+    "prerequisite_attestations": {{"<required claim>": "<exact observed value>"}},
+}}
+config_intents = [guest_intent]  # repeat only for exact, executable intent parameters
+topology_plan["links"] = link_specs
+topology_plan["configurations"] = config_intents
+lab_plan(action="validate", plan=topology_plan)
+lab_plan(action="diff", plan=topology_plan)
+# After user approval, apply this exact plan with the returned global fingerprint:
+lab_plan(action="apply", plan=topology_plan, confirm=True,
+         expected_diff_sha256="<exact current diff_sha256>")
+```
+
+Use the same global review flow for this plan: `validate`, `diff`, review the complete
+diff/preflight with the user, and only then `apply` with `confirm=True` and that exact
+`diff_sha256`. LabPlan performs its own link preflight; do not issue duplicate
+`lab_link_preflight` plus `link(action="batch")` writes for these planned links. Extra
+objects are not deleted, writes are sequential, and there is no rollback.
+
+## Step 5: Configure IP addressing and OSPF
 
 {address_configuration_instructions}
 
@@ -1015,15 +1081,16 @@ request with the identical `section`, `confirm=True`, and the returned
     workflow += """
 ## Next Steps
 
-1. **Configure routing**: Check `workflow_catalog` for an executable workflow that matches each exact guest.
-   Cisco IOS 15.x supports one previewed IPv4 address on a non-management Ethernet interface only
+1. **Configure routing**: Add only executable `workflow_catalog` entries as ordered
+   `LabConfigurationIntent` items in a fresh `lab_plan`. Cisco IOS 15.x supports one planned
+   IPv4 address on a non-management Ethernet interface only
    when its name exactly matches both the GNS3 port and IOS interface inventory. The runner does not
    enable the interface or save startup configuration. The separate interface admin-state workflow
    can set one exact mapped transit interface up or down; it reports line protocol separately and
    does not change IPv4 or OSPF. It also supports one static IPv4 route per
-   call with a directly connected next hop. It also supports one planned interface-level OSPFv2
-   assignment per IOS 15.x interface; use the generated router ID/area/address and exact matched
-   interface. OSPF does not enable interfaces or guarantee adjacency. BGP configuration remains
+   call with a directly connected next hop. It also supports one interface-level OSPFv2 intent per
+   IOS 15.x interface; use the generated router ID/area/address and exact matched interface. OSPF
+   does not enable interfaces or guarantee adjacency. BGP configuration remains
    catalog-only; `ios_bgp_neighbor_wait` only observes a peer/ASN session that was configured
    separately and does not verify route policy, prefixes, or reachability.
    Do not send guessed routing CLI through generic console or SSH tools.
@@ -1041,14 +1108,14 @@ request with the identical `section`, `confirm=True`, and the returned
 - Check GNS3 server logs
 
 **Links not connecting:**
-- Ensure nodes are created before creating links
-- Verify node names match exactly
-- Check adapter/port numbers are valid for template
+- Re-read complete `lab_inventory` for the project and resolve exact node identities and free ports
+- Run a fresh `lab_plan(action="diff")` to inspect link preflight blockers
+- Check that each physical endpoint is used once and matches the template's observed port inventory
 
 **Topology looks wrong:**
 - Export diagram to verify layout
-- Manually adjust node positions with `node(action="set")` if needed
-- Positions can be fine-tuned: `node(action="set", node_name="NodeName", x=100, y=200)`
+- If positions need adjustment, change the existing node specs in a fresh `lab_plan`,
+  review its full diff, and confirm the exact global fingerprint
 
 ## Cleanup
 

@@ -1985,8 +1985,8 @@ async def troubleshooting(
     name="Lab Setup Workflow",
     title="Automated lab topology creation",
     description=(
-        "Plan topologies with nodes, logical links, inventory-verified ports, bounded per-link "
-        "transit IPv4 for OSPF and other supported topologies, and README guidance"
+        "Guide staged LabPlan project, node, link, lifecycle, and executable guest-configuration "
+        "intents with inventory-verified ports, global diff confirmation, and bounded transit IPv4"
     ),
     tags={"workflow", "topology", "automation", "creates-resource", "guided"},
 )
@@ -2001,8 +2001,8 @@ async def lab_setup(
 ) -> str:
     """Lab Setup Workflow - Automated lab topology creation
 
-    Generates bounded node placement, logical-link, and transit IPv4 plans.
-    Exact ports come from inventory after node creation; guest interface mapping stays pending until observed.
+    Generates staged LabPlan guidance for project, topology, lifecycle, and supported guest intents.
+    Exact ports and guest interface mappings remain pending until observed.
 
     Topology Types:
         - star: Hub-and-spoke with central hub
