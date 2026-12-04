@@ -117,8 +117,8 @@ _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
 )
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
-    "appliance_registry_sync_v2": (2, 2, 61, 3, 0),
-    "appliance_registry_sync_v3": (3, 1, 0, 0, 5),
+    "appliance_registry_sync_v2": (2, 2, 0, 3, 0),
+    "appliance_registry_sync_v3": (3, 0, 0, 3, 0),
     "cloud_nat_node_detail_refresh": (3, 1, 0, 0, 5),
     "controller_statistics": (3, 1, 0, 0, 5),
     "link_iface": (3, 0, 5, 3, 0),
@@ -160,10 +160,12 @@ _CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES = frozenset(
     | {(2, 2, patch, 3, 1) for patch in (40, 44, 48, 56, 58)}
 )
 _CONTROLLER_APPLIANCE_REGISTRY_SYNC_V2_RELEASES = frozenset(
-    (2, 2, patch, 3, 0) for patch in (61, 62)
+    {(2, 2, patch, 3, 0) for patch in range(63)}
+    | {(2, 2, patch, 3, 1) for patch in (33, 35, 40, 44, 48, 56, 58)}
 )
 _CONTROLLER_APPLIANCE_REGISTRY_SYNC_V3_RELEASES = frozenset(
-    (3, 1, 0, 0, alpha) for alpha in range(5, 8)
+    {(3, 0, patch, 3, 0) for patch in range(7)}
+    | {(3, 1, 0, 0, alpha) for alpha in range(1, 8)}
 )
 _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
     "appliance_registry_sync_v2": _CONTROLLER_APPLIANCE_REGISTRY_SYNC_V2_RELEASES,

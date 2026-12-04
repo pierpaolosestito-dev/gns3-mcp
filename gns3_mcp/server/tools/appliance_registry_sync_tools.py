@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -26,11 +27,19 @@ _MAX_APPLIANCE_RECORDS = 20_000
 _SYNC_DEADLINE_SECONDS = 40.0
 _HASH_LENGTH = 64
 _SCOPE = "controller_appliance_registry"
-_LIVE_EFFECTS = [
+_LIVE_EFFECTS_WITH_CLEANUP = [
     "Overwrite builtin appliance definitions with registry files",
     "Remove builtin appliance definitions absent from the downloaded registry list",
     "Attempt downloads of missing custom symbols",
 ]
+_LIVE_EFFECTS_NO_CLEANUP = [
+    "Overwrite builtin appliance definitions with registry files",
+    "Attempt downloads of missing custom symbols",
+]
+_V2_RELEASE_PATTERN = re.compile(r"^v?2\.2\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
+_V3_AUDITED_RELEASE_PATTERN = re.compile(
+    r"^v?(?:3\.0\.[0-6]|3\.1\.0a[1-7])$"
+)
 _MESSAGES = {
     "invalid_parameters": "Sync requires a fresh preview and its exact plan_sha256 confirmation.",
     "blocked_by_policy": "GNS3_MCP_MUTATION_POLICY=read_only blocked the registry refresh before dispatch.",
@@ -143,6 +152,9 @@ def _plan(
     catalog_count: int,
     catalog_sha256: str,
 ) -> dict[str, Any]:
+    stale_builtin_cleanup_enabled = _stale_builtin_cleanup_enabled(
+        api_version, controller_release
+    )
     material = {
         "scope": _SCOPE,
         "controller_origin_sha256": controller_sha256,
@@ -150,6 +162,7 @@ def _plan(
         "controller_release": controller_release,
         "local_catalog_count": catalog_count,
         "local_catalog_sha256": catalog_sha256,
+        "stale_builtin_cleanup_enabled": stale_builtin_cleanup_enabled,
     }
     canonical = json.dumps(
         material, sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -157,8 +170,37 @@ def _plan(
     return {
         **material,
         "controller": controller,
+        "live_effects": _live_effects(stale_builtin_cleanup_enabled),
         "plan_sha256": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
     }
+
+
+def _stale_builtin_cleanup_enabled(api_version: int, controller_release: str) -> bool:
+    """Return whether the audited upstream manager prunes stale builtin definitions."""
+    if api_version == 2:
+        match = _V2_RELEASE_PATTERN.fullmatch(controller_release)
+        if match is None:
+            raise ValueError("controller release is invalid for the v2 cleanup profile")
+        patch = int(match.group(1))
+        subpatch_text = match.group(2)
+        if patch > 62 or (
+            subpatch_text is not None and (patch, int(subpatch_text)) not in {
+                (33, 1), (35, 1), (40, 1), (44, 1), (48, 1), (56, 1), (58, 1)
+            }
+        ):
+            raise ValueError("controller release is not in the audited v2 set")
+        return patch >= 20
+    if api_version == 3 and _V3_AUDITED_RELEASE_PATTERN.fullmatch(controller_release):
+        return True
+    raise ValueError("controller release is invalid for the appliance sync effect profile")
+
+
+def _live_effects(stale_builtin_cleanup_enabled: bool) -> list[str]:
+    return list(
+        _LIVE_EFFECTS_WITH_CLEANUP
+        if stale_builtin_cleanup_enabled
+        else _LIVE_EFFECTS_NO_CLEANUP
+    )
 
 
 async def _read_confirmable_snapshot(
@@ -311,6 +353,10 @@ async def appliance_registry_sync_impl(
             "controller": plan["controller"],
             "api_version": plan["api_version"],
             "controller_release": plan["controller_release"],
+            "stale_builtin_cleanup_enabled": plan[
+                "stale_builtin_cleanup_enabled"
+            ],
+            "live_effects": plan["live_effects"],
             "plan_sha256": plan["plan_sha256"],
             "request_dispatched": True,
             "returned_catalog_count": len(catalog),
