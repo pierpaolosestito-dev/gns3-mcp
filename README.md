@@ -185,7 +185,7 @@ Tool arguments follow the MCP JSON schema exactly: integer and boolean fields re
 | `resource_pool_manage` | Preview and confirm GNS3 pool create/rename/delete or project membership changes; all five actions return strict action-specific structured output while preserving the runner JSON contract; membership removal and delete require verified superadmin identity |
 | `compute_vm_inventory` | Read-only bounded VirtualBox or VMware VM inventory with strict structured output; resources at `computes://{compute_id}/virtualbox/vms` and `computes://{compute_id}/vmware/vms` |
 | `gns3vm_inventory` | Read-only controller GNS3 VM settings, supported engines, and VM names per engine with strict structured output; resource URI at `gns3vm://` |
-| gns3vm_settings_update | Preview and confirm a superadmin-only strict typed patch; vmname alone accepts null |
+| `gns3vm_settings_update` | Preview/confirm a superadmin-only strict patch; strict structured outcomes with hash correlation and settings read-back; VM runtime always unverified |
 | `compute_network_interface_inventory` | Read-only bounded safe host-interface inventory with strict structured output on an explicit compute; resource at `computes://{compute_id}/network/interfaces` |
 | `lab_inventory` | Bounded read-only aggregate snapshot with strict structured output; up to 20,000 catalog/compute records, 2,000 nodes, 10,000 links, 8 MiB per response, 4 MiB output, and 120-second aggregate deadline |
 | `project_manifest` | Read-only, redacted manifest with strict MCP structured output for lookup, full partial, and output-limit branches |
