@@ -10,6 +10,10 @@ from typing import Any, Dict, List
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from exceptions import (
+    GNS3ApiVersionUnsupportedError,
+    GNS3ControllerReleaseFeatureUnsupportedError,
+)
 from models import LinkAvailableFilter, LinkDetailSnapshot, LinkStylePatch
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from operation_receipts import mark_link_mutation_readback
@@ -602,6 +606,13 @@ async def link_update_plan_impl(
             effective_value = raw_value
 
         plan, blockers = _update_plan(snapshot, branch, request_value, effective_value, side_effects)
+        if branch == "show_filters_icon":
+            try:
+                await gns3.require_controller_release_feature("link_show_filters_icon")
+            except GNS3ApiVersionUnsupportedError:
+                blockers.append("unsupported_api_version_feature")
+            except GNS3ControllerReleaseFeatureUnsupportedError:
+                blockers.append("unsupported_controller_release_feature")
         plan_sha256 = _fingerprint(plan)
     except asyncio.TimeoutError:
         return _json_result({"status": "timed_out", "failure_category": "link_update_preflight_timeout"})
@@ -624,11 +635,18 @@ async def link_update_plan_impl(
         )
 
     if blockers:
+        message = (
+            "No PUT was sent because show_filters_icon requires GNS3 API v3 controller release 3.1.0a3 or later."
+            if "unsupported_controller_release_feature" in blockers
+            else "No PUT was sent because show_filters_icon requires GNS3 API v3."
+            if "unsupported_api_version_feature" in blockers
+            else "No link update can be applied until the project is open and unlocked and the ETag is available."
+        )
         return _preview_result(
             plan,
             plan_sha256,
             status="blocked",
-            message="No link update can be applied until the project is open and unlocked and the ETag is available.",
+            message=message,
             blockers=blockers,
         )
     if plan["no_op"]:
@@ -685,6 +703,13 @@ async def link_update_plan_impl(
         fresh_plan, fresh_blockers = _update_plan(
             fresh_snapshot, branch, fresh_request, fresh_effective, fresh_effects
         )
+        if branch == "show_filters_icon":
+            try:
+                await gns3.require_controller_release_feature("link_show_filters_icon")
+            except GNS3ApiVersionUnsupportedError:
+                fresh_blockers.append("unsupported_api_version_feature")
+            except GNS3ControllerReleaseFeatureUnsupportedError:
+                fresh_blockers.append("unsupported_controller_release_feature")
         fresh_sha256 = _fingerprint(fresh_plan)
     except asyncio.TimeoutError:
         return _preview_result(
@@ -774,6 +799,24 @@ async def link_update_plan_impl(
             status="blocked",
             message="The server mutation policy blocked the conditional PUT before dispatch.",
             blockers=["mutation_policy_read_only"],
+        )
+    except GNS3ApiVersionUnsupportedError:
+        return _preview_result(
+            fresh_plan,
+            fresh_sha256,
+            status="blocked",
+            message="No PUT was sent because show_filters_icon requires GNS3 API v3.",
+            blockers=["unsupported_api_version_feature"],
+        )
+    except GNS3ControllerReleaseFeatureUnsupportedError:
+        return _preview_result(
+            fresh_plan,
+            fresh_sha256,
+            status="blocked",
+            message=(
+                "No PUT was sent because show_filters_icon requires GNS3 controller release 3.1.0a3 or later."
+            ),
+            blockers=["unsupported_controller_release_feature"],
         )
     except asyncio.CancelledError as exc:
         request_cancelled = exc

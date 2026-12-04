@@ -42,7 +42,7 @@ _GROUP_MEMBER_LIMIT = 2048
 _ACCESS_ACL_LIMIT = 10_000
 _ACCESS_ACL_PATH_LIMIT = 2_048
 _ACCESS_ACL_ENDPOINT_TYPE = Literal[
-    "root", "project", "node", "link", "user", "group", "role", "image", "template"
+    "root", "project", "node", "link", "user", "group", "role", "image", "template", "pool"
 ]
 _ACCESS_ACL_PATH = Annotated[
     StrictStr, StringConstraints(min_length=1, max_length=_ACCESS_ACL_PATH_LIMIT, pattern=r"^/.*$")

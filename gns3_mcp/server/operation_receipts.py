@@ -2718,7 +2718,9 @@ def mark_node_controller_mutation_response(method: str, request_path: str) -> No
         and receipt is not None
         and receipt.scope == "node_mutation"
         and method.upper() not in {"GET", "HEAD", "OPTIONS"}
-        and not request_path.endswith("/access/users/authenticate")
+        and not request_path.endswith(
+            ("/access/users/authenticate", "/access/users/refresh")
+        )
     ):
         receipt.mark_dispatch_result("sent")
 
@@ -2732,7 +2734,9 @@ def mark_link_controller_mutation_response(method: str, request_path: str) -> No
         and receipt.scope == "link_mutation"
         and receipt.current_operation == "link_mutation"
         and method.upper() not in {"GET", "HEAD", "OPTIONS"}
-        and not request_path.endswith("/access/users/authenticate")
+        and not request_path.endswith(
+            ("/access/users/authenticate", "/access/users/refresh")
+        )
     ):
         receipt.mark_dispatch_result("sent")
 

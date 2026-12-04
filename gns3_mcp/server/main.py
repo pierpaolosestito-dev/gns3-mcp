@@ -2368,12 +2368,26 @@ async def notification(
                 {"error": "GNS3 not connected. Use gns3_connection(action='retry') first."},
                 indent=2,
             )
+        try:
+            await gns3.ensure_authenticated()
+            authorization_header = gns3.notification_authorization_header
+        except Exception:
+            return json.dumps(
+                {"error": "GNS3 authentication is unavailable for notifications."},
+                indent=2,
+            )
+
+        async def authorization_header_provider() -> str:
+            await gns3.ensure_authenticated()
+            return gns3.notification_authorization_header
+
         result = await notif.subscribe(
             base_url=gns3.base_url,
             token=gns3.token,
             project_id=project_id,
             api_version=gns3.api_version,
-            authorization_header=gns3.notification_authorization_header,
+            authorization_header=authorization_header,
+            authorization_header_provider=authorization_header_provider,
         )
         return json.dumps({"result": result, **notif.status()}, indent=2)
 

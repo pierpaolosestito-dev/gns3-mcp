@@ -46,6 +46,16 @@ def _error(status: str, message: str, *, project_id: str, node_id: str) -> str:
     )
 
 
+def _node_file_output(file_info: NodeFileInfo) -> dict[str, Any]:
+    """Keep the source controller's `extension` or `file_type` field unchanged."""
+    payload = file_info.model_dump(mode="json", exclude_none=False)
+    if file_info.extension is None:
+        payload.pop("extension", None)
+    if file_info.file_type is None:
+        payload.pop("file_type", None)
+    return payload
+
+
 async def node_file_inventory_impl(
     gns3: "IGns3Client", project_id: Any, node_id: Any
 ) -> str:
@@ -94,7 +104,7 @@ async def node_file_inventory_impl(
             "scope": "GNS3 node working directory; top-level entries only",
             "recursive": False,
             "snapshot_atomic": False,
-            "files": [item.model_dump(mode="json", exclude_none=False) for item in files],
+            "files": [_node_file_output(item) for item in files],
             "limits": {
                 "node_list_response_bytes": _NODE_LIST_RESPONSE_MAX_BYTES,
                 "file_inventory_response_bytes": _NODE_FILE_RESPONSE_MAX_BYTES,

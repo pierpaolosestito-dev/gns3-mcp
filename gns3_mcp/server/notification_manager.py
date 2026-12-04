@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Awaitable, Callable, Dict, List
 
 import httpx
 from error_utils import redacted_exception_summary
@@ -110,6 +110,7 @@ class NotificationManager:
         *,
         api_version: int = 3,
         authorization_header: str | None = None,
+        authorization_header_provider: Callable[[], Awaitable[str]] | None = None,
     ) -> str:
         """Subscribe to GNS3 notification stream.
 
@@ -120,6 +121,7 @@ class NotificationManager:
             verify_ssl: Whether to verify SSL certificates
             api_version: Explicit GNS3 API namespace (2 or 3)
             authorization_header: Controller-authenticated HTTP Authorization value
+            authorization_header_provider: Optional async source of fresh reconnect credentials
 
         Returns:
             Status message
@@ -152,7 +154,12 @@ class NotificationManager:
 
         self._subscribe_time = datetime.now()
         self._task = asyncio.create_task(
-            self._stream_reader(url, authorization, verify_ssl),
+            self._stream_reader(
+                url,
+                authorization,
+                verify_ssl,
+                authorization_header_provider,
+            ),
             name=f"notifications-{self._scope}",
         )
 
@@ -271,18 +278,27 @@ class NotificationManager:
         return None
 
     async def _stream_reader(
-        self, url: str, authorization_header: str, verify_ssl: bool
+        self,
+        url: str,
+        authorization_header: str,
+        verify_ssl: bool,
+        authorization_header_provider: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         """Background task that reads the notification stream.
 
         GNS3 sends line-delimited JSON over a long-lived HTTP connection.
         Each line is a complete JSON object with 'action' and 'event' fields.
         """
-        headers = {"Authorization": authorization_header}
         reconnect_delay = 5
 
         while True:
             try:
+                current_authorization = authorization_header
+                if authorization_header_provider is not None:
+                    current_authorization = await authorization_header_provider()
+                if not current_authorization.startswith(("Basic ", "Bearer ")):
+                    raise ValueError("controller authentication is unavailable")
+                headers = {"Authorization": current_authorization}
                 async with (
                     httpx.AsyncClient(verify=verify_ssl) as client,
                     client.stream("GET", url, headers=headers, timeout=None) as response,
@@ -334,7 +350,10 @@ class NotificationManager:
                 self._error = redacted_exception_summary(e, label="Notification stream")
                 logger.error(f"Notification stream HTTP error: {self._error}")
                 # Don't reconnect on auth errors
-                if e.response.status_code in (401, 403):
+                if e.response.status_code == 403 or (
+                    e.response.status_code == 401
+                    and authorization_header_provider is None
+                ):
                     return
 
             except Exception as e:

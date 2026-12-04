@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any, BinaryIO, Callable, Dict, List
 from urllib.parse import quote
@@ -35,6 +36,7 @@ from exceptions import (
     GNS3ApiKeyCreateResponseError,
     GNS3ApiKeyMutationError,
     GNS3ApiVersionUnsupportedError,
+    GNS3ControllerReleaseFeatureUnsupportedError,
     GNS3LinkCreateResponseError,
     GNS3ImageNotFoundError,
     GNS3NodeCreateResponseError,
@@ -85,6 +87,10 @@ from error_utils import redacted_exception_summary
 logger = logging.getLogger(__name__)
 
 _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_V3_AUTH_RESPONSE_MAX_BYTES = 16 * 1024
+_V3_AUTH_REQUEST_TIMEOUT_SECONDS = 10.0
+_V3_TOKEN_MAX_BYTES = 16 * 1024
+_V3_TOKEN_REFRESH_SKEW_SECONDS = 60
 _BOUNDED_EMPTY_RESPONSE = object()
 _MAX_MUTATION_JSON_RESPONSE_BYTES = 1024 * 1024
 _MAX_MUTATION_ACK_RESPONSE_BYTES = 64 * 1024
@@ -102,6 +108,42 @@ _IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
 _API_VERSION_UUID_SEGMENT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _API_VERSION_COMPUTE_SEGMENT = r"[A-Za-z0-9._~-]{1,128}"
+_CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
+    r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:(a|b|rc)(0|[1-9][0-9]*))?$"
+)
+_CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
+    "api_key_authentication": (3, 1, 0, 0, 4),
+    "link_show_filters_icon": (3, 1, 0, 0, 3),
+    "template_base_config": (3, 1, 0, 0, 5),
+    "traffic_markers": (3, 1, 0, 0, 5),
+}
+_CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 3.0
+_CONTROLLER_RELEASE_PREFLIGHT_RESPONSE_BYTES = 16 * 1024
+_CONTROLLER_RELEASE_FEATURE_ROUTES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "traffic_markers",
+        (
+            re.compile(
+                rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/"
+                r"(?:markers|marker-definitions(?:/[A-Za-z0-9_.~-]+(?:/(?:pause|resume))?)?)$"
+            ),
+            re.compile(
+                rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links/"
+                rf"{_API_VERSION_UUID_SEGMENT}/markers(?:/[A-Za-z0-9_.~-]+)?$"
+            ),
+        ),
+    ),
+    (
+        "template_base_config",
+        (
+            re.compile(rf"^/v3/templates/{_API_VERSION_UUID_SEGMENT}/base-configs$"),
+            re.compile(
+                rf"^/v3/templates/{_API_VERSION_UUID_SEGMENT}/base-config/[^/]+$"
+            ),
+        ),
+    ),
+)
 _V2_ROUTE_ALLOWLIST: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("GET", re.compile(r"^/v3/version$"), "server_version"),
     ("GET", re.compile(r"^/v3/projects$"), "project_inventory"),
@@ -221,6 +263,36 @@ _V2_ROUTE_ALLOWLIST: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 
+def _controller_release_feature_for_request(method: str, url: str) -> str | None:
+    """Return the release-gated capability for one exact controller route."""
+    try:
+        path = httpx.URL(url).path
+    except (TypeError, ValueError):
+        return None
+    if method.upper() not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    for feature, patterns in _CONTROLLER_RELEASE_FEATURE_ROUTES:
+        if any(pattern.fullmatch(path) is not None for pattern in patterns):
+            return feature
+    return None
+
+
+def _controller_release_order(version: str) -> tuple[int, int, int, int, int] | None:
+    """Parse the bounded GNS3 release string for a fail-closed feature floor check."""
+    match = _CONTROLLER_RELEASE_VERSION_PATTERN.fullmatch(version)
+    if match is None:
+        return None
+    major, minor, patch, prerelease, prerelease_number = match.groups()
+    stage = {"a": 0, "b": 1, "rc": 2, None: 3}[prerelease]
+    return (
+        int(major),
+        int(minor),
+        int(patch),
+        stage,
+        int(prerelease_number or 0),
+    )
+
+
 def _unsupported_v2_feature(path: str) -> str:
     """Classify an unmapped API path without exposing the raw route to callers."""
     if path.startswith("/v3/images"):
@@ -288,6 +360,7 @@ _ACCESS_GROUP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _GNS3_API_KEY_PATTERN = re.compile(
     r"^gns3_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_[0-9a-f]{64}$"
 )
+_JWT_BASE64URL_SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
 _SERVER_SETTINGS_UPDATE_FIELDS = frozenset(
     {
         "default_symbol_theme",
@@ -318,6 +391,57 @@ def _raw_url_path(url: httpx.URL) -> str | None:
         return None
 
 
+def _jwt_expiry_epoch(token: str) -> int | None:
+    """Read the bounded JWT exp claim for renewal scheduling; the controller verifies signatures."""
+    if not isinstance(token, str) or len(token) > _V3_TOKEN_MAX_BYTES:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or any(
+        not _JWT_BASE64URL_SEGMENT.fullmatch(part) for part in parts
+    ):
+        return None
+    try:
+        payload_bytes = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+        payload = json.loads(payload_bytes.decode("utf-8", errors="strict"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or type(payload.get("exp")) is not int:
+        return None
+    return payload["exp"]
+
+
+def _v3_token_pair(
+    payload: Any, *, require_refresh_token: bool = False
+) -> tuple[str, str | None, int]:
+    """Validate the bounded GNS3 token response and return access, refresh, and expiry."""
+    if not isinstance(payload, dict):
+        raise ValueError("GNS3 authentication response is invalid")
+    access_token = payload.get("access_token")
+    if (
+        not isinstance(access_token, str)
+        or not access_token
+        or len(access_token) > _V3_TOKEN_MAX_BYTES
+    ):
+        raise ValueError("GNS3 authentication response is invalid")
+    expires_at = _jwt_expiry_epoch(access_token)
+    if expires_at is None:
+        raise ValueError("GNS3 authentication response is invalid")
+    refresh_token = payload.get("refresh_token")
+    if require_refresh_token and (
+        not isinstance(refresh_token, str)
+        or not refresh_token
+        or len(refresh_token) > _V3_TOKEN_MAX_BYTES
+    ):
+        raise ValueError("GNS3 authentication response is invalid")
+    if refresh_token is not None and (
+        not isinstance(refresh_token, str)
+        or not refresh_token
+        or len(refresh_token) > _V3_TOKEN_MAX_BYTES
+    ):
+        raise ValueError("GNS3 authentication response is invalid")
+    return access_token, refresh_token, expires_at
+
+
 def _canonical_api_path(request: httpx.Request) -> str:
     path = request.extensions.get("gns3_canonical_path")
     return path if isinstance(path, str) else request.url.path
@@ -334,7 +458,11 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
     request_path = _canonical_api_path(request)
     if (
         method not in {"GET", "HEAD", "OPTIONS"}
-        and not request_path.endswith("/access/users/authenticate")
+        and request_path
+        not in {
+            "/v3/access/users/authenticate",
+            "/v3/access/users/refresh",
+        }
     ) or dynamips_idlepc_route_matches(method, request_path):
         mark_controller_mutation_dispatch(
             request.method,
@@ -537,6 +665,10 @@ class GNS3Client(IGns3Client):
         encoded_basic = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
         self._basic_authorization = f"Basic {encoded_basic}"
         self.token: str | None = None
+        self.refresh_token: str | None = None
+        self._authentication_lock = asyncio.Lock()
+        self._controller_version_cache: str | None = None
+        self._controller_version_lock = asyncio.Lock()
         # Connection status tracking (v0.38.0)
         self.is_connected: bool = False
         self.connection_error: str | None = None
@@ -547,10 +679,115 @@ class GNS3Client(IGns3Client):
             verify=verify_ssl,
             transport=_ExplainTimeouts(httpx.AsyncHTTPTransport(verify=verify_ssl)),
             event_hooks={
-                "request": [self._adapt_api_version_request, _track_confirmed_controller_dispatch],
+                "request": [
+                    self._adapt_api_version_request,
+                    self._ensure_authenticated_request,
+                    _track_confirmed_controller_dispatch,
+                ],
                 "response": [_track_confirmed_controller_response],
             },
         )
+
+    async def _read_controller_release_version(self) -> str:
+        payload = await self.get_version(
+            max_response_bytes=_CONTROLLER_RELEASE_PREFLIGHT_RESPONSE_BYTES
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("GNS3 controller version response is not an object")
+        version = payload.get("version")
+        if (
+            not isinstance(version, str)
+            or not version
+            or len(version) > 128
+            or _controller_release_order(version) is None
+        ):
+            raise ValueError("GNS3 controller version response is invalid")
+        return version
+
+    async def _cached_controller_release_version(self) -> str:
+        async with self._controller_version_lock:
+            if self._controller_version_cache is None:
+                self._controller_version_cache = await self._read_controller_release_version()
+            return self._controller_version_cache
+
+    async def _ensure_controller_release_feature(self, feature: str) -> None:
+        """Fail closed when the controller release cannot provide a routed capability."""
+        if self.api_version != 3:
+            return
+        minimum_release = _CONTROLLER_RELEASE_FEATURE_MINIMUMS.get(feature)
+        if minimum_release is None:
+            raise ValueError("controller release feature is not registered")
+        try:
+            version = await asyncio.wait_for(
+                self._cached_controller_release_version(),
+                timeout=_CONTROLLER_RELEASE_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise GNS3ControllerReleaseFeatureUnsupportedError(
+                feature, None, "version_unavailable"
+            ) from None
+        release_order = _controller_release_order(version)
+        if release_order is None:
+            self._controller_version_cache = None
+            raise GNS3ControllerReleaseFeatureUnsupportedError(
+                feature, None, "version_unavailable"
+            )
+        if release_order < minimum_release:
+            raise GNS3ControllerReleaseFeatureUnsupportedError(
+                feature, version, "release_too_old"
+            )
+
+    async def require_controller_release_feature(self, feature: str) -> None:
+        """Require a registered v3 controller feature before an operation can proceed."""
+        if self.api_version != 3:
+            raise GNS3ApiVersionUnsupportedError(self.api_version, feature)
+        await self._ensure_controller_release_feature(feature)
+
+    async def _ensure_controller_release_request(self, method: str, url: str) -> None:
+        """Apply version gating only to routes whose release floor was source-audited."""
+        if self.api_version != 3:
+            return
+        feature = _controller_release_feature_for_request(method, url)
+        if feature is not None:
+            await self._ensure_controller_release_feature(feature)
+
+    async def _ensure_authenticated_request(self, request: httpx.Request) -> None:
+        """Refresh credentials at the final dispatch boundary, including legacy callers."""
+        request_path = request.url.path
+        authorization = request.headers.get("Authorization")
+        if request_path in {
+            "/v3/access/users/authenticate",
+            "/v3/access/users/refresh",
+        }:
+            return
+        if (
+            self.api_version == 2
+            and request_path == "/v2/version"
+            and not self.token
+        ):
+            return
+        if (
+            self._api_key is not None
+            and request_path == "/v3/version"
+            and authorization is None
+        ):
+            return
+        if (
+            self._api_key is not None
+            and request_path == "/v3/access/users/me"
+            and authorization == f"Bearer {self._api_key}"
+        ):
+            return
+
+        await self._ensure_authenticated()
+        if self.api_version == 2:
+            request.headers["Authorization"] = self._basic_authorization
+        elif self._api_key is not None:
+            request.headers["Authorization"] = f"Bearer {self._api_key}"
+        elif self.token:
+            request.headers["Authorization"] = f"Bearer {self.token}"
 
     def _adapt_api_version_request(self, request: httpx.Request) -> None:
         """Map only audited v3-shaped calls to the v2 routes we have verified."""
@@ -608,6 +845,10 @@ class GNS3Client(IGns3Client):
             try:
                 if self._api_key is not None:
                     self.token = None
+                    self.refresh_token = None
+                    await self._ensure_controller_release_feature(
+                        "api_key_authentication"
+                    )
                     data = await asyncio.wait_for(
                         self._get_json(
                             f"{self.base_url}/v3/access/users/me",
@@ -630,6 +871,7 @@ class GNS3Client(IGns3Client):
                     self.token = self._api_key
                 elif self.api_version == 2:
                     self.token = None
+                    self.refresh_token = None
                     data = await asyncio.wait_for(
                         self._get_json(
                             f"{self.base_url}/v2/version",
@@ -642,13 +884,21 @@ class GNS3Client(IGns3Client):
                         raise ValueError("GNS3 v2 version response is invalid")
                     self.token = "__gns3_v2_basic_authenticated__"
                 else:
-                    response = await self.client.post(
-                        f"{self.base_url}/v3/access/users/authenticate",
-                        json={"username": self.username, "password": self.password},
+                    data = await asyncio.wait_for(
+                        self._request_bounded_json_response(
+                            "POST",
+                            f"{self.base_url}/v3/access/users/authenticate",
+                            json_body={
+                                "username": self.username,
+                                "password": self.password,
+                            },
+                            timeout=_V3_AUTH_REQUEST_TIMEOUT_SECONDS,
+                            max_response_bytes=_V3_AUTH_RESPONSE_MAX_BYTES,
+                            expected_statuses=(200,),
+                        ),
+                        timeout=_V3_AUTH_REQUEST_TIMEOUT_SECONDS,
                     )
-                    response.raise_for_status()
-                    data = response.json()
-                    self.token = data["access_token"]
+                    self.token, self.refresh_token, _ = _v3_token_pair(data)
                 # Update connection status on success
                 self.is_connected = True
                 self.connection_error = None
@@ -666,10 +916,24 @@ class GNS3Client(IGns3Client):
             except Exception as e:
                 # Update connection status on failure
                 self.is_connected = False
-                self.connection_error = self._extract_error(e)
+                self.connection_error = (
+                    e.error_code
+                    if isinstance(e, GNS3ControllerReleaseFeatureUnsupportedError)
+                    else self._extract_error(e)
+                )
                 safe_error = redacted_exception_summary(e, label="GNS3 authentication")
 
-                if not retry or (max_retries is not None and attempt > max_retries):
+                api_key_rejected = (
+                    self._api_key is not None
+                    and isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code in {401, 403}
+                )
+                if (
+                    not retry
+                    or (max_retries is not None and attempt > max_retries)
+                    or isinstance(e, GNS3ControllerReleaseFeatureUnsupportedError)
+                    or api_key_rejected
+                ):
                     logger.error(
                         f"[{datetime.now().strftime('%H:%M:%S %d.%m.%Y')}] Authentication failed: {safe_error}"
                     )
@@ -693,16 +957,72 @@ class GNS3Client(IGns3Client):
                 await asyncio.sleep(retry_interval)
 
     async def _ensure_authenticated(self) -> None:
-        """Ensure we have a valid token, authenticate if needed
+        """Ensure authentication is valid before dispatching a controller operation."""
+        async with self._authentication_lock:
+            if not self.token:
+                logger.info("No auth token - attempting authentication...")
+                success = await self.authenticate(
+                    retry=True, retry_interval=3, max_retries=1
+                )
+                if not success:
+                    raise RuntimeError(
+                        "GNS3 controller is unavailable or authentication failed"
+                    )
+                return
 
-        v0.38.0: Optimized for fast failure (1 retry only)
-        Background authentication task handles reconnection logic
-        """
-        if not self.token:
-            logger.info("No auth token - attempting authentication...")
-            success = await self.authenticate(retry=True, retry_interval=3, max_retries=1)
-            if not success:
-                raise RuntimeError("GNS3 controller is unavailable or authentication failed")
+            if self.api_version != 3 or self._api_key is not None:
+                return
+
+            expires_at = _jwt_expiry_epoch(self.token)
+            refresh_at = time.time() + _V3_TOKEN_REFRESH_SKEW_SECONDS
+            if expires_at is not None and expires_at > refresh_at:
+                return
+
+            refreshed = False
+            if self.refresh_token is not None:
+                try:
+                    payload = await asyncio.wait_for(
+                        self._request_bounded_json_response(
+                            "POST",
+                            f"{self.base_url}/v3/access/users/refresh",
+                            json_body={"refresh_token": self.refresh_token},
+                            timeout=_V3_AUTH_REQUEST_TIMEOUT_SECONDS,
+                            max_response_bytes=_V3_AUTH_RESPONSE_MAX_BYTES,
+                            expected_statuses=(200,),
+                        ),
+                        timeout=_V3_AUTH_REQUEST_TIMEOUT_SECONDS,
+                    )
+                    access_token, refresh_token, _ = _v3_token_pair(
+                        payload, require_refresh_token=True
+                    )
+                    self.token = access_token
+                    self.refresh_token = refresh_token
+                    self.is_connected = True
+                    self.connection_error = None
+                    refreshed = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    safe_error = redacted_exception_summary(
+                        exc, label="GNS3 token refresh"
+                    )
+                    logger.warning(
+                        "GNS3 access token refresh failed (%s); re-authenticating",
+                        safe_error,
+                    )
+
+            if not refreshed:
+                success = await self.authenticate(
+                    retry=True, retry_interval=3, max_retries=1
+                )
+                if not success:
+                    raise RuntimeError(
+                        "GNS3 controller is unavailable or authentication failed"
+                    )
+
+    async def ensure_authenticated(self) -> None:
+        """Refresh or re-authenticate before using the controller notification stream."""
+        await self._ensure_authenticated()
 
     @property
     def notification_authorization_header(self) -> str:
@@ -731,6 +1051,7 @@ class GNS3Client(IGns3Client):
         max_response_bytes: int | None = None,
     ) -> Any:
         """GET JSON, optionally enforcing a decoded-body limit while streaming."""
+        await self._ensure_controller_release_request("GET", url)
         if max_response_bytes is None:
             if params is None:
                 response = await self.client.get(url, headers=headers)
@@ -797,6 +1118,7 @@ class GNS3Client(IGns3Client):
         if json_body is not None and content is not None:
             raise ValueError("A bounded request cannot combine JSON and streamed content")
 
+        await self._ensure_controller_release_request(method, url)
         request_headers = dict(headers or {})
         request_headers["Accept-Encoding"] = "identity"
         request_kwargs: Dict[str, Any] = {"headers": request_headers}
@@ -935,6 +1257,7 @@ class GNS3Client(IGns3Client):
             raise ValueError("JSON request limit requires a JSON body")
         if timeout is not None:
             request_kwargs["timeout"] = timeout
+        await self._ensure_controller_release_request(method, url)
         async with self.client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
             if accepted_statuses and response.status_code not in accepted_statuses:
@@ -1541,6 +1864,7 @@ class GNS3Client(IGns3Client):
         url = self._project_marker_definition_url(project_id, definition_name)
         if action is not None:
             url = f"{url}/{action}"
+        await self._ensure_controller_release_request(method, url)
         await self._ensure_authenticated()
         async with self.client.stream(
             method,
@@ -3288,11 +3612,15 @@ class GNS3Client(IGns3Client):
         if marker_name.casefold().startswith("global"):
             raise ValueError("project-inherited markers must be changed via marker definitions")
 
+        url = (
+            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
+            f"{quote(link_id, safe='')}/markers/{quote(marker_name, safe='')}"
+        )
+        await self._ensure_controller_release_request("DELETE", url)
         await self._ensure_authenticated()
         async with self.client.stream(
             "DELETE",
-            f"{self.base_url}/v3/projects/{quote(project_id, safe='')}/links/"
-            f"{quote(link_id, safe='')}/markers/{quote(marker_name, safe='')}",
+            url,
             headers=self._headers(),
             timeout=httpx.Timeout(60.0, connect=10.0),
         ) as response:
@@ -3329,6 +3657,8 @@ class GNS3Client(IGns3Client):
             raise ValueError("Boolean link update branches require a boolean value")
         if branch in {"filters", "link_style"} and not isinstance(value, dict):
             raise ValueError("Structured link update branches require an object")
+        if branch == "show_filters_icon":
+            await self.require_controller_release_feature("link_show_filters_icon")
         allowed_style_fields = {
             "color",
             "width",

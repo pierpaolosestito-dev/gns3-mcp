@@ -60,7 +60,15 @@ class NodeFileInfoOutput(_NodeFileInventoryOutputModel):
     size: Annotated[StrictInt, Field(ge=0)]
     created_at: Annotated[StrictStr, Field(max_length=64)] | None
     modified_at: Annotated[StrictStr, Field(max_length=64)] | None
-    file_type: Annotated[StrictStr, Field(min_length=1, max_length=128)]
+    extension: Annotated[StrictStr, Field(min_length=1, max_length=128)] | None = None
+    file_type: Annotated[StrictStr, Field(min_length=1, max_length=128)] | None = None
+
+    @model_validator(mode="after")
+    def validate_source_type_field(self) -> "NodeFileInfoOutput":
+        supplied = self.model_fields_set & {"extension", "file_type"}
+        if len(supplied) != 1 or getattr(self, next(iter(supplied)), None) is None:
+            raise ValueError("node file output must preserve exactly one source type field")
+        return self
 
     @field_validator("path")
     @classmethod

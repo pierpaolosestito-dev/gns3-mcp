@@ -589,13 +589,14 @@ class SymbolInfo(BaseModel):
 
 
 class NodeFileInfo(BaseModel):
-    """Allowlisted metadata for one file in a GNS3 node working directory."""
+    """Allowlisted metadata using one audited GNS3 NodeFile schema variant."""
 
     path: str = Field(min_length=1, max_length=1024)
     size: int = Field(ge=0)
     created_at: datetime | None = None
     modified_at: datetime | None = None
-    file_type: str = Field(min_length=1, max_length=128)
+    extension: str | None = Field(default=None, min_length=1, max_length=128, strict=True)
+    file_type: str | None = Field(default=None, min_length=1, max_length=128, strict=True)
 
     @field_validator("path")
     @classmethod
@@ -615,6 +616,13 @@ class NodeFileInfo(BaseModel):
         if type(value) is not int or value < 0:
             raise ValueError("node file size must be a non-negative integer")
         return value
+
+    @model_validator(mode="after")
+    def validate_source_type_field(self) -> "NodeFileInfo":
+        supplied = self.model_fields_set & {"extension", "file_type"}
+        if len(supplied) != 1 or getattr(self, next(iter(supplied)), None) is None:
+            raise ValueError("GNS3 NodeFile must contain exactly one supported type field")
+        return self
 
     model_config = ConfigDict(extra="forbid")
 

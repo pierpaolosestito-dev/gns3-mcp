@@ -8,6 +8,7 @@ from uuid import UUID
 
 import httpx
 
+from exceptions import GNS3ControllerReleaseFeatureUnsupportedError
 from error_utils import create_error_response, redacted_exception_summary
 from models import ErrorCode
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
@@ -49,6 +50,34 @@ def _error(message: str, details: str, code: ErrorCode = ErrorCode.GNS3_API_ERRO
         suggested_action=(
             "Check the template UUID, listed base-config filename, content size, and GNS3 privileges."
         ),
+    )
+
+
+def _controller_release_feature_error(error: Exception) -> str | None:
+    if not isinstance(error, GNS3ControllerReleaseFeatureUnsupportedError):
+        return None
+    details = error.details
+    feature = details.get("feature")
+    version = details.get("controller_version")
+    reason = details.get("reason")
+    safe_parts = [
+        f"feature={feature}"
+        if isinstance(feature, str)
+        and feature in {"traffic_markers", "template_base_config"}
+        else "feature=unknown",
+        f"controller_version={version}"
+        if isinstance(version, str) and len(version) <= 128
+        else "controller_version=unknown",
+        f"reason={reason}"
+        if isinstance(reason, str)
+        and reason in {"release_too_old", "version_unavailable"}
+        else "reason=unknown",
+    ]
+    return create_error_response(
+        error=error.message,
+        error_code=error.error_code,
+        details="; ".join(safe_parts),
+        suggested_action=error.suggestions[0],
     )
 
 
@@ -252,6 +281,9 @@ async def template_base_config_impl(
                 ensure_ascii=False,
             )
         except Exception as exc:
+            release_error = _controller_release_feature_error(exc)
+            if release_error is not None:
+                return release_error
             return _error(
                 "Failed to list template base configs",
                 redacted_exception_summary(exc, label="GNS3 template base-config inventory"),
@@ -310,6 +342,9 @@ async def template_base_config_impl(
                 ensure_ascii=False,
             )
         except Exception as exc:
+            release_error = _controller_release_feature_error(exc)
+            if release_error is not None:
+                return release_error
             return _error(
                 "Failed to read template base config",
                 redacted_exception_summary(exc, label="GNS3 template base-config read"),
@@ -461,6 +496,9 @@ async def template_base_config_impl(
         except MutationPolicyError:
             raise
         except Exception as exc:
+            release_error = _controller_release_feature_error(exc)
+            if release_error is not None:
+                return release_error
             return await _unknown_base_config_update_outcome(
                 gns3,
                 normalized_id,
@@ -516,6 +554,9 @@ async def template_base_config_impl(
             observation=observation,
         )
     except Exception as exc:
+        release_error = _controller_release_feature_error(exc)
+        if release_error is not None:
+            return release_error
         return _error(
             "Failed to update template base config",
             redacted_exception_summary(exc, label="GNS3 template base-config update"),

@@ -4799,4 +4799,86 @@ L audit usa diff Git dei tag ufficiali, inventario AST delle route e review dei 
 
 Quando il controller restituisce 204, `appliance_install` emette `installed_details_unavailable` senza fingere un Template; `image_template_install` emette `completed_details_unavailable` e imposta `created`/`skipped` a `null`, invece di liste vuote che significherebbero zero risultati. Entrambe le varianti passano i modelli strict e verificano la correlazione con l appliance/il plan confermato. Nessun GET di riconciliazione aggiuntivo: il 204 e gia la risposta di completamento del controller e i tag successivi includono i dettagli nel body.
 
-Verifica source-only H5d5a: AST parse di cinque moduli Python, parita dei 160 metodi `IGns3Client`/`GNS3Client`, review statica dei status/body e delle varianti strict, nuove righe Python <=120, Markdown BOM/CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso a controller/compute/guest live. H5d6 confronta ora i tag ufficiali v2.2.58 e v3.1.0a4.
+Verifica source-only H5d5a: AST parse di cinque moduli Python, parita dei 160 metodi `IGns3Client`/`GNS3Client`, review statica dei status/body e delle varianti strict, nuove righe Python <=120, Markdown BOM/CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso a controller/compute/guest live. H5d6 ha confrontato source-only v2.2.58/.59 e v3.1.0a4/a5; H5d6a aggiunge il gate per le feature introdotte in a5.
+
+### H5d6 - Confronto delle release immediatamente precedenti (2026-12-04)
+
+L audit source-only confronta GNS3 v2.2.58 con v2.2.59 e v3.1.0a4 con v3.1.0a5 sulle route/schema P0, autenticazione, notifiche e relative dipendenze del client.
+
+Tra v2.2.58 e .59 non cambiano gli handler controller P0, gli schemi usati dal MCP, Basic authentication o le route notification. Il tag .59 aggiorna le appliance Cisco incl. `cisco-nxosv9k-lite`; e catalogo upstream, non una variazione del contratto HTTP. Le differenze di import/snapshot sono interne: la rigenerazione topology ID usa ora la directory temporanea, la cancellazione dei project-files in restore ignora errori di filesystem e gli errori di lettura snapshot restituiscono testo meno esposto.
+
+Tra v3.1.0a4 e a5 vengono introdotte route usate dal MCP: inventory/read/update di template base-config, project/link marker inventory e gestione marker definitions. A4 non contiene tali route, quindi gli operation client correnti invierebbero chiamate non supportate. A5 aggiunge anche un WebSocket marker notification, ma l MCP usa il notification HTTP stream gia presente e non lo richiede. L endpoint controller-level Docker pull e aggiunto in a5, mentre il client usa l endpoint per-compute gia presente; nessun adattamento MCP richiesto per quello.
+
+I contratti di status/body delle route esistenti di project/node/link/template/compute non cambiano. Il GET node detail cloud/NAT diventa async e tenta un refresh dal compute, ripiegando sui dati in cache se il compute non e raggiungibile; i campi JSON restano gli stessi, ma il client conserva i suoi timeout bounded. `GET /statistics` aggiunge `uptime_seconds`, ignorato dai consumer che selezionano i campi richiesti. Le modifiche RBAC proteggono il WebSocket da un utente nullo dopo un auth failure; il bearer auth e invariato. Gli HTTP notification streams conservano line-delimited JSON e `application/json` tra a4/a5.
+
+H5d6a e stata preregistrata per riconoscere GNS3 v3.1.0a4 con una GET `/v3/version` bounded/cached e fermare prima del dispatch solo i gruppi route mancanti (marker e template base-config); a5+ resta sul flusso esistente. Nessuna chiamata a controller live.
+
+Fonti upstream: [release v2.2.58](https://github.com/GNS3/gns3-server/releases/tag/v2.2.58), [release v2.2.59](https://github.com/GNS3/gns3-server/releases/tag/v2.2.59), [Cisco NX-OSv9k-lite a59](https://github.com/GNS3/gns3-server/blob/v2.2.59/gns3server/appliances/cisco-nxosv9k-lite.gns3a), [release v3.1.0a4](https://github.com/GNS3/gns3-server/releases/tag/v3.1.0a4), [release v3.1.0a5](https://github.com/GNS3/gns3-server/releases/tag/v3.1.0a5), [project marker routes a5](https://github.com/GNS3/gns3-server/blob/v3.1.0a5/gns3server/api/routes/controller/projects.py), [link marker routes a5](https://github.com/GNS3/gns3-server/blob/v3.1.0a5/gns3server/api/routes/controller/links.py), [template base-config routes a5](https://github.com/GNS3/gns3-server/blob/v3.1.0a5/gns3server/api/routes/controller/templates.py), [node detail a5](https://github.com/GNS3/gns3-server/blob/v3.1.0a5/gns3server/api/routes/controller/nodes.py), [statistics a5](https://github.com/GNS3/gns3-server/blob/v3.1.0a5/gns3server/api/routes/controller/controller.py).
+
+L audit usa diff Git dei tag ufficiali, inventario AST delle route e review dei body handler; non dichiara runtime compatibilita per tag non provati.
+
+
+### H5d6a - Preflight delle feature per release controller (2026-12-04)
+
+Le route controller v3 di project/link traffic markers e template base-config sono ora protette da un preflight release-specifico nel client: vengono riconosciuti solo i path appartenenti a questi gruppi, anche quando una chiamata passa dai helper HTTP bounded comuni. Il preflight legge `/v3/version` con un limite di 16 KiB e una deadline totale di 3 secondi; una release string valida viene memorizzata per la vita del client e caricata una sola volta anche in presenza di richieste concorrenti. Il confronto richiede GNS3 3.1.0a5 o successivo, prima release auditata in cui le route risultano presenti. Versione non leggibile/non valida e release precedenti falliscono chiusi con `UNSUPPORTED_CONTROLLER_RELEASE_FEATURE`, prima dell invio della route dipendente. API v2 continua a usare il gate esistente basato su allowlist; le altre route v3 non effettuano il preflight.
+
+Gli output marker mappano il blocco a un `error_type` stabile e, per l inventory, a `controller_release_feature_unsupported`; `template_base_config` restituisce il codice errore stabile e una causa redatta. Non sono aggiunti retry, fallback, probe mutative o route di compatibilita. A5/a6/a7 mantengono il comportamento preesistente dopo il controllo release.
+
+Verifica source-only H5d6a: AST parse dei moduli toccati, copertura statica dei path gated e dei dispatch HTTP comuni/diretti, parita dei metodi `IGns3Client`/`GNS3Client`, review del cap/deadline/cache/lock e dei catch strict, nuove righe Python <=120, BOM/CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso a controller/compute/guest live. La soglia ? basata sulle route confrontate per a4/a5 e sar? riconfermata nel confronto a3/a4 H5d7.
+
+### H5d7a - Rinnovo JWT v3 prima del dispatch
+
+In modalita password v3 il client legge il claim `exp` del JWT bounded solo per pianificare il rinnovo; l'autenticita resta verificata dal controller. Quando la scadenza e entro 60 secondi, un lock per client serializza l'operazione: se e disponibile un refresh token invia `POST /v3/access/users/refresh`, valida entrambi i token e adotta la coppia ruotata; se il refresh non e disponibile o fallisce, ri-autentica con la password configurata. Solo dopo un rinnovo riuscito viene inviato il successivo comando di laboratorio; quel comando non viene mai ripetuto a causa dell'autenticazione.
+
+Le richieste di login e refresh hanno body di risposta limitato a 16 KiB e deadline di 10 s. Un request hook aggiorna l'header `Authorization` al confine di dispatch, cosi anche i call-site legacy senza preflight locale usano il token fresco. Le route di login/refresh sono escluse dal tracking delle receipt di mutazione sia all'invio sia alla risposta.
+
+Il notification manager riceve un provider di credenziali: il primo stream e ogni reconnect chiedono l'header corrente; una risposta 401 consente il reconnect con rinnovo, mentre 403 chiude la subscription. API-key v3 e autenticazione Basic v2 restano fuori dal rinnovo JWT. Il gate release delle API key a3/a4 resta in H5d7b.
+
+Verifica source-only H5d7a: AST parse e compile in-memory dei moduli modificati, parita `IGns3Client`/`GNS3Client`, source assertions per le route auth escluse, header fresco e callback di reconnect, review delle receipt e delle deadline/cap. Nessun test automatico, import runtime o accesso a controller/compute/guest live.
+
+
+### H5d7b - Preflight API-key v3
+
+Prima di inviare una `GNS3_API_KEY`, `authenticate()` legge il route pubblico `/v3/version` con il limite gia definito di 16 KiB e la deadline complessiva di 3 s. Una cache/lock per client evita letture duplicate. La feature richiede GNS3 3.1.0a4 o successivo, prima release confrontata in cui il controller accetta API key dirette; a3 tratta il bearer come JWT. Se la versione non si puo leggere/validare o e inferiore ad a4, la connessione fallisce prima di trasmettere la chiave, con `UNSUPPORTED_CONTROLLER_RELEASE_FEATURE` e senza path nel messaggio.
+
+La route `/v3/version` non dichiara `get_current_active_user` in controller.py a3 e a4, quindi il preflight e anonimo; solo dopo il superamento viene chiamato `/v3/access/users/me` con Bearer API key. Un 401/403 durante la validazione della chiave non e ritentato e non attiva alcun fallback a password. Il comportamento JWT password e Basic v2 resta separato.
+
+Fonti upstream: [controller.py v3.1.0a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/controller.py), [controller.py v3.1.0a4](https://github.com/GNS3/gns3-server/blob/v3.1.0a4/gns3server/api/routes/controller/controller.py), [users.py v3.1.0a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/users.py), [users.py v3.1.0a4](https://github.com/GNS3/gns3-server/blob/v3.1.0a4/gns3server/api/routes/controller/users.py). Verifica source-only: AST+compile-in-memory, parita interfaccia/client e review del gate/order. Nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+
+### H5d7c - Compatibilita NodeFile v3 a3/a4
+
+Il controller v3.1.0a3 dichiara `NodeFile.extension` required; a4 dichiara `NodeFile.file_type` required e lo definisce come tipo rilevato dal comando `file`. Il reader validato ora permette soltanto una delle due shape, con stringa strict non vuota e limite 128; entrambe le chiavi, nessuna chiave, null, tipo non-stringa e campi extra falliscono l intero inventario. Il JSON testuale e structured preserva il nome e il contenuto originale del campo (`extension` o `file_type`): non li rinomina, non deriva estensioni dal path e non converte il valore.
+
+Rimangono invariati UUID espliciti, node type allowlist, path relativi normalizzati, timestamp bounded, rilevamento path duplicati, nessun output parziale, cap risposta e output, conteggio record e deadline. La modifica copre le varianti confrontate a3-a7; non dichiara compatibilita per prerelease precedenti non verificate.
+
+Fonti upstream: [NodeFile schema v3.1.0a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/schemas/controller/projects.py), [NodeFile schema v3.1.0a4](https://github.com/GNS3/gns3-server/blob/v3.1.0a4/gns3server/schemas/controller/projects.py). Verifica source-only: AST+compile-in-memory dei tre moduli, source assertions, review della shape JSON e dei cap. Nessun test automatico, import runtime o accesso a controller/compute/guest live.
+
+### H5d8 - Confronto delle release precedenti (2026-12-04)
+
+L audit source-only confronta le superfici controller/schema P0, autenticazione e notifiche tra v2.2.56.1/.57 e v3.1.0a2/a3, seguendo solo route consumate dal client.
+
+Tra v2.2.56.1 e v2.2.57 non cambiano i controller handler/schema P0, auth o notification route. Le differenze di codice rilevate sono interne a compute/emulatori: `Port.get_short_name` tollera nomi porta assenti; `BaseNode.stop` registra `stopped` anche se la chiusura console fallisce; cambiano alcuni default IOU/QEMU. Non richiedono un adapter HTTP MCP.
+
+Tra v3.1.0a2 e a3 cambia lo schema Link: `show_filters_icon` viene aggiunto e applicato nelle route create/update; la property e assente in a2 e presente in a3-a7. La route `GET /access/acl/endpoints` in a2 include `/pools` e `/pools/{id}` come `endpoint_type=pool`; a3 li rimuove intenzionalmente per evitare accesso accidentale, ma le route `/pools/{id}` continuano ad accettare ACE espliciti. Il gap iniziale del tipo `pool` nel modello MCP e stato chiuso da H5d8b: il catalogo espone soltanto i path esatti dei pool presenti nell inventory bounded, senza offrire `/pools` aggregato.
+
+Il route project cambia la visibilita RBAC dei progetti, non la shape JSON; la cancellazione pool ora rifiuta con 400 quando esistono ACE sul pool. Le route `llm_model_configs` modificate in a3 non sono chiamate dal client. Non cambiano auth e notification route P0 consumate. H5d8a applica il gate per la nuova property Link; H5d8b aggiunge i path ACL esatti ricavati dall inventory. H5d8 e chiusa staticamente.
+
+Fonti upstream: [release v2.2.56.1](https://github.com/GNS3/gns3-server/releases/tag/v2.2.56.1), [release v2.2.57](https://github.com/GNS3/gns3-server/releases/tag/v2.2.57), [release v3.1.0a2](https://github.com/GNS3/gns3-server/releases/tag/v3.1.0a2), [release v3.1.0a3](https://github.com/GNS3/gns3-server/releases/tag/v3.1.0a3), [Link schema a2](https://github.com/GNS3/gns3-server/blob/v3.1.0a2/gns3server/schemas/controller/links.py), [Link schema a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/schemas/controller/links.py), [ACL routes a2](https://github.com/GNS3/gns3-server/blob/v3.1.0a2/gns3server/api/routes/controller/acl.py), [ACL routes a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/acl.py), [pool routes a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/pools.py), [project routes a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/projects.py).
+
+L audit usa diff Git dei tag ufficiali e review statica dei route handler/schema; non prova un controller reale e non estende le conclusioni oltre le release confrontate.
+
+### H5d8a - Gate per `link.update(show_filters_icon)` (2026-12-04)
+
+Il client richiede la feature release `link_show_filters_icon` (GNS3 v3.1.0a3 o successivo), usando il preflight `/v3/version` gia bounded, con response cap 16 KiB, deadline complessiva 3 s e cache/lock per client. Il preview aggiunge blocker distinti per API v2 o per release vecchia/non verificabile; la final recheck ripete il controllo. `update_link_with_etag` lo applica inoltre prima dell autenticazione e del PUT, cosi ogni caller resta protetto. L errore typed pre-dispatch diventa un preview `blocked`, senza trattarlo come mutazione incerta e senza read-back. Gli altri branch di update non fanno questo preflight.
+
+README e instructions documentano il requisito a3+. Verifica source-only H5d8a: AST parse e compile-in-memory di `gns3_client.py`, `interfaces.py` e `link_update_tools.py`; tutte le 162 interfacce astratte sono implementate; source assertions coprono floor release, branch, preview, recheck e no-dispatch; righe Python aggiunte <=120, CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso a controller/compute/guest live. H5d8b e documentata sotto; H5d8 e chiusa staticamente.
+### H5d8b - Endpoint ACL per pool specifici (2026-12-04)
+
+`access_acl(action="endpoints")` ora accetta `endpoint_type="pool"` e unisce agli endpoint di controller i path `/pools/{UUID}` ricavati da `_read_pool_snapshot`, che usa la validazione condivisa dei pool, UUID canonici, record bound e risposta limitata a 2 MiB. Il merge sopprime gli endpoint `pool` restituiti dal controller e il path aggregato `/pools`, poi ricostruisce solo i pool ancora presenti nell inventory completa. Questo copre a2, che restituisce `endpoint_type=pool`, e a3+, che rimuove i pool dalla lista ACL ma mantiene le route pool. Gli stessi endpoint validati sono riusati da create/update/delete preview e recheck ACL.
+
+La lettura pool ha timeout massimo 20 s e resta dentro la deadline ACL originaria; il merge conserva il limite di 10.000 endpoint, il cap JSON di 2 MiB e il cap dell output strict. `AccessAclEndpoint` e i piani ACE accettano ora il literal `pool`; gli altri endpoint e le ACL con path arbitrari non vengono ampliati. Il path `/pools` globale non viene reso selezionabile nemmeno su release che lo restituiscono.
+
+README e instructions documentano il catalogo unito e il path aggregato escluso. Verifica source-only H5d8b: AST parse/compile-in-memory di `access_acl_tools.py`, `access_output_models.py` e helper `resource_pool_tools.py`; source assertions per merge, filtri, tipi, cap e deadline; controllo statico dell import graph senza dipendenza circolare; righe Python aggiunte <=120, CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso a controller/compute/guest live.
+
+Fonte upstream: [ACL routes v3.1.0a2](https://github.com/GNS3/gns3-server/blob/v3.1.0a2/gns3server/api/routes/controller/acl.py), che include `pool` nella lista, e [ACL routes v3.1.0a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/acl.py), che la rimuove lasciando il matching delle route esplicite; vedere anche [pool routes v3.1.0a3](https://github.com/GNS3/gns3-server/blob/v3.1.0a3/gns3server/api/routes/controller/pools.py). H5d8 e chiusa staticamente; H5d9 e la prossima audit.

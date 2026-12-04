@@ -39,6 +39,7 @@ from tools.access_acl_support import (
     normalize_access_ace,
     read_access_acl_inventory,
 )
+from tools.resource_pool_tools import _read_pool_snapshot
 
 if TYPE_CHECKING:
     from interfaces import IGns3Client
@@ -46,7 +47,18 @@ if TYPE_CHECKING:
 
 _ACL_DETAIL_RESPONSE_BYTES = 64 * 1024
 _ACL_OUTPUT_BYTES = 1024 * 1024
-_ACL_ENDPOINT_TYPES = {"root", "project", "node", "link", "user", "group", "role", "image", "template"}
+_ACL_ENDPOINT_TYPES = {
+    "root",
+    "project",
+    "node",
+    "link",
+    "user",
+    "group",
+    "role",
+    "image",
+    "template",
+    "pool",
+}
 _ACL_CREATE_PREVIEW_TTL_SECONDS = 300
 _ACL_CREATE_PREVIEW_LIMIT = 128
 _ACL_CREATE_DEADLINE_SECONDS = 120.0
@@ -179,6 +191,42 @@ async def _read_acl_endpoints(
     try:
         endpoints = [_normalize_endpoint(item) for item in raw]
         paths = [item["endpoint"] for item in endpoints]
+        if len(set(paths)) != len(paths):
+            return None, "invalid_upstream_response"
+
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return None, "deadline_exceeded"
+        try:
+            pools = await asyncio.wait_for(
+                _read_pool_snapshot(gns3),
+                timeout=min(ACCESS_ACL_READ_TIMEOUT_SECONDS, remaining),
+            )
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            return None, "deadline_exceeded"
+        except (TypeError, ValueError, UnicodeError, OverflowError):
+            return None, "invalid_upstream_response"
+        except Exception as exc:
+            return None, _read_error_category(exc)
+
+        # Rebuild exact pool paths from current inventory; omit broad /pools access.
+        pool_endpoints = [
+            {
+                "endpoint": f"/pools/{pool['resource_pool_id']}",
+                "endpoint_type": "pool",
+            }
+            for pool in pools
+        ]
+        endpoints = [
+            item
+            for item in endpoints
+            if item["endpoint_type"] != "pool" and item["endpoint"] != "/pools"
+        ] + pool_endpoints
+        paths = [item["endpoint"] for item in endpoints]
+        if len(paths) > ACCESS_ACL_ENTRY_LIMIT:
+            return None, "response_too_large"
         if len(set(paths)) != len(paths):
             return None, "invalid_upstream_response"
         endpoints.sort(key=lambda item: (item["endpoint"], item["endpoint_type"]))

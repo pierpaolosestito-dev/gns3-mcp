@@ -152,6 +152,36 @@ class GNS3ApiVersionUnsupportedError(GNS3Error):
         )
 
 
+class GNS3ControllerReleaseFeatureUnsupportedError(GNS3Error):
+    """The selected controller release lacks a feature required by an operation."""
+
+    def __init__(
+        self,
+        feature: str,
+        controller_version: str | None,
+        reason: str,
+    ):
+        details: Dict[str, Any] = {
+            "feature": feature,
+            "controller_version": controller_version,
+            "reason": reason,
+        }
+        if controller_version is None:
+            message = f"The GNS3 controller release could not be verified for {feature}."
+        else:
+            message = (
+                f"GNS3 controller release {controller_version} does not provide {feature}."
+            )
+        super().__init__(
+            message=message,
+            error_code="UNSUPPORTED_CONTROLLER_RELEASE_FEATURE",
+            details=details,
+            suggestions=[
+                "Use a GNS3 controller release that includes this feature and exposes /v3/version."
+            ],
+        )
+
+
 class GNS3ProjectCreateResponseError(ValueError):
     """A successful project-create response violated its documented response contract."""
 

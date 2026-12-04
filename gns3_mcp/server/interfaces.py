@@ -53,6 +53,11 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def ensure_authenticated(self) -> None:
+        """Refresh or re-authenticate before a long-lived authenticated request."""
+        pass
+
+    @abstractmethod
     async def close(self) -> None:
         """Close HTTP client"""
         pass
@@ -1318,6 +1323,11 @@ class IGns3Client(ABC):
     @abstractmethod
     async def get_version(self, *, max_response_bytes: int | None = None) -> Dict[str, Any]:
         """GET /v3/version - get GNS3 server version"""
+        pass
+
+    @abstractmethod
+    async def require_controller_release_feature(self, feature: str) -> None:
+        """Fail closed unless the configured v3 controller release has this audited feature."""
         pass
 
     # Connection state attributes (not properties - simple state variables)

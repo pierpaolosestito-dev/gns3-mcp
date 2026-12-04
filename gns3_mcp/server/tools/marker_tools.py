@@ -11,6 +11,7 @@ import secrets
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+from exceptions import GNS3ControllerReleaseFeatureUnsupportedError
 from models import (
     LinkDetailSnapshot,
     MarkerDefinitionSnapshot,
@@ -216,6 +217,12 @@ def _error(status: str, category: str) -> str:
         {"status": status, "failure_category": category},
         separators=(",", ":"),
     )
+
+
+def _marker_preflight_error_type(error: Exception) -> str:
+    if isinstance(error, GNS3ControllerReleaseFeatureUnsupportedError):
+        return error.error_code
+    return type(error).__name__
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -640,7 +647,7 @@ async def link_markers_create_impl(
                 "status": "blocked",
                 "failure_category": "marker_create_preflight_failed",
                 "http_status": status_code,
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_CREATE_OUTPUT_MAX_BYTES,
         )
@@ -1103,7 +1110,7 @@ async def link_markers_update_impl(
                 "status": "blocked",
                 "failure_category": "marker_update_preflight_failed",
                 "http_status": status_code,
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_UPDATE_OUTPUT_MAX_BYTES,
         )
@@ -1523,7 +1530,7 @@ async def link_markers_delete_impl(
                 "status": "blocked",
                 "failure_category": "marker_delete_preflight_failed",
                 "http_status": status_code,
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_DELETE_OUTPUT_MAX_BYTES,
         )
@@ -2166,7 +2173,7 @@ async def link_markers_definition_create_impl(
                 "status": "blocked",
                 "failure_category": "marker_definition_create_preflight_failed",
                 "http_status": status_code,
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
         )
@@ -2714,7 +2721,7 @@ async def link_markers_definition_update_impl(
                 "status": "blocked",
                 "failure_category": "marker_definition_update_preflight_failed",
                 "http_status": getattr(getattr(exc, "response", None), "status_code", None),
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
         )
@@ -3222,7 +3229,7 @@ async def link_markers_definition_state_impl(
                 "status": "blocked",
                 "failure_category": "marker_definition_state_preflight_failed",
                 "http_status": getattr(getattr(exc, "response", None), "status_code", None),
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
         )
@@ -3644,7 +3651,7 @@ async def link_markers_definition_delete_impl(
                 "status": "blocked",
                 "failure_category": "marker_definition_delete_preflight_failed",
                 "http_status": getattr(getattr(exc, "response", None), "status_code", None),
-                "error_type": type(exc).__name__,
+                "error_type": _marker_preflight_error_type(exc),
             },
             max_bytes=_DEFINITION_OUTPUT_MAX_BYTES,
         )
@@ -3866,6 +3873,8 @@ async def _read_marker_inventory(
         )
         return _error("invalid_response", category)
     except Exception as exc:
+        if isinstance(exc, GNS3ControllerReleaseFeatureUnsupportedError):
+            return _error("read_error", "controller_release_feature_unsupported")
         status_code = getattr(getattr(exc, "response", None), "status_code", None)
         if status_code == 403:
             privilege = "link_audit_privilege_required" if action == "link" else "project_audit_privilege_required"
