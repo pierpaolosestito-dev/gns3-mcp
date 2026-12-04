@@ -257,6 +257,10 @@ from tools.lab_inventory_output_models import (
 )
 from tools.lab_report_tools import LabReportOutput, lab_report_impl, structure_lab_report_output
 from tools.lab_report_export_tools import lab_report_export_impl
+from tools.lab_report_export_output_models import (
+    LabReportExportOutput,
+    structure_lab_report_export_output,
+)
 from tools.lab_link_preflight_tools import LabLinkCandidate, lab_link_preflight_impl
 from tools.lab_link_preflight_output_models import (
     LabLinkPreflightOutput,
@@ -561,6 +565,10 @@ from tools.symbol_inventory_output_models import (
     structure_symbol_inventory_output,
 )
 from tools.symbol_export_tools import symbol_export_impl
+from tools.symbol_export_output_models import (
+    SymbolExportOutput,
+    structure_symbol_export_output,
+)
 from tools.symbol_delete_tools import symbol_delete_impl
 from tools.template_base_config_tools import template_base_config_impl
 from tools.template_base_config_output_models import (
@@ -4822,7 +4830,10 @@ async def lab_report(
 
 @mcp.tool(
     name="lab_report_export",
-    tags={"lab", "project", "report", "export", "mutating", "requires-confirmation"},
+    tags={
+        "lab", "project", "report", "export", "mutating", "requires-confirmation",
+        "strict-output",
+    },
 )
 async def lab_report_export(
     ctx: Context,
@@ -4836,11 +4847,18 @@ async def lab_report_export(
         str | None,
         "Exact plan_hmac_sha256 from the preview; required when confirm=true",
     ] = None,
-) -> str:
+) -> LabReportExportOutput:
     """Preview and confirm a bounded, redacted report export to one new local JSON file."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await lab_report_export_impl(
+    result = await lab_report_export_impl(
         app,
+        project_id=project_id,
+        output_path=output_path,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+    return structure_lab_report_export_output(
+        result,
         project_id=project_id,
         output_path=output_path,
         confirm=confirm,
@@ -5774,7 +5792,10 @@ async def symbol_dimensions(
 
 @mcp.tool(
     name="symbol_export",
-    tags={"symbol", "image", "export", "writes-local-files", "requires-confirmation", "mutating"},
+    tags={
+        "symbol", "image", "export", "writes-local-files", "requires-confirmation",
+        "mutating", "strict-output",
+    },
     annotations={"modifies_state": True},
 )
 async def symbol_export(
@@ -5788,11 +5809,18 @@ async def symbol_export(
     expected_plan_hmac_sha256: Annotated[
         str | None, "Exact plan_hmac_sha256 returned by the symbol export preview"
     ] = None,
-) -> str:
+) -> SymbolExportOutput:
     """Preview and confirm one bounded symbol export to a new allowlisted local file."""
     app: IAppContext = ctx.request_context.lifespan_context
-    return await symbol_export_impl(
+    result = await symbol_export_impl(
         app.gns3,
+        symbol_id=symbol_id,
+        output_path=output_path,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+    return structure_symbol_export_output(
+        result,
         symbol_id=symbol_id,
         output_path=output_path,
         confirm=confirm,
@@ -9237,7 +9265,10 @@ TOOL_REGISTRY = {
     },
     "symbol_export": {
         "categories": ["symbol", "image", "export"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "writes-local-files", "bounded"],
+        "capabilities": [
+            "plan", "mutating", "requires-confirmation", "writes-local-files", "bounded",
+            "strict-output",
+        ],
         "resources": [],
         "description": "Preview and confirm bounded export of an exact controller symbol to a new file under GNS3_SYMBOL_EXPORT_ALLOWED_DIRS",
         "actions": ["preview", "export"],
@@ -9394,7 +9425,10 @@ TOOL_REGISTRY = {
     },
     "lab_report_export": {
         "categories": ["lab", "project", "report", "export"],
-        "capabilities": ["bounded", "redacted", "mutating", "requires-confirmation", "no-overwrite"],
+        "capabilities": [
+            "bounded", "redacted", "mutating", "requires-confirmation", "no-overwrite",
+            "strict-output",
+        ],
         "resources": ["projects://{project_id}", "nodes://{project_id}/", "links://{project_id}/"],
         "description": "Preview and confirm a bounded operational report export to one new JSON file under GNS3_LAB_REPORT_EXPORT_ALLOWED_DIRS",
         "actions": ["preview", "confirm"],
