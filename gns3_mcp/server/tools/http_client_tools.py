@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
-from mutation_policy import ensure_mutations_allowed
+from mutation_policy import MutationPolicyError, ensure_mutations_allowed
 from ssh_proxy_client import create_ssh_proxy_client
 
 if TYPE_CHECKING:
@@ -110,11 +110,21 @@ async def http_client_impl(
     Returns:
         JSON response from SSH proxy HTTP client endpoint
     """
+    # GET semantics are not guaranteed to be read-only by a target service.
+    # The proxy enforces the destination allowlist; read-only mode still denies it.
     try:
-        # GET semantics are not guaranteed to be read-only by a target service.
-        # The proxy enforces the destination allowlist; read-only mode still denies it.
         ensure_mutations_allowed("HTTP request to a caller-selected target")
+    except MutationPolicyError:
+        return json.dumps(
+            {
+                "success": False,
+                "action": action,
+                "error": "Blocked by mutation policy",
+            },
+            indent=2,
+        )
 
+    try:
         # Prepare request
         request_data = {"action": action, "url": url, "timeout": timeout, "verify_ssl": verify_ssl}
 

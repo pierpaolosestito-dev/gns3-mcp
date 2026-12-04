@@ -598,6 +598,10 @@ from tools.template_manage_output_models import (
 from tools.tftp_tools import (
     tftp_impl,
 )
+from tools.tftp_output_models import (
+    TFTPMutationOutput,
+    structure_tftp_mutation_output,
+)
 from tools.vm_template_tools import (
     _build_vm_template_payload,
     create_virtualbox_template_impl,
@@ -8602,7 +8606,10 @@ async def ssh(
 # ============================================================================
 
 
-@mcp.tool(name="tftp", tags={"tftp", "file-transfer", "automation", "potentially-mutating"})
+@mcp.tool(
+    name="tftp",
+    tags={"tftp", "file-transfer", "automation", "potentially-mutating", "structured-write"},
+)
 async def tftp(
     ctx: Context,
     action: Annotated[
@@ -8611,8 +8618,8 @@ async def tftp(
     ],
     filename: Annotated[str | None, "Safe single-component ASCII filename for upload/download/delete"] = None,
     content: Annotated[bytes | None, "File content for upload (raw bytes)"] = None,
-    overwrite: Annotated[StrictBool, "Set true only when the previewed target file is intended to be replaced"] = False,
-) -> str:
+    overwrite: Annotated[StrictBool, "Set true only when the target file is intended to be replaced"] = False,
+) -> str | TFTPMutationOutput:
     """Manage TFTP server files (CRUD-style)
 
     v0.3.0: TFTP server integration for device firmware/config file serving
@@ -8624,9 +8631,9 @@ async def tftp(
 
     Actions:
         - list: List all files in TFTP root directory
-        - upload: Upload file to TFTP server (requires filename and content; overwrite defaults false)
+        - upload: Upload file; returns structured action/status output (overwrite defaults false)
         - download: Download file from TFTP server (requires filename; result is base64)
-        - delete: Delete file from TFTP server (requires filename)
+        - delete: Delete file; returns structured action/status output
         - status: Check TFTP server status
 
     File Content Handling:
@@ -8635,8 +8642,14 @@ async def tftp(
         - Filenames are single ASCII basenames; path separators and traversal names are rejected.
         - TFTP UDP is disabled by default; if enabled, it serves files read-only and needs a trusted host firewall scope.
 
+    Mutation Outcomes:
+        - Upload/delete return structured status output; list/download/status retain JSON text.
+        - A 200 proxy acknowledgement is not a read-back and does not prove causality.
+        - A proxy 5xx or transport failure after dispatch is uncertain; inspect the file before retrying.
+        - In read_only policy, upload/delete return a structured blocked outcome before dispatch.
+
     Returns:
-        JSON response with success status, action, and results
+        Structured output for upload/delete; JSON text for list/download/status
 
     Examples:
         # List TFTP files
@@ -8652,7 +8665,18 @@ async def tftp(
 
         # Upload configuration file
         >>> tftp(action="upload", filename="startup-config.txt", content=b"hostname Router1\\n...", overwrite=True)
-        {"success": true, "action": "upload", "message": "Uploaded startup-config.txt (20 bytes)"}
+        {
+          "operation": "tftp_mutation",
+          "action": "upload",
+          "status": "acknowledged",
+          "phase": "response",
+          "filename": "startup-config.txt",
+          "requested_bytes": 20,
+          "overwrite": true,
+          "response_status_code": 200,
+          "remote_state_verified": false,
+          "causality_established": false
+        }
 
         # Download file
         >>> tftp(action="download", filename="config.txt")
@@ -8660,7 +8684,16 @@ async def tftp(
 
         # Delete file
         >>> tftp(action="delete", filename="old-config.txt")
-        {"success": true, "action": "delete", "message": "Deleted old-config.txt"}
+        {
+          "operation": "tftp_mutation",
+          "action": "delete",
+          "status": "acknowledged",
+          "phase": "response",
+          "filename": "old-config.txt",
+          "response_status_code": 200,
+          "remote_state_verified": false,
+          "causality_established": false
+        }
 
         # Check TFTP server status
         >>> tftp(action="status")
@@ -8675,7 +8708,16 @@ async def tftp(
         }
     """
     app: IAppContext = ctx.request_context.lifespan_context
-    return await tftp_impl(app, action, filename, content, overwrite)
+    result = await tftp_impl(app, action, filename, content, overwrite)
+    if action in {"upload", "delete"}:
+        return structure_tftp_mutation_output(
+            result,
+            action=action,
+            filename=filename,
+            content=content,
+            overwrite=overwrite,
+        )
+    return result
 
 
 # ============================================================================
@@ -8686,7 +8728,10 @@ async def tftp(
 @mcp.tool(name="http_client", tags={"http", "https", "web", "automation", "potentially-mutating"})
 async def http_client(
     ctx: Context,
-    action: Annotated[str, "Action: 'get' (HTTP GET request), 'status' (check reachability)"],
+    action: Annotated[
+        Literal["get", "status"],
+        "Action: 'get' (HTTP GET request), 'status' (HEAD reachability check); both can have target-side effects",
+    ],
     url: Annotated[str, "http/https URL using a literal IP inside HTTP_EGRESS_ALLOWED_CIDRS and an allowed scheme port"],
     timeout: Annotated[StrictInt, "Request timeout in seconds; server maximum is configurable and capped"] = 10,
     verify_ssl: Annotated[
@@ -8711,7 +8756,7 @@ async def http_client(
 
     The target URL is caller-selected within the proxy's configured egress policy,
     but request side effects cannot be classified reliably. The read-only mutation
-    policy blocks both actions.
+    policy returns a fixed pre-dispatch blocked result for both actions.
 
     Egress policy:
         - Only literal IP addresses inside HTTP_EGRESS_ALLOWED_CIDRS are accepted.
@@ -8732,7 +8777,7 @@ async def http_client(
         without needing to make API calls.
 
     Returns:
-        JSON response with success status, action, and results
+        JSON response with success status, action, and results; read_only policy blocks before dispatch.
 
     Examples:
         # Get device web interface
@@ -9895,16 +9940,22 @@ TOOL_REGISTRY = {
     },
     "tftp": {
         "categories": ["tftp", "file-transfer", "automation"],
-        "capabilities": ["CRUD", "mutating", "potentially-mutating"],
+        "capabilities": ["CRUD", "mutating", "potentially-mutating", "structured-write-output"],
         "resources": [],
-        "description": "Manage bounded TFTP files through authenticated HTTP; basename-only, explicit overwrite, UDP read-only and opt-in",
+        "description": (
+            "Manage bounded TFTP files through authenticated HTTP; upload/delete return action-specific "
+            "structured outcomes; list/download/status remain JSON text"
+        ),
         "actions": ["list", "upload", "download", "delete", "status"],
     },
     "http_client": {
         "categories": ["http", "https", "web", "automation"],
         "capabilities": ["potentially-mutating", "unclassified-target"],
         "resources": [],
-        "description": "HTTP/HTTPS GET/HEAD to literal IP targets inside configured egress CIDRs and scheme ports; TLS verified by default, redirects off, response bounded; read-only policy blocks this tool",
+        "description": (
+            "HTTP/HTTPS GET/HEAD to literal IP targets inside configured egress CIDRs and scheme ports; "
+            "target may have side effects; read-only policy returns a fixed pre-dispatch block"
+        ),
         "actions": ["get", "status"],
     },
     "notification": {
