@@ -119,6 +119,18 @@ _CONTROLLER_RESOURCE_MUTATION_ACTIONS = frozenset(
         "template_duplicate",
         "template_delete",
         "template_base_config_update",
+        "snapshot_create",
+        "snapshot_delete",
+        "snapshot_restore_checkpoint",
+        "snapshot_restore",
+        "resource_pool_create",
+        "resource_pool_rename",
+        "resource_pool_add_project",
+        "resource_pool_remove_project",
+        "resource_pool_delete",
+        "gns3vm_settings_update",
+        "project_docs_update",
+        "project_docs_append",
     }
 )
 _OPERATION_NAMES = frozenset(
@@ -271,6 +283,18 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
         "template_duplicate",
         "template_delete",
         "template_base_config_update",
+        "snapshot_create",
+        "snapshot_delete",
+        "snapshot_restore_checkpoint",
+        "snapshot_restore",
+        "resource_pool_create",
+        "resource_pool_rename",
+        "resource_pool_add_project",
+        "resource_pool_remove_project",
+        "resource_pool_delete",
+        "gns3vm_settings_update",
+        "project_docs_update",
+        "project_docs_append",
     ]
     status: Literal["not_attempted", "uncertain"]
     phase: Literal["preflight", "dispatch", "response", "readback"]
@@ -746,6 +770,7 @@ class ActiveOperationReceipt:
     current_controller_resource_phase: Literal[
         "preflight", "dispatch", "response", "readback"
     ] = "preflight"
+    controller_resource_stages: list[dict[str, object]] = field(default_factory=list)
     current_proxy_phase: Literal["preflight", "dispatch", "response"] = "preflight"
     current_proxy_status_code: int | None = None
     later_steps_status: Literal["not_attempted", "unknown"] = "not_attempted"
@@ -766,6 +791,7 @@ class ActiveOperationReceipt:
         self.current_ssh_file_upload_response_received = False
         self.current_ssh_file_upload_status_code = None
         self.current_ssh_file_upload_acknowledged = False
+        self.controller_resource_stages.clear()
         self.current_proxy_phase = "preflight"
         self.current_proxy_status_code = None
 
@@ -1058,6 +1084,17 @@ class ActiveOperationReceipt:
             or action not in _CONTROLLER_RESOURCE_MUTATION_ACTIONS
         ):
             return
+        if (
+            self.current_operation == "controller_resource_mutation"
+            and self.current_action in _CONTROLLER_RESOURCE_MUTATION_ACTIONS
+            and self.current_dispatched
+        ):
+            if len(self.controller_resource_stages) < MAX_RECEIPT_OPERATIONS - 1:
+                self.controller_resource_stages.append(
+                    self._controller_resource_operation_row()
+                )
+            else:
+                self.operation_count_truncated = True
         self.current_operation = "controller_resource_mutation"
         self.current_action = action
         self.current_dispatched = False
@@ -1068,6 +1105,27 @@ class ActiveOperationReceipt:
         self.current_local_operation_id = None
         self.current_controller_acknowledged = False
         self.current_controller_resource_phase = "preflight"
+
+    def _controller_resource_operation_row(self) -> dict[str, object]:
+        action = self.current_action
+        dispatched = self.current_dispatched or self.current_controller_response_received
+        row: dict[str, object] = {
+            "operation": "controller_resource_mutation",
+            "action": action,
+            "status": "uncertain" if dispatched else "not_attempted",
+            "phase": self.current_controller_resource_phase if dispatched else "preflight",
+            "controller_request_dispatched": dispatched,
+            "controller_response_received": self.current_controller_response_received,
+            "controller_status_code": self.current_controller_status_code,
+            "causality_established": False,
+        }
+        if action == "template_base_config_update" and self.current_controller_acknowledged:
+            row["controller_acknowledgement_validated"] = True
+        if action == "image_catalog_sync_start" and self.current_controller_job_id is not None:
+            row["controller_job_id"] = self.current_controller_job_id
+        if action == "docker_image_pull" and self.current_local_operation_id is not None:
+            row["local_operation_id"] = self.current_local_operation_id
+        return row
 
     def set_controller_resource_job_id(self, job_id: str) -> None:
         if (
@@ -1123,6 +1181,7 @@ class ActiveOperationReceipt:
             self.scope != "controller_resource_mutation"
             or self.current_operation != "controller_resource_mutation"
             or self.current_action != action
+            or not self.current_dispatched
             or action
             not in {
                 "template_create",
@@ -1130,6 +1189,18 @@ class ActiveOperationReceipt:
                 "template_duplicate",
                 "template_delete",
                 "template_base_config_update",
+                "snapshot_create",
+                "snapshot_delete",
+                "snapshot_restore_checkpoint",
+                "snapshot_restore",
+                "resource_pool_create",
+                "resource_pool_rename",
+                "resource_pool_add_project",
+                "resource_pool_remove_project",
+                "resource_pool_delete",
+                "gns3vm_settings_update",
+                "project_docs_update",
+                "project_docs_append",
             }
         ):
             return
@@ -1589,38 +1660,19 @@ class ActiveOperationReceipt:
                 "later_steps_status": "not_attempted",
                 "operation_count_truncated": False,
             }
-        dispatched = self.current_dispatched or self.current_controller_response_received
+        operation = self._controller_resource_operation_row()
+        operations = [*self.controller_resource_stages, operation]
+        dispatched = any(
+            item.get("controller_request_dispatched") is True for item in operations
+        )
         status: Literal["not_attempted", "uncertain"] = (
             "uncertain" if dispatched else "not_attempted"
         )
-        phase = (
-            self.current_controller_resource_phase
-            if dispatched
-            else "preflight"
-        )
-        operation: dict[str, object] = {
-            "operation": "controller_resource_mutation",
-            "action": action,
-            "status": status,
-            "phase": phase,
-            "controller_request_dispatched": dispatched,
-            "controller_response_received": self.current_controller_response_received,
-            "controller_status_code": self.current_controller_status_code,
-            "causality_established": False,
-        }
-        if action == "template_base_config_update" and self.current_controller_acknowledged:
-            operation["controller_acknowledgement_validated"] = True
-        if dispatched and action == "image_catalog_sync_start":
-            if self.current_controller_job_id is not None:
-                operation["controller_job_id"] = self.current_controller_job_id
-        if dispatched and action == "docker_image_pull":
-            if self.current_local_operation_id is not None:
-                operation["local_operation_id"] = self.current_local_operation_id
         return {
             "status": status,
-            "operations": [operation],
+            "operations": operations,
             "later_steps_status": "not_attempted",
-            "operation_count_truncated": False,
+            "operation_count_truncated": self.operation_count_truncated,
         }
 
     def cancellation_snapshot(self) -> dict[str, object]:
@@ -2434,13 +2486,63 @@ _CONTROLLER_RESOURCE_MUTATION_ROUTES: dict[str, tuple[str, re.Pattern[str]]] = {
             rf"{_RESOURCE_ENCODED_SEGMENT}$"
         ),
     ),
+    "snapshot_create": (
+        "POST",
+        re.compile(rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/snapshots$"),
+    ),
+    "snapshot_delete": (
+        "DELETE",
+        re.compile(
+            rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/snapshots/{_RESOURCE_UUID_SEGMENT}$"
+        ),
+    ),
+    "snapshot_restore_checkpoint": (
+        "POST",
+        re.compile(rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/snapshots$"),
+    ),
+    "snapshot_restore": (
+        "POST",
+        re.compile(
+            rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/snapshots/{_RESOURCE_UUID_SEGMENT}/restore$"
+        ),
+    ),
+    "resource_pool_create": ("POST", re.compile(r"^/v3/pools$")),
+    "resource_pool_rename": (
+        "PUT",
+        re.compile(rf"^/v3/pools/{_RESOURCE_UUID_SEGMENT}$"),
+    ),
+    "resource_pool_delete": (
+        "DELETE",
+        re.compile(rf"^/v3/pools/{_RESOURCE_UUID_SEGMENT}$"),
+    ),
+    "resource_pool_add_project": (
+        "PUT",
+        re.compile(
+            rf"^/v3/pools/{_RESOURCE_UUID_SEGMENT}/resources/{_RESOURCE_UUID_SEGMENT}$"
+        ),
+    ),
+    "resource_pool_remove_project": (
+        "DELETE",
+        re.compile(
+            rf"^/v3/pools/{_RESOURCE_UUID_SEGMENT}/resources/{_RESOURCE_UUID_SEGMENT}$"
+        ),
+    ),
+    "gns3vm_settings_update": ("PUT", re.compile(r"^/v3/gns3vm$")),
+    "project_docs_update": (
+        "POST",
+        re.compile(rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/files/README\.txt$"),
+    ),
+    "project_docs_append": (
+        "POST",
+        re.compile(rf"^/v3/projects/{_RESOURCE_UUID_SEGMENT}/files/README\.txt$"),
+    ),
 }
 
 
 def controller_resource_mutation_route_matches(
     action: str | None, method: str, request_path: str
 ) -> bool:
-    """Match one exact action/method/path in the image/QEMU/template mutation family."""
+    """Match one exact action/method/path in a confirmed controller-resource mutation."""
     if (
         not isinstance(action, str)
         or not isinstance(method, str)
@@ -2553,10 +2655,17 @@ def mark_controller_resource_mutation_response(
 
 
 def mark_controller_resource_mutation_readback(action: str) -> None:
-    """Record entry into an existing template reconciliation read-back only."""
+    """Record entry into a confirmed controller-resource reconciliation read-back."""
     receipt = _ACTIVE_RECEIPT.get()
     if receipt is not None:
         receipt.mark_controller_resource_readback(action)
+
+
+def begin_controller_resource_mutation_action(action: str) -> None:
+    """Advance a confirmed controller-resource receipt to its next exact write stage."""
+    receipt = _ACTIVE_RECEIPT.get()
+    if receipt is not None:
+        receipt.begin_controller_resource_action(action)
 
 
 def mark_controller_resource_acknowledgement_validated(action: str) -> None:

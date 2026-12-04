@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from models import ErrorCode, GNS3VMSettings, GNS3VMSettingsPatch
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_controller_resource_mutation_readback
 from pydantic import ValidationError
 from tools.gns3vm_tools import parse_gns3vm_engine_inventory, parse_gns3vm_vm_names
 
@@ -358,6 +359,7 @@ async def gns3vm_settings_update_impl(
     except Exception as exc:
         put_error_type = type(exc).__name__[:64]
 
+    mark_controller_resource_mutation_readback("gns3vm_settings_update")
     observed, readback_error = await _read_after_update(gns3)
     if put_error_type is not None:
         if observed not in (None, latest["settings_before"], latest["settings_after"]):

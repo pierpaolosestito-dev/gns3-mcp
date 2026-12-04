@@ -12,6 +12,7 @@ from uuid import UUID
 from error_utils import create_error_response
 from models import ErrorCode, ResourcePoolInfo, ResourcePoolMemberInfo
 from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+from operation_receipts import mark_controller_resource_mutation_readback
 from tools.access_acl_support import ACCESS_ACL_ENTRY_LIMIT, ACCESS_ACL_PATH_LIMIT
 
 if TYPE_CHECKING:
@@ -1139,6 +1140,7 @@ async def resource_pool_manage_impl(
             message="Mutation policy blocked the request at the client boundary; no request was sent.",
         )
     except Exception as exc:
+        mark_controller_resource_mutation_readback(f"resource_pool_{action}")
         if action == "delete":
             observed = await _read_pool_delete_after_change(gns3, plan)
         elif action in {"add_project", "remove_project"}:
@@ -1167,6 +1169,7 @@ async def resource_pool_manage_impl(
             ensure_ascii=False,
         )
 
+    mark_controller_resource_mutation_readback(f"resource_pool_{action}")
     if action == "delete":
         observed_delete = await _read_pool_delete_after_change(gns3, plan)
         verified_delete = bool(

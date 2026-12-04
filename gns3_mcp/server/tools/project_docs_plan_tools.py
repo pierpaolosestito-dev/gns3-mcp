@@ -9,6 +9,8 @@ import secrets
 from typing import Any
 from uuid import UUID
 
+from operation_receipts import mark_controller_resource_mutation_readback
+
 _README_PLAN_KEY = secrets.token_bytes(32)
 _MAX_README_BYTES = 1024 * 1024
 _PROJECTS_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -429,6 +431,7 @@ async def project_docs_plan_impl(
     except Exception as exc:
         write_error_type = type(exc).__name__
 
+    mark_controller_resource_mutation_readback(f"project_docs_{action}")
     try:
         after = await _read_snapshot(gns3, normalized_id)
     except Exception as exc:

@@ -4698,7 +4698,15 @@ async def resource_pool_inventory(
 
 @mcp.tool(
     name="resource_pool_manage",
-    tags={"resource-pool", "project", "admin", "modifies-state", "requires-confirmation", "strict-output"},
+    tags={
+        "resource-pool",
+        "project",
+        "admin",
+        "modifies-state",
+        "requires-confirmation",
+        "strict-output",
+        "cancellation-receipt",
+    },
     annotations={"read_only": False, "destructiveHint": True},
 )
 async def resource_pool_manage(
@@ -4725,16 +4733,21 @@ async def resource_pool_manage(
         "Exact plan_sha256 from the latest preview; required with confirm=True",
     ] = None,
 ) -> PoolManageStructuredOutput:
-    """Preview and confirm resource pool create/rename/delete or membership changes."""
+    """Preview/confirm pool changes; cancellation receipts retain only route evidence."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result_text = await resource_pool_manage_impl(
-        app.gns3,
-        action=action,
-        name=name,
-        resource_pool_id=resource_pool_id,
-        project_id=project_id,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result_text = await _run_controller_resource_mutation_with_receipt(
+        f"resource_pool_{action}",
+        confirm,
+        expected_plan_sha256,
+        resource_pool_manage_impl(
+            app.gns3,
+            action=action,
+            name=name,
+            resource_pool_id=resource_pool_id,
+            project_id=project_id,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     if action in {"create", "rename"}:
         return structure_pool_create_rename_output(
@@ -4793,7 +4806,16 @@ async def gns3vm_inventory(ctx: Context) -> GNS3VMInventoryResult:
 
 @mcp.tool(
     name="gns3vm_settings_update",
-    tags={"gns3vm", "settings", "admin", "plan", "mutating", "requires-confirmation", "strict-output"},
+    tags={
+        "gns3vm",
+        "settings",
+        "admin",
+        "plan",
+        "mutating",
+        "requires-confirmation",
+        "strict-output",
+        "cancellation-receipt",
+    },
 )
 async def gns3vm_settings_update(
     ctx: Context,
@@ -4807,14 +4829,19 @@ async def gns3vm_settings_update(
         "Exact plan_sha256 returned by the latest preview; required with confirm=True",
     ] = None,
 ) -> GNS3VMSettingsUpdateOutput:
-    """Preview and confirm a safe full-state GNS3 VM settings update."""
+    """Preview/confirm a safe GNS3 VM update with target-free cancellation receipts."""
     app: IAppContext = ctx.request_context.lifespan_context
     normalized_patch = settings_patch.model_dump(mode="json", exclude_unset=True)
-    result = await gns3vm_settings_update_impl(
-        app.gns3,
-        settings_patch=normalized_patch,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
+    result = await _run_controller_resource_mutation_with_receipt(
+        "gns3vm_settings_update",
+        confirm,
+        expected_plan_sha256,
+        gns3vm_settings_update_impl(
+            app.gns3,
+            settings_patch=normalized_patch,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        ),
     )
     return structure_gns3vm_settings_update_output(
         result,
@@ -5039,7 +5066,15 @@ async def project_archive(
 
 @mcp.tool(
     name="snapshot",
-    tags={"project", "snapshot", "inventory", "mutating", "requires-confirmation", "strict-output"},
+    tags={
+        "project",
+        "snapshot",
+        "inventory",
+        "mutating",
+        "requires-confirmation",
+        "strict-output",
+        "cancellation-receipt",
+    },
 )
 async def snapshot(
     ctx: Context,
@@ -5055,18 +5090,28 @@ async def snapshot(
     ] = False,
     checkpoint_name: Annotated[str | None, "Optional safe name for the automatic pre-restore checkpoint"] = None,
 ) -> SnapshotOutput | SnapshotInvalidResponseOutput:
-    """List/read snapshot metadata, or preview and confirm snapshot create/delete/restore."""
+    """List/read snapshots or confirm lifecycle changes with separate checkpoint/restore receipts."""
     app: IAppContext = ctx.request_context.lifespan_context
-    result = await snapshot_impl(
-        app,
-        action=action,
-        project_id=project_id,
-        snapshot_id=snapshot_id,
-        name=name,
-        confirm=confirm,
-        expected_plan_sha256=expected_plan_sha256,
-        allow_without_checkpoint=allow_without_checkpoint,
-        checkpoint_name=checkpoint_name,
+    receipt_action = {
+        "create": "snapshot_create",
+        "delete": "snapshot_delete",
+        "restore": "snapshot_restore",
+    }.get(action)
+    result = await _run_controller_resource_mutation_with_receipt(
+        receipt_action,
+        confirm,
+        expected_plan_sha256,
+        snapshot_impl(
+            app,
+            action=action,
+            project_id=project_id,
+            snapshot_id=snapshot_id,
+            name=name,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            allow_without_checkpoint=allow_without_checkpoint,
+            checkpoint_name=checkpoint_name,
+        ),
     )
     return structure_snapshot_output(
         action,
@@ -5185,9 +5230,10 @@ def operation_receipt(
     """Read a bounded process-local receipt for a cancelled confirmed operation.
 
     Controller resource receipts cover confirmed image sync/install, Docker, QEMU,
-    and template/base-config writes. Local-file receipts cover report/symbol publication
-    and disclose only a safe basename plus worker outcome. TFTP/HTTP proxy receipts use
-    caller-generated receipt_key values and disclose only action and transport evidence.
+    template/base-config, snapshot, pool, GNS3 VM, and project-doc writes. Local-file
+    receipts cover report/symbol publication and disclose only a safe basename plus worker
+    outcome. TFTP/HTTP proxy receipts use caller-generated receipt_key values and disclose
+    only action and transport evidence.
     The query only reads process-local state.
     """
     return operation_receipt_impl(scope, fingerprint)
@@ -8100,7 +8146,15 @@ async def ssh_file_upload(
 
 @mcp.tool(
     name="project_docs",
-    tags={"documentation", "project", "plan", "mutating", "requires-confirmation", "structured-write"},
+    tags={
+        "documentation",
+        "project",
+        "plan",
+        "mutating",
+        "requires-confirmation",
+        "structured-write",
+        "cancellation-receipt",
+    },
 )
 async def project_docs(
     ctx: Context,
@@ -8121,7 +8175,8 @@ async def project_docs(
     its exact hash for confirmation. Content fingerprints are process-local HMAC-SHA-256
     values; raw README text and unkeyed content hashes are not included in write results.
     Append composes the block with the existing README on the server and does not return
-    the existing text. The get action returns the requested README text verbatim.
+    the existing text. The get action returns the requested README text verbatim. Confirmed
+    update/append cancellations have a target-free controller-route receipt.
 
     Actions:
         - get: Read project README/notes (markdown format)
@@ -8218,13 +8273,19 @@ async def project_docs(
             )
 
     elif action in {"update", "append"}:
-        result = await project_docs_plan_impl(
-            app.gns3,
-            project_id,
-            content,
-            action=action,
-            confirm=confirm,
-            expected_plan_sha256=expected_plan_sha256,
+        receipt_action = f"project_docs_{action}"
+        result = await _run_controller_resource_mutation_with_receipt(
+            receipt_action,
+            confirm,
+            expected_plan_sha256,
+            project_docs_plan_impl(
+                app.gns3,
+                project_id,
+                content,
+                action=action,
+                confirm=confirm,
+                expected_plan_sha256=expected_plan_sha256,
+            ),
         )
         return structure_project_docs_write_output(
             result,
@@ -8643,7 +8704,14 @@ async def ssh(
 
 @mcp.tool(
     name="tftp",
-    tags={"tftp", "file-transfer", "automation", "potentially-mutating", "structured-write"},
+    tags={
+        "tftp",
+        "file-transfer",
+        "automation",
+        "potentially-mutating",
+        "structured-write",
+        "cancellation-receipt",
+    },
 )
 async def tftp(
     ctx: Context,
@@ -8687,6 +8755,7 @@ async def tftp(
         - A 200 proxy acknowledgement is not a read-back and does not prove causality.
         - A proxy 5xx or transport failure after dispatch is uncertain; inspect the file before retrying.
         - In read_only policy, upload/delete return a structured blocked outcome before dispatch.
+        - Supply an optional fresh random 64-hex receipt_key to query target-free cancellation evidence.
 
     Returns:
         Structured output for upload/delete; JSON text for list/download/status
@@ -8773,7 +8842,10 @@ async def tftp(
 # ============================================================================
 
 
-@mcp.tool(name="http_client", tags={"http", "https", "web", "automation", "potentially-mutating"})
+@mcp.tool(
+    name="http_client",
+    tags={"http", "https", "web", "automation", "potentially-mutating", "cancellation-receipt"},
+)
 async def http_client(
     ctx: Context,
     action: Annotated[
@@ -8809,7 +8881,8 @@ async def http_client(
 
     The target URL is caller-selected within the proxy's configured egress policy,
     but request side effects cannot be classified reliably. The read-only mutation
-    policy returns a fixed pre-dispatch blocked result for both actions.
+    policy returns a fixed pre-dispatch blocked result for both actions. A fresh random
+    64-hex receipt_key enables target-free cancellation transport evidence.
 
     Egress policy:
         - Only literal IP addresses inside HTTP_EGRESS_ALLOWED_CIDRS are accepted.
@@ -9566,9 +9639,13 @@ TOOL_REGISTRY = {
             "admin",
             "restart-impact",
             "strict-output",
+            "cancellation-receipt",
         ],
         "resources": [],
-        "description": "Preview and confirm a full-state GNS3 VM settings update with strict output and read-back",
+        "description": (
+            "Preview and confirm GNS3 VM settings with strict output, read-back, and a target-free "
+            "cancellation receipt"
+        ),
         "actions": ["preview", "update"],
     },
     "resource_pool_inventory": {
@@ -9580,11 +9657,19 @@ TOOL_REGISTRY = {
     },
     "resource_pool_manage": {
         "categories": ["resource-pool", "project", "admin"],
-        "capabilities": ["CRUD", "plan", "mutating", "requires-confirmation", "admin", "strict-output"],
+        "capabilities": [
+            "CRUD",
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "admin",
+            "strict-output",
+            "cancellation-receipt",
+        ],
         "resources": [],
         "description": (
             "Preview and confirm resource pool create/rename/delete or adding/removing one project "
-            "with strict structured output"
+            "with strict structured output and target-free cancellation receipts"
         ),
         "actions": ["create", "rename", "add_project", "remove_project", "delete"],
     },
@@ -9648,12 +9733,22 @@ TOOL_REGISTRY = {
     },
     "snapshot": {
         "categories": ["project", "snapshot", "inventory"],
-        "capabilities": ["read-only", "plan", "mutating", "requires-confirmation", "strict-output"],
+        "capabilities": [
+            "read-only",
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "strict-output",
+            "cancellation-receipt",
+        ],
         "resources": [
             "projects://{project_id}/snapshots/",
             "projects://{project_id}/snapshots/{snapshot_id}",
         ],
-        "description": "List/read snapshot metadata; preview and confirm create/delete/restore, with a pre-restore checkpoint when runtime permits",
+        "description": (
+            "List/read snapshots; preview/confirm create/delete/restore, with separate checkpoint "
+            "and restore cancellation stages"
+        ),
         "actions": ["list", "get", "create", "delete", "restore"],
     },
     "lab_plan": {
@@ -9684,9 +9779,10 @@ TOOL_REGISTRY = {
         "resources": [],
         "description": (
             "Read a bounded redacted cancellation receipt by the exact confirmed fingerprint, "
-            "including image sync/install, Docker, QEMU, template/base-config, link capture, "
-            "image deletion, Dynamips Idle-PC, guest uploads, local report/symbol publications, "
-            "API-key, access and controller actions; "
+            "including snapshot/pool/GNS3 VM/project docs, image sync/install, Docker, QEMU, "
+            "template/base-config, link capture, image deletion, Dynamips Idle-PC, guest uploads, "
+            "local report/symbol publications, API-key, access, and controller actions. TFTP/HTTP "
+            "proxy receipts use the same caller-supplied 64-hex receipt_key as fingerprint; "
             "missing, expired, and post-restart receipts are unknown"
         ),
         "actions": ["get"],
@@ -9962,9 +10058,18 @@ TOOL_REGISTRY = {
     },
     "project_docs": {
         "categories": ["docs", "project", "documentation"],
-        "capabilities": ["plan", "mutating", "requires-confirmation", "structured-write-output"],
+        "capabilities": [
+            "plan",
+            "mutating",
+            "requires-confirmation",
+            "structured-write-output",
+            "cancellation-receipt",
+        ],
         "resources": ["projects://{project_id}/readme"],
-        "description": "Read README as text; update/append return strict path-redacted output with confirmation",
+        "description": (
+            "Read README as text; confirmed update/append return strict redacted output and "
+            "cancellation receipts"
+        ),
         "actions": ["get", "update", "append"],
     },
     "console": {
@@ -9998,21 +10103,29 @@ TOOL_REGISTRY = {
     },
     "tftp": {
         "categories": ["tftp", "file-transfer", "automation"],
-        "capabilities": ["CRUD", "mutating", "potentially-mutating", "structured-write-output"],
+        "capabilities": [
+            "CRUD",
+            "mutating",
+            "potentially-mutating",
+            "structured-write-output",
+            "cancellation-receipt",
+        ],
         "resources": [],
         "description": (
             "Manage bounded TFTP files through authenticated HTTP; upload/delete return action-specific "
-            "structured outcomes; list/download/status remain JSON text"
+            "structured outcomes; list/download/status remain JSON text; an optional caller key enables "
+            "target-free cancellation transport evidence"
         ),
         "actions": ["list", "upload", "download", "delete", "status"],
     },
     "http_client": {
         "categories": ["http", "https", "web", "automation"],
-        "capabilities": ["potentially-mutating", "unclassified-target"],
+        "capabilities": ["potentially-mutating", "unclassified-target", "cancellation-receipt"],
         "resources": [],
         "description": (
             "HTTP/HTTPS GET/HEAD to literal IP targets inside configured egress CIDRs and scheme ports; "
-            "target may have side effects; read-only policy returns a fixed pre-dispatch block"
+            "target may have side effects; read-only policy returns a fixed pre-dispatch block; an optional "
+            "caller key enables target-free cancellation transport evidence"
         ),
         "actions": ["get", "status"],
     },

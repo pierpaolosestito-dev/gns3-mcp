@@ -12,6 +12,10 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from models import SnapshotInfo
+from operation_receipts import (
+    begin_controller_resource_mutation_action,
+    mark_controller_resource_mutation_readback,
+)
 
 if TYPE_CHECKING:
     from interfaces import IAppContext
@@ -609,6 +613,7 @@ async def _restore_snapshot_confirmed(
     checkpoint_plan = plan["checkpoint"]
 
     if checkpoint_plan["will_create"]:
+        begin_controller_resource_mutation_action("snapshot_restore_checkpoint")
         try:
             await asyncio.wait_for(
                 app.gns3.create_snapshot(project_id, checkpoint_plan["name"]), timeout=185
@@ -627,6 +632,7 @@ async def _restore_snapshot_confirmed(
         except Exception:
             # A response timeout may occur after GNS3 wrote the checkpoint; reconcile before proceeding.
             pass
+        mark_controller_resource_mutation_readback("snapshot_restore_checkpoint")
         try:
             _after_checkpoint_project, after_checkpoint_snapshots, checkpoint_error = await asyncio.wait_for(
                 _read_snapshot_inventory(app, project_id), timeout=45
@@ -663,6 +669,7 @@ async def _restore_snapshot_confirmed(
         checkpoint_record = candidates[0]
         checkpoint_id = checkpoint_record["snapshot_id"]
 
+    begin_controller_resource_mutation_action("snapshot_restore")
     try:
         fresh_state, fresh_error = await asyncio.wait_for(
             _read_mutation_state(
@@ -729,6 +736,7 @@ async def _restore_snapshot_confirmed(
         # Restore may have closed/replaced files before the response was lost; never retry blindly.
         pass
 
+    mark_controller_resource_mutation_readback("snapshot_restore")
     try:
         readback = await asyncio.wait_for(
             _observe_restored_project(
@@ -913,6 +921,7 @@ async def _snapshot_mutation_impl(
         # Reconcile below; a timed-out or lost response must never trigger an automatic retry.
         pass
 
+    mark_controller_resource_mutation_readback(f"snapshot_{action}")
     try:
         after_project, after_snapshots, after_error = await asyncio.wait_for(
             _read_snapshot_inventory(app, project_id), timeout=45
