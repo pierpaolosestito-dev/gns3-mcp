@@ -124,8 +124,14 @@ console(operations=[
 
 ```python
 link(action="list", project_id="<project_id>")     # port names and link ids
-export_topology_diagram(output_path="C:/labs/troubleshooting", format="svg")
+preview = export_topology_diagram(
+    output_path="C:/allowed-diagrams/troubleshooting",
+    format="svg",
+)  # extensionless stem beneath a configured export root
 ```
+
+Review the preview and ask the user before writing, then repeat with
+`confirm=True` and its `plan_hmac_sha256` as `expected_plan_hmac_sha256`.
 
 Diagram indicators: green = node started/link active; red = node stopped or link suspended; amber = node
 suspended; neutral gray = starting, stopping, unknown, or inactive link. Transient/unknown colors do not mean

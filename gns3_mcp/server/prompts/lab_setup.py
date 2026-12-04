@@ -918,10 +918,26 @@ usable console before attempting configuration.
 Check the topology visually:
 
 ```python
-export_topology_diagram("C:/DOWNLOAD_TEMP/{export_component}", format="both")
+preview = export_topology_diagram(
+    output_path="C:/allowed-diagrams/{export_component}",
+    format="both",
+)  # preview only; directory must be in GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS
 ```
 
-This creates SVG and PNG diagrams of your topology.
+Review the preview's project, output basenames, sizes and hashes, then ask the user
+before writing. Repeat the same request with `confirm=True` and the preview's exact
+`plan_hmac_sha256` as `expected_plan_hmac_sha256`. Files are never overwritten and
+full local paths are not returned. If the PNG renderer is unavailable, `both` may
+create only the SVG and report a partial result.
+
+```python
+export_topology_diagram(
+    output_path="C:/allowed-diagrams/{export_component}",
+    format="both",
+    confirm=True,
+    expected_plan_hmac_sha256=preview["plan_hmac_sha256"],
+)
+```
 
 ## Step 7: Document in Project README
 

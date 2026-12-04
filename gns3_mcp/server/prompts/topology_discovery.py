@@ -162,7 +162,13 @@ Resource: diagrams://{{project_id}}/topology
 ```
 
 **Human-Friendly Access (File Export):**
-Use the `export_topology_diagram` tool below to save files to disk for human viewing.
+File export requires an existing directory in the MCP server's
+`GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS` setting. `output_path` is an extensionless
+path stem beneath that allowlist. First request a preview and review its project ID,
+file basenames, sizes and hashes. Ask the user before writing; then repeat the exact
+request with `confirm=True` and the preview's `plan_hmac_sha256`. Files are never
+overwritten, full local paths are not returned, and `format="both"` can be partial
+when the PNG renderer is unavailable.
 
 **When to Skip Visualization:**
 - If you only need connectivity information → Use `links://<project_id>/` resource
@@ -172,44 +178,51 @@ Use the `export_topology_diagram` tool below to save files to disk for human vie
 
 ### Using export_topology_diagram Tool:
 
-**Basic Export (SVG):**
+The server must have `GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS` configured. Use an
+extensionless output stem inside one of those directories. The first call is a preview;
+inspect its project, basenames, sizes and hashes, then ask the user before writing files.
+
+**Preview an SVG export:**
 ```
 export_topology_diagram(
-    output_path="C:/path/to/output",
+    output_path="C:/allowed-diagrams/topology",
     format="svg"
 )
 ```
 
-**High-Quality Export (PNG, 300 DPI):**
+After the user reviews and approves the preview, repeat the same request with the
+exact fingerprint it returned:
 ```
 export_topology_diagram(
-    output_path="C:/path/to/output",
-    format="png",
-    dpi=300
+    output_path="C:/allowed-diagrams/topology",
+    format="svg",
+    confirm=True,
+    expected_plan_hmac_sha256="<exact plan_hmac_sha256 from preview>"
 )
 ```
 
-**Both Formats:**
+**PNG or both formats:**
 ```
 export_topology_diagram(
-    output_path="C:/path/to/output",
+    output_path="C:/allowed-diagrams/topology",
     format="both"
 )
 ```
+Use `format="png"` for PNG only. The same preview, user approval and exact-fingerprint
+confirmation steps apply.
 
-**Custom Crop Region:**
+**Custom Crop Region (preview):**
 ```
 export_topology_diagram(
-    output_path="C:/path/to/output",
+    output_path="C:/allowed-diagrams/topology",
     format="both",
-    crop_region={
-        "x": 100,
-        "y": 100,
-        "width": 1000,
-        "height": 800
-    }
+    crop_x=100,
+    crop_y=100,
+    crop_width=1000,
+    crop_height=800
 )
 ```
+All four crop values are required together and must be repeated unchanged when confirming.
 
 **Diagram Features:**
 - Nodes rendered with icons and labels
@@ -218,7 +231,7 @@ export_topology_diagram(
   endpoint; gray = inactive/transitional/unknown; amber = suspended node
 - Drawings for visual organization
 - Auto-fitting to content with padding
-- High-DPI support for presentations
+- SVG is available for vector-quality presentation output
 
 ## Step 7: Analyze Topology Structure
 
@@ -315,7 +328,8 @@ Once you've discovered the topology:
   subject to the server mutation policy
 - SSH configure accepts only server-mounted `password_secret_ref` / optional
   `enable_secret_ref`; never pass passwords from chat or project docs. Provision accounts out of band
-- export_topology_diagram(...) - creates a local diagram file
+- export_topology_diagram(...) - previews local diagram output; requires user approval and
+  exact-fingerprint confirmation to create new files beneath its configured allowlist
 
 Discovery itself is read-only: do not create/start/reconfigure nodes, change links, or write
 README notes while gathering facts. A preview does not mutate. If any plan changes, obtain a

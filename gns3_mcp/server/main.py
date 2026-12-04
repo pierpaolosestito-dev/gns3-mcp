@@ -81,6 +81,10 @@ from export_tools import (
     export_topology_diagram,
 )
 from topology_diagram import TopologyDiagramError
+from tools.topology_diagram_export_output_models import (
+    TopologyDiagramExportOutput,
+    structure_topology_diagram_export_output,
+)
 from fastmcp import Context, FastMCP
 from interfaces import IAppContext
 from models import (
@@ -1820,7 +1824,9 @@ async def resource_topology_diagram(ctx: Context, project_id: str) -> str:
     information and need node physical locations. Text-based resources
     (nodes, links, drawings) provide same data in structured format.
 
-    For humans: Use export_topology_diagram() tool to save SVG/PNG files to disk.
+    For humans: export_topology_diagram() previews first, then requires user approval
+    and exact plan_hmac_sha256 confirmation to write beneath the configured
+    GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS roots.
     """
     app: AppContext = ctx.request_context.lifespan_context
 
@@ -8151,14 +8157,63 @@ async def project_docs(
         )
 
 
-# export_topology_diagram tool now registered from export_tools module
-# Register the imported tool with MCP
+# export_topology_diagram uses an explicit wrapper to retain its single registration
+# while validating the result returned by the shared renderer/export implementation.
+async def _export_topology_diagram_tool(
+    ctx: Context,
+    output_path: Annotated[
+        StrictStr,
+        "Extensionless path beneath GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS; full paths are never returned",
+    ],
+    format: Annotated[
+        Literal["svg", "png", "both"],
+        "Output format; both may be partial if PNG rendering is unavailable",
+    ] = "both",
+    crop_x: Annotated[StrictInt | None, "Optional crop origin x; set all four crop fields together"] = None,
+    crop_y: Annotated[StrictInt | None, "Optional crop origin y; set all four crop fields together"] = None,
+    crop_width: Annotated[StrictInt | None, "Optional crop width; set all four crop fields together"] = None,
+    crop_height: Annotated[StrictInt | None, "Optional crop height; set all four crop fields together"] = None,
+    confirm: Annotated[StrictBool, "Confirm file creation after reviewing the preview"] = False,
+    expected_plan_hmac_sha256: Annotated[
+        StrictStr | None, "Exact plan_hmac_sha256 from the latest preview"
+    ] = None,
+) -> TopologyDiagramExportOutput:
+    """Preview and confirm a bounded topology diagram export to a new local file."""
+    app: IAppContext = ctx.request_context.lifespan_context
+    result = await export_topology_diagram(
+        ctx,
+        output_path=output_path,
+        format=format,
+        crop_x=crop_x,
+        crop_y=crop_y,
+        crop_width=crop_width,
+        crop_height=crop_height,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+    return structure_topology_diagram_export_output(
+        result,
+        selected_project_id=app.current_project_id,
+        output_path=output_path,
+        format=format,
+        confirm=confirm,
+        expected_plan_hmac_sha256=expected_plan_hmac_sha256,
+    )
+
+
 mcp.tool(
     name="export_topology_diagram",
-    description="Export topology diagram to SVG/PNG files on disk. For agents: use diagrams://{project_id}/topology resource for direct access without saving files.",
-    tags={"topology", "visualization", "export", "file-io", "mutating", "writes-local-files"},
+    description=(
+        "Preview and confirm a bounded SVG/PNG export beneath "
+        "GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS; for agent vision, use "
+        "diagrams://{project_id}/topology without writing a file."
+    ),
+    tags={
+        "topology", "visualization", "export", "file-io", "mutating",
+        "writes-local-files", "requires-confirmation", "strict-output",
+    },
     annotations={"read_only": False, "creates_resource": True},
-)(export_topology_diagram)
+)(_export_topology_diagram_tool)
 
 
 # ============================================================================
@@ -9836,10 +9891,16 @@ TOOL_REGISTRY = {
     },
     "export_topology_diagram": {
         "categories": ["topology", "visualization", "export"],
-        "capabilities": ["mutating", "writes-local-files"],
+        "capabilities": [
+            "mutating", "writes-local-files", "requires-confirmation", "no-overwrite",
+            "bounded", "strict-output",
+        ],
         "resources": ["diagrams://{project_id}/topology"],
-        "description": "Read project topology and write SVG/PNG diagram files to local disk",
-        "actions": [],
+        "description": (
+            "Preview and confirm a bounded path-free SVG/PNG export beneath "
+            "GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS"
+        ),
+        "actions": ["preview", "confirm"],
     },
 }
 

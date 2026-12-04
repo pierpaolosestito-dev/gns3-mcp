@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import html
 import json
 import math
+import os
 import re
+import secrets
+import stat
 import struct
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +22,10 @@ from typing import Any
 from uuid import UUID
 
 from fastmcp import Context
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt, StrictStr
 
 _PROJECT_BODY_MAX_BYTES = 1024 * 1024
+_PROJECTS_MAX_COUNT = 5_000
 _TOPOLOGY_BODY_MAX_BYTES = 8 * 1024 * 1024
 _SYMBOL_RAW_MAX_BYTES = 128 * 1024
 _SYMBOL_TOTAL_MAX_BYTES = 1024 * 1024
@@ -47,6 +54,20 @@ _NODE_STATUS_COLORS = {
 }
 _NUMBER_STYLE = re.compile(r"^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$")
 _COLOR_STYLE = re.compile(r"^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|black|white|red|green|blue|gray|grey)$")
+_EXPORT_PLAN_KEY = secrets.token_bytes(32)
+_EXPORT_OUTPUT_MAX_BYTES = 32 * 1024
+_EXPORT_ALLOWED_DIRS_ENV = "GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS"
+_EXPORT_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+_EXPORT_RESERVED_NAME = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\..*)?$",
+    re.IGNORECASE,
+)
+_EXPORT_HASH_TEXT = re.compile(r"^[a-fA-F0-9]{64}$")
+_EXPORT_REPARSE_POINT = 0x400
+_EXPORT_CONFIRMATION_NEXT_ACTION = (
+    "Repeat with confirm=true and this exact expected_plan_hmac_sha256."
+)
+_EXPORT_PNG_WARNING = "PNG renderer unavailable; only SVG can be written."
 
 
 class TopologyDiagramError(ValueError):
@@ -65,6 +86,284 @@ class _Diagram:
     links_count: int
     drawings_count: int
     omitted_symbols: int
+
+
+@dataclass(frozen=True)
+class _DiagramExportTarget:
+    stem: Path
+    basename: str
+    root_index: int
+    root: Path
+    outputs: dict[str, Path]
+
+
+class _DiagramDestinationExists(FileExistsError):
+    def __init__(self, filename: str):
+        self.filename = filename
+        super().__init__("A topology diagram destination already exists")
+
+
+def _reject_export_reparse_components(path: Path) -> None:
+    absolute = Path(os.path.abspath(path))
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise ValueError("A topology export path component could not be inspected") from exc
+        if stat.S_ISLNK(info.st_mode) or bool(
+            getattr(info, "st_file_attributes", 0) & _EXPORT_REPARSE_POINT
+        ):
+            raise PermissionError("Topology export paths cannot contain symlinks or reparse points")
+
+
+def _load_diagram_export_roots() -> tuple[Path, ...]:
+    raw_value = os.getenv(_EXPORT_ALLOWED_DIRS_ENV, "").strip()
+    if not raw_value:
+        raise PermissionError("Topology diagram export is disabled")
+    roots: list[Path] = []
+    for item in raw_value.split(os.pathsep):
+        if not item.strip():
+            continue
+        configured = Path(item.strip()).expanduser()
+        _reject_export_reparse_components(configured)
+        root = configured.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("A configured topology export root is not a directory")
+        roots.append(root)
+    if not roots:
+        raise PermissionError("Topology diagram export has no valid configured roots")
+    return tuple(roots)
+
+
+def _resolve_diagram_export_target(
+    output_path: str,
+    format: str,
+    roots: tuple[Path, ...],
+) -> _DiagramExportTarget:
+    if not isinstance(output_path, str) or not output_path or len(output_path) > 4096:
+        raise ValueError("output_path must name one local topology diagram stem")
+    raw_stem = Path(output_path).expanduser()
+    basename = raw_stem.name
+    if (
+        not basename
+        or basename in {".", ".."}
+        or basename.endswith((".", " "))
+        or _EXPORT_STEM.fullmatch(basename) is None
+        or _EXPORT_RESERVED_NAME.fullmatch(basename) is not None
+        or basename.casefold().endswith((".svg", ".png", ".gif", ".jpg", ".jpeg"))
+        or any(ord(char) < 32 or ord(char) == 127 for char in basename)
+    ):
+        raise ValueError("output_path must end in a safe extensionless ASCII basename")
+
+    raw_parent = Path(os.path.abspath(raw_stem.parent))
+    _reject_export_reparse_components(raw_parent)
+    parent = raw_parent.resolve(strict=True)
+    if not parent.is_dir():
+        raise ValueError("The topology diagram destination directory does not exist")
+    candidates = [
+        (index, root)
+        for index, root in enumerate(roots)
+        if parent.is_relative_to(root)
+    ]
+    if not candidates:
+        raise PermissionError("The destination is outside the configured topology export roots")
+    root_index, selected_root = max(candidates, key=lambda candidate: len(candidate[1].parts))
+    stem = parent / basename
+    output_formats = ("svg", "png") if format == "both" else (format,)
+    outputs = {item: parent / f"{basename}.{item}" for item in output_formats}
+    for item in output_formats:
+        target = outputs[item]
+        if os.path.lexists(target):
+            raise _DiagramDestinationExists(target.name)
+    return _DiagramExportTarget(
+        stem=stem,
+        basename=basename,
+        root_index=root_index,
+        root=selected_root,
+        outputs=outputs,
+    )
+
+
+def _diagram_export_fingerprint(plan: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        plan,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hmac.new(_EXPORT_PLAN_KEY, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _diagram_export_json(payload: dict[str, Any]) -> str:
+    result = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if len(result.encode("utf-8")) > _EXPORT_OUTPUT_MAX_BYTES:
+        return json.dumps(
+            {"status": "invalid_response", "failure_category": "topology_export_output_over_limit"},
+            separators=(",", ":"),
+        )
+    return result
+
+
+def _diagram_export_plan(
+    *,
+    project_id: str,
+    format: str,
+    crop: dict[str, int | None],
+    target: _DiagramExportTarget,
+    diagram: _Diagram,
+    svg_bytes: bytes,
+    png_bytes: bytes | None,
+    png_unavailable: bool,
+) -> dict[str, Any]:
+    files = [
+        {
+            "format": item,
+            "file_name": path.name,
+            "byte_count": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        for item, path, data in (
+            ("svg", target.outputs.get("svg"), svg_bytes),
+            ("png", target.outputs.get("png"), png_bytes),
+        )
+        if path is not None and data is not None
+    ]
+    return {
+        "project_id": project_id,
+        "format": format,
+        "crop": crop,
+        "destination_identity": str(target.stem),
+        "root_index": target.root_index,
+        "root_identity": str(target.root),
+        "files": files,
+        "unavailable_formats": ["png"] if png_unavailable else [],
+        "unavailable_file_names": (
+            [target.outputs["png"].name] if png_unavailable else []
+        ),
+        "png_renderer_unavailable": png_unavailable,
+        "bounds": diagram.bounds,
+        "nodes_count": diagram.nodes_count,
+        "links_count": diagram.links_count,
+        "drawings_count": diagram.drawings_count,
+        "omitted_symbol_count": diagram.omitted_symbols,
+    }
+
+
+def _diagram_export_public_plan(
+    plan: dict[str, Any],
+    *,
+    status: str,
+    message: str,
+    fingerprint: str,
+    confirmation_required: bool,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "message": message,
+        "project_id": plan["project_id"],
+        "format": plan["format"],
+        "files": plan["files"],
+        "unavailable_formats": plan["unavailable_formats"],
+        "unavailable_file_names": plan["unavailable_file_names"],
+        "png_renderer_unavailable": plan["png_renderer_unavailable"],
+        "warning": _EXPORT_PNG_WARNING if plan["png_renderer_unavailable"] else None,
+        "bounds": plan["bounds"],
+        "nodes_count": plan["nodes_count"],
+        "links_count": plan["links_count"],
+        "drawings_count": plan["drawings_count"],
+        "omitted_symbol_count": plan["omitted_symbol_count"],
+        "destination_path_returned": False,
+        "existing_files_overwritten": False,
+        "allowlist_root_index": plan["root_index"],
+        "max_svg_bytes": _SVG_MAX_BYTES,
+        "max_png_bytes": _PNG_MAX_BYTES,
+        "deadline_seconds": _DEADLINE_SECONDS,
+        "plan_hmac_sha256": fingerprint,
+        "confirmation_required": confirmation_required,
+        "next_action": _EXPORT_CONFIRMATION_NEXT_ACTION if confirmation_required else None,
+    }
+
+
+def _publish_diagram_files(
+    files: list[tuple[str, Path, bytes]],
+) -> dict[str, Any]:
+    import logging
+
+    staged: list[tuple[str, Path, Path, bytes]] = []
+    created: list[str] = []
+    all_names = [path.name for _format, path, _data in files]
+    try:
+        for file_format, destination, data in files:
+            _reject_export_reparse_components(destination.parent)
+            descriptor, staged_name = tempfile.mkstemp(
+                dir=destination.parent,
+                prefix=f".{destination.name}.",
+                suffix=".gns3-mcp-tmp",
+            )
+            staged_path = Path(staged_name)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except BaseException:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            staged.append((file_format, staged_path, destination, data))
+    except Exception as exc:
+        for _file_format, staged_path, _destination, _data in staged:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "files_created": [],
+            "files_not_created": all_names,
+            "failure_category": "topology_export_staging_failed",
+            "error_type": type(exc).__name__[:80],
+        }
+
+    try:
+        for index, (_file_format, staged_path, destination, _data) in enumerate(staged):
+            try:
+                _reject_export_reparse_components(destination.parent)
+                os.link(staged_path, destination)
+                created.append(destination.name)
+            except Exception as exc:
+                try:
+                    if os.path.samefile(staged_path, destination):
+                        created.append(destination.name)
+                        continue
+                except OSError:
+                    pass
+                try:
+                    destination_exists = os.path.lexists(destination)
+                except OSError:
+                    destination_exists = False
+                failure_category = (
+                    "topology_export_destination_exists"
+                    if isinstance(exc, FileExistsError) or destination_exists
+                    else "topology_export_publish_failed"
+                )
+                return {
+                    "files_created": created,
+                    "files_not_created": [path.name for _, path, _ in files[index:]],
+                    "failure_category": failure_category,
+                    "error_type": type(exc).__name__[:80],
+                }
+        return {"files_created": created, "files_not_created": []}
+    finally:
+        for _file_format, staged_path, _destination, _data in staged:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).debug("Could not remove a staged topology diagram")
 
 
 def _finite_number(value: Any, *, name: str, low: float, high: float) -> float:
@@ -719,43 +1018,130 @@ async def generate_topology_diagram_content(
 
 async def export_topology_diagram(
     ctx: Context,
-    output_path: str,
-    format: str = "both",
+    output_path: StrictStr,
+    format: StrictStr = "both",
     crop_x: StrictInt | None = None,
     crop_y: StrictInt | None = None,
     crop_width: StrictInt | None = None,
     crop_height: StrictInt | None = None,
+    confirm: StrictBool = False,
+    expected_plan_hmac_sha256: StrictStr | None = None,
 ) -> str:
-    """Generate a complete topology and write requested SVG/PNG files locally.
+    """Preview and confirm a bounded local SVG/PNG topology diagram export.
 
-    ``output_path`` is the shared path without extension. ``format`` accepts
-    ``svg``, ``png`` or ``both``. Crop coordinates and dimensions must be
-    provided together; if omitted, the viewport is fitted to the topology.
-    The result is a JSON status with generated file paths and diagram bounds.
+    ``output_path`` is a safe extensionless path stem beneath
+    ``GNS3_TOPOLOGY_DIAGRAM_EXPORT_ALLOWED_DIRS``. ``format`` accepts ``svg``,
+    ``png`` or ``both``. Crop coordinates and dimensions must be provided
+    together. Review the bounded preview and repeat with its exact HMAC to
+    create new files without overwriting existing destinations.
     """
-    import logging
-
-    from main import validate_current_project
-    from mutation_policy import ensure_mutations_allowed
+    from context import validate_current_project
 
     app = ctx.request_context.lifespan_context
-    validation_error = await validate_current_project(app)
-    if validation_error:
-        return validation_error
+    if type(confirm) is not bool:
+        return _diagram_export_json(
+            {
+                "status": "invalid_request",
+                "failure_category": "topology_export_invalid_confirmation",
+                "message": "confirm must be a boolean.",
+            }
+        )
     if not isinstance(format, str) or format not in {"svg", "png", "both"}:
-        return json.dumps(
-            {"status": "error", "error": "unsupported_format"}, separators=(",", ":")
+        return _diagram_export_json(
+            {
+                "status": "invalid_request",
+                "failure_category": "topology_export_unsupported_format",
+                "message": "Choose format='svg', 'png', or 'both'.",
+            }
         )
     if not isinstance(output_path, str) or not output_path or len(output_path) > 4096:
-        return json.dumps(
-            {"status": "error", "error": "invalid_output_path"}, separators=(",", ":")
+        return _diagram_export_json(
+            {
+                "status": "invalid_request",
+                "failure_category": "topology_export_invalid_output_path",
+                "message": "Choose a safe extensionless filename beneath an allowed export directory.",
+            }
         )
-    ensure_mutations_allowed("local topology diagram export")
+    try:
+        roots = _load_diagram_export_roots()
+        target = _resolve_diagram_export_target(output_path, format, roots)
+    except _DiagramDestinationExists as exc:
+        return _diagram_export_json(
+            {
+                "status": "destination_exists",
+                "message": "The selected diagram destination already exists; files are never overwritten.",
+                "file_name": exc.filename,
+                "destination_path_returned": False,
+            }
+        )
+    except PermissionError:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_allowlist_blocked",
+                "message": (
+                    "Diagram export is disabled or the destination is outside its configured "
+                    "directory allowlist."
+                ),
+                "next_action": (
+                    f"Configure {_EXPORT_ALLOWED_DIRS_ENV} with an existing local directory "
+                    "and choose a new filename inside it."
+                ),
+                "destination_path_returned": False,
+            }
+        )
+    except Exception:
+        return _diagram_export_json(
+            {
+                "status": "invalid_request",
+                "failure_category": "topology_export_invalid_output_path",
+                "message": "The selected diagram destination could not be validated.",
+            }
+        )
 
+    try:
+        validation_error = await asyncio.wait_for(
+            validate_current_project(
+                app,
+                max_response_bytes=_PROJECT_BODY_MAX_BYTES,
+                max_records=_PROJECTS_MAX_COUNT,
+            ),
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        validation_error = "unavailable"
+    if validation_error:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_project_context_unavailable",
+                "message": "Select one open GNS3 project before exporting its topology diagram.",
+                "destination_path_returned": False,
+            }
+        )
+    project_id = app.current_project_id
+    if not isinstance(project_id, str):
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_project_context_unavailable",
+                "message": "Select one open GNS3 project before exporting its topology diagram.",
+                "destination_path_returned": False,
+            }
+        )
+
+    crop = {
+        "x": crop_x,
+        "y": crop_y,
+        "width": crop_width,
+        "height": crop_height,
+    }
     try:
         diagram = await _build_diagram(
             app,
-            app.current_project_id,
+            project_id,
             crop_x=crop_x,
             crop_y=crop_y,
             crop_width=crop_width,
@@ -769,13 +1155,18 @@ async def export_topology_diagram(
                 import cairosvg
             except ImportError:
                 if format == "png":
-                    return json.dumps(
+                    return _diagram_export_json(
                         {
-                            "status": "error",
-                            "error": "png_renderer_unavailable",
+                            "status": "failed",
+                            "failure_category": "topology_export_render_failed",
+                            "error_code": "png_renderer_unavailable",
+                            "message": "PNG rendering is unavailable in this MCP installation.",
+                            "project_id": project_id,
+                            "format": format,
                             "files_created": [],
-                        },
-                        separators=(",", ":"),
+                            "files_not_created": [path.name for path in target.outputs.values()],
+                            "destination_path_returned": False,
+                        }
                     )
                 png_unavailable = True
             else:
@@ -785,66 +1176,249 @@ async def export_topology_diagram(
                     raise TopologyDiagramError("png_render_failed") from exc
                 if len(png_bytes) > _PNG_MAX_BYTES:
                     raise TopologyDiagramError("png_output_limit_exceeded")
-
-        from uuid import uuid4
-
-        paths: list[tuple[Path, bytes]] = []
-        if format in {"svg", "both"}:
-            paths.append((Path(f"{output_path}.svg"), svg_bytes))
-        if format in {"png", "both"} and png_bytes is not None:
-            paths.append((Path(f"{output_path}.png"), png_bytes))
-        temporary: list[tuple[Path, Path]] = []
-        try:
-            for destination, data in paths:
-                staged = destination.with_name(
-                    f".{destination.name}.{uuid4().hex}.gns3-mcp-tmp"
-                )
-                temporary.append((staged, destination))
-                staged.write_bytes(data)
-            for staged, destination in temporary:
-                staged.replace(destination)
-        finally:
-            for staged, _destination in temporary:
-                try:
-                    staged.unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).debug("Could not remove a staged diagram file")
-
-        return json.dumps(
-            {
-                "status": "ok",
-                "message": "Topology diagram exported successfully",
-                "files_created": [str(destination) for destination, _data in paths],
-                "bounds": diagram.bounds,
-                "nodes_count": diagram.nodes_count,
-                "links_count": diagram.links_count,
-                "drawings_count": diagram.drawings_count,
-                "omitted_symbol_count": diagram.omitted_symbols,
-                "warning": "PNG renderer unavailable; only SVG was written."
-                if png_unavailable
-                else None,
-            },
-            separators=(",", ":"),
-        )
     except asyncio.CancelledError:
         raise
     except TopologyDiagramError as exc:
-        return json.dumps(
+        return _diagram_export_json(
             {
-                "status": "error",
-                "error": exc.code,
+                "status": "failed",
+                "failure_category": "topology_export_render_failed",
+                "error_code": exc.code,
                 "message": "The complete topology diagram could not be generated within its limits.",
+                "project_id": project_id,
+                "format": format,
                 "files_created": [],
-            },
-            separators=(",", ":"),
+                "files_not_created": [path.name for path in target.outputs.values()],
+                "destination_path_returned": False,
+            }
         )
     except Exception:
-        return json.dumps(
+        return _diagram_export_json(
             {
-                "status": "error",
-                "error": "diagram_export_failed",
-                "message": "The topology diagram could not be published.",
+                "status": "failed",
+                "failure_category": "topology_export_render_failed",
+                "error_code": "renderer_failed",
+                "message": "The topology diagram could not be generated.",
+                "project_id": project_id,
+                "format": format,
                 "files_created": [],
-            },
-            separators=(",", ":"),
+                "files_not_created": [path.name for path in target.outputs.values()],
+                "destination_path_returned": False,
+            }
         )
+
+    if app.current_project_id != project_id:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_project_context_changed",
+                "message": "The selected project changed during rendering; no files were created.",
+                "destination_path_returned": False,
+            }
+        )
+
+    plan = _diagram_export_plan(
+        project_id=project_id,
+        format=format,
+        crop=crop,
+        target=target,
+        diagram=diagram,
+        svg_bytes=svg_bytes,
+        png_bytes=png_bytes,
+        png_unavailable=png_unavailable,
+    )
+    fingerprint = _diagram_export_fingerprint(plan)
+    if not confirm:
+        return _diagram_export_json(
+            _diagram_export_public_plan(
+                plan,
+                status="ready_for_confirmation",
+                message="Review the project, output basenames, bounds, sizes and hashes, then confirm.",
+                fingerprint=fingerprint,
+                confirmation_required=True,
+            )
+        )
+    if (
+        not isinstance(expected_plan_hmac_sha256, str)
+        or _EXPORT_HASH_TEXT.fullmatch(expected_plan_hmac_sha256) is None
+    ):
+        return _diagram_export_json(
+            _diagram_export_public_plan(
+                plan,
+                status="confirmation_required",
+                message="No file was created; provide the exact 64-character preview fingerprint.",
+                fingerprint=fingerprint,
+                confirmation_required=True,
+            )
+        )
+    expected_fingerprint = expected_plan_hmac_sha256.casefold()
+    if not hmac.compare_digest(fingerprint, expected_fingerprint):
+        return _diagram_export_json(
+            _diagram_export_public_plan(
+                plan,
+                status="plan_changed",
+                message="Project, render output, format, crop or destination changed after preview.",
+                fingerprint=fingerprint,
+                confirmation_required=True,
+            )
+        )
+
+    try:
+        roots = _load_diagram_export_roots()
+        rechecked_target = _resolve_diagram_export_target(output_path, format, roots)
+    except _DiagramDestinationExists as exc:
+        return _diagram_export_json(
+            {
+                "status": "destination_exists",
+                "message": "The destination appeared during confirmation; no existing file was overwritten.",
+                "file_name": exc.filename,
+                "destination_path_returned": False,
+            }
+        )
+    except PermissionError:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_allowlist_blocked",
+                "message": "The configured directory allowlist changed; no file was created.",
+                "destination_path_returned": False,
+            }
+        )
+    except Exception:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_destination_recheck_failed",
+                "message": "The destination could not be revalidated; no file was created.",
+                "destination_path_returned": False,
+            }
+        )
+    if (
+        str(rechecked_target.stem) != plan["destination_identity"]
+        or rechecked_target.root_index != plan["root_index"]
+        or str(rechecked_target.root) != plan["root_identity"]
+    ):
+        updated_plan = _diagram_export_plan(
+            project_id=project_id,
+            format=format,
+            crop=crop,
+            target=rechecked_target,
+            diagram=diagram,
+            svg_bytes=svg_bytes,
+            png_bytes=png_bytes,
+            png_unavailable=png_unavailable,
+        )
+        return _diagram_export_json(
+            _diagram_export_public_plan(
+                updated_plan,
+                status="plan_changed",
+                message="The configured allowlist or destination changed after preview.",
+                fingerprint=_diagram_export_fingerprint(updated_plan),
+                confirmation_required=True,
+            )
+        )
+    if app.current_project_id != project_id:
+        return _diagram_export_json(
+            {
+                "status": "blocked",
+                "failure_category": "topology_export_project_context_changed",
+                "message": "The selected project changed during confirmation; no files were created.",
+                "destination_path_returned": False,
+            }
+        )
+
+    from mutation_policy import MutationPolicyError, ensure_mutations_allowed
+
+    try:
+        ensure_mutations_allowed("local topology diagram export")
+    except MutationPolicyError:
+        return _diagram_export_json(
+            {
+                **_diagram_export_public_plan(
+                    plan,
+                    status="blocked",
+                    message="The mutation policy blocked local diagram publication.",
+                    fingerprint=fingerprint,
+                    confirmation_required=False,
+                ),
+                "failure_category": "topology_export_mutation_blocked",
+            }
+        )
+    except ValueError:
+        return _diagram_export_json(
+            {
+                **_diagram_export_public_plan(
+                    plan,
+                    status="blocked",
+                    message="The mutation policy configuration is invalid; no files were created.",
+                    fingerprint=fingerprint,
+                    confirmation_required=False,
+                ),
+                "failure_category": "topology_export_mutation_policy_invalid",
+            }
+        )
+
+    files_to_publish: list[tuple[str, Path, bytes]] = []
+    if svg_bytes and "svg" in rechecked_target.outputs:
+        files_to_publish.append(("svg", rechecked_target.outputs["svg"], svg_bytes))
+    if png_bytes is not None and "png" in rechecked_target.outputs:
+        files_to_publish.append(("png", rechecked_target.outputs["png"], png_bytes))
+    publication = _publish_diagram_files(files_to_publish)
+    file_records = {item["file_name"]: item for item in plan["files"]}
+    created_names = publication["files_created"]
+    created_files = [file_records[name] for name in created_names if name in file_records]
+    files_not_created = publication["files_not_created"] + plan["unavailable_file_names"]
+    if publication.get("failure_category") == "topology_export_destination_exists" and not created_files:
+        return _diagram_export_json(
+            {
+                "status": "destination_exists",
+                "message": "A destination appeared before publication; no existing file was overwritten.",
+                "file_name": (
+                    files_not_created[0]
+                    if files_not_created
+                    else next(iter(rechecked_target.outputs.values())).name
+                ),
+                "destination_path_returned": False,
+            }
+        )
+    if publication.get("failure_category"):
+        status = "partial" if created_files else "failed"
+        message = (
+            "Some diagram files were published; the remaining destinations were left untouched."
+            if created_files
+            else "No diagram files were published; inspect the selected directory before retrying."
+        )
+    elif plan["unavailable_formats"]:
+        status = "partial"
+        message = "The available diagram format was published; PNG rendering is unavailable."
+    else:
+        status = "created"
+        message = "The reviewed topology diagram files were published without overwriting existing files."
+    result = {
+        "status": status,
+        "message": message,
+        "project_id": project_id,
+        "format": format,
+        "files_created": created_files,
+        "files_not_created": files_not_created,
+        "unavailable_formats": plan["unavailable_formats"],
+        "unavailable_file_names": plan["unavailable_file_names"],
+        "png_renderer_unavailable": plan["png_renderer_unavailable"],
+        "warning": _EXPORT_PNG_WARNING if plan["png_renderer_unavailable"] else None,
+        "bounds": plan["bounds"],
+        "nodes_count": plan["nodes_count"],
+        "links_count": plan["links_count"],
+        "drawings_count": plan["drawings_count"],
+        "omitted_symbol_count": plan["omitted_symbol_count"],
+        "destination_path_returned": False,
+        "existing_files_overwritten": False,
+        "allowlist_root_index": plan["root_index"],
+        "max_svg_bytes": _SVG_MAX_BYTES,
+        "max_png_bytes": _PNG_MAX_BYTES,
+        "deadline_seconds": _DEADLINE_SECONDS,
+        "plan_hmac_sha256": fingerprint,
+    }
+    if publication.get("failure_category"):
+        result["failure_category"] = publication["failure_category"]
+        result["error_type"] = publication["error_type"]
+    return _diagram_export_json(result)
