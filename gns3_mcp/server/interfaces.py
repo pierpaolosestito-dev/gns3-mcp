@@ -22,10 +22,18 @@ from console_send import ConsoleSendResult
 
 
 class IGns3Client(ABC):
-    """Abstract interface for GNS3 v3 API client
+    """Abstract interface for supported GNS3 controller API versions.
 
     Defines the contract for interacting with GNS3 server API.
     """
+
+    api_version: int
+
+    @property
+    @abstractmethod
+    def notification_authorization_header(self) -> str:
+        """Return the active controller Authorization header for notification streams."""
+        pass
 
     # Connection management
     @abstractmethod
@@ -1105,6 +1113,17 @@ class IGns3Client(ABC):
         self, compute_id: str, *, max_response_bytes: int | None = None
     ) -> List[Dict[str, Any]]:
         """GET /v3/computes/{compute_id}/compute/network/interfaces via the fixed forward route"""
+        pass
+
+    @abstractmethod
+    async def get_compute_emulator_images(
+        self,
+        compute_id: str,
+        emulator: str,
+        *,
+        max_response_bytes: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        """GET the v2 per-compute QEMU, Dynamips, or IOU image inventory."""
         pass
 
     @abstractmethod

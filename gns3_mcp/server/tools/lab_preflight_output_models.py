@@ -22,6 +22,7 @@ from models import ErrorResponse
 
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_MAX_SOURCE_RECORDS = 640_000
 _MAX_TREE_DEPTH = 32
 _MAX_TREE_VALUES = 1_000_000
 _CHECK_EXTRA_FIELDS = {
@@ -42,6 +43,11 @@ _CHECK_EXTRA_FIELDS = {
         frozenset({"slot", "path", "image_type", "availability"}),
         frozenset({"slot", "path", "image_type", "checksum"}),
         frozenset({"slot", "path", "image_type", "match_count"}),
+        frozenset({"slot", "path", "compute_id", "emulator"}),
+        frozenset({"slot", "path", "image_type", "compute_id", "emulator"}),
+        frozenset(
+            {"slot", "path", "image_type", "match_count", "compute_id", "emulator"}
+        ),
     },
     "controller_image_reference": {frozenset({"template_type"})},
     "cpu_resource_context": {frozenset({"template_cpu_settings", "compute_total_cpus"})},
@@ -66,8 +72,8 @@ _INTERPRETATION_LIMITS = (
     "The tool checks current prerequisites and does not create/open projects, nodes, links, or templates.",
     "prerequisites_observed is not a guarantee that a node will start, stay running, or be guest-configured.",
     (
-        "Non-Docker image catalogs are controller-scoped and do not prove file "
-        "presence/readability on the selected compute."
+        "On v3, non-Docker image catalogs are controller-scoped and do not prove file presence on a compute; "
+        "on v2, per-compute filename inventory does not prove readability or checksum."
     ),
     "Compute usage percentages and raw memory/disk capabilities do not identify reserved or free capacity.",
     "A separate link preflight checks current-project nodes and ports; this tool does not validate topology links.",
@@ -214,7 +220,7 @@ class LabPreflightSourceSummaryOutput(_LabPreflightOutputModel):
     observed_at: Annotated[StrictStr, Field(max_length=64)] | None = None
     api: Annotated[StrictStr, Field(max_length=512)] | None = None
     scope: Annotated[StrictStr, Field(max_length=512)] | None = None
-    count: StrictInt | None = Field(default=None, ge=0, le=20_000)
+    count: StrictInt | None = Field(default=None, ge=0, le=_MAX_SOURCE_RECORDS)
     error_type: Annotated[StrictStr, Field(max_length=128)] | None = None
     message: Annotated[StrictStr, Field(max_length=2_048)] | None = None
 

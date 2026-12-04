@@ -5,6 +5,7 @@ Based on actual traffic analysis from GNS3 v3.0.5.
 """
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -33,6 +34,7 @@ from exceptions import (
     GNS3AccessUserUpdateResponseError,
     GNS3ApiKeyCreateResponseError,
     GNS3ApiKeyMutationError,
+    GNS3ApiVersionUnsupportedError,
     GNS3LinkCreateResponseError,
     GNS3ImageNotFoundError,
     GNS3NodeCreateResponseError,
@@ -97,6 +99,166 @@ _STRONG_ETAG = re.compile(r'^"[\x21\x23-\x7e\x80-\xff]*"$')
 _SERVER_SETTINGS_UPDATE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_RESPONSE_BYTES = 1024 * 1024
 _IOU_LICENSE_REQUEST_BODY_BYTES = 256 * 1024
+_API_VERSION_UUID_SEGMENT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_API_VERSION_COMPUTE_SEGMENT = r"[A-Za-z0-9._~-]{1,128}"
+_V2_ROUTE_ALLOWLIST: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("GET", re.compile(r"^/v3/version$"), "server_version"),
+    ("GET", re.compile(r"^/v3/projects$"), "project_inventory"),
+    ("POST", re.compile(r"^/v3/projects$"), "project_create"),
+    (
+        "GET",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}$"),
+        "project_detail",
+    ),
+    (
+        "DELETE",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}$"),
+        "project_delete",
+    ),
+    (
+        "GET",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/stats$"),
+        "project_stats",
+    ),
+    (
+        "POST",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/(open|close)$"),
+        "project_lifecycle",
+    ),
+    (
+        "GET",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes$"),
+        "node_inventory",
+    ),
+    (
+        "GET",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "node_detail",
+    ),
+    (
+        "PUT",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "node_update",
+    ),
+    (
+        "DELETE",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "node_delete",
+    ),
+    (
+        "POST",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/nodes/{_API_VERSION_UUID_SEGMENT}/(start|stop)$"
+        ),
+        "node_lifecycle",
+    ),
+    (
+        "POST",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/templates/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "node_create_from_template",
+    ),
+    (
+        "GET",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links$"),
+        "link_inventory",
+    ),
+    (
+        "POST",
+        re.compile(rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links$"),
+        "link_create",
+    ),
+    (
+        "GET",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "link_detail",
+    ),
+    (
+        "DELETE",
+        re.compile(
+            rf"^/v3/projects/{_API_VERSION_UUID_SEGMENT}/links/{_API_VERSION_UUID_SEGMENT}$"
+        ),
+        "link_delete",
+    ),
+    ("GET", re.compile(r"^/v3/templates$"), "template_inventory"),
+    (
+        "GET",
+        re.compile(rf"^/v3/templates/{_API_VERSION_UUID_SEGMENT}$"),
+        "template_detail",
+    ),
+    ("GET", re.compile(r"^/v3/computes$"), "compute_inventory"),
+    (
+        "GET",
+        re.compile(rf"^/v3/computes/{_API_VERSION_COMPUTE_SEGMENT}$"),
+        "compute_detail",
+    ),
+    (
+        "GET",
+        re.compile(
+            rf"^/v3/computes/{_API_VERSION_COMPUTE_SEGMENT}/"
+            r"(docker/images|virtualbox/vms|vmware/vms|compute/network/interfaces)$"
+        ),
+        "compute_asset_inventory",
+    ),
+    (
+        "GET",
+        re.compile(
+            rf"^/v3/computes/{_API_VERSION_COMPUTE_SEGMENT}/(qemu|dynamips|iou)/images$"
+        ),
+        "compute_image_inventory",
+    ),
+    ("GET", re.compile(r"^/v3/appliances$"), "appliance_inventory"),
+)
+
+
+def _unsupported_v2_feature(path: str) -> str:
+    """Classify an unmapped API path without exposing the raw route to callers."""
+    if path.startswith("/v3/images"):
+        return "controller_image_management"
+    if path.startswith("/v3/appliances"):
+        return "appliance_detail_or_install"
+    if path.endswith("/base-configs"):
+        return "template_base_config_inventory"
+    if path.startswith("/v3/templates"):
+        return "template_management"
+    if path.startswith("/v3/computes"):
+        return "compute_management"
+    if path.startswith("/v3/access"):
+        return "controller_access_management"
+    if path.startswith("/v3/pools"):
+        return "resource_pool_management"
+    if path.startswith("/v3/gns3vm"):
+        return "gns3vm_management"
+    if path.startswith("/v3/settings"):
+        return "controller_settings"
+    if path.startswith("/v3/statistics"):
+        return "controller_statistics"
+    if path.startswith("/v3/notifications"):
+        return "controller_notifications"
+    if path.startswith("/v3/projects/"):
+        if "/snapshots" in path:
+            return "project_snapshot_management"
+        if "/files/" in path:
+            return "project_file_management"
+        if "/drawings" in path:
+            return "project_drawing_management"
+        if "/nodes/" in path:
+            return "node_management"
+        if "/links" in path:
+            return "link_management"
+        return "project_management"
+    return "unmapped_controller_route"
+
+
 _API_KEY_CREATE_RESPONSE_BYTES = 16 * 1024
 _API_KEY_CREATE_REQUEST_BYTES = 4 * 1024
 _API_KEY_MUTATION_RESPONSE_BYTES = 16 * 1024
@@ -155,26 +317,36 @@ def _raw_url_path(url: httpx.URL) -> str | None:
         return None
 
 
+def _canonical_api_path(request: httpx.Request) -> str:
+    path = request.extensions.get("gns3_canonical_path")
+    return path if isinstance(path, str) else request.url.path
+
+
+def _canonical_raw_api_path(request: httpx.Request) -> str | None:
+    path = request.extensions.get("gns3_canonical_raw_path")
+    return path if isinstance(path, str) else _raw_url_path(request.url)
+
+
 def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
     """Mark controller writes inside an explicitly confirmed mutation call."""
     method = request.method.upper()
-    request_path = request.url.path
+    request_path = _canonical_api_path(request)
     if (
         method not in {"GET", "HEAD", "OPTIONS"}
         and not request_path.endswith("/access/users/authenticate")
     ) or dynamips_idlepc_route_matches(method, request_path):
         mark_controller_mutation_dispatch(
             request.method,
-            request.url.path,
-            raw_path=_raw_url_path(request.url),
+            request_path,
+            raw_path=_canonical_raw_api_path(request),
         )
 
 
 def _track_confirmed_controller_response(response: httpx.Response) -> None:
     """Record a response only for a confirmed mutation receipt context."""
     method = response.request.method
-    request_path = response.request.url.path
-    raw_path = _raw_url_path(response.request.url)
+    request_path = _canonical_api_path(response.request)
+    raw_path = _canonical_raw_api_path(response.request)
     mark_controller_resource_mutation_response(
         method,
         request_path,
@@ -319,7 +491,7 @@ class _ExplainTimeouts(httpx.AsyncBaseTransport):
 
 
 class GNS3Client(IGns3Client):
-    """Async client for GNS3 v3 API"""
+    """Async client for the supported GNS3 controller API versions."""
 
     def __init__(
         self,
@@ -331,6 +503,7 @@ class GNS3Client(IGns3Client):
         verify_ssl: bool = True,
         *,
         api_key: str | None = None,
+        api_version: int = 3,
     ):
         """Initialize GNS3 API client
 
@@ -342,16 +515,26 @@ class GNS3Client(IGns3Client):
             use_https: Use HTTPS instead of HTTP (default: False)
             verify_ssl: Verify SSL certificate, set False for self-signed (default: True)
             api_key: Optional GNS3 API key used directly as a bearer credential
+            api_version: GNS3 controller API namespace, currently 2 or 3
         """
+        if type(api_version) is not int or api_version not in {2, 3}:
+            raise ValueError("GNS3_API_VERSION must be either 2 or 3")
         if api_key is not None and _GNS3_API_KEY_PATTERN.fullmatch(api_key) is None:
             raise ValueError("GNS3 API key has an invalid format")
         if api_key is not None and password:
             raise ValueError("Configure either GNS3_API_KEY or GNS3_PASSWORD, not both")
+        if api_version == 2 and api_key is not None:
+            raise ValueError("GNS3 API v2 uses HTTP Basic password authentication, not API keys")
+        if api_version == 2 and ":" in username:
+            raise ValueError("GNS3 API v2 usernames cannot contain a colon")
         scheme = "https" if use_https else "http"
         self.base_url = f"{scheme}://{host}:{port}"
+        self.api_version = api_version
         self.username = username
         self.password = password
         self._api_key = api_key
+        encoded_basic = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        self._basic_authorization = f"Basic {encoded_basic}"
         self.token: str | None = None
         # Connection status tracking (v0.38.0)
         self.is_connected: bool = False
@@ -363,21 +546,51 @@ class GNS3Client(IGns3Client):
             verify=verify_ssl,
             transport=_ExplainTimeouts(httpx.AsyncHTTPTransport(verify=verify_ssl)),
             event_hooks={
-                "request": [_track_confirmed_controller_dispatch],
+                "request": [self._adapt_api_version_request, _track_confirmed_controller_dispatch],
                 "response": [_track_confirmed_controller_response],
             },
         )
 
+    def _adapt_api_version_request(self, request: httpx.Request) -> None:
+        """Map only audited v3-shaped calls to the v2 routes we have verified."""
+        if self.api_version != 2:
+            return
+
+        method = request.method.upper()
+        path = request.url.path
+        if path == "/v2/version" and method == "GET":
+            request.extensions["gns3_canonical_path"] = "/v3/version"
+            request.extensions["gns3_canonical_raw_path"] = "/v3/version"
+        else:
+            route = next(
+                (
+                    feature
+                    for allowed_method, pattern, feature in _V2_ROUTE_ALLOWLIST
+                    if method == allowed_method and pattern.fullmatch(path) is not None
+                ),
+                None,
+            )
+            if route is None or not path.startswith("/v3/"):
+                raise GNS3ApiVersionUnsupportedError(2, _unsupported_v2_feature(path))
+
+            raw_path = _raw_url_path(request.url)
+            request.extensions["gns3_canonical_path"] = path
+            request.extensions["gns3_canonical_raw_path"] = raw_path or path
+            request.url = request.url.copy_with(path=path.replace("/v3/", "/v2/", 1))
+
+        request.headers["Authorization"] = self._basic_authorization
+
     async def authenticate(
         self, retry: bool = False, retry_interval: int = 30, max_retries: int | None = None
     ) -> bool:
-        """Authenticate with a password to obtain JWT or validate a direct API-key bearer.
+        """Authenticate with Basic on v2 or JWT/API key bearer on v3.
 
-        Password mode: POST /v3/access/users/authenticate
+        GNS3 v2 password mode: GET /v2/version with HTTP Basic.
+        GNS3 v3 password mode: POST /v3/access/users/authenticate
         Body: {"username": "admin", "password": "password"}
         Response: {"access_token": "JWT", "token_type": "bearer"}
 
-        API-key mode: bounded GET /v3/access/users/me; the key itself remains the bearer.
+        GNS3 v3 API-key mode: bounded GET /v3/access/users/me; the key itself remains the bearer.
 
         Args:
             retry: If True, retry on failure (default: False)
@@ -414,6 +627,19 @@ class GNS3Client(IGns3Client):
                     except (TypeError, ValueError, AttributeError):
                         raise ValueError("GNS3 API key identity response is invalid") from None
                     self.token = self._api_key
+                elif self.api_version == 2:
+                    self.token = None
+                    data = await asyncio.wait_for(
+                        self._get_json(
+                            f"{self.base_url}/v2/version",
+                            headers={"Authorization": self._basic_authorization},
+                            max_response_bytes=16 * 1024,
+                        ),
+                        timeout=10.0,
+                    )
+                    if not isinstance(data, dict) or not isinstance(data.get("version"), str):
+                        raise ValueError("GNS3 v2 version response is invalid")
+                    self.token = "__gns3_v2_basic_authenticated__"
                 else:
                     response = await self.client.post(
                         f"{self.base_url}/v3/access/users/authenticate",
@@ -477,11 +703,20 @@ class GNS3Client(IGns3Client):
             if not success:
                 raise RuntimeError("GNS3 controller is unavailable or authentication failed")
 
-    def _headers(self, *, if_match: str | None = None) -> Dict[str, str]:
-        """Get authorization headers and an optional conditional-update ETag."""
+    @property
+    def notification_authorization_header(self) -> str:
+        """Return the active REST-compatible auth header for the notification stream."""
         if not self.token:
             raise RuntimeError("GNS3 controller is unavailable or authentication failed")
-        headers = {"Authorization": f"Bearer {self.token}"}
+        return (
+            self._basic_authorization
+            if self.api_version == 2
+            else f"Bearer {self.token}"
+        )
+
+    def _headers(self, *, if_match: str | None = None) -> Dict[str, str]:
+        """Get authorization headers and an optional conditional-update ETag."""
+        headers = {"Authorization": self.notification_authorization_header}
         if if_match is not None:
             headers["If-Match"] = if_match
         return headers
@@ -2544,6 +2779,7 @@ class GNS3Client(IGns3Client):
     async def open_project(self, project_id: str) -> Dict[str, Any]:
         """POST /v3/projects/{id}/open - open a project"""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
+        expected_status = 201 if self.api_version == 2 else 200
         try:
             data, _etag = await self._request_bounded_json_with_etag(
                 "POST",
@@ -2551,7 +2787,7 @@ class GNS3Client(IGns3Client):
                 headers=self._headers(),
                 max_response_bytes=_PROJECT_OPEN_RESPONSE_MAX_BYTES,
                 json_body={},
-                expected_status=200,
+                expected_status=expected_status,
                 expected_status_error_factory=lambda status: GNS3ProjectOpenResponseError(
                     "unexpected_success_status", status
                 ),
@@ -2560,24 +2796,24 @@ class GNS3Client(IGns3Client):
         except GNS3ProjectOpenResponseError:
             raise
         except GNS3ResponseTooLargeError as exc:
-            raise GNS3ProjectOpenResponseError("response_too_large", 200) from exc
+            raise GNS3ProjectOpenResponseError("response_too_large", expected_status) from exc
         except (json.JSONDecodeError, UnicodeError) as exc:
-            raise GNS3ProjectOpenResponseError("response_parse_error", 200) from exc
+            raise GNS3ProjectOpenResponseError("response_parse_error", expected_status) from exc
         except ValueError as exc:
             raise GNS3ProjectOpenResponseError(
-                "response_representation_invalid", 200
+                "response_representation_invalid", expected_status
             ) from exc
         if not isinstance(data, dict):
-            raise GNS3ProjectOpenResponseError("response_schema_mismatch", 200)
+            raise GNS3ProjectOpenResponseError("response_schema_mismatch", expected_status)
         raw_response_id = data.get("project_id")
         if not isinstance(raw_response_id, str):
-            raise GNS3ProjectOpenResponseError("resource_identity_invalid", 200)
+            raise GNS3ProjectOpenResponseError("resource_identity_invalid", expected_status)
         try:
             response_project_id = str(UUID(raw_response_id))
         except ValueError as exc:
-            raise GNS3ProjectOpenResponseError("resource_identity_invalid", 200) from exc
+            raise GNS3ProjectOpenResponseError("resource_identity_invalid", expected_status) from exc
         if response_project_id != project_id:
-            raise GNS3ProjectOpenResponseError("response_identity_mismatch", 200)
+            raise GNS3ProjectOpenResponseError("response_identity_mismatch", expected_status)
         data["project_id"] = response_project_id
         return data
 
@@ -2588,7 +2824,7 @@ class GNS3Client(IGns3Client):
             f"{self.base_url}/v3/projects/{project_id}/close", headers=self._headers(), json={}
         )
         response.raise_for_status()
-        # GNS3 v3 answers 204 No Content on close
+        # Both mapped GNS3 controller lines answer 204 No Content on close.
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()
@@ -4659,6 +4895,27 @@ class GNS3Client(IGns3Client):
             max_response_bytes = _MAX_BOUNDED_JSON_RESPONSE_BYTES
         return await self._get_json(
             f"{self.base_url}/v3/computes/{encoded_compute_id}/compute/network/interfaces",
+            headers=self._headers(),
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def get_compute_emulator_images(
+        self,
+        compute_id: str,
+        emulator: str,
+        *,
+        max_response_bytes: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        """List legacy per-compute image filenames for QEMU, Dynamips, or IOU."""
+        if self.api_version != 2:
+            raise GNS3ApiVersionUnsupportedError(3, "legacy_compute_image_inventory")
+        if emulator not in {"qemu", "dynamips", "iou"}:
+            raise ValueError("Unsupported legacy compute image emulator")
+        encoded_compute_id = quote(compute_id, safe="")
+        if max_response_bytes is None:
+            max_response_bytes = _MAX_BOUNDED_JSON_RESPONSE_BYTES
+        return await self._get_json(
+            f"{self.base_url}/v3/computes/{encoded_compute_id}/{emulator}/images",
             headers=self._headers(),
             max_response_bytes=max_response_bytes,
         )

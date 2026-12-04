@@ -81,8 +81,8 @@ _LAB_PREFLIGHT_LIMITATIONS = (
     "The tool checks current prerequisites and does not create/open projects, nodes, links, or templates.",
     "prerequisites_observed is not a guarantee that a node will start, stay running, or be guest-configured.",
     (
-        "Non-Docker image catalogs are controller-scoped and do not prove file "
-        "presence/readability on the selected compute."
+        "On v3, non-Docker image catalogs are controller-scoped and do not prove file presence on a compute; "
+        "on v2, per-compute filename inventory does not prove readability or checksum."
     ),
     "Compute usage percentages and raw memory/disk capabilities do not identify reserved or free capacity.",
     "A separate link preflight checks current-project nodes and ports; this tool does not validate topology links.",
@@ -182,6 +182,46 @@ def _convert_templates(raw: Any) -> list[dict[str, Any]]:
 def _convert_images(raw: Any) -> list[dict[str, Any]]:
     records = _bounded_object_list(raw, "image inventory", _LAB_PREFLIGHT_RECORDS)
     return [_safe_image(item) for item in records]
+
+
+def _convert_compute_emulator_images(raw: Any) -> list[dict[str, str]]:
+    records = _bounded_object_list(raw, "compute emulator image inventory", _LAB_PREFLIGHT_RECORDS)
+    images: list[dict[str, str]] = []
+    for record in records:
+        filename = record.get("filename")
+        if not isinstance(filename, str) or not filename or len(filename) > 4096:
+            raise ValueError("Compute emulator image record has no bounded filename")
+        images.append({"filename": filename})
+    return images
+
+
+def _legacy_emulator_for_template(template_type: Any) -> str | None:
+    return {"qemu": "qemu", "dynamips": "dynamips", "iou": "iou"}.get(
+        str(template_type).casefold()
+    )
+
+
+def _legacy_image_match_state(
+    expected_path: str, images: list[dict[str, str]]
+) -> tuple[str, list[dict[str, str]]]:
+    expected = expected_path.replace("\\", "/")
+    expected_basename = expected.rsplit("/", 1)[-1]
+    exact_matches = [
+        image
+        for image in images
+        if image["filename"].replace("\\", "/") == expected
+    ]
+    if exact_matches:
+        return "exact", exact_matches
+    basename_matches = [
+        image
+        for image in images
+        if image["filename"].replace("\\", "/").rsplit("/", 1)[-1]
+        == expected_basename
+    ]
+    if basename_matches:
+        return "path_mismatch", basename_matches
+    return "missing", []
 
 
 def _convert_compute(raw: Any) -> dict[str, Any]:
@@ -563,23 +603,99 @@ async def lab_preflight_for_client_impl(
         for index in range(len(parsed))
         if template_by_candidate[index] is not None
     )
-    image_source = (
-        await _collect(
-            api="GET /v3/images",
-            scope="controller_image_catalog_only",
-            loader=lambda: gns3.get_images(
-                max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+    api_version = getattr(gns3, "api_version", 3)
+    legacy_image_targets: set[tuple[str, str]] = set()
+    if api_version == 2:
+        for index, template in template_by_candidate.items():
+            compute = compute_sources.get(parsed[index].compute_id)
+            if (
+                template is None
+                or not _needed_controller_images(template)
+                or compute is None
+                or compute.get("status") != "observed"
+                or compute["data"].get("connected") is False
+            ):
+                continue
+            emulator = _legacy_emulator_for_template(template.get("template_type"))
+            if emulator is not None:
+                legacy_image_targets.add((parsed[index].compute_id, emulator))
+
+    async def read_legacy_compute_images(
+        compute_id: str, emulator: str
+    ) -> tuple[tuple[str, str], dict[str, Any]]:
+        source = await _collect(
+            api=f"GET /v2/computes/{compute_id}/{emulator}/images",
+            scope=f"compute:{compute_id}:{emulator}",
+            loader=lambda: gns3.get_compute_emulator_images(
+                compute_id,
+                emulator,
+                max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES,
             ),
-            convert=_convert_images,
+            convert=_convert_compute_emulator_images,
             deadline_at=deadline_at,
         )
-        if needs_image_catalog
-        else {
-            "status": "not_requested",
-            "evidence": "unknown",
-            "message": "No candidate template references a catalog image slot.",
-        }
+        return (compute_id, emulator), source
+
+    legacy_image_sources = dict(
+        await asyncio.gather(
+            *(
+                read_legacy_compute_images(compute_id, emulator)
+                for compute_id, emulator in sorted(legacy_image_targets)
+            )
+        )
     )
+    if api_version == 2:
+        if not needs_image_catalog:
+            image_source = {
+                "status": "not_requested",
+                "evidence": "unknown",
+                "message": "No candidate template references an emulator image.",
+            }
+        else:
+            failed_image_sources = [
+                source
+                for source in legacy_image_sources.values()
+                if source["status"] != "observed"
+            ]
+            image_inventory_failed = not legacy_image_sources or bool(failed_image_sources)
+            image_source = {
+                "status": "error" if image_inventory_failed else "observed",
+                "evidence": "unknown" if image_inventory_failed else "observed",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "api": "GET /v2/computes/{compute_id}/{emulator}/images",
+                "scope": "selected_compute_emulators",
+                "count": sum(
+                    source.get("count", 0)
+                    for source in legacy_image_sources.values()
+                    if source["status"] == "observed"
+                ),
+                **(
+                    {
+                        "error_type": "ComputeImageInventoryUnavailable",
+                        "message": "One or more selected compute image inventories could not be read or validated.",
+                    }
+                    if image_inventory_failed
+                    else {}
+                ),
+            }
+    else:
+        image_source = (
+            await _collect(
+                api="GET /v3/images",
+                scope="controller_image_catalog_only",
+                loader=lambda: gns3.get_images(
+                    max_response_bytes=_LAB_PREFLIGHT_RESPONSE_BYTES
+                ),
+                convert=_convert_images,
+                deadline_at=deadline_at,
+            )
+            if needs_image_catalog
+            else {
+                "status": "not_requested",
+                "evidence": "unknown",
+                "message": "No candidate template references a catalog image slot.",
+            }
+        )
 
     candidate_results: list[dict[str, Any]] = []
     for index, candidate in enumerate(parsed):
@@ -777,6 +893,114 @@ async def lab_preflight_for_client_impl(
                         )
                     )
                 for requirement in required_images:
+                    if api_version == 2:
+                        emulator = _legacy_emulator_for_template(template_type)
+                        legacy_source = (
+                            legacy_image_sources.get((candidate.compute_id, emulator))
+                            if emulator is not None
+                            else None
+                        )
+                        if legacy_source is None or legacy_source["status"] != "observed":
+                            asset_checks.append(
+                                _candidate_check(
+                                    "controller_image_available",
+                                    "unknown",
+                                    "unknown",
+                                    "The selected compute's legacy image inventory could not be checked.",
+                                    slot=requirement["slot"],
+                                    path=requirement["path"],
+                                    compute_id=candidate.compute_id,
+                                    emulator=emulator,
+                                )
+                            )
+                            continue
+
+                        match_state, matches = _legacy_image_match_state(
+                            requirement["path"], legacy_source["data"]
+                        )
+                        if match_state == "path_mismatch":
+                            asset_checks.append(
+                                _candidate_check(
+                                    "controller_image_available",
+                                    "unknown",
+                                    "observed",
+                                    (
+                                        "The legacy inventory reports the same filename but cannot confirm "
+                                        "the template's full image path."
+                                    ),
+                                    slot=requirement["slot"],
+                                    path=requirement["path"],
+                                    compute_id=candidate.compute_id,
+                                    emulator=emulator,
+                                )
+                            )
+                        elif not matches:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "controller_image_available",
+                                    "blocked",
+                                    "observed",
+                                    (
+                                        "The exact image filename is absent from the selected compute's "
+                                        "emulator inventory."
+                                    ),
+                                    slot=requirement["slot"],
+                                    path=requirement["path"],
+                                    image_type=requirement["image_type"],
+                                    compute_id=candidate.compute_id,
+                                    emulator=emulator,
+                                )
+                            )
+                        elif len(matches) != 1:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "controller_image_available",
+                                    "unknown",
+                                    "observed",
+                                    (
+                                        "The selected compute inventory contains duplicate exact image "
+                                        "filenames."
+                                    ),
+                                    slot=requirement["slot"],
+                                    path=requirement["path"],
+                                    image_type=requirement["image_type"],
+                                    match_count=len(matches),
+                                    compute_id=candidate.compute_id,
+                                    emulator=emulator,
+                                )
+                            )
+                        else:
+                            asset_checks.append(
+                                _candidate_check(
+                                    "controller_image_available",
+                                    "pass",
+                                    "observed",
+                                    (
+                                        "The selected compute's emulator inventory lists the exact image "
+                                        "filename; v2 provides no checksum or file integrity evidence."
+                                    ),
+                                    slot=requirement["slot"],
+                                    path=requirement["path"],
+                                    image_type=requirement["image_type"],
+                                    compute_id=candidate.compute_id,
+                                    emulator=emulator,
+                                )
+                            )
+                            asset_checks.append(
+                                _candidate_check(
+                                    "non_docker_image_on_compute",
+                                    "pass",
+                                    "observed",
+                                    (
+                                        "The legacy controller inventory reports this image on the exact "
+                                        "selected compute; readability and checksum were not reported."
+                                    ),
+                                    slot=requirement["slot"],
+                                    compute_id=candidate.compute_id,
+                                )
+                            )
+                        continue
+
                     if image_source["status"] != "observed":
                         asset_checks.append(
                             _candidate_check(

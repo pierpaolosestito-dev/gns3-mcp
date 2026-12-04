@@ -616,6 +616,7 @@ claude mcp get gns3-mcp
 |----------|----------|-------------|---------|
 | `GNS3_HOST` | Yes | GNS3 server IP/hostname | `192.168.1.20` |
 | `GNS3_PORT` | Yes | GNS3 server port | `80` or `3080` |
+| `GNS3_API_VERSION` | No | `3` | GNS3 API namespace; `2` selects the v2.2 API (source-audited baseline: 2.2.61), `3` selects v3 |
 | `GNS3_USER` | Password mode | GNS3 username; ignored in API-key mode | `admin` |
 | `GNS3_PASSWORD` | One of these two | GNS3 controller password | `your-password` |
 | `GNS3_API_KEY` | One of these two | GNS3 controller bearer key, format `gns3_<UUID>_<64 lowercase hex>` | created with `access_api_key(action="create")` |
@@ -1157,7 +1158,7 @@ SSH proxy routing is tracked per node. Reconfiguring a node onto a different pro
 
 ### Multiple GNS3 Controllers
 
-Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, and either `GNS3_PASSWORD` or `GNS3_API_KEY` environment. `GNS3_USER` is used with password authentication and ignored in API-key mode. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL for the active entry.
+Each MCP server process connects to one fixed GNS3 controller using its own `GNS3_HOST`, `GNS3_PORT`, `GNS3_API_VERSION`, and either `GNS3_PASSWORD` or `GNS3_API_KEY` environment. `GNS3_API_VERSION` defaults to `3`; set it to `2` for the GNS3 v2.2 API; the current source-audited baseline is v2.2.61. Version selection is explicit and does not auto-detect or retry another API after an authentication failure. GNS3 v2 uses password HTTP Basic authentication and does not accept a v3 API key. Only audited v2 routes are enabled; controller-wide image catalog, appliance install/version, and per-template base-config inventory remain v3-only. Any other unmapped controller operation returns `UNSUPPORTED_API_VERSION_FEATURE` with a safe feature category before HTTP dispatch. `GNS3_USER` is used with password authentication and ignored in API-key mode. To work with multiple controllers, create a separate named MCP server entry for each controller so each entry starts its own process and has its own credentials, project selection, console sessions, notifications, and SSH state. `gns3_connection(action="check")` reports the controller URL and selected API version for the active entry.
 
 Do not switch controller profiles inside one running process. HTTP/SSE is a single-operator boundary: every client using that process shares its selected project, console and notification managers, and SSH-proxy state. `MCP_API_KEY` authenticates access to the process but does not give each MCP client a separate identity or state; it is distinct from the GNS3 controller credential and `SSH_PROXY_API_KEY`. Use a separate server process, listener port, key, and GNS3 credentials for each independent operator/context. The default listener is local (`127.0.0.1`); apply network access controls before exposing it remotely. Keep passwords and GNS3 API keys in environment or a credential store, never in tool arguments.
 

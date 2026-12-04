@@ -138,6 +138,20 @@ class GNS3APIError(GNS3Error):
         )
 
 
+class GNS3ApiVersionUnsupportedError(GNS3Error):
+    """The selected GNS3 API version has no verified contract for an operation."""
+
+    def __init__(self, api_version: int, feature: str = "unmapped_controller_route"):
+        super().__init__(
+            message=f"This MCP operation is not mapped for GNS3 API v{api_version}.",
+            error_code="UNSUPPORTED_API_VERSION_FEATURE",
+            details={"api_version": api_version, "feature": feature},
+            suggestions=[
+                "Use a GNS3 API version supported by this operation or choose a mapped workflow."
+            ],
+        )
+
+
 class GNS3ProjectCreateResponseError(ValueError):
     """A successful project-create response violated its documented response contract."""
 

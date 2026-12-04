@@ -1,6 +1,6 @@
 """GNS3 Notification Manager
 
-Subscribes to GNS3 v3 notification streams and buffers events for on-demand reading.
+Subscribes to versioned GNS3 notification streams and buffers events for on-demand reading.
 Mirrors the ConsoleManager pattern: background task reads stream, buffer stores events.
 
 v0.54.0: Initial implementation
@@ -79,8 +79,8 @@ def _redact_notification_payload(value: Any) -> Any:
 class NotificationManager:
     """Manages GNS3 notification stream subscriptions and event buffering.
 
-    Supports both controller-level (/v3/notifications) and
-    project-level (/v3/projects/{id}/notifications) streams.
+    Supports controller-level (/v{version}/notifications) and
+    project-level (/v{version}/projects/{id}/notifications) streams.
     """
 
     def __init__(self) -> None:
@@ -107,14 +107,19 @@ class NotificationManager:
         token: str,
         project_id: str | None = None,
         verify_ssl: bool = True,
+        *,
+        api_version: int = 3,
+        authorization_header: str | None = None,
     ) -> str:
         """Subscribe to GNS3 notification stream.
 
         Args:
             base_url: GNS3 server base URL (e.g., http://192.168.1.20:80)
-            token: JWT authentication token
+            token: Legacy JWT argument retained for existing direct callers
             project_id: If provided, subscribe to project notifications; otherwise controller-level
             verify_ssl: Whether to verify SSL certificates
+            api_version: Explicit GNS3 API namespace (2 or 3)
+            authorization_header: Controller-authenticated HTTP Authorization value
 
         Returns:
             Status message
@@ -125,6 +130,13 @@ class NotificationManager:
                 f"(scope: {self._scope}, events buffered: {len(self._events)})"
             )
 
+        if type(api_version) is not int or api_version not in {2, 3}:
+            return "Subscription failed: unsupported GNS3 API version"
+
+        authorization = authorization_header or f"Bearer {token}"
+        if not authorization.startswith(("Basic ", "Bearer ")):
+            return "Subscription failed: controller authentication is unavailable"
+
         # Clear previous state
         self._events.clear()
         self._read_index = 0
@@ -132,15 +144,15 @@ class NotificationManager:
         self._event_count = 0
 
         if project_id:
-            url = f"{base_url}/v3/projects/{project_id}/notifications"
+            url = f"{base_url}/v{api_version}/projects/{project_id}/notifications"
             self._scope = project_id
         else:
-            url = f"{base_url}/v3/notifications"
+            url = f"{base_url}/v{api_version}/notifications"
             self._scope = "controller"
 
         self._subscribe_time = datetime.now()
         self._task = asyncio.create_task(
-            self._stream_reader(url, token, verify_ssl),
+            self._stream_reader(url, authorization, verify_ssl),
             name=f"notifications-{self._scope}",
         )
 
@@ -258,13 +270,15 @@ class NotificationManager:
                 return dict(event)
         return None
 
-    async def _stream_reader(self, url: str, token: str, verify_ssl: bool) -> None:
+    async def _stream_reader(
+        self, url: str, authorization_header: str, verify_ssl: bool
+    ) -> None:
         """Background task that reads the notification stream.
 
         GNS3 sends line-delimited JSON over a long-lived HTTP connection.
         Each line is a complete JSON object with 'action' and 'event' fields.
         """
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Authorization": authorization_header}
         reconnect_delay = 5
 
         while True:

@@ -2088,7 +2088,7 @@ async def gns3_connection(
     ctx: Context,
     action: Annotated[
         Literal["check", "retry", "reconnect"],
-        "Action: 'check' (status, current project, MCP/controller versions, newer gns3-mcp release), "
+        "Action: 'check' (status, selected GNS3 API version, current project, MCP/controller versions, newer release), "
         "'retry' (re-auth only), "
         "'reconnect' (re-auth + clear console and notification sessions; SSH proxy sessions remain); "
         "check also reports mutation policy and admin-profile state",
@@ -2099,7 +2099,7 @@ async def gns3_connection(
     CRUD-style connection management tool.
 
     Actions:
-        - check: Check connection status (connection state, error details, last attempt time,
+        - check: Check connection status (connection state, selected GNS3 API version, error details, last attempt time,
           current project, MCP version, controller version status, and mutation policy; also reports admin-profile state
           and `update_available` with the update command when PyPI has a newer release - looked up within 300 ms,
           omitted otherwise)
@@ -2176,6 +2176,7 @@ async def gns3_connection(
                     logger.debug("Could not look up current project (%s)", type(e).__name__)
         status = {
             "connected": gns3.is_connected,
+            "api_version": gns3.api_version,
             "server": gns3.base_url,
             **policy_status(),
             "admin_profile_enabled": app.admin_profile_enabled,
@@ -2371,6 +2372,8 @@ async def notification(
             base_url=gns3.base_url,
             token=gns3.token,
             project_id=project_id,
+            api_version=gns3.api_version,
+            authorization_header=gns3.notification_authorization_header,
         )
         return json.dumps({"result": result, **notif.status()}, indent=2)
 

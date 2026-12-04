@@ -217,6 +217,10 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     # Read secrets from the process environment; never accept either credential in argv.
     password = os.getenv("PASSWORD") or os.getenv("GNS3_PASSWORD")
     api_key = os.getenv("GNS3_API_KEY") or None
+    api_version_raw = os.getenv("GNS3_API_VERSION", "3").strip()
+    if api_version_raw not in {"2", "3"}:
+        raise ValueError("GNS3_API_VERSION must be either 2 or 3")
+    api_version = int(api_version_raw)
     if password and api_key:
         raise ValueError("Configure either GNS3_API_KEY or GNS3_PASSWORD, not both")
     if not password and api_key is None:
@@ -239,6 +243,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         use_https=use_https,
         verify_ssl=verify_ssl,
         api_key=api_key,
+        api_version=api_version,
     )
 
     # Initialize console manager first (no dependencies)

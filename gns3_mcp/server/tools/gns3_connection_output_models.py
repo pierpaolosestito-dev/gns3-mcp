@@ -109,6 +109,7 @@ class GNS3ConnectionReleaseNoticeOutput(_ConnectionOutputModel):
 class GNS3ConnectionCheckOutput(_ConnectionOutputModel):
     action: Literal["check"]
     connected: StrictBool
+    api_version: Literal[2, 3]
     server: ConnectionServer
     mutation_policy: Literal["allow", "read_only"]
     mutations_allowed: StrictBool
