@@ -132,6 +132,10 @@ from tools.appliance_install_output_models import (
     ApplianceInstallOutput,
     structure_appliance_install_output,
 )
+from tools.appliance_registry_sync_output_models import (
+    ApplianceRegistrySyncOutput,
+    structure_appliance_registry_sync_output,
+)
 from tools.compute_network_tools import compute_network_interface_inventory_impl
 from tools.compute_tools import compute_inventory_impl
 from tools.compute_inventory_output_models import (
@@ -6423,8 +6427,8 @@ async def image_upload(
 async def appliance(
     ctx: Context,
     action: Annotated[
-        Literal["list", "get", "install"],
-        "List local definitions, read one appliance, or preview/install it as a template",
+        Literal["list", "get", "install", "sync"],
+        "List/read local definitions, install a template, or preview/confirm a registry refresh",
     ],
     appliance_id: Annotated[
         StrictStr | None,
@@ -6458,21 +6462,32 @@ async def appliance(
     ] = 50,
     confirm: Annotated[
         StrictBool,
-        "False previews template creation; True creates it after matching plan confirmation",
+        "False previews install/sync; True proceeds only after matching plan confirmation",
     ] = False,
     expected_plan_sha256: Annotated[
         StrictStr | None,
         Field(
             max_length=64,
             pattern=APPLIANCE_INSTALL_PLAN_SHA256_PATTERN,
-            description="Exact plan_sha256 returned by the current install preview",
+            description="Exact plan_sha256 returned by the current install or registry-sync preview",
         ),
     ] = None,
-) -> ApplianceReadOutput | ApplianceInstallOutput | ApplianceInstallInvalidResponseOutput:
-    """Inspect locally known appliance definitions or create their GNS3 template."""
+) -> (
+    ApplianceReadOutput
+    | ApplianceInstallOutput
+    | ApplianceInstallInvalidResponseOutput
+    | ApplianceRegistrySyncOutput
+):
+    """Inspect appliance definitions, create a template, or refresh the appliance registry."""
     app: IAppContext = ctx.request_context.lifespan_context
     result_text = await _run_controller_resource_mutation_with_receipt(
-        "appliance_install" if action == "install" else None,
+        (
+            "appliance_install"
+            if action == "install"
+            else f"appliance_registry_sync_v{app.gns3.api_version}"
+            if action == "sync" and app.gns3.api_version in {2, 3}
+            else None
+        ),
         confirm,
         expected_plan_sha256,
         appliance_impl(
@@ -6486,6 +6501,12 @@ async def appliance(
             expected_plan_sha256=expected_plan_sha256,
         ),
     )
+    if action == "sync":
+        return structure_appliance_registry_sync_output(
+            result_text,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+        )
     if action in {"list", "get"}:
         return structure_appliance_read_output(
             result_text,
@@ -9566,8 +9587,11 @@ TOOL_REGISTRY = {
             "cancellation-receipt",
         ],
         "resources": ["appliances://", "appliances://{appliance_id}"],
-        "description": "Search or read local appliance definitions, then preview and confirm template installation",
-        "actions": ["list", "get", "install"],
+        "description": (
+            "Search/read local appliance definitions, install a template, or preview and confirm "
+            "controller-wide registry refresh"
+        ),
+        "actions": ["list", "get", "install", "sync"],
     },
     "image_template_install": {
         "categories": ["image", "template", "install"],

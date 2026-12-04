@@ -64,6 +64,7 @@ from models import (
 )
 from mutation_policy import guard_controller_mutation
 from operation_receipts import (
+    active_operation_receipt,
     mark_api_key_controller_mutation_response,
     mark_access_acl_controller_mutation_response,
     mark_access_group_controller_mutation_response,
@@ -71,6 +72,7 @@ from operation_receipts import (
     mark_access_user_controller_mutation_response,
     mark_controller_mutation_dispatch,
     mark_controller_resource_mutation_response,
+    controller_resource_mutation_route_matches,
     mark_controller_settings_mutation_response,
     mark_controller_reload_mutation_response,
     mark_controller_shutdown_mutation_response,
@@ -115,6 +117,8 @@ _CONTROLLER_RELEASE_VERSION_PATTERN = re.compile(
 )
 _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "api_key_authentication": (3, 1, 0, 0, 4),
+    "appliance_registry_sync_v2": (2, 2, 61, 3, 0),
+    "appliance_registry_sync_v3": (3, 1, 0, 0, 5),
     "cloud_nat_node_detail_refresh": (3, 1, 0, 0, 5),
     "controller_statistics": (3, 1, 0, 0, 5),
     "link_iface": (3, 0, 5, 3, 0),
@@ -126,7 +130,11 @@ _CONTROLLER_RELEASE_FEATURE_MINIMUMS = {
     "template_usage_node_name_v2": (2, 2, 40, 3, 0),
     "traffic_markers": (3, 1, 0, 0, 5),
 }
-_CONTROLLER_RELEASE_FEATURE_API_VERSIONS = {"template_usage_node_name_v2": 2}
+_CONTROLLER_RELEASE_FEATURE_API_VERSIONS = {
+    "template_usage_node_name_v2": 2,
+    "appliance_registry_sync_v2": 2,
+    "appliance_registry_sync_v3": 3,
+}
 _CONTROLLER_STATISTICS_COMPUTE_ONLY_RELEASES = frozenset(
     (3, 0, patch, 3, 0) for patch in range(7)
 )
@@ -151,7 +159,15 @@ _CONTROLLER_V2_TEMPLATE_NAME_COMPATIBLE_RELEASES = frozenset(
     {(2, 2, patch, 3, 0) for patch in range(40, 63)}
     | {(2, 2, patch, 3, 1) for patch in (40, 44, 48, 56, 58)}
 )
+_CONTROLLER_APPLIANCE_REGISTRY_SYNC_V2_RELEASES = frozenset(
+    (2, 2, patch, 3, 0) for patch in (61, 62)
+)
+_CONTROLLER_APPLIANCE_REGISTRY_SYNC_V3_RELEASES = frozenset(
+    (3, 1, 0, 0, alpha) for alpha in range(5, 8)
+)
 _CONTROLLER_RELEASE_FEATURE_COMPATIBLE_RELEASES = {
+    "appliance_registry_sync_v2": _CONTROLLER_APPLIANCE_REGISTRY_SYNC_V2_RELEASES,
+    "appliance_registry_sync_v3": _CONTROLLER_APPLIANCE_REGISTRY_SYNC_V3_RELEASES,
     "cloud_nat_node_detail_refresh": _CONTROLLER_CLOUD_NAT_NODE_DETAIL_REFRESH_RELEASES,
     "link_iface": _CONTROLLER_LINK_IFACE_COMPATIBLE_RELEASES,
     "link_port_auto": frozenset({(3, 1, 0, 0, 7)}),
@@ -453,8 +469,8 @@ _SERVER_SYMBOL_THEMES = frozenset(
 
 
 def _raw_url_path(url: httpx.URL) -> str | None:
-    """Return the percent-encoded path for exact route matching, without query data."""
-    raw_path = url.raw_path.partition(b"?")[0]
+    """Return the percent-encoded path and query for exact mutative route matching."""
+    raw_path = url.raw_path
     try:
         return raw_path.decode("ascii")
     except UnicodeDecodeError:
@@ -526,6 +542,19 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
     """Mark controller writes inside an explicitly confirmed mutation call."""
     method = request.method.upper()
     request_path = _canonical_api_path(request)
+    raw_path = _canonical_raw_api_path(request)
+    receipt = active_operation_receipt()
+    appliance_sync_get = bool(
+        method == "GET"
+        and receipt is not None
+        and receipt.scope == "controller_resource_mutation"
+        and receipt.current_action
+        in {"appliance_registry_sync_v2", "appliance_registry_sync_v3"}
+        and raw_path is not None
+        and controller_resource_mutation_route_matches(
+            receipt.current_action, method, raw_path
+        )
+    )
     if (
         method not in {"GET", "HEAD", "OPTIONS"}
         and request_path
@@ -533,11 +562,11 @@ def _track_confirmed_controller_dispatch(request: httpx.Request) -> None:
             "/v3/access/users/authenticate",
             "/v3/access/users/refresh",
         }
-    ) or dynamips_idlepc_route_matches(method, request_path):
+    ) or dynamips_idlepc_route_matches(method, request_path) or appliance_sync_get:
         mark_controller_mutation_dispatch(
             request.method,
             request_path,
-            raw_path=_canonical_raw_api_path(request),
+            raw_path=raw_path,
         )
 
 
@@ -779,6 +808,20 @@ class GNS3Client(IGns3Client):
             if self._controller_version_cache is None:
                 self._controller_version_cache = await self._read_controller_release_version()
             return self._controller_version_cache
+
+    async def get_controller_release_version(self) -> str:
+        """Return the cached controller release after a bounded version read."""
+        return await self._cached_controller_release_version()
+
+    async def refresh_controller_release_feature(self, feature: str) -> None:
+        """Read the controller release again, then fail closed on an unsupported version."""
+        feature_api_version = _CONTROLLER_RELEASE_FEATURE_API_VERSIONS.get(feature, 3)
+        if self.api_version != feature_api_version:
+            raise GNS3ApiVersionUnsupportedError(self.api_version, feature)
+        async with self._controller_version_lock:
+            self._controller_version_cache = None
+            self._controller_version_cache = await self._read_controller_release_version()
+        await self._ensure_controller_release_feature(feature)
 
     async def _ensure_controller_release_feature(self, feature: str) -> None:
         """Fail closed when the controller release cannot provide a registered capability."""
@@ -5050,6 +5093,28 @@ class GNS3Client(IGns3Client):
             params={"update": "false"},
             max_response_bytes=max_response_bytes,
         )
+
+    @guard_controller_mutation
+    async def sync_appliance_registry(self) -> List[Dict[str, Any]]:
+        """Update the local appliance registry through its audited mutative GET."""
+        api_version = self.api_version
+        if api_version not in {2, 3}:
+            raise GNS3ApiVersionUnsupportedError(api_version, "appliance_registry_sync")
+        feature = f"appliance_registry_sync_v{api_version}"
+        await self.require_controller_release_feature(feature)
+        update_value = "yes" if api_version == 2 else "true"
+        result = await self._request_bounded_json_response(
+            "GET",
+            f"{self.base_url}/v3/appliances",
+            headers=self._headers(),
+            params={"update": update_value},
+            timeout=35.0,
+            max_response_bytes=8 * 1024 * 1024,
+            expected_statuses=(200,),
+        )
+        if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
+            raise ValueError("GNS3 appliance registry response must be an array of objects")
+        return result
 
     async def get_appliance(
         self, appliance_id: str, *, max_response_bytes: int | None = None

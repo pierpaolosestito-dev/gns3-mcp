@@ -926,6 +926,21 @@ class IGns3Client(ABC):
         pass
 
     @abstractmethod
+    async def sync_appliance_registry(self) -> List[Dict[str, Any]]:
+        """GET the explicitly confirmed appliance registry update route."""
+        pass
+
+    @abstractmethod
+    async def get_controller_release_version(self) -> str:
+        """Return the bounded, cached and validated controller release string."""
+        pass
+
+    @abstractmethod
+    async def refresh_controller_release_feature(self, feature: str) -> None:
+        """Refresh the controller release and reapply one registered feature gate."""
+        pass
+
+    @abstractmethod
     async def get_appliance(
         self, appliance_id: str, *, max_response_bytes: int | None = None
     ) -> Dict[str, Any]:

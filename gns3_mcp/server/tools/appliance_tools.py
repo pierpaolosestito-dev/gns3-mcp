@@ -16,6 +16,10 @@ from models import (
 from tools.appliance_install_output_models import (
     APPLIANCE_INSTALL_VERSION_MAX_LENGTH,
 )
+from tools.appliance_registry_sync_tools import (
+    appliance_registry_sync_impl,
+    appliance_registry_sync_invalid_parameters,
+)
 from tools.image_inventory_output_models import MAX_IMAGE_INVENTORY_RECORDS
 from tools.lab_inventory_tools import _safe_appliance
 
@@ -400,7 +404,7 @@ def _appliance_install_plan_sha256(
 
 async def appliance_impl(
     gns3: "IGns3Client",
-    action: Literal["list", "get", "install"],
+    action: Literal["list", "get", "install", "sync"],
     appliance_id: str | None = None,
     version: str | None = None,
     search: str | None = None,
@@ -408,12 +412,27 @@ async def appliance_impl(
     confirm: bool = False,
     expected_plan_sha256: str | None = None,
 ) -> str:
-    """List/get locally known appliance definitions or preview/install a template."""
+    """List/get local definitions, install a template, or preview/confirm registry sync."""
     if type(limit) is not int or not 1 <= limit <= 200:
+        if action == "sync":
+            return appliance_registry_sync_invalid_parameters()
         return _error(
             "Invalid appliance result limit",
             "limit must be between 1 and 200",
             ErrorCode.INVALID_PARAMETER,
+        )
+    if action == "sync":
+        if (
+            appliance_id is not None
+            or version is not None
+            or search is not None
+            or limit != 50
+        ):
+            return appliance_registry_sync_invalid_parameters()
+        return await appliance_registry_sync_impl(
+            gns3,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
         )
     if action != "install" and expected_plan_sha256 is not None:
         return _error(

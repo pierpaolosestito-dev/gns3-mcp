@@ -106,6 +106,8 @@ _CONTROLLER_RESOURCE_MUTATION_ACTIONS = frozenset(
     {
         "image_catalog_sync_start",
         "appliance_install",
+        "appliance_registry_sync_v2",
+        "appliance_registry_sync_v3",
         "image_template_install",
         "docker_image_pull",
         "docker_image_load",
@@ -270,6 +272,8 @@ class _ControllerResourceMutationReceiptOperation(_ReceiptOutputModel):
     action: Literal[
         "image_catalog_sync_start",
         "appliance_install",
+        "appliance_registry_sync_v2",
+        "appliance_registry_sync_v3",
         "image_template_install",
         "docker_image_pull",
         "docker_image_load",
@@ -2421,6 +2425,14 @@ _RESOURCE_ENCODED_SEGMENT = r"(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+"
 _RESOURCE_QEMU_FILENAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]|%2B){0,126}"
 _CONTROLLER_RESOURCE_MUTATION_ROUTES: dict[str, tuple[str, re.Pattern[str]]] = {
     "image_catalog_sync_start": ("POST", re.compile(r"^/v3/images/sync$")),
+    "appliance_registry_sync_v2": (
+        "GET",
+        re.compile(r"^/v3/appliances\?update=yes$"),
+    ),
+    "appliance_registry_sync_v3": (
+        "GET",
+        re.compile(r"^/v3/appliances\?update=true$"),
+    ),
     "appliance_install": (
         "POST",
         re.compile(rf"^/v3/appliances/{_RESOURCE_UUID_SEGMENT}/install$"),
@@ -2552,7 +2564,11 @@ def controller_resource_mutation_route_matches(
     route = _CONTROLLER_RESOURCE_MUTATION_ROUTES.get(action)
     if route is None or method.upper() != route[0]:
         return False
-    path = request_path.split("?", 1)[0]
+    path = (
+        request_path
+        if action in {"appliance_registry_sync_v2", "appliance_registry_sync_v3"}
+        else request_path.split("?", 1)[0]
+    )
     return route[1].fullmatch(path) is not None
 
 
