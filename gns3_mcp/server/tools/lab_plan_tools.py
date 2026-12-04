@@ -61,6 +61,14 @@ from operation_receipts import (
 
 _MAX_PLAN_BYTES = 1_048_576
 _LAB_PLAN_GUEST_WORKFLOW_DEADLINE_SECONDS = 360.0
+_LAB_PLAN_DIFF_DEADLINE_SECONDS = 120.0
+_LAB_PLAN_DIFF_RESPONSE_BYTES = 8 * 1024 * 1024
+_LAB_PLAN_DIFF_OUTPUT_BYTES = 4 * 1024 * 1024
+_LAB_PLAN_PROJECT_RECORDS = 20_000
+_LAB_PLAN_NODE_RECORDS = 2_000
+_LAB_PLAN_LINK_RECORDS = 10_000
+_LAB_PLAN_DRAWING_RECORDS = 5_000
+_LAB_PLAN_README_BYTES = 1024 * 1024
 _MAX_WORKFLOW_EVIDENCE_ITEMS = 8
 _NODE_STATUS_VALUES = frozenset({"started", "stopped", "suspended", "starting", "stopping"})
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -718,24 +726,36 @@ def _node_property_comparison(
 
 
 async def _preflight_missing_nodes(
-    app: "IAppContext", nodes: list[LabNodeSpec]
+    app: "IAppContext", nodes: list[LabNodeSpec], *, deadline_at: float
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     for start in range(0, len(nodes), 32):
         batch = nodes[start : start + 32]
+        remaining = deadline_at - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            for node in batch:
+                results[node.key] = {
+                    "status": "unknown",
+                    "error_type": "TimeoutError",
+                    "checks": [],
+                }
+            continue
         try:
             payload = json.loads(
-                await lab_preflight_impl(
-                    app,
-                    [
-                        {
-                            "node_name": node.name,
-                            "template_id": str(node.template_id),
-                            "compute_id": node.compute_id,
-                            "properties": preflight_property_overrides(node.properties),
-                        }
-                        for node in batch
-                    ],
+                await asyncio.wait_for(
+                    lab_preflight_impl(
+                        app,
+                        [
+                            {
+                                "node_name": node.name,
+                                "template_id": str(node.template_id),
+                                "compute_id": node.compute_id,
+                                "properties": preflight_property_overrides(node.properties),
+                            }
+                            for node in batch
+                        ],
+                    ),
+                    timeout=remaining,
                 )
             )
         except Exception as exc:
@@ -806,25 +826,44 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
     gns3 = app.gns3
     raw_server = getattr(gns3, "base_url", None)
     server = raw_server if isinstance(raw_server, str) else None
-    try:
-        project_records = await gns3.get_projects()
-        if not isinstance(project_records, list) or any(not isinstance(item, dict) for item in project_records):
-            raise ValueError("project_inventory_shape")
-    except Exception as exc:
+    deadline_at = asyncio.get_running_loop().time() + _LAB_PLAN_DIFF_DEADLINE_SECONDS
+
+    def unknown_diff_output(error_type: str) -> str:
+        messages = {
+            "InventoryReadFailed": "The visible project inventory could not be read; no state can be safely resolved.",
+            "OutputEncodingError": "The complete lab diff could not be encoded safely; no mutation is available.",
+            "OutputLimitExceeded": "The complete lab diff exceeds the configured output limit.",
+        }
         return json.dumps(
             {
                 "status": "unknown",
                 "read_only": True,
                 "desired_plan_sha256": desired_plan_sha256,
-                "summary": summary,
-                "target": {"server": server, "project": {"status": "unknown"}},
-                "message": "The visible project inventory could not be read; no state can be safely resolved.",
-                "error_type": type(exc).__name__,
+                "target": {"server": None, "project": {"status": "unknown"}},
+                "message": messages[error_type],
+                "error_type": error_type,
                 "apply_available": False,
             },
             indent=2,
-            ensure_ascii=False,
+            ensure_ascii=True,
         )
+
+    try:
+        remaining = deadline_at - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        project_records = await asyncio.wait_for(
+            gns3.get_projects(max_response_bytes=_LAB_PLAN_DIFF_RESPONSE_BYTES),
+            timeout=remaining,
+        )
+        if (
+            not isinstance(project_records, list)
+            or len(project_records) > _LAB_PLAN_PROJECT_RECORDS
+            or any(not isinstance(item, dict) for item in project_records)
+        ):
+            raise ValueError("project_inventory_shape")
+    except Exception as exc:
+        return unknown_diff_output("InventoryReadFailed")
 
     project_target = plan.project
     target_project: dict[str, Any] | None = None
@@ -888,7 +927,15 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
                 project_message = "The visible project record has no valid UUID."
         if project_id is not None:
             try:
-                lock_state = await gns3.get_project_locked(project_id)
+                remaining = deadline_at - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                lock_state = await asyncio.wait_for(
+                    gns3.get_project_locked(
+                        project_id, max_response_bytes=4 * 1024
+                    ),
+                    timeout=remaining,
+                )
                 if type(lock_state) is not bool:
                     lock_state = None
             except Exception:
@@ -918,13 +965,30 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
     readme_state: tuple[bool, str] | None = None
     topology_read_errors: list[str] = []
     if project_id:
-        reads = await asyncio.gather(
-            gns3.get_nodes(project_id),
-            gns3.get_links(project_id),
-            gns3.get_drawings(project_id),
-            gns3.get_project_readme_state(project_id),
-            return_exceptions=True,
-        )
+        remaining = deadline_at - asyncio.get_running_loop().time()
+        try:
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            reads = await asyncio.wait_for(
+                asyncio.gather(
+                    gns3.get_nodes(
+                        project_id, max_response_bytes=_LAB_PLAN_DIFF_RESPONSE_BYTES
+                    ),
+                    gns3.get_links(
+                        project_id, max_response_bytes=_LAB_PLAN_DIFF_RESPONSE_BYTES
+                    ),
+                    gns3.get_drawings(
+                        project_id, max_response_bytes=_LAB_PLAN_DIFF_RESPONSE_BYTES
+                    ),
+                    gns3.get_project_readme_state(
+                        project_id, max_bytes=_LAB_PLAN_README_BYTES
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            reads = [asyncio.TimeoutError() for _ in range(4)]
         nodes_raw, links_raw, drawings_raw, readme_state = reads
         for index, result in enumerate(reads):
             if isinstance(result, BaseException):
@@ -938,18 +1002,30 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
         if isinstance(readme_state, BaseException):
             readme_state = None
 
-    nodes_complete = isinstance(nodes_raw, list) and all(
-        isinstance(item, dict)
-        and _canonical_uuid(item.get("node_id")) is not None
-        and isinstance(item.get("name"), str)
-        and bool(item.get("name"))
-        for item in nodes_raw
+    nodes_complete = (
+        isinstance(nodes_raw, list)
+        and len(nodes_raw) <= _LAB_PLAN_NODE_RECORDS
+        and all(
+            isinstance(item, dict)
+            and _canonical_uuid(item.get("node_id")) is not None
+            and isinstance(item.get("name"), str)
+            and bool(item.get("name"))
+            for item in nodes_raw
+        )
     )
     if nodes_complete:
         canonical_node_ids = [_canonical_uuid(item["node_id"]) for item in nodes_raw]
         nodes_complete = len(canonical_node_ids) == len(set(canonical_node_ids))
-    links_complete = isinstance(links_raw, list) and all(isinstance(item, dict) for item in links_raw)
-    drawings_complete = isinstance(drawings_raw, list) and all(isinstance(item, dict) for item in drawings_raw)
+    links_complete = (
+        isinstance(links_raw, list)
+        and len(links_raw) <= _LAB_PLAN_LINK_RECORDS
+        and all(isinstance(item, dict) for item in links_raw)
+    )
+    drawings_complete = (
+        isinstance(drawings_raw, list)
+        and len(drawings_raw) <= _LAB_PLAN_DRAWING_RECORDS
+        and all(isinstance(item, dict) for item in drawings_raw)
+    )
     if drawings_complete:
         try:
             _digest_json(drawings_raw)
@@ -1039,7 +1115,9 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
 
     node_preflights: dict[str, dict[str, Any]] = {}
     if missing_nodes:
-        node_preflights = await _preflight_missing_nodes(app, missing_nodes)
+        node_preflights = await _preflight_missing_nodes(
+            app, missing_nodes, deadline_at=deadline_at
+        )
     for item in node_diffs:
         if item.get("status") != "create_pending_preflight":
             continue
@@ -1200,11 +1278,17 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
     for start in range(0, len(preflight_queue), 64):
         batch = preflight_queue[start : start + 64]
         try:
+            remaining = deadline_at - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
             response = json.loads(
-                await lab_link_preflight_impl(
-                    app,
-                    project_id,
-                    [item[2] for item in batch],
+                await asyncio.wait_for(
+                    lab_link_preflight_impl(
+                        app,
+                        project_id,
+                        [item[2] for item in batch],
+                    ),
+                    timeout=remaining,
                 )
             )
         except Exception as exc:
@@ -1422,7 +1506,12 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
             for item in link_diffs
         ],
     }
-    diff_sha256 = _digest_json({"desired_plan_sha256": desired_plan_sha256, "snapshot": snapshot})
+    try:
+        diff_sha256 = _digest_json(
+            {"desired_plan_sha256": desired_plan_sha256, "snapshot": snapshot}
+        )
+    except (TypeError, ValueError, OverflowError):
+        return unknown_diff_output("OutputEncodingError")
     runtime_tracking = bool(runtime_statuses)
     runtime_observations = (
         [
@@ -1442,51 +1531,58 @@ async def lab_plan_diff_impl(app: "IAppContext", value: LabPlanV1 | dict[str, An
         else None
     )
 
-    return json.dumps(
-        {
-            "status": overall_status,
-            "read_only": True,
-            "target": {"server": server, "project": project_diff},
-            "schema_version": plan.schema_version,
-            "desired_plan_sha256": desired_plan_sha256,
-            "diff_sha256": diff_sha256,
-            "summary": summary,
-            "diff": {
-                "nodes": node_diffs,
-                "runtime_order": runtime_order if runtime_tracking else None,
-                "runtime_observations": runtime_observations,
-                "links": link_diffs,
-                "notes": note_diffs,
-                "project_readme": readme_diff,
-                "configurations": config_diffs,
-                "verifications": verification_diffs,
-            },
-            "sources": {
-                "project_inventory": "GET /v3/projects",
-                "topology": "GET /v3/projects/{project_id}/nodes and /links",
-                "drawings": "GET /v3/projects/{project_id}/drawings",
-                "project_readme": "GET /v3/projects/{project_id}/files/README.txt",
-                "node_preflight": "lab_preflight (A2b)",
-                "link_preflight": "lab_link_preflight (A2c)",
-                "workflow_catalog": "server-owned E1 catalog; no guest command is sent during diff",
-            },
-            "interpretation_limits": [
-                "Project, node, link, drawing, and README reads are separate and not an atomic snapshot.",
-                "A diff is not a reservation; another controller client can change state before apply.",
-                "Node keys are plan-local and resolve by unique exact name; GNS3 does not persist arbitrary logical keys.",
-                "Links resolve by endpoint node IDs and port coordinates; malformed/incomplete inventory remains unknown.",
-                "Intent readiness uses the local E1 catalog, mutation policy, project lock, and observed GNS3 runtime only; guest state is evaluated by the workflow runner during apply.",
-                "Verification intents run in preview-only mode and pass only when the runner reports already_satisfied; they do not configure the guest.",
-                "Runtime observations are separate controller reads; transitions are reconciled one node at a time through the confirmed node-set planner.",
-                "No project, node, link, note, or README was created or changed.",
-            ],
-            "apply_available": not any(
-                status in {"blocked", "conflict", "unknown"} for status in statuses
-            ),
+    result = {
+        "status": overall_status,
+        "read_only": True,
+        "target": {"server": server, "project": project_diff},
+        "schema_version": plan.schema_version,
+        "desired_plan_sha256": desired_plan_sha256,
+        "diff_sha256": diff_sha256,
+        "summary": summary,
+        "diff": {
+            "nodes": node_diffs,
+            "runtime_order": runtime_order if runtime_tracking else None,
+            "runtime_observations": runtime_observations,
+            "links": link_diffs,
+            "notes": note_diffs,
+            "project_readme": readme_diff,
+            "configurations": config_diffs,
+            "verifications": verification_diffs,
         },
-        indent=2,
-        ensure_ascii=False,
-    )
+        "sources": {
+            "project_inventory": "GET /v3/projects",
+            "topology": "GET /v3/projects/{project_id}/nodes and /links",
+            "drawings": "GET /v3/projects/{project_id}/drawings",
+            "project_readme": "GET /v3/projects/{project_id}/files/README.txt",
+            "node_preflight": "lab_preflight (A2b)",
+            "link_preflight": "lab_link_preflight (A2c)",
+            "workflow_catalog": "server-owned E1 catalog; no guest command is sent during diff",
+        },
+        "interpretation_limits": [
+            "Project, node, link, drawing, and README reads are separate and not an atomic snapshot.",
+            "A diff is not a reservation; another controller client can change state before apply.",
+            "Node keys are plan-local and resolve by unique exact name; GNS3 does not persist arbitrary logical keys.",
+            "Links resolve by endpoint node IDs and port coordinates; malformed/incomplete inventory remains unknown.",
+            "Intent readiness uses the local E1 catalog, mutation policy, project lock, "
+            "and observed GNS3 runtime only; guest state is evaluated by the workflow runner during apply.",
+            "Verification intents run in preview-only mode and pass only when the runner reports already_satisfied; "
+            "they do not configure the guest.",
+            "Runtime observations are separate controller reads; transitions are reconciled one node at a time "
+            "through the confirmed node-set planner.",
+            "No project, node, link, note, or README was created or changed.",
+        ],
+        "apply_available": not any(
+            status in {"blocked", "conflict", "unknown"} for status in statuses
+        ),
+    }
+    result_json = json.dumps(result, indent=2, ensure_ascii=False)
+    try:
+        result_size = len(result_json.encode("utf-8"))
+    except UnicodeEncodeError:
+        return unknown_diff_output("OutputEncodingError")
+    if result_size > _LAB_PLAN_DIFF_OUTPUT_BYTES:
+        return unknown_diff_output("OutputLimitExceeded")
+    return result_json
 
 
 def _json_record(value: Any) -> dict[str, Any] | None:

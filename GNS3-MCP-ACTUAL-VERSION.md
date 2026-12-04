@@ -4592,3 +4592,56 @@ La lookup del progetto corrente durante check e limitata a 8 MiB e 20 s. Gli act
 Reconnect chiude sessioni console e subscription notifiche prima della riautenticazione. Non chiude le sessioni SSH del proxy; help e guide ora lo dichiarano esplicitamente. Non e stata cambiata la semantica delle sessioni o dell autenticazione.
 
 Verifica source-only H2f6j4a-d: AST parse e compilazione in-memory di main.py, app.py e output models; source assertions su parser/wiring per i tre action, status/shape, policy/version, cap/deadline per check/retry/reconnect, refresh background invariato, tags/capability strict-output e parity 93 wrapper/94 descriptor. README, instructions e questo documento allineati; BOM/CRLF e git diff --check verificati. Nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+### H2f6j5 - Parita finale dei tool strict gia presenti (2026-12-04)
+
+La verifica finale conferma parser strict, tipo di ritorno MCP, tag e capability registry coerenti per `compute_inventory`, `compute_vm_inventory`, `resource_pool_inventory`, `gns3vm_inventory`, `gns3vm_settings_update`, `server_settings`, `server_statistics`, `server_settings_update`, `controller_reload` e `controller_shutdown`. Le action, i bounds e i limiti gia descritti restano invariati.
+
+`project_lock` ha output structured strict solo per `lock` e `unlock`; `get` conserva il JSON testuale legacy. Per questo il tool non dichiara il marker globale `strict-output`, che significa che ogni branch pubblico restituisce output strict. README, instructions e le sezioni storiche di questi strumenti documentano la distinzione e i marker correnti. Nessuna modifica runtime necessaria.
+
+Verifica source-only: AST parse e compilazione in-memory di 24 file Python, 93 wrapper decorati/94 descriptor, parser e marker per dieci tool strict, dispatch condizionale di `project_lock` e riferimenti documentali. Nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+### H2f6k-audit - `lab_plan(apply)`, guest workflows e `project_docs` (2026-12-04)
+
+`lab_plan` espone `validate`, `diff` e `apply` come stringhe JSON senza parser MCP strict. `apply` ha esiti root distinti (`invalid_plan`, `uncertain`, `blocked`, `confirmation_required`, `plan_changed`, `partial`, `success` e status di arresto), include l intero diff e una lista di operation strutturali o guest-workflow. Le operazioni usano due envelope: structural (`kind`, `key`, status, ID e planner/runtime summary) e workflow (ID/version, runner status, reason ed evidence redatta). Il diff embedded non ha un output model riusabile; l output strict richiede una union bounded per root, nested diff e operations, mantenendo il JSON runner e la receipt process-local invariati. La conversione riguarda solo `apply`: `validate` e `diff` restano stringhe, quindi `lab_plan` non puo dichiarare strict-output globale.
+
+Il catalogo contiene 13 workflow: gli otto con runner eseguibile sono tutti associati ai parser strict H2f4; gli altri cinque sono esplicitamente catalog-only. Non si aggiungono workflow o parser duplicati.
+
+`project_docs(update|append)` ha gia preview HMAC, conferma, read-back esatto, limite README di 1 MiB e non restituisce il contenuto. Tuttavia `_read_snapshot` omette `max_response_bytes` su `get_projects()` e `max_bytes` su `get_project_readme_state()`; il wrapper `get` chiama `get_project_readme()` senza cap. Il client offre gia entrambi i cap opzionali. Il planner inoltre include `project.path` nei `target` dei preview/errori/esiti: va rimosso dal JSON runner, non soltanto dal nuovo structuredContent, preservando il parser interno usato da lab_plan. Il wrapper non registra receipt per cancellazione dopo il POST README; il controllo e assegnato all audit H3l per non duplicare scope.
+
+Nessuna modifica runtime nell audit. Prima del codice sono state preregistrate: output models/parser/wiring/docs per `lab_plan(apply)`; bounds delle letture, redazione path e output strict condizionale per `project_docs(update|append)`; verifica statica che non ci siano workflow eseguibili scoperti. Nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+#### H2f6k1a-audit - Bounds di `lab_plan_diff_impl` (2026-12-04)
+
+`lab_plan_diff_impl` legge `/v3/projects`, nodes, links, drawings, README e il lock del progetto senza passare i `max_response_bytes`/`max_bytes` opzionali; il lock non riceve nemmeno un byte cap. Le quattro letture di topologia sono avviate con `asyncio.gather` senza deadline aggregata. HTTPX ha timeout client di default 30 secondi, ma non esiste un budget complessivo del diff. Lo stesso helper alimenta `lab_plan(diff)`, il preview `apply` e ogni riconciliazione post-step.
+
+Il client supporta i cap richiesti; `lab_inventory` fissa 8 MiB, output 4 MiB, 20.000 record generici, 2.000 nodi, 10.000 link, deadline 120 secondi. H2f6k1a riusa questi limiti, aggiunge 5.000 drawing e README 1 MiB, e applica un output JSON massimo di 4 MiB. Risposte oversize/incomplete e timeout devono risultare non verificabili; `apply` non deve arrivare alle mutazioni se il diff iniziale o successivo e incompleto. Nessun codice o traffico live nell audit.
+
+#### H2f6k1a - Bounds dei diff di `lab_plan` (2026-12-04)
+
+`lab_plan_diff_impl` limita project inventory a 8 MiB/20.000 record, lock a 4 KiB, nodes a 8 MiB/2.000 record, links a 8 MiB/10.000, drawings a 8 MiB/5.000 e README a 1 MiB. Un budget aggregato di 120 secondi copre i GET, il preflight nodi e il preflight link; il JSON diff serializzato non supera 4 MiB. Timeout, overflow, record in eccesso e inventory malformate restano non verificabili. Il fallback per diff troppo grande non contiene fingerprint applicabile; `lab_plan(apply)` rifiuta diff/hash mancanti e gli stati unknown prima di qualsiasi write.
+
+Verifica source-only H2f6k1a: AST parse/compile, assertions sulle sei firme client e relativi call-site, cap per byte/record, deadline, fallback output e gate apply; linee Python aggiunte <=120, CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest live. L output strict condizionale per `lab_plan(apply)` rimane in lavorazione (H2f6k1b-audit/model/wiring/docs).
+
+#### H2f6k1a2 - Fallback su errori di encoding del diff (2026-12-04)
+
+Il testo proveniente da record controller/README puo contenere surrogate Unicode validi nella rappresentazione JSON escapata ma non codificabili in UTF-8 strict. Se la serializzazione del fingerprint o il byte-count finale falliscono, `lab_plan_diff_impl` restituisce un JSON ASCII minimo: `status=unknown`, `error_type=OutputEncodingError`, target progetto unknown, nessun fingerprint e `apply_available=false`. Anche errori inventory e output oltre 4 MiB usano fallback bounded senza URL controller o summary. `lab_plan(apply)` considera il diff/hash assente non applicabile.
+
+Verifica source-only H2f6k1a2: AST parse/compile, source assertions sui tre fallback, assenza di campi raw nel fallback e gate apply; linee Python aggiunte <=120, CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+#### H2f6k1b-audit - Shape del risultato `lab_plan(apply)` (2026-12-04)
+
+Il runner restituisce branch invalid_plan, diff non disponibile, blocked, confirmation_required, plan_changed, stop parziale/fallito/incerto/non tentato e final success/partial. Le risposte con diff condividono target, fingerprint, sezioni e summary workflow; gli esiti stop aggiungono operazioni e last_verified fingerprint. L'embedded diff ha sette campi: nodi (runtime/preflight inclusi), runtime order/observations, links/preflight, notes, project README, configurations e verifications. Nessun raw README, properties o guest output ? incluso.
+
+Il piano ? capped a 1 MiB: fino a 128 nodi, 256 link, 128 note e 128 intent per ciascuna famiglia configuration/verification. Una lista operations pu? raggiungere 1.027 record quando un nodo richiede stop, mutazione e start; uno structural node outcome include al massimo tre stage, ciascun workflow fino a otto evidence record. Il diff resta capped a 4 MiB, apply structured output a 8 MiB. I check di node/link preflight riusano i modelli bounded H2f5 gia esistenti. `validate` e `diff` mantengono il ritorno stringa e il descriptor non ricevera marker strict-output globale.
+
+Nessuna modifica runtime nell audit; nessun test automatico, import runtime o accesso controller/compute/guest live.
+
+
+#### H2f6k1b-c - Output MCP condizionale per lab_plan(apply) (2026-12-04)
+
+`lab_plan_output_models.py` aggiunge una union strict/extra-forbid per gli output di `apply`: invalid plan, diff non disponibile, blocked/confirmation/plan-changed, stop parziale/fallito/incerto/non tentato, success/partial finale e fallback `invalid_response` redatto. La struttura include il diff annidato completo (nodi/preflight/runtime, link/preflight, note, README, intenti e runtime evidence), gli envelope strutturali/workflow e le evidence allowlistate. Il parser UTF-8 rifiuta chiavi JSON duplicate e numeri non finiti, applica il cap di 8 MiB e i limiti strutturali, e correla progetto, operation key/workflow ID, conferma e fingerprint al piano/argomenti richiesti. Le letture diff restano limitate a 4 MiB come JSON runner; output runner e receipt process-local restano invariati.
+
+`main.lab_plan` usa il parser solo per `action="apply"`; `validate` e `diff` continuano a restituire JSON testuale. Il tool dichiara il tag `structured-apply` e la capability registry `structured-apply-output`, non il marker `strict-output` globale. README e server instructions documentano il contratto condizionale e il fallback.
+
+Verifica source-only H2f6k1b-d: AST parse e compilazione in-memory di modelli, runner e `main.py`; source assertions su bounds, root/status, shape final/stop, wiring action-specific, firma di ritorno e metadata; tool/descriptor 93/94 con un export registrato esplicitamente; catalogo workflow 13 ID univoci, 8 eseguibili e 5 catalog-only; righe modello <=120, BOM/CRLF e `git diff --check`. Nessun test automatico, import runtime o accesso controller/compute/guest live. H2f6k1d chiusa; H2f6k3a avviata per i bounds di `project_docs`.

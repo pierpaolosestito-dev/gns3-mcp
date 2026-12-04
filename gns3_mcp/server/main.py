@@ -268,6 +268,10 @@ from tools.lab_plan_tools import (
     lab_plan_diff_impl,
     lab_plan_validate_impl,
 )
+from tools.lab_plan_output_models import (
+    LabPlanApplyOutput,
+    structure_lab_plan_apply_output,
+)
 from operation_receipts import (
     ActiveOperationReceipt,
     OperationReceiptResult,
@@ -4936,16 +4940,42 @@ async def snapshot(
 
 @mcp.tool(
     name="lab_plan",
-    tags={"lab", "plan", "declarative", "runtime-state", "dependencies", "guest-workflow", "evidence", "mutating", "requires-confirmation", "versioned-schema"},
+    tags={
+        "lab",
+        "plan",
+        "declarative",
+        "runtime-state",
+        "dependencies",
+        "guest-workflow",
+        "evidence",
+        "mutating",
+        "requires-confirmation",
+        "versioned-schema",
+        "structured-apply",
+    },
 )
 async def lab_plan(
     ctx: Context,
-    action: Annotated[Literal["validate", "diff", "apply"], "Validate a plan, compare topology/runtime/workflow readiness, or apply confirmed structural, lifecycle, and supported guest-workflow intents"],
-    plan: Annotated[LabPlanV1, "Version 1.0 declarative GNS3 lab plan; nodes may declare runtime dependencies and E1 configuration/verification intents"],
-    confirm: Annotated[StrictBool, "Required as true to apply changes after reviewing the latest global diff"] = False,
-    expected_diff_sha256: Annotated[str | None, "Exact process-local fingerprint returned by the latest lab_plan diff"] = None,
-) -> str:
-    """Validate, diff, or globally confirm declarative topology, lifecycle, and supported guest workflows with redacted evidence."""
+    action: Annotated[
+        Literal["validate", "diff", "apply"],
+        "Validate a plan, compare topology/runtime/workflow readiness, or apply "
+        "confirmed structural, lifecycle, and supported guest-workflow intents",
+    ],
+    plan: Annotated[
+        LabPlanV1,
+        "Version 1.0 declarative GNS3 lab plan; nodes may declare runtime "
+        "dependencies and E1 configuration/verification intents",
+    ],
+    confirm: Annotated[
+        StrictBool,
+        "Required as true to apply changes after reviewing the latest global diff",
+    ] = False,
+    expected_diff_sha256: Annotated[
+        str | None,
+        "Exact process-local fingerprint returned by the latest lab_plan diff",
+    ] = None,
+) -> str | LabPlanApplyOutput:
+    """Validate and diff as JSON text; apply with structured output and redacted evidence."""
     if action == "validate":
         return lab_plan_validate_impl(plan)
     if action == "diff":
@@ -4953,12 +4983,18 @@ async def lab_plan(
         return await lab_plan_diff_impl(app, plan)
     if action == "apply":
         app: IAppContext = ctx.request_context.lifespan_context
-        return await lab_plan_apply_impl(
+        result = await lab_plan_apply_impl(
             app,
             plan,
             confirm=confirm,
             expected_diff_sha256=expected_diff_sha256,
             select_current_project=_select_current_project,
+        )
+        return structure_lab_plan_apply_output(
+            result,
+            plan=plan,
+            confirm=confirm,
+            expected_diff_sha256=expected_diff_sha256,
         )
     raise ValueError("Unsupported lab_plan action")
 
@@ -9295,6 +9331,7 @@ TOOL_REGISTRY = {
             "validate",
             "diff",
             "apply",
+            "structured-apply-output",
             "runtime-state",
             "dependencies",
             "evidence",
@@ -9303,7 +9340,11 @@ TOOL_REGISTRY = {
             "versioned-schema",
         ],
         "resources": [],
-        "description": "Validate, diff, and globally confirm version 1.0 topology, runtime dependencies, and supported guest workflows; configuration uses E1 preview/confirmation and verification is preview-only with redacted evidence",
+        "description": (
+            "Validate and diff version 1.0 plans as JSON text; apply returns bounded structured output "
+            "and globally confirms topology, runtime dependencies, and supported guest workflows, "
+            "with redacted evidence"
+        ),
         "actions": ["validate", "diff", "apply"],
     },
     "operation_receipt": {
