@@ -112,11 +112,25 @@ class ApplianceInstallCreatedOutput(_ApplianceInstallOutputModel):
         return self
 
 
+class ApplianceInstallDetailsUnavailableOutput(_ApplianceInstallOutputModel):
+    status: Literal["installed_details_unavailable"]
+    appliance_id: Annotated[StrictStr, Field(pattern=APPLIANCE_UUID_PATTERN)]
+    selected_version: ApplianceScalar
+    plan_sha256: ApplianceInstallPlanSha256
+    image_transfer_requested: Literal[False]
+    template_details_available: Literal[False]
+    controller_status: Literal[204]
+    message: Literal[
+        "GNS3 completed installation but this controller release returned no template details."
+    ]
+
+
 ApplianceInstallOutput = Union[
     ApplianceReadErrorOutput,
     ApplianceVersionRequiredOutput,
     ApplianceInstallPreviewOutput,
     ApplianceInstallCreatedOutput,
+    ApplianceInstallDetailsUnavailableOutput,
 ]
 
 
@@ -130,6 +144,7 @@ _APPLIANCE_INSTALL_ADAPTERS = {
     "version_required": TypeAdapter(ApplianceVersionRequiredOutput),
     "preview": TypeAdapter(ApplianceInstallPreviewOutput),
     "installed": TypeAdapter(ApplianceInstallCreatedOutput),
+    "installed_details_unavailable": TypeAdapter(ApplianceInstallDetailsUnavailableOutput),
 }
 _INVALID_APPLIANCE_INSTALL_OUTPUT = ApplianceInstallInvalidResponseOutput(
     status="invalid_response", failure_category="appliance_install_output_invalid"
@@ -186,7 +201,7 @@ def _validate_appliance_request_correlation(
                 raise ValueError("appliance summary ID does not match the request")
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("appliance summary ID does not match the request") from exc
-    if isinstance(result, ApplianceInstallCreatedOutput):
+    if isinstance(result, (ApplianceInstallCreatedOutput, ApplianceInstallDetailsUnavailableOutput)):
         installed_id = _canonical_appliance_request_id(result.appliance_id)
         if installed_id != canonical_request_id:
             raise ValueError("installed appliance ID does not match the request")
@@ -200,7 +215,14 @@ def _validate_appliance_request_correlation(
     if isinstance(result, ApplianceVersionRequiredOutput):
         if version is not None:
             raise ValueError("version-required output conflicts with the requested version")
-    elif isinstance(result, (ApplianceInstallPreviewOutput, ApplianceInstallCreatedOutput)):
+    elif isinstance(
+        result,
+        (
+            ApplianceInstallPreviewOutput,
+            ApplianceInstallCreatedOutput,
+            ApplianceInstallDetailsUnavailableOutput,
+        ),
+    ):
         is_created = isinstance(result, ApplianceInstallCreatedOutput)
         if confirm is not None and confirm is not is_created:
             raise ValueError("appliance install result does not match the confirmation flag")

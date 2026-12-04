@@ -85,6 +85,7 @@ from error_utils import redacted_exception_summary
 logger = logging.getLogger(__name__)
 
 _MAX_BOUNDED_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_BOUNDED_EMPTY_RESPONSE = object()
 _MAX_MUTATION_JSON_RESPONSE_BYTES = 1024 * 1024
 _MAX_MUTATION_ACK_RESPONSE_BYTES = 64 * 1024
 _MAX_SYMBOL_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -846,9 +847,11 @@ class GNS3Client(IGns3Client):
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int,
         allow_empty: bool = False,
+        expected_statuses: tuple[int, ...] | None = None,
+        empty_response_statuses: tuple[int, ...] = (),
     ) -> Any:
         """Send one request and parse its capped JSON response."""
-        _status, body = await self._request_bounded_response_bytes(
+        status, body = await self._request_bounded_response_bytes(
             method,
             url,
             headers=headers,
@@ -858,6 +861,17 @@ class GNS3Client(IGns3Client):
             timeout=timeout,
             max_response_bytes=max_response_bytes,
         )
+        if expected_statuses is not None:
+            if any(type(value) is not int or not 100 <= value <= 599 for value in expected_statuses):
+                raise ValueError("expected statuses are outside the supported range")
+            if status not in expected_statuses:
+                raise ValueError("GNS3 returned an unexpected status for the bounded JSON request")
+        if any(value not in (expected_statuses or ()) for value in empty_response_statuses):
+            raise ValueError("empty response statuses must be expected statuses")
+        if status in empty_response_statuses:
+            if body:
+                raise ValueError("GNS3 returned a body for a bodyless bounded response")
+            return None
         if not body and allow_empty:
             return None
         return json.loads(body)
@@ -871,6 +885,8 @@ class GNS3Client(IGns3Client):
         max_response_bytes: int,
         json_body: Dict[str, Any] | None = None,
         expected_status: int | None = None,
+        additional_expected_statuses: tuple[int, ...] = (),
+        empty_response_statuses: tuple[int, ...] = (),
         expected_status_error_factory: Callable[[int], Exception] | None = None,
         expected_content_type: str | None = None,
         max_request_bytes: int | None = None,
@@ -882,6 +898,13 @@ class GNS3Client(IGns3Client):
             or not 1 <= max_response_bytes <= _MAX_BOUNDED_JSON_RESPONSE_BYTES
         ):
             raise ValueError("max_response_bytes is outside the supported range")
+        accepted_statuses = set(additional_expected_statuses)
+        if expected_status is not None:
+            accepted_statuses.add(expected_status)
+        if any(type(status) is not int or not 100 <= status <= 599 for status in accepted_statuses):
+            raise ValueError("expected statuses are outside the supported range")
+        if any(status not in accepted_statuses for status in empty_response_statuses):
+            raise ValueError("empty response statuses must be expected statuses")
         body = bytearray()
         request_headers = dict(headers)
         request_headers["Accept-Encoding"] = "identity"
@@ -914,13 +937,14 @@ class GNS3Client(IGns3Client):
             request_kwargs["timeout"] = timeout
         async with self.client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
-            if expected_status is not None and response.status_code != expected_status:
+            if accepted_statuses and response.status_code not in accepted_statuses:
                 if expected_status_error_factory is not None:
                     raise expected_status_error_factory(response.status_code)
                 raise ValueError(
                     "GNS3 returned an unexpected status for the bounded JSON request"
                 )
-            if expected_content_type is not None:
+            empty_response = response.status_code in empty_response_statuses
+            if expected_content_type is not None and not empty_response:
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip()
                 if content_type.casefold() != expected_content_type.casefold():
                     raise ValueError("GNS3 returned an unexpected content type for the bounded JSON request")
@@ -952,6 +976,10 @@ class GNS3Client(IGns3Client):
                         "GNS3 JSON response exceeded the configured byte limit"
                     )
                 body.extend(chunk)
+            if empty_response:
+                if body:
+                    raise ValueError("GNS3 returned a body for a bodyless bounded response")
+                return _BOUNDED_EMPTY_RESPONSE, etag
         return json.loads(body), etag
 
     async def _request_bodyless_204(
@@ -2780,6 +2808,7 @@ class GNS3Client(IGns3Client):
         """POST /v3/projects/{id}/open - open a project"""
         project_id = _canonical_snapshot_uuid(project_id, "project_id")
         expected_status = 201 if self.api_version == 2 else 200
+        additional_expected_statuses = (201,) if self.api_version == 3 else ()
         try:
             data, _etag = await self._request_bounded_json_with_etag(
                 "POST",
@@ -2788,6 +2817,7 @@ class GNS3Client(IGns3Client):
                 max_response_bytes=_PROJECT_OPEN_RESPONSE_MAX_BYTES,
                 json_body={},
                 expected_status=expected_status,
+                additional_expected_statuses=additional_expected_statuses,
                 expected_status_error_factory=lambda status: GNS3ProjectOpenResponseError(
                     "unexpected_success_status", status
                 ),
@@ -3668,6 +3698,9 @@ class GNS3Client(IGns3Client):
             if max_response_bytes is None
             else max_response_bytes
         )
+        deadline = (
+            asyncio.get_running_loop().time() + timeout if timeout is not None else None
+        )
         try:
             payload, _etag = await self._request_bounded_json_with_etag(
                 "POST",
@@ -3677,6 +3710,8 @@ class GNS3Client(IGns3Client):
                 max_response_bytes=response_limit,
                 json_body={},
                 expected_status=200,
+                additional_expected_statuses=(204,),
+                empty_response_statuses=(204,),
                 expected_status_error_factory=lambda status: GNS3NodeLifecycleResponseError(
                     "unexpected_success_status", status
                 ),
@@ -3691,17 +3726,52 @@ class GNS3Client(IGns3Client):
             raise GNS3NodeLifecycleResponseError("response_parse_error", 200) from exc
         except ValueError as exc:
             raise GNS3NodeLifecycleResponseError("response_representation_invalid", 200) from exc
+        response_status = 200
+        if payload is _BOUNDED_EMPTY_RESPONSE:
+            response_status = 204
+            readback_timeout = timeout
+            if deadline is not None:
+                readback_timeout = deadline - asyncio.get_running_loop().time()
+                if readback_timeout <= 0:
+                    raise GNS3NodeLifecycleResponseError("readback_timeout", response_status)
+            try:
+                payload, _etag = await self._request_bounded_json_with_etag(
+                    "GET",
+                    f"{self.base_url}/v3/projects/{quote(project_id, safe='')}"
+                    f"/nodes/{quote(node_id, safe='')}",
+                    headers=self._headers(),
+                    max_response_bytes=response_limit,
+                    expected_status=200,
+                    expected_content_type="application/json",
+                    timeout=readback_timeout,
+                )
+            except GNS3ResponseTooLargeError as exc:
+                raise GNS3NodeLifecycleResponseError(
+                    "response_too_large", response_status
+                ) from exc
+            except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+                raise GNS3NodeLifecycleResponseError("readback_timeout", response_status) from exc
+            except (json.JSONDecodeError, UnicodeError) as exc:
+                raise GNS3NodeLifecycleResponseError("response_parse_error", response_status) from exc
+            except ValueError as exc:
+                raise GNS3NodeLifecycleResponseError(
+                    "response_representation_invalid", response_status
+                ) from exc
+            except Exception as exc:
+                raise GNS3NodeLifecycleResponseError("readback_failed", response_status) from exc
         if not isinstance(payload, dict):
-            raise GNS3NodeLifecycleResponseError("response_schema_mismatch", 200)
+            raise GNS3NodeLifecycleResponseError("response_schema_mismatch", response_status)
         raw_node_id = payload.get("node_id")
         if not isinstance(raw_node_id, str):
-            raise GNS3NodeLifecycleResponseError("resource_identity_invalid", 200)
+            raise GNS3NodeLifecycleResponseError("resource_identity_invalid", response_status)
         try:
             response_node_id = str(UUID(raw_node_id))
         except ValueError as exc:
-            raise GNS3NodeLifecycleResponseError("resource_identity_invalid", 200) from exc
+            raise GNS3NodeLifecycleResponseError(
+                "resource_identity_invalid", response_status
+            ) from exc
         if response_node_id != expected_node_id:
-            raise GNS3NodeLifecycleResponseError("response_identity_mismatch", 200)
+            raise GNS3NodeLifecycleResponseError("response_identity_mismatch", response_status)
         payload["node_id"] = response_node_id
         return payload
 
@@ -4415,7 +4485,7 @@ class GNS3Client(IGns3Client):
     @guard_controller_mutation
     async def install_appliance(
         self, appliance_id: str, version: str | None = None
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, Any] | None:
         """POST /v3/appliances/{appliance_id}/install - create a template."""
         encoded_appliance_id = quote(appliance_id, safe="")
         params = {"version": version} if version is not None else {}
@@ -4425,17 +4495,21 @@ class GNS3Client(IGns3Client):
             headers=self._headers(),
             params=params,
             max_response_bytes=_MAX_MUTATION_JSON_RESPONSE_BYTES,
+            expected_statuses=(201, 204),
+            empty_response_statuses=(204,),
         )
         return result
 
     @guard_controller_mutation
-    async def install_image_templates(self) -> Dict[str, Any]:
+    async def install_image_templates(self) -> Dict[str, Any] | None:
         """POST /v3/images/install - create templates from matching image checksums."""
         result = await self._request_bounded_json_response(
             "POST",
             f"{self.base_url}/v3/images/install",
             headers=self._headers(),
             max_response_bytes=_MAX_BOUNDED_JSON_RESPONSE_BYTES,
+            expected_statuses=(200, 204),
+            empty_response_statuses=(204,),
         )
         return result
 

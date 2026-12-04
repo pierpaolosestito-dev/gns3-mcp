@@ -655,18 +655,27 @@ async def appliance_impl(
             appliance_id=canonical_id,
             version=str(selected["name"]) if selected and selected.get("name") else version,
         )
-        return json.dumps(
-            {
-                "status": "installed",
-                "appliance_id": canonical_id,
-                "selected_version": selected.get("name") if selected else version,
-                "plan_sha256": plan_sha256,
-                "image_transfer_requested": False,
-                "template": _without_download_urls(template),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        result = {
+            "status": "installed",
+            "appliance_id": canonical_id,
+            "selected_version": selected.get("name") if selected else version,
+            "plan_sha256": plan_sha256,
+            "image_transfer_requested": False,
+        }
+        if template is None:
+            result.update(
+                {
+                    "status": "installed_details_unavailable",
+                    "template_details_available": False,
+                    "controller_status": 204,
+                    "message": (
+                        "GNS3 completed installation but this controller release returned no template details."
+                    ),
+                }
+            )
+        else:
+            result["template"] = _without_download_urls(template)
+        return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as exc:
         return _error(
             "Failed to install GNS3 appliance template",
@@ -775,8 +784,9 @@ async def _image_install_preview(
             "plan_sha256": plan_sha256,
             "templates_created": False,
             "note": (
-                "Confirmation will call GNS3's global image installer, which creates templates "
-                "for all matching available images and reports skipped candidates."
+                "Confirmation calls GNS3's global image installer to create templates for "
+                "all matching available images. Some controller releases return "
+                "per-template results; older releases return only 204 with no item details."
             ),
         },
         normalized_candidates,
@@ -873,6 +883,22 @@ async def install_image_templates_impl(
 
     try:
         result: Any = await gns3.install_image_templates()
+        if result is None:
+            return json.dumps(
+                {
+                    "status": "completed_details_unavailable",
+                    "plan_sha256": preview["plan_sha256"],
+                    "controller_status": 204,
+                    "result_details_available": False,
+                    "created": None,
+                    "skipped": None,
+                    "message": (
+                        "GNS3 completed the image-template request but did not return per-template results."
+                    ),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
         installed = ImageInstallResult.model_validate(result)
         return json.dumps(
             {

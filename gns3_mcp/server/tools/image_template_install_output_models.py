@@ -32,8 +32,9 @@ _MAX_TEMPLATE_RESULTS = 20_000
 _MD5_PATTERN = r"^[a-f0-9]{32}$"
 IMAGE_TEMPLATE_INSTALL_PLAN_SHA256_PATTERN = r"^[a-fA-F0-9]{64}$"
 _PREVIEW_NOTE = (
-    "Confirmation will call GNS3's global image installer, which creates templates "
-    "for all matching available images and reports skipped candidates."
+    "Confirmation calls GNS3's global image installer to create templates for "
+    "all matching available images. Some controller releases return "
+    "per-template results; older releases return only 204 with no item details."
 )
 _PREVIEW_NEXT_ACTION = (
     "Review candidate_checksums and plan_sha256; repeat with confirm=true, "
@@ -137,11 +138,24 @@ class ImageTemplateCompletedOutput(_ImageTemplateInstallOutputModel):
     skipped: list[ImageTemplateSkippedResultOutput] = Field(max_length=_MAX_TEMPLATE_RESULTS)
 
 
+class ImageTemplateCompletedDetailsUnavailableOutput(_ImageTemplateInstallOutputModel):
+    status: Literal["completed_details_unavailable"]
+    plan_sha256: ImageTemplateInstallPlanSha256
+    controller_status: Literal[204]
+    result_details_available: Literal[False]
+    created: None
+    skipped: None
+    message: Literal[
+        "GNS3 completed the image-template request but did not return per-template results."
+    ]
+
+
 ImageTemplateInstallOutput = Union[
     ApplianceReadErrorOutput,
     ImageTemplateEmptyPreviewOutput,
     ImageTemplateCandidatesPreviewOutput,
     ImageTemplateCompletedOutput,
+    ImageTemplateCompletedDetailsUnavailableOutput,
 ]
 
 
@@ -155,6 +169,7 @@ _IMAGE_TEMPLATE_INSTALL_ADAPTERS = {
     "empty_preview": TypeAdapter(ImageTemplateEmptyPreviewOutput),
     "candidate_preview": TypeAdapter(ImageTemplateCandidatesPreviewOutput),
     "completed": TypeAdapter(ImageTemplateCompletedOutput),
+    "completed_details_unavailable": TypeAdapter(ImageTemplateCompletedDetailsUnavailableOutput),
 }
 _INVALID_IMAGE_TEMPLATE_INSTALL_OUTPUT = ImageTemplateInstallInvalidResponseOutput(
     status="invalid_response", failure_category="image_template_install_output_invalid"
@@ -252,6 +267,8 @@ def structure_image_template_install_output(
             adapter_name = "candidate_preview"
         elif status == "completed":
             adapter_name = "completed"
+        elif status == "completed_details_unavailable":
+            adapter_name = "completed_details_unavailable"
         else:
             raise ValueError("image template output status is not supported")
         result = _IMAGE_TEMPLATE_INSTALL_ADAPTERS[adapter_name].validate_python(
@@ -275,7 +292,9 @@ def structure_image_template_install_output(
                 )
                 if not checksum_set_changed and not plan_changed:
                     raise ValueError("changed candidate set matches the confirmed request")
-        elif isinstance(result, ImageTemplateCompletedOutput):
+        elif isinstance(
+            result, (ImageTemplateCompletedOutput, ImageTemplateCompletedDetailsUnavailableOutput)
+        ):
             if confirm is not None:
                 expected = _normalize_expected_checksums(expected_checksums)
                 if not confirm or expected is None or not expected:

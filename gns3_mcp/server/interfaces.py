@@ -919,12 +919,12 @@ class IGns3Client(ABC):
     @abstractmethod
     async def install_appliance(
         self, appliance_id: str, version: str | None = None
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, Any] | None:
         """POST /v3/appliances/{appliance_id}/install - create a template"""
         pass
 
     @abstractmethod
-    async def install_image_templates(self) -> Dict[str, Any]:
+    async def install_image_templates(self) -> Dict[str, Any] | None:
         """POST /v3/images/install - create templates from matching image checksums"""
         pass
 
