@@ -5046,16 +5046,19 @@ async def configure_node_network_impl(
             )
 
         # Validate node type
-        if node["node_type"] not in ("docker", "vpcs"):
+        if node["node_type"] != "docker":
             return create_error_response(
-                error=f"Network configuration only supported for Docker and VPCS nodes (not {node['node_type']})",
+                error=f"Network configuration only supported for Docker nodes (not {node['node_type']})",
                 error_code=ErrorCode.OPERATION_FAILED.value,
-                details=f"Node '{node_name}' is type '{node['node_type']}', expected 'docker' or 'vpcs'. QEMU nodes don't support this tool - configure manually via console/SSH.",
-                suggested_action="Use console tools or SSH to manually configure network on QEMU/other node types",
+                details=(
+                    f"Node '{node_name}' is type '{node['node_type']}', expected 'docker'. "
+                    "VPCS nodes use their console command set."
+                ),
+                suggested_action="Use a registered guest workflow or the console for non-Docker nodes",
                 context={
                     "node_name": node_name,
                     "node_type": node["node_type"],
-                    "supported_types": ["docker", "vpcs"],
+                    "supported_types": ["docker"],
                 },
             )
 

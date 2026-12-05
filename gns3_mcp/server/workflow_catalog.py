@@ -44,6 +44,7 @@ class WorkflowPlatform(str, Enum):
     MIKROTIK_ROUTEROS = "mikrotik_routeros"
     LINUX_ALPINE_OPENRC = "linux_alpine_openrc"
     LINUX_DEBIAN_UBUNTU_SYSTEMD = "linux_debian_ubuntu_systemd"
+    VPCS = "vpcs"
 
 
 class WorkflowTransport(str, Enum):
@@ -60,6 +61,7 @@ class WorkflowParameterType(str, Enum):
     INTERFACE_ADMIN_STATE = "interface_admin_state"
     HOSTNAME = "hostname"
     DNS_DOMAIN = "dns_domain"
+    IPV4_GATEWAY = "ipv4_gateway"
 
 
 class WorkflowParameterModelId(str, Enum):
@@ -70,6 +72,7 @@ class WorkflowParameterModelId(str, Enum):
     IOS_INTERFACE_ADMIN_STATE = "ios_interface_admin_state"
     IOS_OSPF_INTERFACE = "ios_ospf_interface"
     CISCO_IOS_SSH = "cisco_ios_ssh"
+    VPCS_STATIC_IPV4 = "vpcs_static_ipv4"
 
 
 _PARAMETER_MODEL_FIELDS: Mapping[
@@ -110,6 +113,11 @@ _PARAMETER_MODEL_FIELDS: Mapping[
             ("hostname", WorkflowParameterType.HOSTNAME),
             ("domain_name", WorkflowParameterType.DNS_DOMAIN),
         ),
+        WorkflowParameterModelId.VPCS_STATIC_IPV4: (
+            ("ipv4_address", WorkflowParameterType.IPV4_ADDRESS),
+            ("prefix_length", WorkflowParameterType.PREFIX_LENGTH),
+            ("gateway_ipv4", WorkflowParameterType.IPV4_GATEWAY),
+        ),
     }
 )
 
@@ -137,6 +145,9 @@ class WorkflowOperation(str, Enum):
     ENABLE_SSH_SERVICE_AT_BOOT = "enable_ssh_service_at_boot"
     PERSIST_GUEST_CONFIGURATION = "persist_guest_configuration"
     VERIFY_SSH_SERVICE = "verify_ssh_service"
+    CONFIGURE_VPCS_IPV4 = "configure_vpcs_ipv4"
+    VERIFY_VPCS_IPV4 = "verify_vpcs_ipv4"
+    PERSIST_VPCS_CONFIGURATION = "persist_vpcs_configuration"
 
 
 class WorkflowEffect(str, Enum):
@@ -189,6 +200,10 @@ IOS_OSPF_INTERFACE_WORKFLOW_ID = "gns3.guest.routing.ospf_interface.configure.ci
 ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mikrotik_routeros"
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
 ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_openrc"
+VPCS_STATIC_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.vpcs"
+VPCS_SUPPORTED_RELEASES = frozenset(
+    {"0.6.1", "0.6.2", "0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.5"}
+)
 
 
 _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyType(
@@ -215,6 +230,9 @@ _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyTyp
         WorkflowOperation.ENABLE_SSH_SERVICE_AT_BOOT: WorkflowEffect.CHANGE_SERVICE_STATE,
         WorkflowOperation.PERSIST_GUEST_CONFIGURATION: WorkflowEffect.PERSIST_CONFIGURATION,
         WorkflowOperation.VERIFY_SSH_SERVICE: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.CONFIGURE_VPCS_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
+        WorkflowOperation.VERIFY_VPCS_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
+        WorkflowOperation.PERSIST_VPCS_CONFIGURATION: WorkflowEffect.PERSIST_NETWORK,
     }
 )
 
@@ -232,7 +250,10 @@ class WorkflowParameterDefinition(_StrictFrozenModel):
     def validate_bounds(self) -> WorkflowParameterDefinition:
         expected_format = (
             "ipv4"
-            if self.value_type is WorkflowParameterType.IPV4_ADDRESS
+            if self.value_type in {
+                WorkflowParameterType.IPV4_ADDRESS,
+                WorkflowParameterType.IPV4_GATEWAY,
+            }
             else "ipv4-network"
             if self.value_type is WorkflowParameterType.IPV4_NETWORK
             else "ios-interface"
@@ -325,6 +346,7 @@ class WorkflowDefinition(_StrictFrozenModel):
             ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_SSH_SERVICE_WORKFLOW_ID,
+            VPCS_STATIC_IPV4_WORKFLOW_ID,
         }
         if (
             self.execution_state is WorkflowExecutionState.EXECUTABLE
@@ -377,6 +399,52 @@ class ManagementIPv4Parameters(_StrictWorkflowParameters):
         if str(parsed) != value:
             raise ValueError("ipv4_address must use canonical dotted-decimal notation")
         return value
+
+
+class VPCSStaticIPv4Parameters(_StrictWorkflowParameters):
+    ipv4_address: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+    prefix_length: StrictInt = Field(ge=1, le=30)
+    gateway_ipv4: StrictStr = Field(
+        min_length=7,
+        max_length=15,
+        json_schema_extra={"format": "ipv4"},
+    )
+
+    @field_validator("ipv4_address", "gateway_ipv4")
+    @classmethod
+    def validate_canonical_ipv4(cls, value: str) -> str:
+        try:
+            parsed = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("VPCS addresses must be valid IPv4") from exc
+        if str(parsed) != value:
+            raise ValueError("VPCS addresses must use canonical dotted-decimal notation")
+        if (
+            parsed.is_unspecified
+            or parsed.is_multicast
+            or parsed.is_loopback
+            or parsed.is_link_local
+            or parsed.is_reserved
+        ):
+            raise ValueError("VPCS addresses must be unicast lab addresses")
+        return value
+
+    @model_validator(mode="after")
+    def validate_same_subnet(self) -> "VPCSStaticIPv4Parameters":
+        address = ipaddress.IPv4Address(self.ipv4_address)
+        gateway = ipaddress.IPv4Address(self.gateway_ipv4)
+        network = ipaddress.IPv4Network(f"{address}/{self.prefix_length}", strict=False)
+        if address in {network.network_address, network.broadcast_address}:
+            raise ValueError("ipv4_address must be a usable host address")
+        if gateway in {network.network_address, network.broadcast_address}:
+            raise ValueError("gateway_ipv4 must be a usable subnet host")
+        if gateway not in network or gateway == address:
+            raise ValueError("gateway_ipv4 must be a distinct host in the same subnet")
+        return self
 
 
 class IOSStaticIPv4RouteParameters(_StrictWorkflowParameters):
@@ -648,6 +716,7 @@ _PARAMETER_MODELS: Mapping[WorkflowParameterModelId, Type[_StrictWorkflowParamet
             WorkflowParameterModelId.IOS_INTERFACE_ADMIN_STATE: IOSInterfaceAdminStateParameters,
             WorkflowParameterModelId.IOS_OSPF_INTERFACE: IOSOSPFInterfaceParameters,
             WorkflowParameterModelId.CISCO_IOS_SSH: CiscoIOSSSHParameters,
+            WorkflowParameterModelId.VPCS_STATIC_IPV4: VPCSStaticIPv4Parameters,
         }
     )
 )
@@ -660,6 +729,7 @@ WorkflowParameterInput = Union[
     IOSInterfaceAdminStateParameters,
     IOSOSPFInterfaceParameters,
     CiscoIOSSSHParameters,
+    VPCSStaticIPv4Parameters,
 ]
 _WORKFLOW_PARAMETER_INPUT_ADAPTER = TypeAdapter(WorkflowParameterInput)
 
@@ -706,12 +776,17 @@ class AlpineSSHWorkflowAttestation(_WorkflowAttestationModel):
     ssh_account_provisioned: Literal[True]
 
 
+class VPCSWorkflowAttestation(_WorkflowAttestationModel):
+    platform_variant: Literal["vpcs"]
+
+
 WorkflowPrerequisiteAttestationInput = Union[
     IOSManagementIPv4Attestation,
     RouterOSManagementIPv4Attestation,
     AlpineManagementIPv4Attestation,
     IOSWorkflowAttestation,
     AlpineSSHWorkflowAttestation,
+    VPCSWorkflowAttestation,
 ]
 _WORKFLOW_ATTESTATION_INPUT_ADAPTER = TypeAdapter(WorkflowPrerequisiteAttestationInput)
 
@@ -756,6 +831,28 @@ _IPV4_PARAMETERS = (
         minimum=1,
         maximum=32,
         description="IPv4 subnet prefix length.",
+    ),
+)
+
+_VPCS_STATIC_IPV4_PARAMETERS = (
+    WorkflowParameterDefinition(
+        name="ipv4_address",
+        value_type=WorkflowParameterType.IPV4_ADDRESS,
+        format="ipv4",
+        description="Canonical unicast IPv4 address for the VPCS host.",
+    ),
+    WorkflowParameterDefinition(
+        name="prefix_length",
+        value_type=WorkflowParameterType.PREFIX_LENGTH,
+        minimum=1,
+        maximum=30,
+        description="VPCS IPv4 subnet prefix; /31 and /32 are unsupported by the audited command.",
+    ),
+    WorkflowParameterDefinition(
+        name="gateway_ipv4",
+        value_type=WorkflowParameterType.IPV4_GATEWAY,
+        format="ipv4",
+        description="Distinct, canonical unicast gateway in the same subnet as the VPCS host.",
     ),
 )
 
@@ -878,6 +975,54 @@ _IOS_OSPF_INTERFACE_PARAMETERS = (
 _EMPTY_PARAMETERS: tuple[WorkflowParameterDefinition, ...] = ()
 
 WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
+    WorkflowDefinition(
+        workflow_id=VPCS_STATIC_IPV4_WORKFLOW_ID,
+        version="1.0.0",
+        platform=WorkflowPlatform.VPCS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure and persist one VPCS IPv4 host",
+        summary=(
+            "Preview, confirm, configure, verify, and save one static IPv4 address and same-subnet gateway "
+            "on a running GNS3 VPCS node."
+        ),
+        parameter_model=WorkflowParameterModelId.VPCS_STATIC_IPV4,
+        parameters=_VPCS_STATIC_IPV4_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_VPCS_IPV4),
+            _step(WorkflowOperation.VERIFY_VPCS_IPV4),
+            _step(WorkflowOperation.PERSIST_VPCS_CONFIGURATION),
+            _step(WorkflowOperation.VERIFY_VPCS_IPV4),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP, WorkflowPromptSource.LAB_SETUP),
+        limitations=(
+            "Only source-audited VPCS releases 0.6.1, 0.6.2, and 0.8.1 through 0.8.5 are executable.",
+            (
+                "The runner configures one IPv4 host, prefix 1 through 30, and a distinct same-subnet gateway; "
+                "it does not configure DNS, DHCP, IPv6, or multiple VPC instances."
+            ),
+            (
+                "The workflow saves startup.vpc and checks the guest save success marker plus runtime read-back; "
+                "it does not restart the node to prove persistence or test reachability."
+            ),
+            (
+                "Saving startup.vpc replaces any existing VPCS startup script; custom script commands "
+                "are not read or merged."
+            ),
+            (
+                "An exact existing IPv4 assignment skips the IP command and saves current state; "
+                "a different non-empty assignment is never overwritten."
+            ),
+        ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
+    ),
     WorkflowDefinition(
         workflow_id=IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
         version="1.0.0",
@@ -1437,6 +1582,15 @@ PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingP
                 "Debian/Ubuntu systemd variant only; image and release must be confirmed on the guest.",
                 ("Package manager, package availability, privileges, and service state are guest-specific.",),
             ),
+            _platform_profile(
+                WorkflowPlatform.VPCS,
+                "VPCS",
+                "Only VPCS releases 0.6.1, 0.6.2, and 0.8.1 through 0.8.5 are source-audited for this runner.",
+                (
+                    "VPCS is included with GNS3 and uses its own console command set, not Linux network files.",
+                    "IPv4 persistence uses startup.vpc; DNS, DHCP, IPv6, and multi-instance selection are not covered.",
+                ),
+            ),
         )
     }
 )
@@ -1482,7 +1636,11 @@ def validate_workflow_attestations(
     """
     if not isinstance(value, dict):
         return None
-    if workflow_id == ALPINE_SSH_SERVICE_WORKFLOW_ID:
+    if workflow_id == VPCS_STATIC_IPV4_WORKFLOW_ID:
+        if set(value) != {"platform_variant", "guest_release"}:
+            return None
+        expected_platform, expected_interface = "vpcs", None
+    elif workflow_id == ALPINE_SSH_SERVICE_WORKFLOW_ID:
         if set(value) != {
             "platform_variant",
             "guest_release",
@@ -1532,6 +1690,8 @@ def validate_workflow_attestations(
         or release != release.strip()
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
     ):
+        return None
+    if workflow_id == VPCS_STATIC_IPV4_WORKFLOW_ID and release not in VPCS_SUPPORTED_RELEASES:
         return None
     result: dict[str, Any] = {
         "platform_variant": platform,

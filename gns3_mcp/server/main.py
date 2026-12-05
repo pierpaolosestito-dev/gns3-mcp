@@ -8032,9 +8032,9 @@ async def node_file(
     ctx: Context,
     action: Annotated[
         Literal["read", "write", "configure_network"],
-        "Action: 'read' (get file), 'write' (update file), or 'configure_network' (network config workflow)",
+        "Action: 'read'/'write' (Docker/VPCS files) or 'configure_network' (Docker network config only)",
     ],
-    node_name: Annotated[str, Field(max_length=128, description="Name of the Docker node")],
+    node_name: Annotated[str, Field(max_length=128, description="Name of the target node")],
     file_path: Annotated[
         str | None,
         Field(max_length=4_096, description="Path relative to container root (read/write)"),
@@ -8048,17 +8048,17 @@ async def node_file(
         Field(max_length=64, description="Up to 64 interface configs for configure_network"),
     ] = None,
 ) -> NodeFileOutput:
-    """Manage bounded Docker/VPCS node file and network configuration workflows.
+    """Manage bounded Docker/VPCS node files and Docker network configuration.
 
     v0.47.0: CRUD-style consolidation of get_node_file, write_node_file, and configure_node_network.
 
     Actions:
-        - read: Read file from Docker node filesystem
-        - write: Write file to Docker node filesystem (WARNING: does NOT restart node)
-        - configure_network: Configure network interfaces (full workflow: write + restart)
+        - read: Read files from Docker/VPCS node filesystems where supported upstream
+        - write: Write files to Docker/VPCS node filesystems where supported upstream (does not restart)
+        - configure_network: Configure Docker interfaces (full workflow: write + restart)
 
-    IMPORTANT: Use 'configure_network' for network configuration as it handles the complete
-    workflow (write config → restart node → apply changes).
+    IMPORTANT: Use 'configure_network' for Docker interfaces; it writes /etc/network/interfaces
+    and restarts Docker nodes. Use a registered VPCS guest workflow for VPCS IPv4 configuration.
 
     Output is structured by action. Project/node inventories are capped at 4 MiB,
     file reads and writes at 1 MiB UTF-8 bytes, and file paths at 4,096 characters.
@@ -9465,10 +9465,10 @@ TOOL_REGISTRY = {
         "actions": ["list", "create", "update", "delete", "batch"],
     },
     "node_file": {
-        "categories": ["docker", "node"],
+        "categories": ["docker", "vpcs", "node"],
         "capabilities": ["CRUD", "mutating", "bounded", "strict-output"],
         "resources": [],
-        "description": "Manage bounded node files and configure network with action-specific structured output",
+        "description": "Manage bounded Docker/VPCS node files; configure network on Docker only",
         "actions": ["read", "write", "configure_network"],
     },
     "node_file_inventory": {

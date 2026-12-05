@@ -40,6 +40,7 @@ from workflow_run_alpine_ssh_output_models import (
     AlpineSSHOutput,
     structure_alpine_ssh_output,
 )
+from workflow_run_vpcs_output_models import VPCSWorkflowOutput, structure_vpcs_output
 
 
 WorkflowRunCanonicalUUID = Annotated[
@@ -111,6 +112,7 @@ class WorkflowRunInvalidParameters(WorkflowRunOutputModel):
         "The strict IPv4 route parameters are invalid.",
         "The interface admin-state workflow requires the planned transit /30.",
         "The IOS OSPF workflow accepts transit /30 addresses only.",
+        "VPCS prefix_length must be between 1 and 30.",
     ]
 
 
@@ -122,6 +124,7 @@ class WorkflowRunInvalidAttestations(WorkflowRunOutputModel):
         "package_repository_reachable=true and ssh_account_provisioned=true.",
         "Confirm the exact platform, guest release, and supported management interface for this workflow.",
         "Confirm the exact Alpine/OpenRC platform variant.",
+        "Attest platform_variant=vpcs and the exact supported guest_release shown by the VPCS console.",
     ]
 
 
@@ -289,6 +292,7 @@ WorkflowRunOutput = Union[
     RouterOSOutput,
     AlpineOutput,
     AlpineSSHOutput,
+    VPCSWorkflowOutput,
     str,
 ]
 
@@ -321,4 +325,7 @@ def structure_workflow_run_output(
     alpine = structure_alpine_output(value, workflow_id)
     if not isinstance(alpine, str):
         return cast(WorkflowRunOutput, alpine)
-    return cast(WorkflowRunOutput, structure_alpine_ssh_output(value, workflow_id))
+    alpine_ssh = structure_alpine_ssh_output(value, workflow_id)
+    if not isinstance(alpine_ssh, str):
+        return cast(WorkflowRunOutput, alpine_ssh)
+    return cast(WorkflowRunOutput, structure_vpcs_output(value, workflow_id))
