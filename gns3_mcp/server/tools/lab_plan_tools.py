@@ -39,6 +39,8 @@ from tools.project_tools import create_project_impl, open_project_impl
 from tools.workflow_runner_tools import workflow_run_impl
 from mutation_policy import get_mutation_policy
 from workflow_catalog import (
+    VPCS_DHCP_IPV4_WORKFLOW_ID,
+    VPCS_STATIC_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
     get_workflow_definition,
     validate_workflow_attestations,
@@ -310,6 +312,20 @@ class LabPlanV1(_StrictPlanModel):
             keys = [item.key for item in group]
             if len(keys) != len(set(keys)):
                 raise ValueError(f"{group_name} keys must be unique within their section")
+        vpcs_ipv4_modes_by_node: dict[str, set[str]] = {}
+        for intent in [*self.configurations, *self.verifications]:
+            if intent.workflow_id in {
+                VPCS_STATIC_IPV4_WORKFLOW_ID,
+                VPCS_DHCP_IPV4_WORKFLOW_ID,
+            }:
+                vpcs_ipv4_modes_by_node.setdefault(intent.node_key, set()).add(
+                    intent.workflow_id
+                )
+        if any(
+            modes == {VPCS_STATIC_IPV4_WORKFLOW_ID, VPCS_DHCP_IPV4_WORKFLOW_ID}
+            for modes in vpcs_ipv4_modes_by_node.values()
+        ):
+            raise ValueError("a VPCS node cannot have both static and DHCP IPv4 intents")
         for intent in [*self.configurations, *self.verifications]:
             if intent.node_key not in node_key_set:
                 raise ValueError("configuration and verification intents must reference a declared node key")

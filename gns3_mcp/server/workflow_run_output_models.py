@@ -40,7 +40,11 @@ from workflow_run_alpine_ssh_output_models import (
     AlpineSSHOutput,
     structure_alpine_ssh_output,
 )
-from workflow_run_vpcs_output_models import VPCSWorkflowOutput, structure_vpcs_output
+from workflow_run_vpcs_output_models import (
+    VPCSDHCPWorkflowOutput,
+    VPCSWorkflowOutput,
+    structure_vpcs_output,
+)
 
 
 WorkflowRunCanonicalUUID = Annotated[
@@ -293,6 +297,7 @@ WorkflowRunOutput = Union[
     AlpineOutput,
     AlpineSSHOutput,
     VPCSWorkflowOutput,
+    VPCSDHCPWorkflowOutput,
     str,
 ]
 

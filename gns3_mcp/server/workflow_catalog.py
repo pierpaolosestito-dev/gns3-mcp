@@ -146,6 +146,7 @@ class WorkflowOperation(str, Enum):
     PERSIST_GUEST_CONFIGURATION = "persist_guest_configuration"
     VERIFY_SSH_SERVICE = "verify_ssh_service"
     CONFIGURE_VPCS_IPV4 = "configure_vpcs_ipv4"
+    CONFIGURE_VPCS_DHCP_IPV4 = "configure_vpcs_dhcp_ipv4"
     VERIFY_VPCS_IPV4 = "verify_vpcs_ipv4"
     PERSIST_VPCS_CONFIGURATION = "persist_vpcs_configuration"
 
@@ -201,6 +202,7 @@ ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.mik
 ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.linux_alpine_openrc"
 ALPINE_SSH_SERVICE_WORKFLOW_ID = "gns3.guest.ssh_service.enable.linux_alpine_openrc"
 VPCS_STATIC_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.vpcs"
+VPCS_DHCP_IPV4_WORKFLOW_ID = "gns3.guest.management_ipv4.configure.vpcs_dhcp"
 VPCS_SUPPORTED_RELEASES = frozenset(
     {"0.6.1", "0.6.2", "0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.5"}
 )
@@ -231,6 +233,7 @@ _OPERATION_EFFECTS: Mapping[WorkflowOperation, WorkflowEffect] = MappingProxyTyp
         WorkflowOperation.PERSIST_GUEST_CONFIGURATION: WorkflowEffect.PERSIST_CONFIGURATION,
         WorkflowOperation.VERIFY_SSH_SERVICE: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.CONFIGURE_VPCS_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
+        WorkflowOperation.CONFIGURE_VPCS_DHCP_IPV4: WorkflowEffect.CONFIGURE_NETWORK,
         WorkflowOperation.VERIFY_VPCS_IPV4: WorkflowEffect.OBSERVE_GUEST_STATE,
         WorkflowOperation.PERSIST_VPCS_CONFIGURATION: WorkflowEffect.PERSIST_NETWORK,
     }
@@ -347,6 +350,7 @@ class WorkflowDefinition(_StrictFrozenModel):
             ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID,
             ALPINE_SSH_SERVICE_WORKFLOW_ID,
             VPCS_STATIC_IPV4_WORKFLOW_ID,
+            VPCS_DHCP_IPV4_WORKFLOW_ID,
         }
         if (
             self.execution_state is WorkflowExecutionState.EXECUTABLE
@@ -1024,6 +1028,54 @@ WORKFLOW_DEFINITIONS: tuple[WorkflowDefinition, ...] = (
         execution_state=WorkflowExecutionState.EXECUTABLE,
     ),
     WorkflowDefinition(
+        workflow_id=VPCS_DHCP_IPV4_WORKFLOW_ID,
+        version="1.0.0",
+        platform=WorkflowPlatform.VPCS,
+        transport=WorkflowTransport.CONSOLE,
+        title="Configure and persist one VPCS IPv4 host via DHCP",
+        summary=(
+            "Preview, confirm, acquire one DHCP-provided IPv4 configuration, verify it, and save it "
+            "on a running GNS3 VPCS node."
+        ),
+        parameter_model=WorkflowParameterModelId.EMPTY,
+        parameters=_EMPTY_PARAMETERS,
+        prerequisites=(
+            WorkflowPrerequisite.NODE_RUNNING,
+            WorkflowPrerequisite.CONSOLE_AVAILABLE,
+            WorkflowPrerequisite.NORMAL_GUEST_PROMPT,
+            WorkflowPrerequisite.PLATFORM_VARIANT_CONFIRMED,
+            WorkflowPrerequisite.GUEST_RELEASE_CONFIRMED,
+        ),
+        steps=(
+            _step(WorkflowOperation.WAIT_FOR_NORMAL_PROMPT),
+            _step(WorkflowOperation.CONFIGURE_VPCS_DHCP_IPV4),
+            _step(WorkflowOperation.VERIFY_VPCS_IPV4),
+            _step(WorkflowOperation.PERSIST_VPCS_CONFIGURATION),
+            _step(WorkflowOperation.VERIFY_VPCS_IPV4),
+        ),
+        source_prompts=(WorkflowPromptSource.NODE_SETUP, WorkflowPromptSource.LAB_SETUP),
+        limitations=(
+            "Only source-audited VPCS releases 0.6.1, 0.6.2, and 0.8.1 through 0.8.5 are executable.",
+            (
+                "The runner requests one IPv4 configuration from the connected DHCP domain; it does not "
+                "configure the DHCP server, pool, relay, DNS policy, or IPv6."
+            ),
+            (
+                "The workflow saves startup.vpc and verifies the DHCP server, lease, and runtime address; "
+                "it does not restart the node or test reachability."
+            ),
+            (
+                "Saving startup.vpc replaces any existing VPCS startup script; custom script commands "
+                "are not read or merged."
+            ),
+            (
+                "An existing valid DHCP lease skips the DHCP command; a different non-empty IPv4 state "
+                "is never overwritten."
+            ),
+        ),
+        execution_state=WorkflowExecutionState.EXECUTABLE,
+    ),
+    WorkflowDefinition(
         workflow_id=IOS_INTERFACE_ADMIN_STATE_WORKFLOW_ID,
         version="1.0.0",
         platform=WorkflowPlatform.CISCO_IOS,
@@ -1588,7 +1640,10 @@ PLATFORM_PROFILES: Mapping[WorkflowPlatform, WorkflowPlatformProfile] = MappingP
                 "Only VPCS releases 0.6.1, 0.6.2, and 0.8.1 through 0.8.5 are source-audited for this runner.",
                 (
                     "VPCS is included with GNS3 and uses its own console command set, not Linux network files.",
-                    "IPv4 persistence uses startup.vpc; DNS, DHCP, IPv6, and multi-instance selection are not covered.",
+                    (
+                        "IPv4 static/DHCP persistence uses startup.vpc; DNS configuration, IPv6, and "
+                        "multi-instance selection are not covered."
+                    ),
                 ),
             ),
         )
@@ -1636,7 +1691,7 @@ def validate_workflow_attestations(
     """
     if not isinstance(value, dict):
         return None
-    if workflow_id == VPCS_STATIC_IPV4_WORKFLOW_ID:
+    if workflow_id in {VPCS_STATIC_IPV4_WORKFLOW_ID, VPCS_DHCP_IPV4_WORKFLOW_ID}:
         if set(value) != {"platform_variant", "guest_release"}:
             return None
         expected_platform, expected_interface = "vpcs", None
@@ -1691,7 +1746,10 @@ def validate_workflow_attestations(
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/+() -]{0,79}", release) is None
     ):
         return None
-    if workflow_id == VPCS_STATIC_IPV4_WORKFLOW_ID and release not in VPCS_SUPPORTED_RELEASES:
+    if (
+        workflow_id in {VPCS_STATIC_IPV4_WORKFLOW_ID, VPCS_DHCP_IPV4_WORKFLOW_ID}
+        and release not in VPCS_SUPPORTED_RELEASES
+    ):
         return None
     result: dict[str, Any] = {
         "platform_variant": platform,

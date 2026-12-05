@@ -962,6 +962,15 @@ state and save marker, but does not restart the node or prove post-restart persi
 reachability. LabPlan's diff fingerprints guest parameter values instead of displaying
 them, so review the exact values in the submitted plan as well as the diff before approval.
 
+For DHCP, use a separate intent for the same supported VPCS releases and exact observed
+release. Do not add both static and DHCP intents for the same node. DHCP requests one lease
+from the connected network; it does not configure a server, pool, relay, DNS or IPv6. An
+empty VPCS IPv4 state is required to request a lease; an existing valid DHCP lease is saved
+without renewal, and a conflicting/static address blocks. The console DHCP command may wait
+up to 30 seconds. It must read back a usable address, DHCP server and positive lease before
+the workflow saves `startup.vpc`; the final state is checked again. The same startup-file
+replacement warning and explicit-approval guard above apply.
+
 The following is schema guidance only: replace every placeholder with exact catalogued
 values, or set `config_intents=[]` when no verified configuration is ready. Use
 `verifications` only for an exact executable catalog workflow; these run in preview-only
@@ -999,6 +1008,24 @@ vpcs_intent = {{
     }},
 }}
 config_intents.append(vpcs_intent)
+topology_plan["configurations"] = config_intents
+```
+
+For a VPCS host that must obtain its IPv4 settings from DHCP, use this mutually exclusive
+intent instead of the static one above:
+
+```python
+vpcs_dhcp_intent = {{
+    "key": "configure-vpcs-edge1-dhcp",
+    "node_key": "<exact VPCS node key from node_specs>",
+    "workflow_id": "gns3.guest.management_ipv4.configure.vpcs_dhcp",
+    "parameters": {{}},
+    "prerequisite_attestations": {{
+        "platform_variant": "vpcs",
+        "guest_release": "<exact release read from version>",
+    }},
+}}
+config_intents.append(vpcs_dhcp_intent)
 topology_plan["configurations"] = config_intents
 ```
 

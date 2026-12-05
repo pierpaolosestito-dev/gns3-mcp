@@ -35,6 +35,7 @@ from workflow_catalog import (
     IOS_STATIC_IPV4_ROUTE_WORKFLOW_ID,
     ROUTEROS_MANAGEMENT_IPV4_WORKFLOW_ID,
     VPCS_STATIC_IPV4_WORKFLOW_ID,
+    VPCS_DHCP_IPV4_WORKFLOW_ID,
     WorkflowExecutionState,
     get_workflow_definition,
     validate_workflow_attestations,
@@ -54,6 +55,7 @@ _ROUTEROS_INTERFACE = "ether1"
 _ALPINE_IPV4_WORKFLOW_ID = ALPINE_MANAGEMENT_IPV4_WORKFLOW_ID
 _ALPINE_SSH_WORKFLOW_ID = ALPINE_SSH_SERVICE_WORKFLOW_ID
 _VPCS_IPV4_WORKFLOW_ID = VPCS_STATIC_IPV4_WORKFLOW_ID
+_VPCS_DHCP_IPV4_WORKFLOW_ID = VPCS_DHCP_IPV4_WORKFLOW_ID
 _ALPINE_INTERFACE = "eth0"
 _WORKFLOW_PLAN_KEY = secrets.token_bytes(32)
 _WORKFLOW_DEADLINE_SECONDS = 240.0
@@ -763,6 +765,7 @@ async def _workflow_run_impl_inner(
             _ALPINE_IPV4_WORKFLOW_ID,
             _ALPINE_SSH_WORKFLOW_ID,
             _VPCS_IPV4_WORKFLOW_ID,
+            _VPCS_DHCP_IPV4_WORKFLOW_ID,
         }
         or definition.execution_state is not WorkflowExecutionState.EXECUTABLE
     ):
@@ -804,6 +807,9 @@ async def _workflow_run_impl_inner(
         prefix = validated.prefix_length
         if prefix < 1 or prefix > 30:
             return _json({"status": "invalid_parameters", "message": "VPCS prefix_length must be between 1 and 30."})
+    elif workflow_id == _VPCS_DHCP_IPV4_WORKFLOW_ID:
+        address = None
+        prefix = None
     elif workflow_id != _ALPINE_SSH_WORKFLOW_ID:
         address = validated.ipv4_address
         prefix = validated.prefix_length
@@ -820,7 +826,7 @@ async def _workflow_run_impl_inner(
                 _IOS_OSPF_INTERFACE_WORKFLOW_ID,
             }
             else "Attest platform_variant=vpcs and the exact supported guest_release shown by the VPCS console."
-            if workflow_id == _VPCS_IPV4_WORKFLOW_ID
+            if workflow_id in {_VPCS_IPV4_WORKFLOW_ID, _VPCS_DHCP_IPV4_WORKFLOW_ID}
             else (
                 "For Alpine SSH, attest the exact platform and guest release, plus "
                 "package_repository_reachable=true and ssh_account_provisioned=true."
@@ -1035,6 +1041,20 @@ async def _workflow_run_impl_inner(
             project_id=project_id,
             node_id=node_id,
             parameters=validated,
+            attestations=attestations,
+            definition=definition,
+            confirm=confirm,
+            expected_plan_sha256=expected_plan_sha256,
+            operation_token=_console_operation_token,
+            deadline=deadline,
+        )
+    if workflow_id == _VPCS_DHCP_IPV4_WORKFLOW_ID:
+        from tools.workflow_runner_vpcs import workflow_run_vpcs_dhcp_locked_impl
+
+        return await workflow_run_vpcs_dhcp_locked_impl(
+            app=app,
+            project_id=project_id,
+            node_id=node_id,
             attestations=attestations,
             definition=definition,
             confirm=confirm,
