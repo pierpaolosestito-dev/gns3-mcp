@@ -5162,6 +5162,25 @@ Il piano HMAC lega target, attestation, release osservata, stato IPv4 e comandi 
 
 `save startup.vpc` sovrascrive uno script VPCS esistente. GNS3 carica il file dal working directory del nodo; il workflow lo dichiara nella preview e non tenta di leggere/merge contenuti custom. La conferma è quindi richiesta per ogni scrittura mostrata nel piano. Il workflow non configura DHCP, DNS, IPv6 o multi-PC, non riavvia il nodo per provare la persistenza e non verifica reachability; un save riuscito non prova che l'IP sia sopravvissuto a un restart.
 
+### Integrazione con Lab Setup/LabPlan
+
+C1d integra gia i workflow E1 eseguibili come intent `configurations` del piano dichiarativo.
+LabPlan li esegue dopo aver osservato progetto selezionato/aperto, nodi avviati e link
+applicati; un singolo `apply` confermato governa la sequenza. Il prompt Lab Setup ora
+mostra l intent VPCS con l ID `gns3.guest.management_ipv4.configure.vpcs`, i tre parametri
+strict e l attestazione esatta `platform_variant="vpcs"` / `guest_release` osservata via
+console. La configurazione non richiede un immagine guest esterna, ma il template VPCS deve
+essere presente.
+
+Il diff LabPlan espone ID e fingerprint dei parametri/attestazioni, non i valori in chiaro;
+l operatore deve quindi verificare i valori esatti nel piano sottoposto oltre al diff.
+L intent non rende visibile il contenuto dello script VPCS: prima dell apply il prompt
+segnala esplicitamente che `save startup.vpc` sostituisce qualsiasi script preesistente
+senza merge; usa `node_file_inventory` solo per metadati, senza leggere/mostrare il contenuto.
+Se il file esiste o la presenza e ignota, serve approvazione esplicita; senza consenso resta
+solo la topologia. Il runner verifica lo stato runtime e il marker di save ma non prova un
+riavvio, la persistenza effettiva o la reachability.
+
 `node_file(configure_network)` è stato corretto a Docker-only perché scrive `/etc/network/interfaces` e riavvia il nodo; file `read`/`write` restano dove supportati upstream per Docker/VPCS. La documentazione MCP, README e backlog sono stati riallineati.
 
 Verifiche statiche: `python -m compileall -q gns3_mcp/server`, `git diff --check`, AST/wiring e coerenza di 9/9 workflow executable tra definizioni, allowlist e gate runner. Nessun test automatico, import runtime, controller, compute o guest live è stato eseguito. Riferimenti primari: [GNS3 VPCS docs](https://docs.gns3.com/docs/emulators/vpcs), [VPCS v0.8.5 `command.c`](https://github.com/GNS3/vpcs/blob/v0.8.5/src/command.c), [GNS3 server v2.2.62 VPCS runner](https://github.com/GNS3/gns3-server/blob/v2.2.62/gns3server/compute/vpcs/vpcs_vm.py) e [GNS3 server v3.1.0a7 VPCS runner](https://github.com/GNS3/gns3-server/blob/v3.1.0a7/gns3server/compute/vpcs/vpcs_vm.py).

@@ -945,9 +945,26 @@ started and after its links are applied. Keep the intent list within LabPlan's l
 use another fresh plan for additional intents. If release/interface evidence is unavailable,
 omit guest intents and stage the topology first. Then gather supported read-only evidence or
 the user's exact guest details and create a fresh plan. Never claim unsupported hosts are
-configured. The following is schema guidance only: replace every placeholder with exact
-catalogued values, or set `config_intents=[]` when no verified configuration is ready.
-Use `verifications` only for an exact executable catalog workflow; these run in preview-only
+configured.
+
+For built-in VPCS, no external guest image is needed when the exact VPCS template is present.
+Before planning its intent, read the guest's release with the fixed read-only console command
+`version`; use the exact observed output, never a guessed release. Only `0.6.1`, `0.6.2`, and
+`0.8.1` through `0.8.5` are currently executable. The node's `node_specs` entry must declare
+`desired_runtime_state="started"`. This workflow configures one
+static IPv4 address, prefix 1-30, and distinct gateway in the same subnet. Saving
+`startup.vpc` replaces an existing script without merging it. When available, use
+`node_file_inventory` on the exact node to check file metadata; do not read or display script
+contents. Tell the user the save may replace prior commands and get explicit approval if a prior
+script exists or its presence is unknown. Without that approval, omit this configuration intent.
+The workflow verifies the live IPv4
+state and save marker, but does not restart the node or prove post-restart persistence or
+reachability. LabPlan's diff fingerprints guest parameter values instead of displaying
+them, so review the exact values in the submitted plan as well as the diff before approval.
+
+The following is schema guidance only: replace every placeholder with exact catalogued
+values, or set `config_intents=[]` when no verified configuration is ready. Use
+`verifications` only for an exact executable catalog workflow; these run in preview-only
 mode and pass only when the workflow reports `already_satisfied`. Keep observers that are
 not catalog workflows, including `ios_ospf_adjacency_wait`, as separate read-only calls.
 
@@ -962,6 +979,35 @@ guest_intent = {{
 config_intents = [guest_intent]  # repeat only for exact, executable intent parameters
 topology_plan["links"] = link_specs
 topology_plan["configurations"] = config_intents
+```
+
+For a VPCS host, the exact registered intent shape is:
+
+```python
+vpcs_intent = {{
+    "key": "configure-vpcs-edge1",
+    "node_key": "<exact VPCS node key from node_specs>",
+    "workflow_id": "gns3.guest.management_ipv4.configure.vpcs",
+    "parameters": {{
+        "ipv4_address": "10.99.0.10",
+        "prefix_length": 24,
+        "gateway_ipv4": "10.99.0.1",
+    }},
+    "prerequisite_attestations": {{
+        "platform_variant": "vpcs",
+        "guest_release": "<exact release read from version>",
+    }},
+}}
+config_intents.append(vpcs_intent)
+topology_plan["configurations"] = config_intents
+```
+
+Replace the example address, node key, and release with the user's exact plan and observed
+guest values; never treat the example subnet as a recommendation.
+
+Only after adding all intended links and guest intents, review and apply the final plan:
+
+```python
 lab_plan(action="validate", plan=topology_plan)
 lab_plan(action="diff", plan=topology_plan)
 # After user approval, apply this exact plan with the returned global fingerprint:
@@ -969,9 +1015,9 @@ lab_plan(action="apply", plan=topology_plan, confirm=True,
          expected_diff_sha256="<exact current diff_sha256>")
 ```
 
-Use the same global review flow for this plan: `validate`, `diff`, review the complete
-diff/preflight with the user, and only then `apply` with `confirm=True` and that exact
-`diff_sha256`. LabPlan performs its own link preflight; do not issue duplicate
+Use the same global review flow for this plan: review the complete diff/preflight with the user,
+and only then `apply` with `confirm=True` and that exact `diff_sha256`. LabPlan performs its
+own link preflight; do not issue duplicate
 `lab_link_preflight` plus `link(action="batch")` writes for these planned links. Extra
 objects are not deleted, writes are sequential, and there is no rollback.
 
